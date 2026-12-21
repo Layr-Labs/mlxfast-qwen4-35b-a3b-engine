@@ -53,6 +53,16 @@ enum Qwen4ExpWideGroupFront {
 
     /// `DARKBLOOM_QWEN4_WIDE_SHARED_SUM8=0`: disable piggybacked `sums8` + multi-SG shared front.
     static let sharedSum8Enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_SHARED_SUM8")
+    /// Four packed rows at 104 rows: the vector pass below uses 192 jobs per strip in bands of
+    /// 64 instead of E's 128 / 128 (other widths and forms keep E). Opt-in
+    /// (`DARKBLOOM_QWEN4_GF_ROWTILES_W104=1`): both widths serve E (SG32 / J128 / B128 / run 1)
+    /// unless this is set.
+    static let rowTilesW104Schedule = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GF_ROWTILES_W104"]?
+        .trimmingCharacters(in: .whitespacesAndNewlines) == "1"
+    /// Fractional gate/up codes on the packed rows. Off by default: with the vector pass the
+    /// plain packed rows are faster. `DARKBLOOM_QWEN4_GF_ROWTILES_FRACTION=1` races it again.
+    static let rowTilesFraction = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GF_ROWTILES_FRACTION"]?
+        .trimmingCharacters(in: .whitespacesAndNewlines) == "1"
 
     struct SharedPair {
         let bank: Qwen4ExpWideWindow.MatrixBank
@@ -123,6 +133,8 @@ enum Qwen4ExpWideGroupFront {
         let rows: Int
         let packetBand: Int
         var paired: (projection: Launch, bank: Coefficients)?
+        /// The SG32 / JG128 visiting order override, carried into the coefficient-table launch.
+        var bandRun: (band: Int, run: Int)? = nil
         var boundCoefficients: MLXArray?
         var packedRows: (projection: Launch, bank: RowTiles)?
         var boundRows: MLXArray?
@@ -409,7 +421,8 @@ enum Qwen4ExpWideGroupFront {
 
     static func launches(
         rows: Int, shared: Launch, packetBand: Int = 0, coefficients: Coefficients? = nil,
-        vectorPairs: Bool = false, tiledRows: Bool = false, fraction: Bool = false
+        vectorPairs: Bool = false, tiledRows: Bool = false, fraction: Bool = false,
+        bandRun: (band: Int, run: Int)? = nil, vectorShape: (sg: Int, jobs: Int, band: Int)? = nil
     ) -> Launches? {
         guard enabled, rows % 4 == 0, (16 ... 128).contains(rows),
             let routerKernel, let base = Qwen4ExpExpertFront.wideGroupedHeader()
@@ -431,8 +444,13 @@ enum Qwen4ExpWideGroupFront {
         // Four adjacent tiles cover many unrelated rows before a neighboring
         // packet of the same expert is visited. Keep the stripe narrow and
         // interleave more packets while those same rows are still resident.
-        let band = grouped ? (tall ? (sg == 8 ? 128 : 64) : 32) : (sg == 32 && stride == 128 ? 32 : 1)
-        let runLength = grouped ? (tall ? 1 : 2) : 4
+        // `bandRun`: another order for the SG32 / JG128 tiled launch. Each
+        // (packet, tile) is still visited once by one SIMD group: same bits.
+        if bandRun != nil {
+            guard !grouped, sg == 32, stride == 128 else { return nil }
+        }
+        let band = bandRun?.band ?? (grouped ? (tall ? (sg == 8 ? 128 : 64) : 32) : (sg == 32 && stride == 128 ? 32 : 1))
+        let runLength = bandRun?.run ?? (grouped ? (tall ? 1 : 2) : 4)
         guard stride % band == 0, (256 / sg) % runLength == 0 else { return nil }
         let projText: String
         if tall || compact {
@@ -467,8 +485,11 @@ enum Qwen4ExpWideGroupFront {
                 grid: (32, sg, (256 / sg) * (tall || compact ? stride : 256)), threadGroup: (32, sg, 1),
                 outputShapes: [[8 * rows, 512]], outputDTypes: [.bfloat16]),
             rows: rows, packetBand: packetBand)
+        plan.bandRun = bandRun
         guard !fraction || tiledRows, (!tiledRows || vectorPairs),
-            !vectorPairs || ((rows == 24 || rows >= 96) && tiled && coefficients != nil)
+            !vectorPairs || ((rows == 24 || rows >= 96) && tiled && coefficients != nil),
+            vectorShape.map({ vectorPairs && rows >= 96 && $0.jobs % $0.band == 0
+                && $0.sg > 0 && 256 % $0.sg == 0 }) ?? true
         else { return nil }
         if let coefficients {
             let scalar = """
@@ -516,9 +537,9 @@ enum Qwen4ExpWideGroupFront {
             // The compact 24-row loop uses a single band of 64 packets.
             // Later passes advance by 64 until the route list is exhausted.
             // Long windows keep nine bands of 32 packets.
-            let groups = vectorPairs ? 16 : sg
-            let jobs = vectorPairs ? (rows == 24 ? 64 : 288) : stride
-            let packetWidth = vectorPairs ? (rows == 24 ? 64 : 32) : band
+            let groups = vectorPairs ? (vectorShape?.sg ?? 16) : sg
+            let jobs = vectorPairs ? (vectorShape?.jobs ?? (rows == 24 ? 64 : 288)) : stride
+            let packetWidth = vectorPairs ? (vectorShape?.band ?? (rows == 24 ? 64 : 32)) : band
             plan.paired = (grouped.prepare(
                 template: [("T", DType.bfloat16), ("SG", groups), ("JG", jobs),
                            ("BAND", packetWidth), ("TILE_RUN", vectorPairs ? 1 : runLength)],
@@ -745,6 +766,37 @@ enum Qwen4ExpWideGroupFront {
                 if faster { l = candidate }
             }
         }
+        // The SG32 / JG128 tiled front in bands of 128 packets, one tile per run (was band 32,
+        // run 4). `DARKBLOOM_QWEN4_WIDE_FRONT_BAND128`: unset HELD (a GPU-confirmed saving of a few
+        // percent of a host-timed front call sits inside the cutoff, so the incumbent becomes the
+        // challenger and must be faster to stay); `race` a plain race; `force` after the bit
+        // check; `0` off. A failed timing sample keeps the incumbent.
+        let band128 = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_FRONT_BAND128"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !["0", "off", "false", "no"].contains(band128 ?? ""),
+            var candidate = launches(rows: rows, shared: shared, bandRun: (band: 128, run: 1))
+        {
+            candidate.sharedFour = l.sharedFour
+            let prior = l
+            let take = (try? withError { _ -> Bool in
+                guard try matches(candidate, stock, banks, rows: rows) else { return false }
+                if band128 == "force" { return true }
+                let held = band128 != "race"
+                var failed = false
+                let challengerWins = try Qwen4ExpKernelChoice.preferAlternative(
+                    held ? "held: wide front band128 run1 rows \(rows)" : "wide front band128 run1 rows \(rows)",
+                    outputs: 5, timeGraphConstruction: false, trials: 14, cutoff: 0.985
+                ) { alt, i in
+                    let y = run((held ? !alt : alt) ? candidate : prior, cases[i]) ?? []
+                    if y.isEmpty { failed = true }
+                    return y
+                }
+                if failed { return false }
+                return held ? !challengerWins : challengerWins
+            }) ?? false
+            if take { l = candidate }
+            report(rows, "front band 128 / run 1 \(take ? "selected" : "kept incumbent")")
+        }
         if let current = l.sharedFour, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_STREAM"),
             let stream = streamedShared(rows: rows)
         {
@@ -828,7 +880,7 @@ enum Qwen4ExpWideGroupFront {
                             banks.allSatisfy({ sample.lookup($0[10], $0[11]) != nil }),
                             let pair = launches(
                                 rows: rows, shared: shared, packetBand: incumbent.packetBand,
-                                coefficients: sample, vectorPairs: vector)?.paired
+                                coefficients: sample, vectorPairs: vector, bandRun: incumbent.bandRun)?.paired
                         else { return nil }
                         scratch = sample
                         var trial = incumbent
@@ -891,7 +943,7 @@ enum Qwen4ExpWideGroupFront {
         }
         // A layout alone can miss its cutoff even when the combination
         // wins. Compare the full projection with whichever path is active.
-        if wins, rows == 104 || rows == 128, let pair = l.paired,
+        if wins, rows == 104 || rows == 128, let pair = l.paired, rowTilesFraction,
             Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_FOUR_ROWS"),
             Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_FRACTION"),
             let alt = launches(rows: rows, shared: shared, packetBand: l.packetBand,
@@ -928,6 +980,53 @@ enum Qwen4ExpWideGroupFront {
                 l.packedRows = (alt.projection, result)
                 l.rangeCheck = check
                 report(rows, "fractional gate/up codes selected")
+            }
+        }
+        // Geometry E for whichever vector form was selected: SG32 / JG128 / band 128 / run 1
+        // instead of SG16 / JG288 / band 32. Only the threadgroup -> (job, tile) map changes: each
+        // (packet, tile) is still visited once by one SIMD group with the same per-output order,
+        // on the same coefficient table or RowTiles. `DARKBLOOM_QWEN4_GF_VECTOR_E`: `0` off,
+        // `force` after the bit check, `race` a plain challenger, unset held (the incumbent must
+        // be faster to stay; a failed timing sample keeps the incumbent).
+        let vectorE = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GF_VECTOR_E"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if wins, rows >= 96, !["0", "off", "false", "no"].contains(vectorE), let pair = l.paired,
+            Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_VECTOR_PAIRS")
+        {
+            let incumbent = l
+            let rowsForm = incumbent.packedRows != nil
+            let fractionForm = rowsForm && incumbent.rangeCheck != nil
+            var trial = incumbent
+            // Same (packet, tile) visits and per-output order; only the job band schedule moves.
+            let shape = rowsForm && rows == 104 && rowTilesW104Schedule
+                ? (sg: 32, jobs: 192, band: 64) : (sg: 32, jobs: 128, band: 128)
+            if let e = launches(
+                rows: rows, shared: shared, packetBand: incumbent.packetBand, coefficients: pair.bank,
+                vectorPairs: true, tiledRows: rowsForm, fraction: fractionForm,
+                vectorShape: shape)?.paired
+            {
+                if let packed = incumbent.packedRows { trial.packedRows = (e.projection, packed.bank) }
+                else { trial.paired = e }
+                let held = vectorE != "race" && vectorE != "force"
+                let form = fractionForm ? "fractional codes" : (rowsForm ? "four packed rows" : "vector pairs")
+                let take = (try? withError { _ -> Bool in
+                    guard try matches(trial, stock, banks, rows: rows) else { return false }
+                    if vectorE == "force" { return true }
+                    var failed = false
+                    let challengerWins = try Qwen4ExpKernelChoice.preferAlternative(
+                        held ? "held: vector E \(form) vs incumbent \(rows)"
+                            : "vector E \(form) vs incumbent \(rows)", outputs: 5,
+                        timeGraphConstruction: false, trials: 14, cutoff: 0.985,
+                        run: { alt, i in
+                            let y = run((held ? !alt : alt) ? trial : incumbent, cases[i]) ?? []
+                            if y.count != 5 { failed = true }
+                            return y
+                        })
+                    if failed { return false }
+                    return held ? !challengerWins : challengerWins
+                }) ?? false
+                if take { l = trial }
+                report(rows, "vector E \(form) \(take ? "selected" : "kept incumbent")\(held ? " (held)" : "")")
             }
         }
         if wins { accelerate(&l, blocks, rows: rows, banks: banks, tables: &accelTables, stock: stock) }

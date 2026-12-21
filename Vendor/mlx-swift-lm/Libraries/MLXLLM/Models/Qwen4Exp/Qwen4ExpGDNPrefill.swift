@@ -1133,6 +1133,11 @@ private struct PromptDelta {
     private typealias Launch = MLXFast.MLXFastKernel.Launch
     private static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_PROMPT_XOR")
     private static let ilpEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_PROMPT_ILP")
+    /// `DARKBLOOM_QWEN4_GDN_PROMPT_TG32`: `1` serves the 32-group ILP layout once it is bit-exact,
+    /// without a timing race (same per-lane order, one 1,024-thread group per head); `race` races
+    /// it at 0.99 against the current winner instead. Unset: not built.
+    private static let tg32Mode: String = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_PROMPT_TG32"]?
+        .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
     private static let lock = NSLock()
     nonisolated(unsafe) private static var prepared: (Device, [Int: Launch])?
 
@@ -1212,12 +1217,16 @@ private struct PromptDelta {
                 }),
             ]
             if ilpEnabled {
-                for (tag, keepZero, tgY) in [
+                var layouts: [(String, Bool, Int)] = [
                     ("ilp-k0-tg4", true, 4),
                     ("ilp-k0-tg8", true, 8),
                     ("ilp-n0-tg4", false, 4),
                     ("ilp-n0-tg8", false, 8),
-                ] {
+                ]
+                if tg32Mode == "1" || tg32Mode == "race" {
+                    layouts.append(("ilp-n0-tg32", false, 32))
+                }
+                for (tag, keepZero, tgY) in layouts {
                     candidates.append((tag, {
                         ilpKernel.prepare(
                             template: [
@@ -1247,9 +1256,16 @@ private struct PromptDelta {
                                 return nil
                             }
                         }
-                        let faster = try Qwen4ExpKernelChoice.preferAlternative(
+                        let pinned = lanes == "ilp-n0-tg32" && tg32Mode == "1"
+                        if pinned {
+                            let msg = "T=\(t) lanes=\(lanes) bit-exact, pinned over \(prior)"
+                            FileHandle.standardError.write(Data("[qwen4-gdn-prompt-xor] \(msg)\n".utf8))
+                        }
+                        var faster = pinned
+                        if !pinned { faster = try Qwen4ExpKernelChoice.preferAlternative(
                             "GDN prompt XOR T=\(t) lanes=\(lanes) vs \(prior)",
-                            outputs: 2, timeGraphConstruction: false
+                            outputs: 2, timeGraphConstruction: false,
+                            cutoff: lanes == "ilp-n0-tg32" ? 0.99 : 0.98
                         ) { alternative, i in
                             let w = probes[i].input
                             let result: [MLXArray]
@@ -1261,7 +1277,7 @@ private struct PromptDelta {
                             }
                             try error.check()
                             return result
-                        }
+                        } }
                         try error.check()
                         return faster ? launch : nil
                     }

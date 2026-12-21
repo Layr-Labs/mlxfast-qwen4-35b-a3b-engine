@@ -177,6 +177,42 @@ enum Qwen4ExpKernelChoice {
         "draft Q4 tail=true confidence=true": false,
         "draft Q4 tail=false confidence=false": false,
         "draft Q4 tail=false confidence=true": false,
+        // The fused one-tile rescore against the eight-tile one it follows (16 candidates, no
+        // tail). That warm 16-trial race runs after the target's load and its cache clears, where
+        // fixed per-call costs push a faster one-tile kernel past the 0.99 cutoff. Both kernels are
+        // still built and bit-checked; the pin only skips the timing.
+        "draft Q4 rescore fused t1 vs t8 tail=false confidence=false k=16": true,
+        "draft Q4 rescore fused t1 vs t8 tail=false confidence=true k=16": true,
+        // The same steps when the eight-tile candidate lost its own race: the label then has no "vs t8".
+        "draft Q4 rescore fused t1 tail=false confidence=false k=16": true,
+        "draft Q4 rescore fused t1 tail=false confidence=true k=16": true,
+        // Drafter rescore and MTP races with one-sided load outcomes (local logged loads: 12-18 per
+        // label; ratio medians 0.65-0.94 when true, 1.12-1.20 when false). Both kernels stay built
+        // and bit-checked; the pin only skips a 16-pair or 6-pair timing.
+        "draft Q4 rescore fused t8 tail=false confidence=false k=16": true,
+        "draft Q4 rescore fused t8 tail=false confidence=true k=16": true,
+        "draft Q4 rescore fused t8 tail=true confidence=false k=16": true,
+        "draft Q4 rescore fused t8 tail=true confidence=true k=16": true,
+        "draft Q4 rescore fused panel_t1 vs t8 tail=false confidence=false k=16": false,
+        "draft Q4 rescore fused panel_t1 vs t8 tail=false confidence=true k=16": false,
+        "draft Q4 rescore fused panel_t1 vs t8 tail=true confidence=false k=16": false,
+        "draft Q4 rescore fused panel_t1 vs t8 tail=true confidence=true k=16": false,
+        "draft Q4 rescore fused sb20_t1 vs t8 tail=false confidence=false k=16": false,
+        "draft Q4 rescore fused sb20_t1 vs t8 tail=false confidence=true k=16": false,
+        "draft Q4 rescore fused sb20_t1 vs t8 tail=true confidence=false k=16": false,
+        "draft Q4 rescore fused sb20_t1 vs t8 tail=true confidence=true k=16": false,
+        "draft Q4 rescore fused sb20_t1 vs panel_t1 tail=false confidence=false k=16": false,
+        "draft Q4 rescore fused sb20_t1 vs panel_t1 tail=true confidence=false k=16": false,
+        "draft Q4 rescore fused sb20_t1 vs panel_t1 tail=true confidence=true k=16": false,
+        "draft Q4 rescore fused sb20_t1 vs t1 tail=false confidence=false k=16": false,
+        "draft Q4 rescore fused sb20_t1 vs t1 tail=false confidence=true k=16": false,
+        "draft Q4 rescore fused panel_t1 vs t1 tail=true confidence=false k=16": true,
+        "draft Q4 rescore fused panel_t1 vs t1 tail=true confidence=true k=16": true,
+        "draft Q4 rescore fused panel_t1 vs t1 tail=false confidence=false k=16": false,
+        "draft Q4 rescore fused panel_t1 vs t1 tail=false confidence=true k=16": false,
+        "mtp fullseq direct sdpa W=1": true,
+        "mtp fuse mlp_residual+final_hc T=1": true,
+        "mtp fuse embed+inputs T=4": true,
         "assistant o rows=2->1": false,
         "assistant o rows=3->1": true,
         "assistant o rows=4->1": true,
@@ -185,6 +221,9 @@ enum Qwen4ExpKernelChoice {
         "copy KV and raw index width=4": true,
         "double-inject residual norm": true,
         "prompt tail 1-row head": true,
+        // The race label carries the variant; the bare key above matches no label.
+        "prompt tail 1-row head (coalesced)": true,
+        "prompt tail 1-row head (legacy)": true,
         "attn mixer up warm (W=4)": false,
         "warm packed head (8MB, W=4)": false,
         "warm ple key_proj (4MB, W=4)": false,
@@ -230,6 +269,20 @@ enum Qwen4ExpKernelChoice {
         "GDN prompt XOR T=256 lanes=16 vs 8": false,
         "GDN prompt XOR T=512 lanes=16 vs 8": false,
         "pfmoe router sg vs 64t rows=512": true,
+        // Logged load outcomes (about 1,000 loads each). The 1-row HC fold race won
+        // 87 % of loads at a 0.966 median and gates the fold for every width.
+        "hc fold opt T=1 RPT=2 PFW": true,
+        "hc fold opt T=2 RPT=4 guard": true,
+        // Medians 0.995-1.012: the pick only changed from load to load. The
+        // four-group candidates still race the original.
+        "qsa qk fast L=4 qg=1 vs 0": false,
+        "qsa qk fast L=8 qg=1 vs 0": false,
+        "qsa qk fast L=8 qg=2 vs 0": false,
+        "qsa qk fast pair8 qg=1 vs 0": false,
+        "qsa qk fast pair8 qg=2 vs 0": false,
+        "qsa qk fast L=512 qg=1 vs 0": false,
+        "qsa qk fast L=512 qg=2 vs 0": false,
+        "qsa qk fast L=512 qg=4 vs 0": false,
     ]
 
     /// Additional M5 Max whole-model calibrated pins (bit-checked before selection).

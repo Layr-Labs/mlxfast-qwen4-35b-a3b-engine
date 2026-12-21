@@ -96,6 +96,102 @@ enum Qwen4ExpGDNDeferred {
     /// `stepWithPrevReplay` before materializing a standalone `fold` flush.
     static let maxFusedReplayKeep = 6
 
+    // MARK: keep-1 prefix carry (`Qwen4ExpGDNPackedWindow.keepOneEnabled`)
+
+    /// `stepReplayKernelPrefix` with `PREV_KEEP` spelled 1: the same source pipeline
+    /// (packed carry source, replay loop, lane sums), inputs, outputs and header.
+    private static let stepReplayKernelPrefixKeepOne: MLXFast.MLXFastKernel? = {
+        guard Qwen4ExpGDNPackedWindow.keepOneEnabled,
+            let replay = deferredReplaySource(Qwen4ExpGDNPackedWindow.source(carry: true), packed: true),
+            let one = Qwen4ExpGDNPackedWindow.keepOne(Qwen4ExpGDNPackedWindow.laneSummed(replay))
+        else { return nil }
+        return MLXFast.metalKernel(
+            name: "qwen4_gdn_window_step_deferred_replay_packed_prefix"
+                + (slidingConv ? "_sliding" : "") + "_keep1",
+            inputNames: [
+                "qkv", "zg", "ga", "gb", "st", "cw", "state_in", "alog", "dtb", "qs",
+                "nw", "eps", "prev_tape", "prev_gb", "PREV_KEEP",
+            ],
+            outputNames: ["y", "conv_stack", "state_final", "tape", "tape_gb"],
+            source: one,
+            header: (slidingConv ? "#define QWEN4_SLIDING_CONV 1\n" : "")
+                + Qwen4ExpGDNPackedWindow.header,
+            ensureRowContiguous: false)
+    }()
+
+    /// `stepReplayKernelPrefixFixed` (`DARKBLOOM_QWEN4_GDN_FIXED_LAYOUT=1`) with `PREV_KEEP` spelled 1: the fixed
+    /// carry text exactly as `makeStepKernel` builds it (lane sums, then the fixed strides), then the keep.
+    private static let stepReplayKernelPrefixFixedKeepOne: MLXFast.MLXFastKernel? = {
+        guard Qwen4ExpGDNPackedWindow.keepOneEnabled, Qwen4ExpGDNPackedWindow.fixedLayoutEnabled,
+            let replay = deferredReplaySource(Qwen4ExpGDNPackedWindow.source(carry: true), packed: true),
+            let one = Qwen4ExpGDNPackedWindow.keepOne(
+                Qwen4ExpGDNPackedWindow.fixedLayout(Qwen4ExpGDNPackedWindow.laneSummed(replay)))
+        else { return nil }
+        return MLXFast.metalKernel(
+            name: "qwen4_gdn_window_step_deferred_replay_packed_prefix_fixed"
+                + (slidingConv ? "_sliding" : "") + "_keep1",
+            inputNames: [
+                "qkv", "zg", "ga", "gb", "st", "cw", "state_in", "alog", "dtb", "qs",
+                "nw", "eps", "prev_tape", "prev_gb", "PREV_KEEP",
+            ],
+            outputNames: ["y", "conv_stack", "state_final", "tape", "tape_gb"],
+            source: one,
+            header: (slidingConv ? "#define QWEN4_SLIDING_CONV 1\n" : "")
+                + Qwen4ExpGDNPackedWindow.header,
+            ensureRowContiguous: false)
+    }()
+
+    private static let keepOneLock = NSLock()
+    nonisolated(unsafe) private static var keepOnePassed = false
+    nonisolated(unsafe) private static var keepOneFailed = false
+    nonisolated(unsafe) private static var keepOneFixedPassed = false
+    nonisolated(unsafe) private static var keepOneFixedFailed = false
+    /// Load-time probes force the stock carry kernel (false) or its keep-1 twin (true).
+    @TaskLocal static var keepOneProbe: Bool?
+
+    /// The kernel a replay launch uses: the keep-1 twin only for the stock packed prefix
+    /// kernel at keep 1, after its load-time comparison passed and none failed. The verdict
+    /// is set at load, so the key and the prepared launch always agree while serving.
+    private static func keepOneChoice(
+        _ kernel: MLXFast.MLXFastKernel, carry: Bool, keep: Int
+    ) -> MLXFast.MLXFastKernel {
+        guard carry, keep == 1 else { return kernel }
+        if kernel === stepReplayKernelPrefixFixed {
+            // The fixed layout's carry has its own twin and its own comparison (fixed + keep 1
+            // against the stock carry on views of one fused projection row).
+            guard let twin = stepReplayKernelPrefixFixedKeepOne else { return kernel }
+            let use = keepOneProbe ?? keepOneLock.withLock { keepOneFixedPassed && !keepOneFixedFailed }
+            return use ? twin : kernel
+        }
+        guard let twin = stepReplayKernelPrefixKeepOne, kernel === stepReplayKernelPrefix else { return kernel }
+        let use = keepOneProbe ?? keepOneLock.withLock { keepOnePassed && !keepOneFailed }
+        return use ? twin : kernel
+    }
+
+    private static func noteKeepOneFixed(_ same: Bool) {
+        let first = keepOneLock.withLock { () -> Bool in
+            let first = same ? !keepOneFixedPassed : !keepOneFixedFailed
+            if same { keepOneFixedPassed = true } else { keepOneFixedFailed = true }
+            return first
+        }
+        guard first else { return }
+        FileHandle.standardError.write(Data((same
+            ? "[qwen4-gdn-keep1] fixed layout prefix carry keep 1: bit-exact, served\n"
+            : "[qwen4-gdn-keep1] fixed layout prefix carry keep 1: MISMATCH, off\n").utf8))
+    }
+
+    private static func noteKeepOne(_ same: Bool) {
+        let first = keepOneLock.withLock { () -> Bool in
+            let first = same ? !keepOnePassed : !keepOneFailed
+            if same { keepOnePassed = true } else { keepOneFailed = true }
+            return first
+        }
+        guard first else { return }
+        FileHandle.standardError.write(Data((same
+            ? "[qwen4-gdn-keep1] packed prefix carry keep 1: bit-exact, served\n"
+            : "[qwen4-gdn-keep1] packed prefix carry keep 1: MISMATCH, off\n").utf8))
+    }
+
     /// One mode for every recurrent layer of a verify transaction.
     static func active(positions: Int) -> Bool {
         enabledByEnvironment && verified && positions >= 2 && supports(positions: positions)
@@ -207,7 +303,8 @@ enum Qwen4ExpGDNDeferred {
     }
 
     private static func makeStepKernel(
-        vec: Bool, replay: Bool = false, packed: Bool = false, carry: Bool = false
+        vec: Bool, replay: Bool = false, packed: Bool = false, carry: Bool = false,
+        fixed: Bool = false
     ) -> MLXFast.MLXFastKernel? {
         let source = packed
             ? Qwen4ExpGDNPackedWindow.source(carry: carry) : deferredSource(vec: vec)
@@ -215,7 +312,9 @@ enum Qwen4ExpGDNDeferred {
             var src = replay ? deferredReplaySource(source, packed: packed) : source
         else { return nil }
         if packed { src = Qwen4ExpGDNPackedWindow.laneSummed(src) }
-        let suffix = packed ? (carry ? "_packed_prefix" : "_packed") : (vec ? "_vec" : "")
+        if packed && fixed { src = Qwen4ExpGDNPackedWindow.fixedLayout(src) }
+        let suffix = (packed ? (carry ? "_packed_prefix" : "_packed") : (vec ? "_vec" : ""))
+            + (packed && fixed ? "_fixed" : "")
         let prefix = slidingConv ? "#define QWEN4_SLIDING_CONV 1\n" : ""
         return MLXFast.metalKernel(
             name: "qwen4_gdn_window_step_deferred" + (replay ? "_replay" : "") + suffix + (slidingConv ? "_sliding" : ""),
@@ -238,6 +337,12 @@ enum Qwen4ExpGDNDeferred {
     private static let stepReplayKernelPacked = makeStepKernel(vec: true, replay: true, packed: true)
     private static let stepReplayKernelPrefix = makeStepKernel(
         vec: true, replay: true, packed: true, carry: true)
+    // The same packed steps on the fixed decode layout (`Qwen4ExpGDNPackedWindow.fixedLayout`).
+    private static let stepKernelPackedFixed = makeStepKernel(vec: true, packed: true, fixed: true)
+    private static let stepReplayKernelPackedFixed = makeStepKernel(
+        vec: true, replay: true, packed: true, fixed: true)
+    private static let stepReplayKernelPrefixFixed = makeStepKernel(
+        vec: true, replay: true, packed: true, carry: true, fixed: true)
 
     private struct StepLaunchKey: Hashable {
         let kernel: ObjectIdentifier
@@ -361,7 +466,7 @@ enum Qwen4ExpGDNDeferred {
         prevTape: MLXArray, prevTapeGB: MLXArray, prevKeep: Int,
         aLog: MLXArray, dtBias: MLXArray, qScale: MLXArray,
         normWeight: MLXArray, eps: Float, keyHeads: Int, valueHeads: Int, vec: Bool,
-        packed: Bool = false
+        packed: Bool = false, fusedLayout: Bool = false, fixedProbe: Bool = false
     ) -> Step? {
         guard prevKeep >= 1, prevKeep <= maxFusedReplayKeep,
             qkv.ndim == 3, qkv.dim(0) == 1, convState.ndim == 3,
@@ -386,14 +491,20 @@ enum Qwen4ExpGDNDeferred {
             && Qwen4ExpGDNPackedWindow.covers(hk: keyHeads, hv: valueHeads, rps: rps)
         let carry = usePacked && Qwen4ExpGDNPackedWindow.canCarry(steps: steps, previous: prevKeep)
         let tapeSteps = steps + (carry ? prevKeep : 0)
-        guard let kernel = usePacked
+        let fixed = usePacked && fusedLayout && Qwen4ExpGDNPackedWindow.fixedLayoutEnabled
+            && (fixedProbe || Qwen4ExpGDNPackedWindow.fixedLayoutActive)
+            && Qwen4ExpGDNPackedWindow.fixedShapes(
+                qkv: qkv, z: z, a: a, b: b, convState: convState, convWeight: convWeight,
+                aLog: aLog, dtBias: dtBias, normWeight: normWeight)
+        let fixedKernel = fixed ? (carry ? stepReplayKernelPrefixFixed : stepReplayKernelPackedFixed) : nil
+        guard let kernel = fixedKernel ?? (usePacked
             ? (carry ? stepReplayKernelPrefix : stepReplayKernelPacked)
-            : (vec ? stepReplayKernelVec : stepReplayKernel)
+            : (vec ? stepReplayKernelVec : stepReplayKernel))
         else { return nil }
         let epsilon = ResidualRMSNorm.Constants.shared.epsilon(eps)
         let launch = cachedStepLaunch(
             for: StepLaunchKey(
-                kernel: ObjectIdentifier(kernel),
+                kernel: ObjectIdentifier(keepOneChoice(kernel, carry: carry, keep: prevKeep)),
                 keyHeads: keyHeads,
                 valueHeads: valueHeads,
                 channels: channels,
@@ -407,7 +518,7 @@ enum Qwen4ExpGDNDeferred {
             if !usePacked { args.append(("PREV_KEEP", prevKeep)) }
             // Same SIMD indices. A flat group permits the Metal backend's
             // required-thread-count retry for high register pressure.
-            return kernel.prepare(
+            return keepOneChoice(kernel, carry: carry, keep: prevKeep).prepare(
                 template: args,
                 grid: usePacked ? (1024, 1, valueHeads) : (32, 128 / rps, valueHeads),
                 threadGroup: usePacked ? (1024, 1, 1) : (32, 128 / rps, 1),
@@ -437,7 +548,7 @@ enum Qwen4ExpGDNDeferred {
         convState: MLXArray, convWeight: MLXArray, ssm: MLXArray,
         aLog: MLXArray, dtBias: MLXArray, qScale: MLXArray,
         normWeight: MLXArray, eps: Float, keyHeads: Int, valueHeads: Int, vec: Bool,
-        packed: Bool = false
+        packed: Bool = false, fusedLayout: Bool = false, fixedProbe: Bool = false
     ) -> Step? {
         guard qkv.ndim == 3, qkv.dim(0) == 1, convState.ndim == 3,
             convState.dtype == .bfloat16, convState.dim(0) == 1,
@@ -454,7 +565,13 @@ enum Qwen4ExpGDNDeferred {
         let rps = Qwen4ExpGDNFusedStep.rowsPerSimdgroup
         let usePacked = packed && vec && (2 ... 4).contains(steps)
             && Qwen4ExpGDNPackedWindow.covers(hk: keyHeads, hv: valueHeads, rps: rps)
-        guard let kernel = usePacked ? stepKernelPacked : (vec ? stepKernelVec : stepKernel)
+        let fixed = usePacked && fusedLayout && Qwen4ExpGDNPackedWindow.fixedLayoutEnabled
+            && (fixedProbe || Qwen4ExpGDNPackedWindow.fixedLayoutActive)
+            && Qwen4ExpGDNPackedWindow.fixedShapes(
+                qkv: qkv, z: z, a: a, b: b, convState: convState, convWeight: convWeight,
+                aLog: aLog, dtBias: dtBias, normWeight: normWeight)
+        guard let kernel = (fixed ? stepKernelPackedFixed : nil)
+            ?? (usePacked ? stepKernelPacked : (vec ? stepKernelVec : stepKernel))
         else { return nil }
         let epsilon = ResidualRMSNorm.Constants.shared.epsilon(eps)
         let launch = cachedStepLaunch(
@@ -1172,6 +1289,68 @@ enum Qwen4ExpGDNDeferred {
 
     // MARK: load-time self-check
 
+    /// The keep-1 twin against the stock packed carry step on the same inputs: all five
+    /// outputs, bit for bit, for every given base state.
+    private static func keepOneMatches(
+        _ gdn: Qwen35GatedDeltaNet, qkv: MLXArray, z: MLXArray, a: MLXArray, b: MLXArray,
+        conv: MLXArray, states: [MLXArray], scale: MLXArray, previous: Step
+    ) -> Bool {
+        var stock = [MLXArray](), twin = [MLXArray]()
+        for state in states {
+            func run(_ one: Bool) -> Step? {
+                $keepOneProbe.withValue(one) {
+                    stepWithPrevReplay(
+                        qkv: qkv, z: z, a: a, b: b, convState: conv,
+                        convWeight: gdn.conv1d.weight, baseSSM: state,
+                        prevTape: previous.tape, prevTapeGB: previous.tapeGB, prevKeep: 1,
+                        aLog: gdn.aLog, dtBias: gdn.dtBias, qScale: scale,
+                        normWeight: gdn.norm.weight, eps: gdn.norm.eps,
+                        keyHeads: gdn.numKHeads, valueHeads: gdn.numVHeads, vec: true, packed: true)
+                }
+            }
+            guard let s = run(false), let t = run(true) else { return false }
+            stock += s.outputs
+            twin += t.outputs
+        }
+        return bitEqual(stock, twin)
+    }
+
+    /// The fixed layout's keep-1 twin against the stock carry step: the twin reads q/k/v, z, b and a as views of
+    /// one fused [1, S, 12352] row cut as `projectInputs` cuts them (as `preferPacked` probes the fixed layout),
+    /// the stock step reads the same values from the separate arrays. All five outputs, bit for bit, per state.
+    private static func keepOneFixedMatches(
+        _ gdn: Qwen35GatedDeltaNet, qkv: MLXArray, z: MLXArray, a: MLXArray, b: MLXArray,
+        conv: MLXArray, states: [MLXArray], scale: MLXArray, previous: Step
+    ) -> Bool {
+        let s = qkv.dim(1), c = qkv.dim(2), hv = gdn.numVHeads
+        let end = c + hv * 128
+        let projection = concatenated([qkv, z.reshaped(1, s, hv * 128), b, a], axis: 2)
+        let qkvView = projection[0..., 0..., 0 ..< c]
+        let zView = projection[0..., 0..., c ..< end].reshaped(1, s, hv, 128)
+        let bView = projection[0..., 0..., end ..< (end + hv)]
+        let aView = projection[0..., 0..., (end + hv) ..< (end + 2 * hv)]
+        var stock = [MLXArray](), twin = [MLXArray]()
+        for state in states {
+            func run(_ fixed: Bool) -> Step? {
+                $keepOneProbe.withValue(fixed) {
+                    stepWithPrevReplay(
+                        qkv: fixed ? qkvView : qkv, z: fixed ? zView : z, a: fixed ? aView : a,
+                        b: fixed ? bView : b, convState: conv,
+                        convWeight: gdn.conv1d.weight, baseSSM: state,
+                        prevTape: previous.tape, prevTapeGB: previous.tapeGB, prevKeep: 1,
+                        aLog: gdn.aLog, dtBias: gdn.dtBias, qScale: scale,
+                        normWeight: gdn.norm.weight, eps: gdn.norm.eps,
+                        keyHeads: gdn.numKHeads, valueHeads: hv, vec: true, packed: true,
+                        fusedLayout: fixed, fixedProbe: fixed)
+                }
+            }
+            guard let s = run(false), let t = run(true) else { return false }
+            stock += s.outputs
+            twin += t.outputs
+        }
+        return bitEqual(stock, twin)
+    }
+
     // Compare every element as an integer word. Schedule the predicates
     // together so a probe needs one GPU wait instead of one per array.
     private static func bitEqual(_ lhs: [MLXArray], _ rhs: [MLXArray]) -> Bool {
@@ -1208,7 +1387,9 @@ enum Qwen4ExpGDNDeferred {
             let aView = projection[0..., 0..., (end + hv) ..< (end + 2 * hv)]
             try error.check()
 
-            func run(_ packed: Bool, _ i: Int) -> Step? {
+            // `fixed`: the same packed step on the fixed decode layout. These views are cut
+            // from one fused [1, S, 12352] row exactly as `projectInputs` cuts them.
+            func run(_ packed: Bool, _ i: Int, fixed: Bool = false) -> Step? {
                 guard states.indices.contains(i) else { return nil }
                 if let previous {
                     return stepWithPrevReplay(
@@ -1217,14 +1398,15 @@ enum Qwen4ExpGDNDeferred {
                         prevTape: previous.tape, prevTapeGB: previous.tapeGB, prevKeep: keep,
                         aLog: gdn.aLog, dtBias: gdn.dtBias, qScale: scale,
                         normWeight: gdn.norm.weight, eps: gdn.norm.eps,
-                        keyHeads: gdn.numKHeads, valueHeads: hv, vec: true, packed: packed)
+                        keyHeads: gdn.numKHeads, valueHeads: hv, vec: true, packed: packed,
+                        fusedLayout: fixed, fixedProbe: fixed)
                 }
                 return step(
                     qkv: qkvView, z: zView, a: aView, b: bView, convState: conv,
                     convWeight: gdn.conv1d.weight, ssm: states[i], aLog: gdn.aLog,
                     dtBias: gdn.dtBias, qScale: scale, normWeight: gdn.norm.weight,
                     eps: gdn.norm.eps, keyHeads: gdn.numKHeads, valueHeads: hv,
-                    vec: true, packed: packed)
+                    vec: true, packed: packed, fusedLayout: fixed, fixedProbe: fixed)
             }
 
             // Release the warm outputs before sampling. The first state
@@ -1249,6 +1431,22 @@ enum Qwen4ExpGDNDeferred {
                 }
                 try error.check()
                 guard bitEqual(expected, actual) else { return false }
+                // Fixed layout: every packed form compared bit for bit (all outputs, every
+                // state) before it may serve; this also builds its pipelines at load.
+                if Qwen4ExpGDNPackedWindow.fixedLayoutEnabled {
+                    var stock = [MLXArray](), fixed = [MLXArray]()
+                    for i in states.indices {
+                        guard let p = run(true, i), let f = run(true, i, fixed: true) else {
+                            Qwen4ExpGDNPackedWindow.noteFixedCheck(false); break
+                        }
+                        stock += p.outputs
+                        fixed += f.outputs
+                    }
+                    if stock.count == fixed.count, !stock.isEmpty {
+                        let same = bitEqual(stock, fixed)
+                        Qwen4ExpGDNPackedWindow.noteFixedCheck(same)
+                    }
+                }
             }
 
             // Full acceptance needs no concatenation. Give stock that cheaper
@@ -1414,6 +1612,20 @@ enum Qwen4ExpGDNDeferred {
                                 reference: refStep, previous: prevStep, keep: prevKeep)
                         {
                             packed[s, default: []].insert(prevKeep)
+                            if prevKeep == 1, Qwen4ExpGDNPackedWindow.keepOneEnabled,
+                                Qwen4ExpGDNPackedWindow.canCarry(steps: s, previous: 1)
+                            {
+                                noteKeepOne(keepOneMatches(
+                                    gdn, qkv: qkv2, z: z2, a: a2, b: b2, conv: conv2,
+                                    states: [basePrev, foldedBase, fusedStep.stateFinal],
+                                    scale: scale, previous: prevStep))
+                                if Qwen4ExpGDNPackedWindow.fixedLayoutEnabled {
+                                    noteKeepOneFixed(keepOneFixedMatches(
+                                        gdn, qkv: qkv2, z: z2, a: a2, b: b2, conv: conv2,
+                                        states: [basePrev, foldedBase, fusedStep.stateFinal],
+                                        scale: scale, previous: prevStep))
+                                }
+                            }
                         }
                     }
                     if !replayOK { break }
@@ -1554,6 +1766,9 @@ extension Qwen35GatedDeltaNet {
         }
         let apart = projected == nil ? projectInputsApart(projectionInput) : nil
         let (qkv, z, b, a) = projected ?? apart?.whole ?? projectInputs(projectionInput, B: B, S: S)
+        // q/k/v, a and b are row views of the fused projection only on this path.
+        let fusedLayout = projected == nil && apart == nil && prepareFusedInputProjection()
+            && keyDim * 2 + valueDim * 2 + 2 * numVHeads == 12352
         let state = recurrentState[0].inputState(modelLayerIndex: modelLayerIndex)
         let convState =
             state?.conv
@@ -1579,7 +1794,7 @@ extension Qwen35GatedDeltaNet {
                     prevTape: pending.tape, prevTapeGB: pending.tapeGB, prevKeep: pending.keep,
                     aLog: aLog, dtBias: dtBias, qScale: qScale,
                     normWeight: norm.weight, eps: norm.eps, keyHeads: numKHeads,
-                    valueHeads: numVHeads, vec: vec, packed: packed)
+                    valueHeads: numVHeads, vec: vec, packed: packed, fusedLayout: fusedLayout)
             }
             if options.packed.contains(pending.keep) { fused = replay(true) }
             if fused == nil { fused = replay(false) }
@@ -1601,7 +1816,8 @@ extension Qwen35GatedDeltaNet {
                     qkv: qkv, z: z, a: a, b: b, convState: convState,
                     convWeight: conv1d.weight, ssm: ssmOf(), aLog: aLog, dtBias: dtBias,
                     qScale: qScale, normWeight: norm.weight, eps: norm.eps,
-                    keyHeads: numKHeads, valueHeads: numVHeads, vec: vec, packed: packed)
+                    keyHeads: numKHeads, valueHeads: numVHeads, vec: vec, packed: packed,
+                    fusedLayout: fusedLayout)
             }
             if options.packed.contains(0) { fused = ordinary(true) }
             if fused == nil { fused = ordinary(false) }
@@ -1677,10 +1893,13 @@ extension Qwen35GatedDeltaNet {
                     } else if useFusedReplay, let pending,
                         pending.keep + keep <= Qwen4ExpGDNDeferred.maxFusedReplayKeep
                     {
-                        let combinedTape = carried ? tape : contiguous(
-                            concatenated([pending.tape[0..., 0 ..< pending.keep], tape], axis: 1))
-                        let combinedGB = carried ? tapeGB : contiguous(
-                            concatenated([pending.tapeGB[0..., 0 ..< pending.keep], tapeGB], axis: 1))
+                        // A concatenation is already dense from offset 0. `contiguous` would only
+                        // copy it again when its buffer came back from the cache with more than
+                        // 16 KB to spare (as for the replay tape, `tapeInPlace`).
+                        let joinedTape = concatenated([pending.tape[0..., 0 ..< pending.keep], tape], axis: 1)
+                        let joinedGB = concatenated([pending.tapeGB[0..., 0 ..< pending.keep], tapeGB], axis: 1)
+                        let combinedTape = carried ? tape : (Qwen4ExpGDNDeferred.tapeInPlace ? joinedTape : contiguous(joinedTape))
+                        let combinedGB = carried ? tapeGB : (Qwen4ExpGDNDeferred.tapeInPlace ? joinedGB : contiguous(joinedGB))
                         let totalKeep = pending.keep + keep
                         nextSSM = {
                             Qwen4ExpGDNDeferred.fold(

@@ -1308,7 +1308,16 @@ extension Qwen4ExpPairExperts {
     private static func warmWideTraces(_ layers: [Qwen4ExpDecoderLayer], windows n: Int) throws -> Bool {
         for (i, l) in layers.enumerated() {
             let x = MLXRandom.normal([1, 4 * n, 2048], key: MLXRandom.key(UInt64(0x5757_0000 + 64 * n + i))).asType(.bfloat16)
-            guard let out = l.wideExperts.run(l.mlp, x) else { return false }
+            var first = l.wideExperts.run(l.mlp, x)
+            if first == nil, l.wideExperts.traced(windows: n) {
+                // A trace that declined while it was built replays that decline on every
+                // round: rebuild it once here, at load, instead of serving unfused silently.
+                l.wideExperts.reset(windows: n)
+                first = l.wideExperts.run(l.mlp, x)
+                FileHandle.standardError.write(Data(
+                    "[qwen4-wide-moe] W=\(4 * n) layer \(i): empty trace rebuilt, \(first == nil ? "still empty" : "serving")\n".utf8))
+            }
+            guard let out = first else { return false }
             try checkedEval(out)
         }
         return true

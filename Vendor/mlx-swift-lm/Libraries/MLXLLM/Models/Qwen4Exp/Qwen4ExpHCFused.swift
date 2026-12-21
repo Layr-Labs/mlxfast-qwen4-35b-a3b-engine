@@ -4268,13 +4268,54 @@ extension Qwen4ExpHCFused {
 
         /// `small`: the 1x4 (24 rows) or 1x1 (104 and 128 rows) output tiles of the extra
         /// `small_fragments` candidate; otherwise the original tiles.
-        static func make(_ w: Int, bank: Bank, small: Bool = false) -> WideDown? {
+        /// Same products, order and outputs as `kernel`, scheduled differently: output panels
+        /// ahead of token tiles in the block index, or the K loop unrolled by two. Nil when the
+        /// shared source no longer has the expected lines.
+        static let panelsFirstKernel = tunedKernel(
+            "qwen4_hc_down_fragments_panels",
+            [("(id%(W/(8*P)))*P", "(id/(N/(8*Q)))*P"), ("(id/(W/(8*P)))*Q", "(id%(N/(8*Q)))*Q")])
+        static let unrolledKernel = tunedKernel(
+            "qwen4_hc_down_fragments_unroll2",
+            [("#pragma clang loop unroll(disable)", "#pragma clang loop unroll_count(2)")])
+
+        // Adjacent jobs advance through a short run of output panels, then one token tile.
+        // Both widths use P=Q=1, so the 32 panels divide into complete runs.
+        static let panels8Kernel = groupedPanels(8)
+        static let panels4Kernel = groupedPanels(4)
+
+        private static func groupedPanels(_ span: Int) -> MLXFast.MLXFastKernel? {
+            tunedKernel("qwen4_hc_down_fragments_grouped_\(span)", [
+                ("const uint xi = (id%(W/(8*P)))*P;",
+                 "constexpr uint tiles=W/(8*P);\nconst uint xi=((id/\(span)u)%tiles)*P;"),
+                ("(id/(W/(8*P)))*Q", "((id/(\(span)u*tiles))*\(span)u+(id%\(span)u))*Q"),
+                ("#pragma clang loop unroll(disable)", "#pragma clang loop unroll_count(2)")
+            ])
+        }
+
+        private static func tunedKernel(_ name: String, _ edits: [(String, String)]) -> MLXFast.MLXFastKernel? {
+            var source = Bank.dotSource
+            for (old, new) in edits {
+                guard source.components(separatedBy: old).count == 2 else { return nil }
+                source = source.replacingOccurrences(of: old, with: new)
+            }
+            return MLXFast.metalKernel(
+                name: name,
+                inputNames: ["x", "w", "params", "inject_w", "inject_s", "inject_b", "sums"],
+                outputNames: ["combined", "act", "act_sums"], source: source,
+                header: "#include <metal_simdgroup_matrix>\n#define HC_DOWN_FRAGMENTS 1\n"
+                    + sumsDefine + wideLaneHeader, ensureRowContiguous: true)
+        }
+
+        /// `tuned`: one of the rescheduled kernels above, else the base kernel.
+        static func make(
+            _ w: Int, bank: Bank, small: Bool = false, tuned: MLXFast.MLXFastKernel? = nil
+        ) -> WideDown? {
             guard bank.k == 8192, bank.n == 256, w >= 24, w <= 128, w % 8 == 0,
                 !small || smallFragmentWidths.contains(w) else { return nil }
             let p = small ? 1 : (w == 24 ? 3 : (w % 16 == 0 ? 2 : 1))
             let q = small ? (w == 24 ? 4 : 1) : (p == 3 ? 1 : (p == 2 ? 2 : 4))
             let blocks = (w + 31) / 32 + (w / (8 * p)) * (256 / (8 * q))
-            let launch = kernel.prepare(
+            let launch = (tuned ?? kernel).prepare(
                 template: [("T", DType.bfloat16), ("W", w), ("K", 8192), ("N", 256), ("P", p), ("Q", q)],
                 grid: (32, blocks * 8, 1), threadGroup: (32, 8, 1),
                 outputShapes: [[1, w, 260], [1, w, 256], [w, 32]],
@@ -4482,6 +4523,27 @@ extension Qwen4ExpHCFused {
     /// original fragment candidates are built either way.
     static let smallFragmentsEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_SMALL_FRAGMENTS")
     static let smallFragmentWidths: Set<Int> = [24, 104, 128]
+    /// `DARKBLOOM_QWEN4_HC_DOWN_TUNED=0` drops the extra `small_fragments_tuned` candidate: the
+    /// small-tile set with its down launch rescheduled (output panels first at 104 rows, the K
+    /// loop unrolled by two at 128). Same arithmetic in the same order.
+    static let tunedDownEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_DOWN_TUNED")
+    static let groupedPanelsEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_GROUPED_PANELS")
+    /// Bit-exact sets that reorder the same small-tile work. Their load-race gaps (about 1 %)
+    /// sit inside the sweep's noise, so the first of these that clears the cutoff and lands
+    /// within 2 % of the fastest is served. `DARKBLOOM_QWEN4_HC_PREFER_GROUPED=0`: fastest only.
+    static let preferredSets: [String] =
+        Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_PREFER_GROUPED")
+            ? (expandedUpHybrid ? ["small_fragments_grouped_expanded"] : []) + ["small_fragments_grouped"] : []
+    /// Off unless `DARKBLOOM_QWEN4_HC_EXP_UP_HYBRID=1`: builds the BF16 code copy of the up bank
+    /// (two bytes per weight) and adds `<set>_expanded` for the tuned and grouped small sets at
+    /// 104 and 128 rows, with the eight-group small up reading those codes. Same products and
+    /// order; checked and raced like the other sets. The large-tile expanded set stays behind
+    /// `DARKBLOOM_QWEN4_WIDE_Q8_EXPANDED=1`.
+    static let expandedUpHybrid: Bool = {
+        let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_EXP_UP_HYBRID"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["1", "true", "on", "yes"].contains(r ?? "")
+    }()
     private static let wideSumsEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_WIDE_SUMS")
     private static let sumsDefine = "\n#define HC_WIDE_SUMS 1\n"
     private struct WideNormLaunchKey: Hashable {
@@ -4960,7 +5022,7 @@ else {
         let matrix = WideDown.prepare(banked)
         let liftBank = WideDown.prepare(banked, up: true)
         var expandedLift: Qwen4ExpWideWindow.MatrixBank?
-        if let liftBank, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_Q8_EXPANDED"),
+        if let liftBank, Qwen4ExpWideWindow.expandedQ8 || expandedUpHybrid,
             CBv2CopiedWide.widths.contains(where: { $0 == 104 || $0 == 128 })
         {
             expandedLift = try? withError { fault -> Qwen4ExpWideWindow.MatrixBank? in
@@ -5067,7 +5129,7 @@ else {
                 if let down = cands.first(where: { $0.name == "down_fragments" })?.set.down {
                     candidate.down = down
                     cands.append((name: "both_fragments", set: candidate))
-                    if (w == 104 || w == 128), let expandedLift,
+                    if (w == 104 || w == 128), Qwen4ExpWideWindow.expandedQ8, let expandedLift,
                         let alt = WideUp.make(w, bank: expandedLift),
                         alt.agrees(banked, inputs: samples.map { $0.0 }, using: candidate.up)
                     {
@@ -5089,6 +5151,34 @@ else {
                 candidate.down = down
                 candidate.lift = lift
                 cands.append((name: "small_fragments", set: candidate))
+            }
+            if tunedDownEnabled, w == 104 || w == 128, let matrix,
+                var candidate = cands.first(where: { $0.name == "small_fragments" })?.set,
+                let tuned = w == 104 ? WideDown.panelsFirstKernel : WideDown.unrolledKernel,
+                let down = WideDown.make(w, bank: matrix, small: true, tuned: tuned),
+                down.agrees(banked, inputs: samples.map { $0.0 }, using: candidate.proj)
+            {
+                candidate.down = down
+                cands.append((name: "small_fragments_tuned", set: candidate))
+            }
+            if tunedDownEnabled, groupedPanelsEnabled, w == 104 || w == 128, let matrix,
+                var candidate = cands.first(where: { $0.name == "small_fragments" })?.set,
+                let tuned = w == 104 ? WideDown.panels8Kernel : WideDown.panels4Kernel,
+                let down = WideDown.make(w, bank: matrix, small: true, tuned: tuned),
+                down.agrees(banked, inputs: samples.map { $0.0 }, using: candidate.proj)
+            {
+                candidate.down = down
+                cands.append((name: "small_fragments_grouped", set: candidate))
+            }
+            for name in ["small_fragments_tuned", "small_fragments_grouped"] {
+                if expandedUpHybrid, w == 104 || w == 128, let expandedLift,
+                    var candidate = cands.first(where: { $0.name == name })?.set,
+                    let lift = WideUp.make(w, bank: expandedLift, small: true),
+                    lift.agrees(banked, inputs: samples.map { $0.0 }, using: candidate.up)
+                {
+                    candidate.lift = lift
+                    cands.append((name: name + "_expanded", set: candidate))
+                }
             }
             func exact(_ set: WideSet) -> Int? {
                 var checks = 0
@@ -5152,7 +5242,16 @@ else {
                     ratios = race(); report.append("re-raced")
                 }
                 for (k, c) in passed.enumerated() { report.append(String(format: "%@ ratio=%.4f", c.name, ratios[k])) }
-                if let k = ratios.indices.min(by: { ratios[$0] < ratios[$1] }), ratios[k] < 0.985 { chosen = passed[k] }
+                if let k = ratios.indices.min(by: { ratios[$0] < ratios[$1] }), ratios[k] < 0.985 {
+                    chosen = passed[k]
+                    let near = preferredSets.lazy.compactMap { name in
+                        passed.indices.first { passed[$0].name == name && ratios[$0] < 0.985 && ratios[$0] <= ratios[k] * 1.02 }
+                    }.first
+                    if let near, near != k {
+                        chosen = passed[near]
+                        report.append("preferred \(passed[near].name)")
+                    }
+                }
             }
             // The up projection on the matrix units goes on top of the chosen set. No race: it took 12.4, 28.3 and 31.3 us against 14.5, 42.4
             // and 51.6 at 32, 104 and 128 rows in every serial run, and races at load have picked slower kernels by chance.

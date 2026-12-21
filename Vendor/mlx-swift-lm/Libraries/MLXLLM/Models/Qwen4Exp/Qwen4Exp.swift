@@ -5996,6 +5996,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
                 + ", \(String(format: "%.0f", preworkMs)) ms\n"
             FileHandle.standardError.write(Data(line.utf8))
         }
+        if Qwen4PagedVerifySDPA.w3Requested { raceSDPAW3(attention, dtype: dtype) }
         let pairQKStart = DispatchTime.now().uptimeNanoseconds
         let pairQK = Qwen4PagedVerifySDPA.preCheckPair8QK(
             dtype: dtype, queryNorm: attention.qNorm.weight, keyNorm: attention.kNorm.weight,
@@ -6014,6 +6015,50 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
                 + (pairQK ? "bit-exact, enabled" : "mismatched (the separate q/k launch stays)")
                 + ", \(String(format: "%.0f", pairQKMs)) ms\n"
             FileHandle.standardError.write(Data(line.utf8))
+        }
+    }
+
+    /// `DARKBLOOM_QWEN4_SDPA_W3_H1_U1=1`: each width-3 fast verify form (separate q/k, then
+    /// fused q/k where that serves) is checked bit for bit against the verify launch, then
+    /// held in a race against the selected fast launch. In a "held:" label, selected means
+    /// the incumbent won; a failed or thrown sample keeps the incumbent.
+    private func raceSDPAW3(_ attention: Qwen4ExpAttention, dtype: DType) {
+        let norms: Qwen4PagedVerifySDPA.W3Norms = (
+            queryNorm: attention.qNorm.weight, keyNorm: attention.kNorm.weight,
+            eps: attention.qNorm.eps, logBase: log2(attention.ropeBase),
+            rotaryDim: attention.ropeDims)
+        for fused in [false, true] {
+            let form = fused ? "qk" : "fast"
+            var prepare: ((MLXArray, MLXArray, MLXArray) -> (queries: MLXArray, keys: MLXArray)?)?
+            if fused {
+                prepare = { rawQueries, rawKeys, offsets in
+                    Qwen4ExpQSAQKKernel.apply(
+                        q: rawQueries, k: rawKeys, qWeight: attention.qNorm.weight,
+                        kWeight: attention.kNorm.weight, eps: attention.qNorm.eps,
+                        offsets: offsets, rotaryDim: attention.ropeDims,
+                        base: attention.ropeBase)
+                }
+            }
+            guard let same = Qwen4PagedVerifySDPA.checkW3(
+                dtype: dtype, prework: fused ? norms : nil, prepare: prepare)
+            else { continue }
+            var on = false
+            if same {
+                let run = Qwen4PagedVerifySDPA.w3RaceRun(dtype: dtype, prework: fused ? norms : nil)
+                var failed = false
+                let incumbentWins = (try? Qwen4ExpKernelChoice.preferAlternative(
+                    "held: sdpa w3 h1 u1 lanes8 \(form) vs selected", outputs: 1,
+                    timeGraphConstruction: false, trials: 24, cutoff: 0.985
+                ) { alternative, i in
+                    let out = run(alternative, i)
+                    if out.count != 1 { failed = true }
+                    return out
+                }) ?? true
+                on = !failed && !incumbentWins
+                Qwen4PagedVerifySDPA.setW3(dtype, prework: fused, on: on)
+            }
+            FileHandle.standardError.write(Data(
+                "[qwen4-sdpa-w3] \(dtype) \(form): \(same ? "bit-exact" : "MISMATCH"), \(on ? "served" : "kept selected")\n".utf8))
         }
     }
 
