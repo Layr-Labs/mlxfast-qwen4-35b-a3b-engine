@@ -119,7 +119,7 @@ enum Qwen4ExpWideGroupFront {
             sums8[s8i + 1u] = s8_1;
             """, header: "using namespace metal;\n", ensureRowContiguous: true)
 
-    static func launches(rows: Int, shared: Launch, packetBand: Int = 0) -> Launches? {
+    static func launches(rows: Int, shared: Launch, packetBand: Int = 0, strideOverride: Int? = nil) -> Launches? {
         guard enabled, rows % 4 == 0, (16 ... 128).contains(rows),
             let routerKernel, let base = Qwen4ExpExpertFront.wideGroupedHeader()
         else { return nil }
@@ -136,11 +136,14 @@ enum Qwen4ExpWideGroupFront {
         }
         let sg = grouped ? packetBand : (tiled ? (rows > 64 ? 32 : 16) : 1)
         let baseJobs = compact ? 3 * rows : (tiled ? min(rows > 96 ? 128 : 112, 2 * rows) : 2 * rows)
-        let stride = grouped ? (tall ? (sg == 8 ? 256 : 128) : 96) : baseJobs
+        let stride = strideOverride ?? (grouped ? (tall ? (sg == 8 ? 256 : 128) : 96) : baseJobs)
         // Four adjacent tiles cover many unrelated rows before a neighboring
         // packet of the same expert is visited. Keep the stripe narrow and
         // interleave more packets while those same rows are still resident.
-        let band = grouped ? (tall ? (sg == 8 ? 128 : 64) : 32) : (sg == 32 && stride == 128 ? 32 : 1)
+        // The non-grouped band is generalized: 32 when stride % 32 == 0, 16 when
+        // stride % 16 == 0 (the swizzle formula requires band | stride).
+        let band = grouped ? (tall ? (sg == 8 ? 128 : 64) : 32)
+            : (sg == 32 ? (stride % 32 == 0 ? 32 : (stride % 16 == 0 ? 16 : 1)) : 1)
         let runLength = grouped ? (tall ? 1 : 2) : 4
         guard stride % band == 0, (256 / sg) % runLength == 0 else { return nil }
         let projText: String
@@ -315,6 +318,26 @@ enum Qwen4ExpWideGroupFront {
                 }) ?? false
                 if faster { l = candidate }
             }
+        }
+        // Decoupled stride/swizzle candidate: full stride (2 * rows) with the
+        // generalized band. Rows > 64 use SG = 32; the full-stride launch keeps
+        // a 16-packet band at rows 104 (stride 208) and 32 at rows 96 (stride 192).
+        if Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_TILED"), rows > 64,
+            let alt = launches(rows: rows, shared: shared, strideOverride: 2 * rows)
+        {
+            let ok = (try? withError { _ in try matches(alt, stock, banks, rows: rows) }) ?? false
+            if ok {
+                let faster = (try? withError { _ in
+                    try Qwen4ExpKernelChoice.preferAlternative(
+                        "wide grouped front stride \(rows) full vs incumbent", outputs: 5,
+                        timeGraphConstruction: false, trials: 10, cutoff: 0.985
+                    ) { a, i in
+                        run(a ? alt : l, cases[i]) ?? []
+                    }
+                }) ?? false
+                if faster { l = alt }
+            }
+            report(rows, "full-stride candidate: \(ok ? "bit-exact" : "MISMATCH, off")")
         }
         let wins = (try? withError { _ in
             try Qwen4ExpKernelChoice.preferAlternative(
