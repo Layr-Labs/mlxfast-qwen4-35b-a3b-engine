@@ -64,6 +64,13 @@ enum Qwen4ExpWideGroupFront {
             let scale: UInt
             let bias: UInt
         }
+        // A trace may reuse this table only for the exact bank which supplied it.
+        final class BankID {}
+        struct Binding {
+            let id: BankID
+            let table: MLXArray
+        }
+        private let bankID = BankID()
         private let stream: StreamOrDevice
         private let snapshots: [MLXArray]
         private let entries: [Key: MLXArray]
@@ -79,6 +86,15 @@ enum Qwen4ExpWideGroupFront {
         func lookup(_ scale: MLXArray, _ bias: MLXArray) -> MLXArray? {
             guard stream == .default, let id = Self.key(scale, bias) else { return nil }
             return entries[id]
+        }
+
+        func bind(_ scale: MLXArray, _ bias: MLXArray) -> Binding? {
+            lookup(scale, bias).map { Binding(id: bankID, table: $0) }
+        }
+
+        func resolve(_ binding: Binding?) -> MLXArray? {
+            guard let binding, binding.id === bankID, stream == .default else { return nil }
+            return binding.table
         }
 
         /// One 128-byte strip covers all affine parameters for an 8x256
@@ -345,10 +361,20 @@ enum Qwen4ExpWideGroupFront {
         runWithPackets(l, a)?.outputs
     }
 
+    private static let bindAffine = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_TRACE_ROUTED_AFFINE")
+
+    // MLX declines descriptor lookup while tracing. Resolve the immutable
+    // routed table here while recording neither the router nor the activation.
+    static func traceBinding(_ block: Qwen35SparseMoeBlock, rows: Int) -> Coefficients.Binding? {
+        guard bindAffine, let paired = served(rows: rows)?.paired,
+            let inputs = bankInputs(block) else { return nil }
+        return paired.bank.bind(inputs[10], inputs[11])
+    }
+
     /// `run` plus its expert packets, which the grouped tail of the same width
     /// accepts: both cut them from the same ids with the same source.
     static func runWithPackets(
-        _ l: Launches, _ a: [MLXArray]
+        _ l: Launches, _ a: [MLXArray], binding: Coefficients.Binding? = nil
     ) -> (outputs: [MLXArray], packets: [MLXArray])? {
         guard a.count == 14 else { return nil }
         let x = a[0], w_r = a[10], s_r = a[11], b_r = a[12], logits = a[13]
@@ -393,7 +419,7 @@ enum Qwen4ExpWideGroupFront {
             }
         }
         let p: [MLXArray]
-        if let paired = l.paired, let table = paired.bank.lookup(s_r, b_r) {
+        if let paired = l.paired, let table = paired.bank.resolve(binding) ?? paired.bank.lookup(s_r, b_r) {
             p = paired.projection([scaled[0], scaled[1], w_r, table, b_r, packets[0], packets[1], packets[2]])
         } else {
             p = l.proj([scaled[0], scaled[1], w_r, s_r, b_r, packets[0], packets[1], packets[2]])

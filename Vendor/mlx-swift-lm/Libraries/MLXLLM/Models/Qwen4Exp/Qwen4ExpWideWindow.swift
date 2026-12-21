@@ -51,7 +51,9 @@ enum Qwen4ExpWideWindow {
     nonisolated(unsafe) private static var racedOK = Set<Int>()
     nonisolated(unsafe) private static var wideQ8Sets = [Int: MLXFast.MLXFastKernel.Launch]()
     nonisolated(unsafe) private static var q8WithSums = [Int: SumPair]()
+    nonisolated(unsafe) private static var q8RowMajor = [Int: MatrixBank.Plan]()
     nonisolated(unsafe) private static var loggedWidths = Set<Int>()
+    private static let rowMajorQ8 = flagOn("DARKBLOOM_QWEN4_WIDE_Q8_ROW_MAJOR")
     static let multiTokenCandidates = [[2048, 8192]]
     static let logServed = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_COPY_PREFIX_LOG"] == "1"
 
@@ -477,40 +479,50 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
         struct Plan {
             let bank: MatrixBank
             let w: Int
-            let prep: Launch
-            let fromSums: Launch
+            let pack: (prep: Launch, fromSums: Launch)?
             let project: Launch
             func apply(_ a: [MLXArray], sums: MLXArray? = nil) -> [MLXArray]? {
                 guard a.count == 4, bank.stream == .default,
                     a[0].dtype == .bfloat16, a[0].shape == [1, w, bank.k],
                     let id = MatrixBank.key(a[1], a[2], a[3]), let table = bank.entries[id]
                 else { return nil }
-                let packed: [MLXArray]
-                if let sums, sums.size == bank.k * w / 8, sums.dtype == .float32 {
-                    packed = fromSums([a[0], sums])
-                } else {
-                    packed = prep([a[0]])
+                let prior = sums.flatMap {
+                    $0.size == bank.k * w / 8 && $0.dtype == .float32 ? $0 : nil
                 }
-                guard packed.count == 2 else { return nil }
-                let y = project([packed[0], table[0], table[1], packed[1]])
+                let activations: [MLXArray]
+                if let pack {
+                    activations = prior.map { pack.fromSums([a[0], $0]) } ?? pack.prep([a[0]])
+                } else if let prior {
+                    activations = [a[0], prior]
+                } else {
+                    return nil
+                }
+                guard activations.count == 2 else { return nil }
+                let y = project([activations[0], table[0], table[1], activations[1]])
                 return y.count == 1 ? y : nil
             }
         }
 
-        func plan(_ w: Int, p: Int, q: Int) -> Plan? {
+        func plan(_ w: Int, p: Int, q: Int, rowMajor: Bool = false) -> Plan? {
             guard w > 0, w <= 128, p >= 1, q >= 1, p * q <= 4, w % (8 * p) == 0, n % (8 * q) == 0
             else { return nil }
-            let prepare = Self.activationPack.prepare(
-                template: [("K", k)], grid: (w * k / 8, 1, 1), threadGroup: (128, 1, 1),
-                outputShapes: [[w * k / 2], [w * k / 8]], outputDTypes: [.uint32, .float32])
-            let fromSums = Self.activationUsingSums.prepare(
-                template: [("K", k)], grid: (w * k / 8, 1, 1), threadGroup: (128, 1, 1),
-                outputShapes: [[w * k / 2], [w * k / 8]], outputDTypes: [.uint32, .float32])
-            let project = Self.dot.prepare(
+            let pack: (prep: Launch, fromSums: Launch)?
+            if rowMajor {
+                pack = nil
+            } else {
+                let prep = Self.activationPack.prepare(
+                    template: [("K", k)], grid: (w * k / 8, 1, 1), threadGroup: (128, 1, 1),
+                    outputShapes: [[w * k / 2], [w * k / 8]], outputDTypes: [.uint32, .float32])
+                let fromSums = Self.activationUsingSums.prepare(
+                    template: [("K", k)], grid: (w * k / 8, 1, 1), threadGroup: (128, 1, 1),
+                    outputShapes: [[w * k / 2], [w * k / 8]], outputDTypes: [.uint32, .float32])
+                pack = (prep, fromSums)
+            }
+            let project = (rowMajor ? Self.dotRowMajor : Self.dot).prepare(
                 template: [("K", k), ("N", n), ("W", w), ("P", p), ("Q", q)],
                 grid: (32, 8, (w / (8 * p)) * (n / (8 * q))), threadGroup: (32, 8, 1),
                 outputShapes: [[1, w, n]], outputDTypes: [.bfloat16])
-            return Plan(bank: self, w: w, prep: prepare, fromSums: fromSums, project: project)
+            return Plan(bank: self, w: w, pack: pack, project: project)
         }
 
         // Test the FP32 dot operation before applying any scaling or BF16
@@ -683,7 +695,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
                     uint2 bb[Q];
                     #pragma clang loop unroll(full)
                     for (int u=0; u<P; ++u) {
-                        #if defined(HC_DOWN_FRAGMENTS)
+                        #if defined(HC_DOWN_FRAGMENTS) || defined(Q4_ROW_MAJOR_X)
                             const uint token = (xi+u)*8u+i;
                             const uint base = token*K+k*64u+sid*32u;
                             _Pragma("clang loop unroll(full)")
@@ -775,6 +787,11 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
             name: "qwen4_q8_frag_dot", inputNames: ["x", "w", "params", "sums"],
             outputNames: ["y"], source: dotSource, header: "#include <metal_simdgroup_matrix>\nusing namespace metal;\n",
             ensureRowContiguous: true)
+        private static let dotRowMajor = MLXFast.metalKernel(
+            name: "qwen4_q8_frag_dot_row_major", inputNames: ["x", "w", "params", "sums"],
+            outputNames: ["y"], source: dotSource,
+            header: "#include <metal_simdgroup_matrix>\n#define Q4_ROW_MAJOR_X 1\nusing namespace metal;\n",
+            ensureRowContiguous: true)
     }
 
     struct SumPair {
@@ -812,6 +829,12 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
             for (int i = 0; i < 4; ++i) s += b[i];
             sums[j] = s;
             """, header: "using namespace metal;\n", ensureRowContiguous: true)
+
+    private static func sum8Launch(w: Int, k: Int) -> MLXFast.MLXFastKernel.Launch {
+        sum8.prepare(
+            template: [("T", DType.bfloat16)], grid: (w * k / 8, 1, 1), threadGroup: (256, 1, 1),
+            outputShapes: [[w, k / 8]], outputDTypes: [.float32])
+    }
 
     private static let sum8ProjectionSource = """
             const uint group = threadgroup_position_in_grid.y;
@@ -902,9 +925,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
         let tileRows = mixed ? sg / 2 : (striped ? sg : 1)
         guard w % span == 0, tileRows == 1 || n % (r * tileRows) == 0 else { return nil }
         let tiles = (n + r - 1) / r
-        let first = sum8.prepare(
-                template: [("T", DType.bfloat16)], grid: (w * k / 8, 1, 1), threadGroup: (256, 1, 1),
-                outputShapes: [[w, k / 8]], outputDTypes: [.float32])
+        let first = sum8Launch(w: w, k: k)
         let projection = (tiled == nil ? useSum8 : useSum8Tiled).prepare(
                 template: [("T", DType.bfloat16), ("K", k), ("N", n),
                     ("ROWS", r), ("TOKENS", t), ("PARTS", w / span), ("SG", sg),
@@ -920,7 +941,8 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
 
     static func sumCandidate(
         w: Int, k: Int, n: Int, all: [(QuantizedLinear, MLXArray)], reference: MLXFast.MLXFastKernel.Launch,
-        table: AffineTable? = nil, matrix: MatrixBank? = nil
+        table: AffineTable? = nil, matrix: MatrixBank? = nil,
+        rowMajor: ((MatrixBank.Plan) -> Void)? = nil
     ) -> SumPair? {
         guard flagOn("DARKBLOOM_QWEN4_WIDE_Q8_SUM8"), n >= 2048, n % 8 == 0, n <= 65536,
             k == 2048 || k == 4096 else { return nil }
@@ -1028,14 +1050,77 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
         {
             best = tiled
         }
-        if let matrix, var candidate = best, matrix.k == k, matrix.n == n {
+        if let matrix, matrix.k == k, matrix.n == n {
             let p = w % 16 == 0 ? 2 : (w % 24 == 0 ? 3 : 1)
             let q = p == 3 ? 1 : (w == 104 ? 4 : 2)
-            if let plan = matrix.plan(w, p: p, q: q) {
+            if var candidate = best, let plan = matrix.plan(w, p: p, q: q) {
                 candidate.matrix = plan
                 if improves(candidate, over: best, label: label + " fragments") {
                     best = candidate
                 }
+            }
+            // One 8-token row by two 8-output tiles per threadgroup: the same
+            // dot, sums and reduction per output, only the tile assignment
+            // differs. Race it before comparing against a producer-sums plan.
+            // `DARKBLOOM_QWEN4_FRAG_ALT_TILE=0`.
+            if Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FRAG_ALT_TILE"), p != 1 || q != 2,
+                var alternative = best, let plan = matrix.plan(w, p: 1, q: 2)
+            {
+                alternative.matrix = plan
+                if improves(alternative, over: best, label: label + " fragments p1q2") {
+                    best = alternative
+                }
+            }
+            if let rowMajor, rowMajorQ8, (k == 2048 && n == 8192) || (k == 4096 && n == 2048),
+                let plan = matrix.plan(w, p: p, q: q, rowMajor: true)
+            {
+                let makeSums = sum8Launch(w: w, k: k)
+                // Direct rows have a different load pattern from the packed
+                // path. Test the narrower assignment using the same ready sums
+                // on both sides and retain the previous winner on failure.
+                func improvesRow(
+                    _ plan: MatrixBank.Plan, over prior: MatrixBank.Plan?, name: String
+                ) -> Bool {
+                    return (try? withError { fault -> Bool in
+                        let sums = xs.compactMap { makeSums([$0]).first }
+                        guard sums.count == xs.count else { return false }
+                        try checkedEval(sums)
+                        for i in all.indices {
+                            let a = args(i)
+                            guard let got = plan.apply(a, sums: sums[i % sums.count]),
+                                try Qwen4ExpWideWindows.bitEqual(reference(a), got)
+                            else {
+                                Qwen4ExpWideWindows.report(name, "MISMATCH, off")
+                                return false
+                            }
+                        }
+                        let wins = try Qwen4ExpKernelChoice.preferAlternative(
+                            name + " with supplied sums", outputs: 4,
+                            timeGraphConstruction: false, trials: 12, cutoff: 0.985
+                        ) { alt, i in
+                            (0 ..< 4).flatMap { j -> [MLXArray] in
+                                let index = i * 4 + j
+                                let a = args(index), s = sums[index % sums.count]
+                                if alt { return plan.apply(a, sums: s) ?? [] }
+                                if let prior { return prior.apply(a, sums: s) ?? [] }
+                                return best?.project(a, sums: s) ?? reference(a)
+                            }
+                        }
+                        try fault.check()
+                        return wins
+                    }) ?? false
+                }
+                var direct: MatrixBank.Plan?
+                if improvesRow(plan, over: nil, name: label + " row-major") {
+                    direct = plan
+                }
+                if Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_ROW_ALT_TILE"), p != 1 || q != 2,
+                    let narrow = matrix.plan(w, p: 1, q: 2, rowMajor: true),
+                    improvesRow(narrow, over: direct, name: label + " row-major p1q2")
+                {
+                    direct = narrow
+                }
+                if let direct { rowMajor(direct) }
             }
         }
         return best
@@ -1046,7 +1131,13 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
         guard plain, w >= 24, w % 8 == 0, x.dtype == .bfloat16,
             let (q, qb, k, n) = asQ8(linear),
             let fn = stateLock.withLock({ wideQ8Sets[q8Key(32, k, n)] }) else { return nil }
-        if let pair = stateLock.withLock({ q8WithSums[q8Key(w, k, n)] }) {
+        let key = q8Key(w, k, n)
+        if rows == w, let sums, let plan = stateLock.withLock({ q8RowMajor[key] }),
+            let y = plan.apply([x, q.weight, q.scales, qb], sums: sums)?.first
+        {
+            return y
+        }
+        if let pair = stateLock.withLock({ q8WithSums[key] }) {
             let y: [MLXArray]
             if let sums, sums.dtype == .float32, sums.size == w * k / 8 {
                 y = pair.project([x, q.weight, q.scales, qb], sums: sums)
@@ -1310,7 +1401,9 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
     }
 
     static func prepareWideQ8(_ layers: [Qwen4ExpDecoderLayer]) {
-        stateLock.withLock { wideQ8Sets.removeAll(); q8WithSums.removeAll(); keySet.removeAll() }
+        stateLock.withLock {
+            wideQ8Sets.removeAll(); q8WithSums.removeAll(); q8RowMajor.removeAll(); keySet.removeAll()
+        }
         guard wideQ8Mode != "off", !CBv2CopiedWide.widths.isEmpty, raceMode != "off",
             Device.defaultDevice().deviceType == .gpu else { return }
         var byShape = [[Int]: [(QuantizedLinear, MLXArray)]]()
@@ -1343,6 +1436,7 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
         let enableFragments = flagOn("DARKBLOOM_QWEN4_WIDE_Q8_SUM8")
             && flagOn("DARKBLOOM_QWEN4_WIDE_Q8_FRAGMENTS") && MatrixBank.verifiedOrder()
         var summed = [Int: SumPair]()
+        var rowMajor = [Int: MatrixBank.Plan]()
         var kept = [Int: MLXFast.MLXFastKernel.Launch]()
         for (shape, all) in byShape.sorted(by: { ($0.key[1], $0.key[0]) > ($1.key[1], $1.key[0]) }) {
             let (k, n) = (shape[0], shape[1])
@@ -1588,11 +1682,15 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
                 for w in [24, 64, 96, 104, 128] where CBv2CopiedWide.widths.contains(w) {
                     let key = q8Key(w, k, n)
                     guard let incumbent = kept[key] else { continue }
-                    summed[key] = sumCandidate(w: w, k: k, n: n, all: all, reference: incumbent, table: table, matrix: matrix)
+                    summed[key] = sumCandidate(
+                        w: w, k: k, n: n, all: all, reference: incumbent, table: table, matrix: matrix
+                    ) { rowMajor[key] = $0 }
                 }
             }
         }
-        stateLock.withLock { wideQ8Sets = kept; q8WithSums = summed }
+        stateLock.withLock {
+            wideQ8Sets = kept; q8WithSums = summed; q8RowMajor = rowMajor
+        }
         prepareKeys(layers)
     }
 
