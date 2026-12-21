@@ -2905,19 +2905,40 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             && state.copiedTokensHeld + state.openingShortfall >= 31 * state.copyWindowsHeld
     }
 
+    /// Confidence-gated direct wide first opening when entering a clean
+    /// verbatim seam-backed copy span (`matched >= 64`, `left >= width - 1 + margin`,
+    /// zero breaks, zero non-copy rounds). Kill: `DARKBLOOM_QWEN4_MTP_DIRECT_WIDE_OPENING=0`.
+    static let directWideOpening = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_DIRECT_WIDE_OPENING")
+
+    private static func directOpeningAdmits(
+        state: RequestState, copy: Qwen4ExpMTPContextCopy, ahead: Int, width: Int
+    ) -> Bool {
+        guard directWideOpening, width >= 64, ahead == 0,
+            state.copySpansBroken == 0, state.copyWindowsBroken == 0,
+            state.nonCopyRounds == 0, state.copyWindowsHeld == 0,
+            state.copiedTokensHeld == 0,
+            CBv2CopiedWide.widths.contains(width),
+            copy.verbatimSeamSource(depth: width - 1, margin: max(wideSeamMargin, 32)) != nil
+        else { return false }
+        return true
+    }
+
     /// The seam rule for a wide round whose drafts start `ahead` source
     /// tokens after the newest committed one. Reads only.
     private static func wideSeamAdmits(
         state: RequestState, copy: Qwen4ExpMTPContextCopy, ahead: Int = 0,
         width: Int = CBv2CopiedWide.maximumWidth
     ) -> Bool {
+        if directOpeningAdmits(state: state, copy: copy, ahead: ahead, width: width) {
+            return true
+        }
         guard wideSeam, state.copySpansBroken == 0, ahead >= 0,
             width <= 32 || canExtendWide(state),
             CBv2CopiedWide.widths.contains(width)
         else { return false }
         let drafts = width - 1
         let entering = state.copyWindowsHeld == 0 && state.copiedTokensHeld == 0
-        if width < 32, !entering { return false }
+        if width < 32, !entering, !canExtendWide(state) { return false }
         // Every held window was a full copied round of some ladder width.
         let n = state.copyWindowsHeld
         let extra = state.copiedTokensHeld + state.openingShortfall - 31 * n
@@ -4203,7 +4224,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             if let opening = CBv2CopiedWide.opening, committedDraftCount == opening - 1,
                 let copy = state.contextCopy
             {
-                state.openingShortfall = 32 - opening
+                state.openingShortfall += 32 - opening
                 if let source = copy.seamSource(depth: opening, margin: 0), let next = source.last {
                     state.openingNext = (copy.count + opening - 1, next)
                 }
