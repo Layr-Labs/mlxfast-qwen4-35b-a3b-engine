@@ -4241,8 +4241,12 @@ extension Qwen4ExpHCFused {
             return pass == true
         }
 
-        static let kernel = MLXFast.metalKernel(
-            name: "qwen4_hc_up_fragments",
+        static let kernel = makeKernel(expanded: false)
+        static let expandedKernel = makeKernel(expanded: true)
+
+        static func makeKernel(expanded: Bool) -> MLXFast.MLXFastKernel {
+            MLXFast.metalKernel(
+            name: expanded ? "qwen4_hc_up_bf16_codes" : "qwen4_hc_up_fragments",
             inputNames: ["combined", "w", "params", "normed", "act", "sums"],
             outputNames: ["mixed", "injection"], source: """
                 constexpr uint K=256u, OUT=4u, TS=W/(8*P), HALF_GROUPS=8u/SG;
@@ -4269,7 +4273,11 @@ extension Qwen4ExpHCFused {
                     const uint halfGroup=sid*HALF_GROUPS+z;
                     uint4 aa[P];
                     float4 sm[P], coeff[Q];
+                    #if defined(Q8_EXPANDED)
+                    uint4 bb[Q];
+                    #else
                     uint2 bb[Q];
+                    #endif
                     _Pragma("clang loop unroll(full)")
                     for (int u=0; u<P; u++) {
                         const uint at=((xi+u)*8u+i)*K+halfGroup*32u;
@@ -4280,7 +4288,11 @@ extension Qwen4ExpHCFused {
                     _Pragma("clang loop unroll(full)")
                     for (int v=0; v<Q; v++) {
                         const uint b=(wi+v)*8u+halfGroup;
+                        #if defined(Q8_EXPANDED)
+                        bb[v]=*(const device uint4*)(w+(b*32u+lane)*4u);
+                        #else
                         bb[v]=*(const device uint2*)(w+(b*32u+lane)*2u);
+                        #endif
                         coeff[v]=float4(as_type<bfloat4>(*(const device uint2*)(params+(b/2u)*8u+j)));
                     }
                     float2 vals[OUT][4];
@@ -4295,8 +4307,12 @@ extension Qwen4ExpHCFused {
                         }
                         _Pragma("clang loop unroll(full)")
                         for (int v=0; v<Q; v++) {
+                            #if defined(Q8_EXPANDED)
+                            const float2 wx=float2(as_type<bfloat2>(bb[v][r]));
+                            #else
                             const uint bits=(bb[v][r/2]>>((r%2)*8))&0x00ff00ffu;
                             const float2 wx=float2(as_type<half2>(bits|0x64006400u)-half(1024));
+                            #endif
                             B[v].thread_elements()[0]=wx.x;
                             B[v].thread_elements()[1]=wx.y;
                         }
@@ -4340,7 +4356,10 @@ extension Qwen4ExpHCFused {
                 const uint other=simd_shuffle_xor(as_type<uint>(bfloat2(a,b)),ushort(1));
                 const bfloat2 peer=as_type<bfloat2>(other);
                 if ((lane&1u)==0u) mixed[row*2048u+col]=(peer.y+(peer.x+(b+a)))*T(0.25f);
-                """, header: "#include <metal_simdgroup_matrix>\n" + upmixHeader, ensureRowContiguous: true)
+                """, header: "#include <metal_simdgroup_matrix>\n"
+                    + (expanded ? "#define Q8_EXPANDED 1\n" : "") + upmixHeader,
+                    ensureRowContiguous: true)
+        }
 
         /// `small`: eight SIMD groups with one half group each (the extra `small_fragments`
         /// candidate); otherwise the original four with two each. Same reduction tree.
@@ -4351,7 +4370,7 @@ extension Qwen4ExpHCFused {
             let q = 4 / p
             let jobs = 1 + 8192 * w / (p * q * 64)
             let sg = small ? 8 : 4
-            let launch = kernel.prepare(
+            let launch = (bank.expanded ? expandedKernel : kernel).prepare(
                 template: [("T", DType.bfloat16), ("W", w), ("P", p), ("Q", q), ("SG", sg)],
                 grid: (32, sg * jobs, 1), threadGroup: (32, sg, 1),
                 outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16])
@@ -4812,14 +4831,53 @@ else {
         return WideSet(proj: proj, up: up, sums: true)
     }
 
-    static func prepareWideHC(_ layers: [Qwen4ExpDecoderLayer], hcWindow: Qwen4ExpHCWindow) {
+    private static func packable(_ q: QuantizedLinear, scales shape: [Int]) -> Bool {
+        guard let biases = q.biases else { return false }
+        guard q.weight.dtype == .uint32 else { return false }
+        guard q.scales.shape == shape, q.scales.dtype == .bfloat16 else { return false }
+        return biases.shape == shape && biases.dtype == .bfloat16
+    }
+
+    /// The final mixer when its two projections have the layer mixers' shapes, for
+    /// their fragment tables: it runs the launches selected for them.
+    /// `DARKBLOOM_QWEN4_FINAL_HC_FRAGMENTS=0` leaves it out, so it misses them.
+    private static func finalMixerBank(_ mixer: Qwen4ExpGatedResidual?) -> [Qwen4ExpGatedResidual] {
+        guard Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FINAL_HC_FRAGMENTS"), let mixer,
+            let down = mixer.inputMixWeightDown as? QuantizedLinear,
+            let up = mixer.inputMixWeightUp as? QuantizedLinear,
+            down.bits == 8, up.bits == 8, down.groupSize == 64, up.groupSize == 64,
+            down.mode == .affine, up.mode == .affine, down.bias == nil, up.bias == nil,
+            down.weight.shape == [256, 2048], up.weight.shape == [8192, 64],
+            // One bank that cannot be packed would cost every mixer its table.
+            packable(down, scales: [256, 128]), packable(up, scales: [8192, 4])
+        else { return [] }
+        return [mixer]
+    }
+
+    static func prepareWideHC(
+        _ layers: [Qwen4ExpDecoderLayer], hcWindow: Qwen4ExpHCWindow,
+        finalMixer: Qwen4ExpGatedResidual? = nil
+    ) {
         launchCacheLock.withLock { wideHCSets = [:] }
         guard wideHCMode != "off", !CBv2CopiedWide.widths.isEmpty, Qwen4ExpWideWindow.raceMode != "off",
             Device.defaultDevice().deviceType == .gpu, let hc4 = hcWindow.window(rows: 4)
         else { return }
         let mixers = layers.flatMap { [$0.attnHyperConnection, $0.mlpHyperConnection] }
-        let matrix = WideDown.prepare(mixers)
-        let liftBank = WideDown.prepare(mixers, up: true)
+        // The tables and their bit checks take the final mixer too; the timing
+        // below stays on the layer mixers.
+        let banked = mixers + finalMixerBank(finalMixer)
+        let matrix = WideDown.prepare(banked)
+        let liftBank = WideDown.prepare(banked, up: true)
+        var expandedLift: Qwen4ExpWideWindow.MatrixBank?
+        if let liftBank, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_Q8_EXPANDED"),
+            CBv2CopiedWide.widths.contains(where: { $0 == 104 || $0 == 128 })
+        {
+            expandedLift = try? withError { fault -> Qwen4ExpWideWindow.MatrixBank? in
+                let bank = try liftBank.expandingBytes()
+                try fault.check()
+                return bank
+            }
+        }
         let cold = mixers.count >= 24 ? (0 ..< 24).map { mixers[$0 * (mixers.count - 1) / 23] } : mixers
         func mk(_ w: Int, _ n: Int, _ seed: UInt64) -> [(MLXArray, MLXArray, MLXArray)] {
             let xs = (0 ..< n).map { i in
@@ -4902,7 +4960,7 @@ else {
             if let matrix, let down = WideDown.make(w, bank: matrix),
                 var candidate = cands.first(where: { $0.name == "lane_quarters" })?.set
                     ?? cands.first(where: { $0.name == "lane_sums" })?.set,
-                down.agrees(mixers, inputs: samples.map { $0.0 }, using: candidate.proj)
+                down.agrees(banked, inputs: samples.map { $0.0 }, using: candidate.proj)
             {
                 candidate.down = down
                 cands.append((name: "down_fragments", set: candidate))
@@ -4910,13 +4968,20 @@ else {
             if let liftBank, let lift = WideUp.make(w, bank: liftBank),
                 var candidate = cands.first(where: { $0.name == "lane_quarters" })?.set
                     ?? cands.first(where: { $0.name == "lane_sums" })?.set,
-                lift.agrees(mixers, inputs: samples.map { $0.0 }, using: candidate.up)
+                lift.agrees(banked, inputs: samples.map { $0.0 }, using: candidate.up)
             {
                 candidate.lift = lift
                 cands.append((name: "up_fragments", set: candidate))
                 if let down = cands.first(where: { $0.name == "down_fragments" })?.set.down {
                     candidate.down = down
                     cands.append((name: "both_fragments", set: candidate))
+                    if (w == 104 || w == 128), let expandedLift,
+                        let alt = WideUp.make(w, bank: expandedLift),
+                        alt.agrees(banked, inputs: samples.map { $0.0 }, using: candidate.up)
+                    {
+                        candidate.lift = alt
+                        cands.append((name: "expanded_fragments", set: candidate))
+                    }
                 }
             }
             // The smaller tiles race beside the original fragments, so a width where they
@@ -4926,8 +4991,8 @@ else {
                     ?? cands.first(where: { $0.name == "lane_sums" })?.set,
                 let down = WideDown.make(w, bank: matrix, small: true),
                 let lift = WideUp.make(w, bank: liftBank, small: true),
-                down.agrees(mixers, inputs: samples.map { $0.0 }, using: candidate.proj),
-                lift.agrees(mixers, inputs: samples.map { $0.0 }, using: candidate.up)
+                down.agrees(banked, inputs: samples.map { $0.0 }, using: candidate.proj),
+                lift.agrees(banked, inputs: samples.map { $0.0 }, using: candidate.up)
             {
                 candidate.down = down
                 candidate.lift = lift
