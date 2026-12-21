@@ -174,6 +174,7 @@ final class Qwen4ExpMTPContextCopy {
         let length: Int
     }
     private var lastLongAnchor: Anchor?
+    static let localResume = !off("DARKBLOOM_QWEN4_MTP_LOCAL_RESUME")
     private var lastConfirmedResumeStart = Int.min / 2
 
     /// After a long verbatim copy, an edit can skip a short run in
@@ -195,9 +196,16 @@ final class Qwen4ExpMTPContextCopy {
         let token = tokens[tail]
         guard first < last, tokens[first] != token,
             let at = tokens[(first + 1)...last].firstIndex(of: token),
-            !tokens[(at + 1)..<tail].contains(token),
-            !tokens[..<at].contains(token)
+            !tokens[(at + 1)..<(last + 1)].contains(token)
         else { return nil }
+        // A token elsewhere in the document only competes if the ordinary
+        // realignment can reach it. Check both directions from the mismatch.
+        if Self.localResume {
+            let low = max(0, first - Self.realignWindow)
+            guard !tokens[low..<first].contains(token) else { return nil }
+        } else if tokens[..<at].contains(token) || tokens[(last + 1)..<tail].contains(token) {
+            return nil
+        }
         var source = anchor.sourceEnd
         var target = anchor.targetEnd
         while source >= 0, tokens[source] == tokens[target] {

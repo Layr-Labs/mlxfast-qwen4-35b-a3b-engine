@@ -3288,9 +3288,11 @@ let tShift = tileN == 64 ? 4 : 5, ltMask = tileN / 4 - 1
         }
         """
 private static func columnScan(_ groups: Int) -> MLXFast.MLXFastKernel {
+// The epilogue consumes eight adjacent lanes per row. Each extra
+// SIMD group therefore covers four more rows before the next pass.
 let source = groups == 4 ? scanWide32Columns : scanWide32Columns
-    .replacingOccurrences(of: "simdgroups<4>", with: "simdgroups<2>")
-    .replacingOccurrences(of: "t += 16u", with: "t += 8u")
+    .replacingOccurrences(of: "simdgroups<4>", with: "simdgroups<\(groups)>")
+    .replacingOccurrences(of: "t += 16u", with: "t += \(groups * 4)u")
 return MLXFast.metalKernel(
 name: "qwen4_plane_head_scan_wide_n32_s\(groups)",
 inputNames: ["scan_x", "meta", "w_nax", "row_scale", "bounds"],
@@ -3353,6 +3355,9 @@ options = [
 ("n32_s\(groups)_four", 32, groups, columnScan(groups)),
 ("n64_s4_four", 64, 4, scanWideSG4Kernel),
 ]
+if wide.rows == 128 && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PLANE_HEAD_COLUMNS_8") {
+    options.append(("n32_s8_four", 32, 8, columnScan(8)))
+}
 }
 for entry in options where Self.n % entry.n == 0 {
 let pc = (limit + entry.n - 1) / entry.n
