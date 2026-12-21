@@ -17,7 +17,7 @@ struct Qwen4ExpExpertTail {
     let rows: Int
 
     private enum Method: String {
-        case parallel, split, parallelR2, splitR2, dedup4, dedup2, balanced4
+        case parallel, split, parallelR2, splitR2, dedup4, dedup2, balanced4, balanced8
         case tgpDedupU8R2, tgpDedupU4R2, tgpDedupU8R1
     }
 
@@ -131,7 +131,9 @@ struct Qwen4ExpExpertTail {
         guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_TAIL_PICK"] else { return nil }
         let parts = raw.split(separator: ":").map(String.init)
         guard let name = parts.first, parts.count < 2 || parts[1] == String(rows) else { return nil }
-        return Method(rawValue: name)
+        let method = Method(rawValue: name)
+        if method == .balanced8 && !Qwen4ExpLaneSums.on("tail") { return nil }
+        return method
     }
 
     private static var allowed: Bool {
@@ -203,7 +205,7 @@ struct Qwen4ExpExpertTail {
             xs, shared.weight, shared.scales, shared.biases, xr, ids,
             routed.weight, routed.scales, routed.biases,
         ]
-        if plan.method == .parallel || plan.method == .parallelR2 || plan.method == .balanced4
+        if plan.method == .parallel || plan.method == .parallelR2 || plan.method == .balanced4 || plan.method == .balanced8
             || plan.method == .tgpDedupU8R2 || plan.method == .tgpDedupU4R2
             || plan.method == .tgpDedupU8R1
         {
@@ -431,7 +433,35 @@ struct Qwen4ExpExpertTail {
                 "expert tail rows=\(rows) \(shape.rows)x\(shape.tokens)", other != nil)
             if let other { return other }
         }
-        return winner
+        guard forced == nil, let won = winner, won.method == .parallelR2, Qwen4ExpLaneSums.on("tail")
+        else { return winner }
+        return (try? withError { err -> Plan? in
+            let plan: Plan
+            if won.sb20i {
+                guard let made = makeSB20iPlan(.balanced8, rows: rows) else { return nil }
+                plan = made
+            } else if won.interleavedSB {
+                guard let made = makeSBPlan(.balanced8, rows: rows) else { return nil }
+                plan = made
+            } else {
+                plan = makePlan(.balanced8, rows: rows)
+            }
+            try err.check()
+            let runs = problems.map { $0.runner(plan) }
+            for p in probes {
+                guard let y = runs[p.bank](p.args).first else { return nil }
+                try err.check()
+                try checkedEval(y)
+                guard Qwen4ExpPrefillMoE.sameBits(y, p.reference) else { return nil }
+            }
+            let (banks, args) = try coldSamples(
+                coldBlocks, rows: rows, requireSB: won.interleavedSB, requireSB20: won.sb20i)
+            guard !banks.isEmpty else { return nil }
+            let faster = raceCold("expert tail cold balanced8 vs parallelR2 rows=\(rows)",
+                                  alt: banks.map { $0.runner(plan) }, base: banks.map { $0.runner(won) }, args: args)
+            try err.check()
+            return faster ? plan : nil
+        }) ?? won
     }
 
     /// `.parallelR2` with R output rows a threadgroup, for one row of the window or
@@ -756,7 +786,7 @@ struct Qwen4ExpExpertTail {
         sb20i: Bool = false
     ) -> MLXFast.MLXFastKernel.Launch? {
         guard allowed, let method = lock.withLock({ selected[4]?.method }),
-            method == .parallelR2 || method == .balanced4
+            method == .parallelR2 || method == .balanced4 || method == .balanced8
                 || method == .tgpDedupU8R2 || method == .tgpDedupU4R2 || method == .tgpDedupU8R1
         else { return nil }
         let laneSum = Qwen4ExpLaneSums.on("tail")
@@ -905,7 +935,7 @@ struct Qwen4ExpExpertTail {
     ) -> MLXFast.MLXFastKernel.Launch? {
         guard allowed, rows % 4 == 0, (16 ... 128).contains(rows),
             let method = lock.withLock({ selected[4]?.method }),
-            method == .parallelR2 || method == .balanced4
+            method == .parallelR2 || method == .balanced4 || method == .balanced8
                 || method == .tgpDedupU8R2 || method == .tgpDedupU4R2 || method == .tgpDedupU8R1
         else { return nil }
         let laneSum = Qwen4ExpLaneSums.on("tail")
@@ -1057,15 +1087,25 @@ __attribute__((always_inline)) inline void tail_down_lane_shared_2tok(
             with: "const ushort2 pair = as_type<ushort2>(sb_r[g]); sc[r] = float(as_type<T>(pair.x)); bs[r] = float(as_type<T>(pair.y));"),
         header: tgpDedupHeader, ensureRowContiguous: true)
 
+    // Eight routed SIMD groups share the tile with one Q8 group per two output channels.
+    private static func balancedLaunch(
+        _ kernel: MLXFast.MLXFastKernel, _ method: Method, rows: Int, interleaved: Bool = false
+    ) -> Launch {
+        let r = method == .balanced8 ? 8 : 4
+        let groups = 8 + r / 2
+        var tpl: [(String, any KernelTemplateArg)] = [("T", DType.bfloat16), ("N", 2048), ("R", r)]
+        if interleaved { tpl.append(("COMPACT", 1)) }
+        return kernel.prepare(
+            template: tpl, grid: (32, groups * rows, 2048 / r), threadGroup: (32, groups, 1),
+            outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])
+    }
+
     private static func makeSBPlan(_ method: Method, rows: Int) -> Plan? {
         let launch: Launch
         switch method {
-        case .balanced4:
+        case .balanced4, .balanced8:
             guard let k = sbBalanced else { return nil }
-            launch = k.prepare(
-                template: [("T", DType.bfloat16), ("N", 2048), ("R", 4), ("COMPACT", 1)],
-                grid: (32, 10 * rows, 512), threadGroup: (32, 10, 1),
-                outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])
+            launch = balancedLaunch(k, method, rows: rows, interleaved: true)
         case .parallel, .parallelR2:
             guard let k = sbParallel else { return nil }
             let r = method == .parallelR2 ? 2 : 4
@@ -1095,31 +1135,18 @@ template <typename T, int R, int COMPACT>
 inline T tail_down_lane_sb20i(const device T* x, const device uint* w, const device uint* pk_r, const device uint* mt_r, uint first, uint lane, uint lut) {
   float xv[16]; float sum = 0.0f; uint2 words[R];
   if (COMPACT != 0) sum = \(loadFn)<T, 16, 4>(x + lane * 16u, xv);
-  const uint pw0 = lane < uint(R * 5) ? pk_r[(first + lane / 5u) * 5u + (lane % 5u)] : 0u;
   _Pragma("clang loop unroll(full)")
   for (uint r = 0; r < R; ++r) words[r] = uint2(*(const device packed_uint2*)(w + (first + r) * 64u + lane * 2u));
   if (COMPACT == 0) sum = \(loadFn)<T, 16, 4>(x + lane * 16u, xv);
   float acc[R] = {};
-  if (COMPACT != 0) {
-    #pragma clang loop unroll(full)
-    for (uint r = 0; r < R; ++r) {
-      const float2 sb = sb20i_row(pw0, r, lane >> 2, lut, mt_r);
+  _Pragma("clang loop unroll(full)")
+  for (uint r = 0; r < R; ++r) {
+    const float2 sb = sb20i_load_f(pk_r, mt_r, size_t(first + r), lane >> 2, lut);
 #if QWEN4_MAGIC_DECODE
-      acc[r] = tail_qdot4(words[r], xv, sb.x, sb.y, sum);
+    acc[r] = tail_qdot4(words[r], xv, sb.x, sb.y, sum);
 #else
-      acc[r] = dedup_qmv_qdot_bytes<16, 4>((const thread uint8_t*)&words[r], xv, sb.x, sb.y, sum);
+    acc[r] = dedup_qmv_qdot_bytes<16, 4>((const thread uint8_t*)&words[r], xv, sb.x, sb.y, sum);
 #endif
-    }
-  } else {
-    _Pragma("clang loop unroll(full)")
-    for (uint r = 0; r < R; ++r) {
-      const float2 sb = sb20i_row(pw0, r, lane >> 2, lut, mt_r);
-#if QWEN4_MAGIC_DECODE
-      acc[r] = tail_qdot4(words[r], xv, sb.x, sb.y, sum);
-#else
-      acc[r] = dedup_qmv_qdot_bytes<16, 4>((const thread uint8_t*)&words[r], xv, sb.x, sb.y, sum);
-#endif
-    }
   }
   return T(qwen4_lane_sum<R>(acc, lane));
 }
@@ -1160,12 +1187,9 @@ inline T tail_down_lane_sb20i(const device T* x, const device uint* w, const dev
     private static func makeSB20iPlan(_ method: Method, rows: Int) -> Plan? {
         let launch: Launch
         switch method {
-        case .balanced4:
+        case .balanced4, .balanced8:
             guard let k = sb20iBalanced else { return nil }
-            launch = k.prepare(
-                template: [("T", DType.bfloat16), ("N", 2048), ("R", 4), ("COMPACT", 1)],
-                grid: (32, 10 * rows, 512), threadGroup: (32, 10, 1),
-                outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])
+            launch = balancedLaunch(k, method, rows: rows, interleaved: true)
         case .parallel, .parallelR2:
             guard let k = sb20iParallel else { return nil }
             let r = method == .parallelR2 ? 2 : 4
@@ -1211,11 +1235,8 @@ inline T tail_down_lane_sb20i(const device T* x, const device uint* w, const dev
         var compact: Launch?
         let launch: Launch
         switch method {
-        case .balanced4:
-            launch = balanced.prepare(
-                template: [("T", DType.bfloat16), ("N", 2048), ("R", 4)],
-                grid: (32, 10 * rows, 512), threadGroup: (32, 10, 1),
-                outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])
+        case .balanced4, .balanced8:
+            launch = balancedLaunch(balanced, method, rows: rows)
         case .parallel, .parallelR2:
             let r = method == .parallelR2 ? 2 : 4
             launch = parallel.prepare(
