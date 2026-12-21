@@ -210,9 +210,12 @@ enum Qwen4ExpGDNPrefill {
     }()
     @TaskLocal static var splitFullOverride: Bool?
 
+    private enum Schedule: String { case standard, separate, combined }
+    nonisolated(unsafe) private static var schedule = Schedule.standard
+
     private static func splitRecurrent(
         _ gdn: Qwen35GatedDeltaNet, _ inputs: MLXArray, states: [CBv2RecurrentLayerState?],
-        tieStates: Bool
+        tieStates: Bool, trial: Schedule? = nil
     ) -> (output: MLXArray, states: [CBv2RecurrentLayerState])? {
         let S = inputs.dim(1)
         let h = S / 2
@@ -250,6 +253,41 @@ enum Qwen4ExpGDNPrefill {
             }
             return gdn.gatedOutputNorm(out, gate: z)
         }
+        let fullForm =
+            (splitFullOverride ?? (splitFull && Qwen4ExpGDNHalfOut.verified))
+            && Qwen4ExpGDNHalfOut.supports(gdn.outProj) != nil
+        let selected = trial ?? schedule
+        if fullForm, selected != .standard, S == 512, inputs.dtype == .bfloat16,
+            inputs.shape == [1, 512, 2048], let plan = Qwen4ExpPrefillDense.splitInput(gdn),
+            let half = Qwen4ExpGDNHalfOut.supports(gdn.outProj)
+        {
+            let compact = selected == .combined
+            let x = inputs.reshaped(512, 2048)
+            let a = plan.first(x, compact: compact)
+            guard let preA = prework(convState, a.qkv),
+                let recA = recur((preA.q, preA.k, preA.v), a: a.ba[0..., ..<h, 32...],
+                    b: a.ba[0..., ..<h, ..<32], state: ssmState)
+            else { return nil }
+            let middle = plan.middle(depends(input: x, dependencies: [recA.0]), ba: a.ba, compact: compact)
+            let convB = Qwen4ExpGDNPrefillPrework.reuseConvEnabled
+                ? (preA.convState ?? contiguous(a.qkv[0..., (h - nKeep)..., 0...]))
+                : contiguous(a.qkv[0..., (h - nKeep)..., 0...])
+            guard let preB = prework(convB, middle.qkv),
+                let normA = norm(depends(input: recA.0, dependencies: [preB.q]), middle.z),
+                let recB = recur((depends(input: preB.q, dependencies: [normA]), preB.k, preB.v),
+                    a: middle.ba[0..., 0..., 32...], b: middle.ba[0..., 0..., ..<32], state: recA.1)
+            else { return nil }
+            let outA = Qwen4ExpGDNHalfOut.launch(
+                depends(input: normA.reshaped([h, -1]), dependencies: [recB.0]), half)
+            let zB = plan.last(depends(input: x, dependencies: [recB.0]), compact: compact)
+            guard let normB = norm(depends(input: recB.0, dependencies: [outA, zB]), zB) else { return nil }
+            let outB = Qwen4ExpGDNHalfOut.launch(normB.reshaped([h, -1]), half)
+            let y = concatenated([outA, outB], axis: 0).reshaped(1, S, -1)
+            gdn.qwen4ClearRowBatch()
+            let conv = preB.convState ?? contiguous(middle.qkv[0..., (h - nKeep)..., 0...])
+            return (tieStates ? tie(y, to: [conv, recB.1]) : y,
+                [CBv2RecurrentLayerState(conv: conv, ssm: recB.1)])
+        }
         let a0 = gdn.projectInputs(inputs[0..., ..<h, 0...], B: 1, S: h)
         guard let preA = prework(convState, a0.qkv),
             let recA = recur((preA.q, preA.k, preA.v), a: a0.a, b: a0.b, state: ssmState)
@@ -257,9 +295,6 @@ enum Qwen4ExpGDNPrefill {
         // Encode in(B) after rec(A): an order-only dependency, no shared buffer.
         // Full form: A's gate rows are made contiguous here (the copy the gated
         // norm makes anyway), so norm(A) needs no barrier of its own later.
-        let fullForm =
-            (splitFullOverride ?? (splitFull && Qwen4ExpGDNHalfOut.verified))
-            && Qwen4ExpGDNHalfOut.supports(gdn.outProj) != nil
         // With the strided-gate norm (dadon's 2df37386) there is no copy to place.
         let zCopy = fullForm && !Qwen4ExpGDNGatedNorm.promptZStridedEnabled
         let zA = zCopy ? contiguous(a0.z) : a0.z
@@ -309,6 +344,7 @@ enum Qwen4ExpGDNPrefill {
     /// states, split against whole, bit for bit, cold and warm states.
     static func preCheckSplit(_ gdn: Qwen35GatedDeltaNet?) {
         guard let gdn else { return }
+        schedule = .standard
         PromptDelta.reset()
         let start = DispatchTime.now().uptimeNanoseconds
         Qwen4ExpGDNHalfOut.preCheck(gdn.outProj)
@@ -353,7 +389,49 @@ enum Qwen4ExpGDNPrefill {
                 + "; full form \(Qwen4ExpGDNHalfOut.verified ? "on" : "off")"
                 + String(format: "; %.0f ms", ms)
                 + "; switches \(splitRows ? "on" : "off")/\(splitFull ? "on" : "off")\n").utf8))
-        if ok { PromptDelta.prepare(gdn) }
+        if ok {
+            PromptDelta.prepare(gdn)
+            if splitFull && splitRows && Qwen4ExpGDNHalfOut.verified,
+                Qwen4ExpPrefillDense.splitInput(gdn) != nil
+            {
+                selectSchedule(gdn)
+            }
+        }
+    }
+
+    // Compare the connected path, including the selected recurrent kernel
+    // and both output projections. Check nonzero state as well as cold.
+    private static func selectSchedule(_ gdn: Qwen35GatedDeltaNet) {
+        let xs = (0 ..< 3).map { i in
+            (MLXRandom.normal([1, 512, 2048], key: MLXRandom.key(UInt64(9650 + i)))
+                * (i == 1 ? 1.5 : 0.25)).asType(.bfloat16)
+        }
+        let conv = (MLXRandom.normal([1, gdn.convKernelSize - 1, 8192], key: MLXRandom.key(9654))
+            * 0.5).asType(.bfloat16)
+        let ssm = MLXRandom.normal([1, 32, 128, 128], key: MLXRandom.key(9655)) * 0.1
+        let warm = CBv2RecurrentLayerState(conv: conv, ssm: ssm)
+        func run(_ s: Schedule, _ i: Int) -> [MLXArray] {
+            guard let r = splitRecurrent(gdn, xs[i], states: [i == 1 ? warm : nil], tieStates: false, trial: s),
+                let c = r.states.first?.conv, let h = r.states.first?.ssm else { return [] }
+            return [r.output, c, h]
+        }
+        for candidate in [Schedule.separate, .combined] {
+            let prior = schedule
+            let won = (try? withError { fault -> Bool in
+                for i in xs.indices {
+                    let ref = run(.standard, i), got = run(candidate, i)
+                    guard try sameBits(got, ref) else { return false }
+                    try fault.check()
+                }
+                let yes = try Qwen4ExpKernelChoice.preferAlternative(
+                    "GDN phased input \(candidate.rawValue)", outputs: 3,
+                    timeGraphConstruction: true, trials: 18, cutoff: 0.989
+                ) { alt, i in run(alt ? candidate : prior, i) }
+                try fault.check()
+                return yes
+            }) ?? false
+            if won { schedule = candidate }
+        }
     }
 
     /// The `qwen4L2` q/k normalization of `Qwen35GatedDeltaNet.normalizedQK`.
