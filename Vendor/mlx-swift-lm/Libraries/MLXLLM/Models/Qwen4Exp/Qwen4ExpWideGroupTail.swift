@@ -17,7 +17,9 @@
 // every cast point are the stock ones, so the output is bit-identical; it is
 // bit-checked against the stock wide tail at load and falls back on any
 // difference. Kill switch: `DARKBLOOM_QWEN4_WIDE_GROUPED_TAIL=0`.
+// Shared down as 8x8 matrix fragments: `DARKBLOOM_QWEN4_SHARED_FRAGMENTS=0`.
 
+import Cmlx
 import Foundation
 import MLX
 import MLXLMCommon
@@ -28,6 +30,10 @@ enum Qwen4ExpWideGroupTail {
     static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_GROUPED_TAIL")
     /// `DARKBLOOM_QWEN4_WIDE_GROUPED_TAIL_SPLIT=0` keeps the monolithic `r2s2n16` projection.
     static let splitEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_GROUPED_TAIL_SPLIT")
+    /// `DARKBLOOM_QWEN4_SHARED_FRAGMENTS=0` (or `DARKBLOOM_QWEN4_WIDE_Q8_FRAGMENTS=0`)
+    /// keeps the selected shared down projection: no fragment bank, check or race.
+    static let sharedFragmentsEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SHARED_FRAGMENTS")
+        && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_Q8_FRAGMENTS")
 
     /// The launches over `rows` rows. `form`: 0 dense routed scales and
     /// biases, 1 interleaved `(scale, bias)` words, 2 `SB20i` packets.
@@ -42,6 +48,8 @@ enum Qwen4ExpWideGroupTail {
         let reduce: Launch
         let form: Int
         let rows: Int
+        // Fragment form of the shared projection, ahead of the two above.
+        var sharedFragments: SharedFragments? = nil
     }
 
     /// Monolithic row groups raced at load: rows per step `r`, SIMD groups per
@@ -196,11 +204,16 @@ enum Qwen4ExpWideGroupTail {
             } else {
                 metadata = Array(a[7 ..< 7 + routedCount])
             }
-            let ys = l.sharedReduce == nil ? sharedProj([a[0], a[1], a[2], a[3]]) : nil
+            // A layer without a fragment table keeps the launches below.
+            let fragment = l.sharedFragments.flatMap { $0.inputs(a[0], a[1], a[2], a[3]) }
+            let ys = l.sharedReduce == nil && fragment == nil ? sharedProj([a[0], a[1], a[2], a[3]]) : nil
             let yp = l.proj(
                 [a[4], a[6]] + metadata
                     + [a[7 + routedCount], r[0], r[1], r[2]])
             guard yp.count == 1 else { return nil }
+            if let fragment, let fragments = l.sharedFragments {
+                return fragments.output(fragment, yp: yp[0], gate: a[8 + routedCount], reduce: l.reduce)
+            }
             if let finish = l.sharedReduce {
                 return finish([a[0], a[1], a[2], a[3], yp[0], a[8 + routedCount]]).first
             }
@@ -366,8 +379,59 @@ enum Qwen4ExpWideGroupTail {
                 }
             }
         }
+        // Last, the selected shared projection as 8x8 matrix fragments: the
+        // incumbent's own finish first, then the other one. Each is checked
+        // bit for bit against the stock tail and timed against the selection.
+        var fragmentNotes = [String]()
+        if sharedFragmentsEnabled {
+            if let incumbent = best, incumbent.sharedProj != nil {
+                if !fragmentOrderVerified {
+                    fragmentNotes.append("off: matrix order not verified")
+                } else if let bank = sharedFragmentBank(blocks) {
+                    let useOriginal = form == 2 && incumbent.form == 0
+                    let original = useOriginal ? picks.compactMap { bankInputs($0, form: 0) } : []
+                    for fused in incumbent.sharedReduce != nil ? [true, false] : [false, true] {
+                        let name = fused ? "finish" : "projection"
+                        guard let prior = best,
+                            let fragments = SharedFragments.make(rows: rows, bank: bank, fused: fused)
+                        else {
+                            fragmentNotes.append("\(name) unavailable"); continue
+                        }
+                        var trial = prior
+                        trial.sharedFragments = fragments
+                        let label = "\(name) \(fragments.shape)"
+                        let exact = (try? withError { _ -> Bool in
+                            guard !useOriginal || original.count == 3 else { return false }
+                            return try matches(trial, stock, banks, rows: rows, original: original)
+                        }) ?? false
+                        guard exact else { fragmentNotes.append("\(label) MISMATCH"); continue }
+                        let wins = (try? withError { _ -> Bool in
+                            let packets = cases.map { prior.route([$0[5]]) }
+                            try checkedEval(packets.flatMap { $0 })
+                            return try Qwen4ExpKernelChoice.preferAlternative(
+                                "shared fragments \(label) vs incumbent tail \(rows)", outputs: 1,
+                                timeGraphConstruction: false, trials: 24, cutoff: 0.985
+                            ) { alt, i in
+                                let dense = original.isEmpty ? nil : (original[i][4], original[i][5])
+                                return run(alt ? trial : prior, cases[i], packets: packets[i], original: dense)
+                                    .map { [$0] } ?? []
+                            }
+                        }) ?? false
+                        fragmentNotes.append("\(label) bit-exact \(wins ? "selected" : "kept")")
+                        if wins { best = trial }
+                    }
+                } else {
+                    fragmentNotes.append("off: bank unavailable")
+                }
+            } else {
+                fragmentNotes.append("off: no split incumbent")
+            }
+        }
         if let best { lock.withLock { selected[rows] = best } }
         report(rows, notes.joined(separator: ", "))
+        if !fragmentNotes.isEmpty {
+            report(rows, "shared fragments " + fragmentNotes.joined(separator: ", shared fragments "))
+        }
     }
 
     private static func report(_ rows: Int, _ text: String) {
@@ -470,6 +534,165 @@ enum Qwen4ExpWideGroupTail {
             }
         }
         return true
+    }
+
+    // MARK: - Shared down projection as 8x8 matrix fragments
+
+    // The shared down weights (K = 512 -> N = 2048, Q8, group 128) in
+    // `Qwen4ExpWideWindow.MatrixBank`'s layout. Reference lane L of the shared
+    // tail sums the eight products of K chunk L (first half) and 32 + L (second
+    // half) from zero, then `v = 0; v += sc0*q0 + s0*bi0; v += sc1*q1 + s1*bi1`,
+    // then the butterfly over lane strides 1..16. The fragment dot computes
+    // the same: SIMD group g owns lanes 4g..4g+3, its two K iterations are the
+    // two halves, one matrix operation from zero gives each lane's eight
+    // ordered products (proved by `MatrixBank.verifiedOrder`), and the eight
+    // groups close the same tree. Scales, biases, sums and BF16 casts stay
+    // outside the matrix operation. Every group-128 pair fills both group-64
+    // slots it covers, so each half reads the record's coefficient.
+    struct SharedFragments {
+        typealias Bank = Qwen4ExpWideWindow.MatrixBank
+        let plan: Bank.Plan
+        // nil: write `ys` and keep the stock reduce. Otherwise the
+        // `QWEN4_GT_SHARED_REDUCE` finish in the same launch.
+        let finish: Launch?
+        let shape: String
+
+        static func make(rows: Int, bank: Bank, fused: Bool) -> SharedFragments? {
+            // The token and row tiles of the dense fragment candidates.
+            let p = rows % 16 == 0 ? 2 : (rows % 24 == 0 ? 3 : 1)
+            let q = p == 3 ? 1 : (rows == 104 ? 4 : 2)
+            guard bank.k == 512, bank.n == 2048, let plan = bank.plan(rows, p: p, q: q) else { return nil }
+            var finish: Launch? = nil
+            if fused {
+                guard let kernel = fragmentFinishKernel else { return nil }
+                finish = kernel.prepare(
+                    template: [
+                        ("T", DType.bfloat16), ("K", 512), ("N", 2048), ("W", rows), ("P", p), ("Q", q),
+                    ],
+                    grid: (32, 8, (rows / (8 * p)) * (2048 / (8 * q))), threadGroup: (32, 8, 1),
+                    outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])
+            }
+            return SharedFragments(plan: plan, finish: finish, shape: "p\(p)q\(q)")
+        }
+
+        /// Packed activations, this layer's weight table and the eight-column
+        /// sums, or nil when the layer or the input is not the checked one.
+        func inputs(_ xs: MLXArray, _ w: MLXArray, _ s: MLXArray, _ b: MLXArray) -> [MLXArray]? {
+            let bank = plan.bank
+            guard bank.stream == .default, xs.dtype == .bfloat16, xs.size == plan.w * bank.k,
+                let id = Bank.key(w, s, b), let table = bank.entries[id], table.count == 2
+            else { return nil }
+            let packed = plan.prep([xs])
+            guard packed.count == 2 else { return nil }
+            return [packed[0], table[0], table[1], packed[1]]
+        }
+
+        func output(_ inputs: [MLXArray], yp: MLXArray, gate: MLXArray, reduce: Launch) -> MLXArray? {
+            if let finish { return finish(inputs + [yp, gate]).first }
+            guard let ys = plan.project(inputs).first else { return nil }
+            return reduce([yp, ys, gate]).first
+        }
+    }
+
+    private static let fragmentOrderVerified = Qwen4ExpWideWindow.MatrixBank.verifiedOrder()
+
+    // `MatrixBank.dotSource` with the shared-reduction finish in place of its
+    // BF16 store. Lane (row, col) holds token `row`, channels col and col + 1:
+    // the BF16 value, eight BF16 additions in rank order from zero, then the
+    // gated BF16 product, each as in `QWEN4_GT_SHARED_REDUCE`.
+    private static let fragmentFinishKernel: MLXFast.MLXFastKernel? = {
+        let store = "*(device bfloat2*)(y+row*N+col) = bfloat2(lo+hi);"
+        let source = Qwen4ExpWideWindow.MatrixBank.dotSource
+        guard source.components(separatedBy: store).count == 2 else { return nil }
+        let finish = """
+            const bfloat2 value = bfloat2(lo+hi);
+            const T scale = DedupSharedSigmoid()(gate[row]);
+            T out[2] = {T(0.0f), T(0.0f)};
+            _Pragma("clang loop unroll(full)")
+            for (uint h=0; h<8u; ++h) {
+                const bfloat2 v = as_type<bfloat2>(*(const device uint*)(yp+(row*8u+h)*N+col));
+                out[0] = T(float(out[0]) + float(v.x));
+                out[1] = T(float(out[1]) + float(v.y));
+            }
+            {
+                #pragma clang fp reassociate(off)
+                #pragma clang fp contract(off)
+                const T w0 = scale * T(value.x);
+                const T w1 = scale * T(value.y);
+                const T o0 = out[0] + w0;
+                const T o1 = out[1] + w1;
+                *(device bfloat2*)(y+row*N+col) = bfloat2(o0, o1);
+            }
+            """
+        return MLXFast.metalKernel(
+            name: "qwen4_wide_group_tail_shared_fragments",
+            inputNames: ["x", "w", "params", "sums", "yp", "gate"], outputNames: ["y"],
+            source: source.replacingOccurrences(of: store, with: finish),
+            header: "#include <metal_simdgroup_matrix>\n" + Qwen4ExpMoEFrontDedup.frontDedupHeader,
+            ensureRowContiguous: true)
+    }()
+
+    nonisolated(unsafe) private static var fragmentBank: Qwen4ExpWideWindow.MatrixBank?
+
+    /// Every layer's table, packed once and shared by all widths while the
+    /// same shared down weights stay loaded.
+    private static func sharedFragmentBank(_ blocks: [Qwen35SparseMoeBlock]) -> Qwen4ExpWideWindow.MatrixBank? {
+        typealias Bank = Qwen4ExpWideWindow.MatrixBank
+        let downs = blocks.map { Qwen4ExpMoEDecodeFolds.qmvPacking($0.sharedExpert.downProj, rows: 4) }
+        if let bank = lock.withLock({ fragmentBank }), downs.allSatisfy({ entry in
+            guard let down = entry, let id = Bank.key(down.weight, down.scales, down.biases) else { return false }
+            return bank.entries[id] != nil
+        }) {
+            return bank
+        }
+        lock.withLock { fragmentBank = nil }
+        let bank = try? withError { fault -> Bank? in
+            let table = try packSharedFragments(downs)
+            try fault.check()
+            return table
+        }
+        lock.withLock { fragmentBank = bank }
+        return bank
+    }
+
+    private static func packSharedFragments(
+        _ downs: [Qwen4ExpMoEDecodeFolds.Packed?]
+    ) throws -> Qwen4ExpWideWindow.MatrixBank? {
+        typealias Bank = Qwen4ExpWideWindow.MatrixBank
+        let k = 512, n = 2048
+        guard !downs.isEmpty, downs.count <= 128, Device.defaultDevice().deviceType == .gpu else { return nil }
+        let bytes = n * k + n * (k / 64) * 4
+        let cap = min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory))
+        guard Memory.activeMemory + bytes * (downs.count + 4) <= cap / 10 * 8 else { return nil }
+        let pack = Bank.weightPack.prepare(
+            template: [("K", k)], grid: (n * k / 32, 1, 1), threadGroup: (128, 1, 1),
+            outputShapes: [[n * k / 4], [n * k / 64]], outputDTypes: [.uint32, .uint32])
+        var entries = [Bank.Key: [MLXArray]](), snapshots = [MLXArray]()
+        for entry in downs {
+            guard let down = entry, down.bits == 8, down.groupSize == 128,
+                down.weight.shape == [n, k / 4], down.weight.dtype == .uint32,
+                down.scales.shape == [n, k / 128], down.scales.dtype == .bfloat16,
+                down.biases.shape == down.scales.shape, down.biases.dtype == .bfloat16,
+                let id = Bank.key(down.weight, down.scales, down.biases)
+            else { return nil }
+            if entries[id] != nil { continue }
+            for input in [down.weight, down.scales, down.biases] {
+                var snapshot = mlx_array_new()
+                guard mlx_array_set(&snapshot, input.ctx) == 0 else {
+                    mlx_array_free(snapshot)
+                    return nil
+                }
+                snapshots.append(MLXArray(snapshot))
+            }
+            // Group g of 128 columns is groups 2g and 2g + 1 of 64.
+            let scales = stacked([down.scales, down.scales], axis: -1).reshaped(n, k / 64)
+            let biases = stacked([down.biases, down.biases], axis: -1).reshaped(n, k / 64)
+            let table = pack([down.weight, scales, biases])
+            guard table.count == 2 else { return nil }
+            try checkedEval(table)
+            entries[id] = table
+        }
+        return Bank(k: k, n: n, stream: .default, entries: entries, snapshots: snapshots)
     }
 
     // MARK: - Kernels

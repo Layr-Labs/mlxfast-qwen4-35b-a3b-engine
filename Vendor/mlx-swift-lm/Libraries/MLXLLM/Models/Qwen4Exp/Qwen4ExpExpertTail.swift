@@ -1095,31 +1095,18 @@ template <typename T, int R, int COMPACT>
 inline T tail_down_lane_sb20i(const device T* x, const device uint* w, const device uint* pk_r, const device uint* mt_r, uint first, uint lane, uint lut) {
   float xv[16]; float sum = 0.0f; uint2 words[R];
   if (COMPACT != 0) sum = \(loadFn)<T, 16, 4>(x + lane * 16u, xv);
-  const uint pw0 = lane < uint(R * 5) ? pk_r[(first + lane / 5u) * 5u + (lane % 5u)] : 0u;
   _Pragma("clang loop unroll(full)")
   for (uint r = 0; r < R; ++r) words[r] = uint2(*(const device packed_uint2*)(w + (first + r) * 64u + lane * 2u));
   if (COMPACT == 0) sum = \(loadFn)<T, 16, 4>(x + lane * 16u, xv);
   float acc[R] = {};
-  if (COMPACT != 0) {
-    #pragma clang loop unroll(full)
-    for (uint r = 0; r < R; ++r) {
-      const float2 sb = sb20i_row(pw0, r, lane >> 2, lut, mt_r);
+  _Pragma("clang loop unroll(full)")
+  for (uint r = 0; r < R; ++r) {
+    const float2 sb = sb20i_load_f(pk_r, mt_r, size_t(first + r), lane >> 2, lut);
 #if QWEN4_MAGIC_DECODE
-      acc[r] = tail_qdot4(words[r], xv, sb.x, sb.y, sum);
+    acc[r] = tail_qdot4(words[r], xv, sb.x, sb.y, sum);
 #else
-      acc[r] = dedup_qmv_qdot_bytes<16, 4>((const thread uint8_t*)&words[r], xv, sb.x, sb.y, sum);
+    acc[r] = dedup_qmv_qdot_bytes<16, 4>((const thread uint8_t*)&words[r], xv, sb.x, sb.y, sum);
 #endif
-    }
-  } else {
-    _Pragma("clang loop unroll(full)")
-    for (uint r = 0; r < R; ++r) {
-      const float2 sb = sb20i_row(pw0, r, lane >> 2, lut, mt_r);
-#if QWEN4_MAGIC_DECODE
-      acc[r] = tail_qdot4(words[r], xv, sb.x, sb.y, sum);
-#else
-      acc[r] = dedup_qmv_qdot_bytes<16, 4>((const thread uint8_t*)&words[r], xv, sb.x, sb.y, sum);
-#endif
-    }
   }
   return T(qwen4_lane_sum<R>(acc, lane));
 }

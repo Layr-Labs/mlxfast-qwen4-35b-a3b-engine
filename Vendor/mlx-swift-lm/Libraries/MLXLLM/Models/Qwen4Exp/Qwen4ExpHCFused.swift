@@ -4132,7 +4132,7 @@ extension Qwen4ExpHCFused {
         // Check the projection, the rounded sigmoid product and its FP32
         // sums before the existing complete HC checks and timing comparison.
         func agrees(_ mixers: [Qwen4ExpGatedResidual], inputs: [MLXArray],
-                    using scalar: MLXFast.MLXFastKernel.Launch) -> Bool {
+                    using scalar: MLXFast.MLXFastKernel.Launch, prior: WideDown? = nil) -> Bool {
             guard !inputs.isEmpty,
                 let sample = mixers.compactMap({ $0.blockInjectWeight as? QuantizedLinear }).first
             else { return false }
@@ -4154,7 +4154,13 @@ extension Qwen4ExpHCFused {
                     guard n.count == 3 else { return false }
                     let a = [n[1], q.weight, q.scales, b, inj.weight, inj.scales, bias, n[2]]
                     guard let next = self(a), next.count == 3 else { return false }
-                    let old = scalar(a)
+                    let old: [MLXArray]
+                    if let prior {
+                        guard let result = prior(a) else { return false }
+                        old = result
+                    } else {
+                        old = scalar(a)
+                    }
                     guard old.count == 3 else { return false }
                     let equal = old.indices.map { j in
                         let dt: DType = j == 2 ? .uint32 : .uint16
@@ -4176,10 +4182,19 @@ extension Qwen4ExpHCFused {
             header: "#include <metal_simdgroup_matrix>\n#define HC_DOWN_FRAGMENTS 1\n"
                 + sumsDefine + wideLaneHeader, ensureRowContiguous: true)
 
-        static func make(_ w: Int, bank: Bank) -> WideDown? {
+        static func make(_ w: Int, bank: Bank, compact: Bool = false) -> WideDown? {
             guard bank.k == 8192, bank.n == 256, w >= 24, w <= 128, w % 8 == 0 else { return nil }
-            let p = w == 24 ? 3 : (w % 16 == 0 ? 2 : 1)
-            let q = p == 3 ? 1 : (p == 2 ? 2 : 4)
+            // The original short grids have just 32 matrix threadgroups.
+            // Increase parallelism without changing the eight K partitions.
+            let p: Int, q: Int
+            if compact {
+                guard w == 24 || w == 32 else { return nil }
+                p = w == 24 ? 1 : 2
+                q = 2 / p
+            } else {
+                p = w == 24 ? 3 : (w % 16 == 0 ? 2 : 1)
+                q = p == 3 ? 1 : (p == 2 ? 2 : 4)
+            }
             let blocks = (w + 31) / 32 + (w / (8 * p)) * (256 / (8 * q))
             let launch = kernel.prepare(
                 template: [("T", DType.bfloat16), ("W", w), ("K", 8192), ("N", 256), ("P", p), ("Q", q)],
@@ -4210,7 +4225,7 @@ extension Qwen4ExpHCFused {
         }
 
         func agrees(_ mixers: [Qwen4ExpGatedResidual], inputs: [MLXArray],
-                    using scalar: MLXFast.MLXFastKernel.Launch) -> Bool {
+                    using scalar: MLXFast.MLXFastKernel.Launch, prior: WideUp? = nil) -> Bool {
             guard !inputs.isEmpty else { return false }
             let pass = try? withError { fault -> Bool in
                 let probes = inputs.map { x -> [MLXArray] in
@@ -4224,7 +4239,13 @@ extension Qwen4ExpHCFused {
                     let p = probes[i % probes.count]
                     let a = [p[0], q.weight, q.scales, b, p[1], p[2], p[3]]
                     guard let next = self(a), next.count == 2 else { return false }
-                    let old = scalar(a)
+                    let old: [MLXArray]
+                    if let prior {
+                        guard let result = prior(a) else { return false }
+                        old = result
+                    } else {
+                        old = scalar(a)
+                    }
                     guard old.count == 2 else { return false }
                     let equal = old.indices.map { j in
                         arrayEqual(old[j].view(dtype: .uint16), next[j].view(dtype: .uint16))
@@ -4238,17 +4259,50 @@ extension Qwen4ExpHCFused {
             return pass == true
         }
 
-        static let kernel = MLXFast.metalKernel(
-            name: "qwen4_hc_up_fragments",
-            inputNames: ["combined", "w", "params", "normed", "act", "sums"],
-            outputNames: ["mixed", "injection"], source: """
-                constexpr uint K=256u, OUT=4u, TS=W/(8*P);
-                static_assert(W%(8*P)==0 && P*Q==4, "tile");
+        // A packed word holds two K positions of two neighboring rows.
+        // Store one pair of exact integer codes per word in dot order.
+        private static let expand = MLXFast.metalKernel(
+            name: "qwen4_hc_up_expand", inputNames: ["packed"], outputNames: ["pairs"],
+            source: """
+                const uint i = thread_position_in_grid.x;
+                const uint word = packed[i];
+                const bfloat4 codes = bfloat4((uint4(word) >> uint4(0,16,8,24)) & 255u);
+                *(device uint2*)(pairs + i*2u) = as_type<uint2>(codes);
+                """, header: "using namespace metal;", ensureRowContiguous: true)
+
+        static func expandedBank(_ bank: Bank) -> Bank? {
+            guard bank.stream == .default, bank.k == 256, bank.n == 8192,
+                !bank.entries.isEmpty, bank.entries.count <= 80 else { return nil }
+            let count = bank.k * bank.n
+            let bytes = 2 * count * (bank.entries.count + 4)
+            let limit = min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory))
+            guard Memory.activeMemory + bytes <= limit / 10 * 8 else { return nil }
+            return try? withError { fault -> Bank? in
+                let pack = expand.prepare(
+                    template: [], grid: (count / 4, 1, 1), threadGroup: (128, 1, 1),
+                    outputShapes: [[count / 2]], outputDTypes: [.uint32])
+                var entries = [Bank.Key: [MLXArray]]()
+                for (key, table) in bank.entries {
+                    guard table.count == 2, table[0].size == count / 4 else { return nil }
+                    let out = pack([table[0]])
+                    guard out.count == 1 else { return nil }
+                    try checkedEval(out)
+                    try fault.check()
+                    entries[key] = [out[0], table[1]]
+                }
+                return Bank(k: bank.k, n: bank.n, stream: bank.stream,
+                            entries: entries, snapshots: bank.snapshots)
+            }
+        }
+
+        private static let source = """
+                constexpr uint K=256u, OUT=P*Q, TS=W/(8*P), HALVES=8u/OUT;
+                static_assert(W%(8*P)==0 && (OUT==4 || OUT==8), "tile");
                 const uint lane=thread_index_in_simdgroup;
                 const uint sid=simdgroup_index_in_threadgroup;
                 const uint tid=threadgroup_position_in_grid.y;
                 if (tid==0u) {
-                    for (uint a=sid*32u+lane; a<W*4u; a+=128u) {
+                    for (uint a=sid*32u+lane; a<W*4u; a+=OUT*32u) {
                         const T v=combined[(a/4u)*260u+256u+a%4u];
                         injection[a]=T(2.0f)*hcu_sigmoid(v/T(4.0f));
                     }
@@ -4259,14 +4313,19 @@ extension Qwen4ExpHCFused {
                 const uint i=((lane/4)&4)+((lane/2)%4);
                 const uint j=((lane/4)&2)*2+(lane%2)*2;
                 using Mat=simdgroup_matrix<float,8,8>;
-                // Each SIMD group does the eight dots for one 64-channel affine group.
-                float2 per[OUT][2];
+                // Four SIMD groups handle two adjacent halves each. Eight
+                // groups handle one each and pair them after the barrier.
+                float2 per[OUT][HALVES];
                 #pragma clang loop unroll(full)
-                for (int z=0; z<2; z++) {
-                    const uint halfGroup=sid*2u+z;
+                for (uint z=0; z<HALVES; z++) {
+                    const uint halfGroup=sid*HALVES+z;
                     uint4 aa[P];
                     float4 sm[P], coeff[Q];
+                    #ifdef HC_UP_EXPANDED
+                    uint4 bb[Q];
+                    #else
                     uint2 bb[Q];
+                    #endif
                     _Pragma("clang loop unroll(full)")
                     for (int u=0; u<P; u++) {
                         const uint at=((xi+u)*8u+i)*K+halfGroup*32u;
@@ -4277,7 +4336,11 @@ extension Qwen4ExpHCFused {
                     _Pragma("clang loop unroll(full)")
                     for (int v=0; v<Q; v++) {
                         const uint b=(wi+v)*8u+halfGroup;
+                        #ifdef HC_UP_EXPANDED
+                        bb[v]=*(const device uint4*)(w+(b*32u+lane)*4u);
+                        #else
                         bb[v]=*(const device uint2*)(w+(b*32u+lane)*2u);
+                        #endif
                         coeff[v]=float4(as_type<bfloat4>(*(const device uint2*)(params+(b/2u)*8u+j)));
                     }
                     float2 vals[OUT][4];
@@ -4292,8 +4355,12 @@ extension Qwen4ExpHCFused {
                         }
                         _Pragma("clang loop unroll(full)")
                         for (int v=0; v<Q; v++) {
+                            #ifdef HC_UP_EXPANDED
+                            const float2 wx=float2(as_type<bfloat2>(bb[v][r]));
+                            #else
                             const uint bits=(bb[v][r/2]>>((r%2)*8))&0x00ff00ffu;
                             const float2 wx=float2(as_type<half2>(bits|0x64006400u)-half(1024));
+                            #endif
                             B[v].thread_elements()[0]=wx.x;
                             B[v].thread_elements()[1]=wx.y;
                         }
@@ -4313,17 +4380,20 @@ extension Qwen4ExpHCFused {
                         per[v][z]=(vals[v][0]+vals[v][1])+(vals[v][2]+vals[v][3]);
                     }
                 }
-                // Transpose the four group partials so that each output has one writer.
-                threadgroup float2 partials[4*OUT*32];
+                // Transpose partials so that each output has one writer.
+                threadgroup float2 partials[OUT*OUT*32];
                 #pragma clang loop unroll(full)
                 for (uint v=0; v<OUT; v++) {
-                    partials[(sid*OUT+v)*32u+lane]=per[v][0]+per[v][1];
+                    float2 part=per[v][0];
+                    if constexpr (HALVES==2) part+=per[v][1];
+                    partials[(sid*OUT+v)*32u+lane]=part;
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                float2 v[4];
+                float2 v[OUT];
                 #pragma clang loop unroll(full)
-                for (uint g=0; g<4; g++) v[g]=partials[(g*OUT+sid)*32u+lane];
-                const float2 value=(v[0]+v[1])+(v[2]+v[3]);
+                for (uint g=0; g<OUT; g++) v[g]=partials[(g*OUT+sid)*32u+lane];
+                float2 value=(v[0]+v[1])+(v[2]+v[3]);
+                if constexpr (OUT==8) value+=(v[4]+v[5])+(v[6]+v[7]);
                 // Adjacent lanes own streams 0,1 and 2,3 for one column. Preserve
                 // the BF16 sigmoid, the explicit positive zero and all three additions.
                 const uint row=(xi+sid/Q)*8u+i, col=(wi+sid%Q)*2u+j/4u;
@@ -4333,16 +4403,34 @@ extension Qwen4ExpHCFused {
                 const uint other=simd_shuffle_xor(as_type<uint>(bfloat2(a,b)),ushort(1));
                 const bfloat2 peer=as_type<bfloat2>(other);
                 if ((lane&1u)==0u) mixed[row*2048u+col]=(peer.y+(peer.x+(b+a)))*T(0.25f);
-                """, header: "#include <metal_simdgroup_matrix>\n" + upmixHeader, ensureRowContiguous: true)
+                """
 
-        static func make(_ w: Int, bank: Bank) -> WideUp? {
-            guard bank.k == 256, bank.n == 8192, w >= 24, w <= 128, w % 8 == 0 else { return nil }
+        private static func makeKernel(expanded: Bool) -> MLXFast.MLXFastKernel {
+            let define = expanded ? "#define HC_UP_EXPANDED 1\n" : ""
+            return MLXFast.metalKernel(
+                name: expanded ? "qwen4_hc_up_fragments_expanded" : "qwen4_hc_up_fragments",
+                inputNames: ["combined", "w", "params", "normed", "act", "sums"],
+                outputNames: ["mixed", "injection"], source: source,
+                header: "#include <metal_simdgroup_matrix>\n" + define + upmixHeader,
+                ensureRowContiguous: true)
+        }
+
+        private static let kernel = makeKernel(expanded: false)
+        private static let expandedKernel = makeKernel(expanded: true)
+
+        static func make(_ w: Int, bank: Bank, groups: Int = 4) -> WideUp? {
+            guard bank.k == 256, bank.n == 8192, w >= 24, w <= 128, w % 8 == 0,
+                groups == 4 || groups == 8,
+                let first = bank.entries.values.first?.first else { return nil }
+            let expanded = first.size == bank.k * bank.n / 2
+            let words = bank.k * bank.n / (expanded ? 2 : 4)
+            guard bank.entries.values.allSatisfy({ $0.count == 2 && $0[0].size == words }) else { return nil }
             let p = w % 16 == 0 ? 2 : 1
-            let q = 4 / p
+            let q = groups / p
             let jobs = 1 + 8192 * w / (p * q * 64)
-            let launch = kernel.prepare(
+            let launch = (expanded ? expandedKernel : kernel).prepare(
                 template: [("T", DType.bfloat16), ("W", w), ("P", p), ("Q", q)],
-                grid: (32, 4 * jobs, 1), threadGroup: (32, 4, 1),
+                grid: (32, groups * jobs, 1), threadGroup: (32, groups, 1),
                 outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16])
             return WideUp(bank: bank, width: w, launch: launch)
         }
@@ -4805,6 +4893,10 @@ else {
         let mixers = layers.flatMap { [$0.attnHyperConnection, $0.mlpHyperConnection] }
         let matrix = WideDown.prepare(mixers)
         let liftBank = WideDown.prepare(mixers, up: true)
+        let compactDown = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_DOWN_COMPACT")
+        let eightUp = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_EIGHT")
+        let expandUp = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_EXPANDED")
+        lazy var expanded = liftBank.flatMap { WideUp.expandedBank($0) }
         let cold = mixers.count >= 24 ? (0 ..< 24).map { mixers[$0 * (mixers.count - 1) / 23] } : mixers
         func mk(_ w: Int, _ n: Int, _ seed: UInt64) -> [(MLXArray, MLXArray, MLXArray)] {
             let xs = (0 ..< n).map { i in
@@ -4967,6 +5059,56 @@ else {
                 }
                 for (k, c) in passed.enumerated() { report.append(String(format: "%@ ratio=%.4f", c.name, ratios[k])) }
                 if let k = ratios.indices.min(by: { ratios[$0] < ratios[$1] }), ratios[k] < 0.985 { chosen = passed[k] }
+
+                // Preserve the record's selection first. Challenge its entire
+                // connected mixer, including whichever other stage won.
+                func challenge(_ name: String, _ trial: WideSet) {
+                    guard let prior = chosen, let checks = exact(trial) else {
+                        report.append("\(name) mismatch")
+                        return
+                    }
+                    _ = sweep(prior.set)
+                    _ = sweep(trial)
+                    var pairs = [Double]()
+                    for i in 0 ..< 10 {
+                        let first = sweep(i.isMultiple(of: 2) ? prior.set : trial)
+                        let second = sweep(i.isMultiple(of: 2) ? trial : prior.set)
+                        guard first > 0, second > 0 else { return }
+                        pairs.append(i.isMultiple(of: 2) ? second / first : first / second)
+                    }
+                    let ratio = pairs.sorted()[pairs.count / 2]
+                    let win = ratio < 0.99
+                    report.append(String(format: "%@ %d checks exact vs %@ %.4f %@",
+                                         name, checks, prior.name, ratio, win ? "selected" : "kept"))
+                    if win { chosen = (name, trial) }
+                }
+                if compactDown, w == 24 || w == 32, var trial = chosen?.set,
+                    trial.sums, let matrix, let down = WideDown.make(w, bank: matrix, compact: true)
+                {
+                    if down.agrees(mixers, inputs: samples.map { $0.0 }, using: trial.proj, prior: trial.down) {
+                        trial.down = down
+                        challenge("compact_down", trial)
+                    } else { report.append("compact_down mismatch") }
+                }
+                func tryLift(_ name: String, _ lift: WideUp) {
+                    guard var trial = chosen?.set, trial.sums else { return }
+                    if lift.agrees(mixers, inputs: samples.map { $0.0 }, using: trial.up, prior: trial.lift) {
+                        trial.lift = lift
+                        challenge(name, trial)
+                    } else { report.append("\(name) mismatch") }
+                }
+                if eightUp, w == 64 || w == 128, let liftBank,
+                    let lift = WideUp.make(w, bank: liftBank, groups: 8)
+                {
+                    tryLift("eight_up", lift)
+                }
+                // Expanded codes did not improve on the eight-group winner.
+                if expandUp, [64, 96, 104].contains(w), chosen?.set.sums == true,
+                    chosen?.name != "eight_up",
+                    let expanded, let lift = WideUp.make(w, bank: expanded)
+                {
+                    tryLift("expanded_up", lift)
+                }
             }
             launchCacheLock.withLock { wideHCSets[w] = chosen?.set }
             FileHandle.standardError.write(Data("[qwen4-wide-hc] W=\(w): \(report.joined(separator: ", ")) -> \(chosen.map { "\($0.name) ENABLED" } ?? "off")\n".utf8))
