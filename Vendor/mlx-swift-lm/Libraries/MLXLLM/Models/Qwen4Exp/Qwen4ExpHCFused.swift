@@ -4265,8 +4265,8 @@ extension Qwen4ExpHCFused {
             header: "#include <metal_simdgroup_matrix>\n#define HC_DOWN_FRAGMENTS 1\n"
                 + sumsDefine + wideLaneHeader, ensureRowContiguous: true)
 
-        /// `small`: the 1x4 (24 rows) or 1x1 (104 and 128 rows) output tiles of the extra
-        /// `small_fragments` candidate; otherwise the original tiles.
+        /// `small`: the 1x4 (24 rows) or 1x1 (32/64/96/104/128 rows) output tiles of the
+        /// extra `small_fragments` candidate; otherwise the original tiles.
         static func make(_ w: Int, bank: Bank, small: Bool = false) -> WideDown? {
             guard bank.k == 8192, bank.n == 256, w >= 24, w <= 128, w % 8 == 0,
                 !small || smallFragmentWidths.contains(w) else { return nil }
@@ -4480,7 +4480,7 @@ extension Qwen4ExpHCFused {
     /// `DARKBLOOM_QWEN4_HC_SMALL_FRAGMENTS=0` drops the extra `small_fragments` candidate; the
     /// original fragment candidates are built either way.
     static let smallFragmentsEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_SMALL_FRAGMENTS")
-    static let smallFragmentWidths: Set<Int> = [24, 104, 128]
+    static let smallFragmentWidths: Set<Int> = [24, 32, 64, 96, 104, 128]
     private static let wideSumsEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_WIDE_SUMS")
     private static let sumsDefine = "\n#define HC_WIDE_SUMS 1\n"
     private struct WideNormLaunchKey: Hashable {
@@ -4960,7 +4960,7 @@ else {
         let liftBank = WideDown.prepare(banked, up: true)
         var expandedLift: Qwen4ExpWideWindow.MatrixBank?
         if let liftBank, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_Q8_EXPANDED"),
-            CBv2CopiedWide.widths.contains(where: { $0 == 104 || $0 == 128 })
+            CBv2CopiedWide.widths.contains(where: { $0 >= 24 && $0 <= 128 && $0 % 8 == 0 })
         {
             expandedLift = try? withError { fault -> Qwen4ExpWideWindow.MatrixBank? in
                 let bank = try liftBank.expandingBytes()
@@ -5066,7 +5066,7 @@ else {
                 if let down = cands.first(where: { $0.name == "down_fragments" })?.set.down {
                     candidate.down = down
                     cands.append((name: "both_fragments", set: candidate))
-                    if (w == 104 || w == 128), let expandedLift,
+                    if let expandedLift,
                         let alt = WideUp.make(w, bank: expandedLift),
                         alt.agrees(banked, inputs: samples.map { $0.0 }, using: candidate.up)
                     {
