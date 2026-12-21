@@ -4473,6 +4473,7 @@ extension Qwen4ExpHCFused {
         let sums: Bool
         var down: WideDown? = nil
         var lift: WideUp? = nil
+        var tiles: Qwen4ExpAccelUp.Plan? = nil  // before `lift`
     }
 
     nonisolated(unsafe) private static var wideHCSets: [Int: WideSet] = [:]
@@ -4884,7 +4885,7 @@ else {
         guard p.count == expected else { return nil }
         var up = [p[0], plan.up.weight, plan.up.scales, ub, n[1], p[1]]
         if set.sums { up.append(p[2]) }
-        let u = set.lift?(up) ?? set.up(up)
+        let u = set.tiles?(up) ?? set.lift?(up) ?? set.up(up)
         guard u.count == 2 else { return nil }
         return (res ? n[0] : hyper, u[0], u[1])
     }
@@ -4967,6 +4968,7 @@ else {
                 return bank
             }
         }
+        let upTables = Qwen4ExpAccelUp.widths.isDisjoint(with: CBv2CopiedWide.widths) ? nil : Qwen4ExpAccelUp.Tables.make(banked)
         let cold = mixers.count >= 24 ? (0 ..< 24).map { mixers[$0 * (mixers.count - 1) / 23] } : mixers
         func mk(_ w: Int, _ n: Int, _ seed: UInt64) -> [(MLXArray, MLXArray, MLXArray)] {
             let xs = (0 ..< n).map { i in
@@ -5150,6 +5152,17 @@ else {
                 }
                 for (k, c) in passed.enumerated() { report.append(String(format: "%@ ratio=%.4f", c.name, ratios[k])) }
                 if let k = ratios.indices.min(by: { ratios[$0] < ratios[$1] }), ratios[k] < 0.985 { chosen = passed[k] }
+            }
+            // The up projection on the matrix units goes on top of the chosen set. No race: it took 12.4, 28.3 and 31.3 us against 14.5, 42.4
+            // and 51.6 at 32, 104 and 128 rows in every serial run, and races at load have picked slower kernels by chance.
+            if let base = chosen, let upTables, let tiles = Qwen4ExpAccelUp.makePlan(rows: w, tables: upTables),
+                let plain = cands.first(where: { !$0.set.sums })?.set.up
+            {
+                var set = base.set
+                set.tiles = tiles
+                let fault = tiles.differs(banked, inputs: samples.map { $0.0 }, reference: plain) ?? (exact(set) == nil ? "the whole mixer differs" : nil)
+                Qwen4ExpAccelUp.say("\(w) rows: \(fault.map { "not used, \($0)" } ?? "bit-exact on \(banked.count) mixers, serves")")
+                if fault == nil { chosen = (name: base.name + "+up_tiles", set: set) }
             }
             launchCacheLock.withLock { wideHCSets[w] = chosen?.set }
             FileHandle.standardError.write(Data("[qwen4-wide-hc] W=\(w): \(report.joined(separator: ", ")) -> \(chosen.map { "\($0.name) ENABLED" } ?? "off")\n".utf8))

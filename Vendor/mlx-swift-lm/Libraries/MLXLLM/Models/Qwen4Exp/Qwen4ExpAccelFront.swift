@@ -109,10 +109,10 @@ enum Qwen4ExpAccelFront {
 
         /// The tiles' results, and the packets without a tile, to be launched after them. The order counts: packets first take a
         /// quarter more time than the present front, tiles first a tenth less. `depends` fixes it without a barrier: it hands on
-        /// the packets' own buffer, which the tiles do not write. In the same way the rows wait for `scaled`, the packets' input:
-        /// made any later, it would put a barrier between the tiles and the packets.
-        func tiles(_ x: MLXArray, scaled: MLXArray, w: MLXArray, _ r: Routed, _ t: Table) -> (done: [MLXArray], left: [MLXArray])? {
-            let v = prep([x, depends(input: r.place, dependencies: [scaled])])
+        /// the packets' own buffer, which the tiles do not write. In the same way the rows wait for `ready`, what the packets
+        /// and the shared expert read: made any later, it would put a barrier between the tiles and the packets.
+        func tiles(_ x: MLXArray, after ready: [MLXArray], w: MLXArray, _ r: Routed, _ t: Table) -> (done: [MLXArray], left: [MLXArray])? {
+            let v = prep([x, depends(input: r.place, dependencies: ready)])
             guard v.count == 4 else { return nil }
             let large = tile32(v + [w, t.coef, t.caps, r.tiles32, r.count])
             guard large.count == 2 else { return nil }

@@ -289,8 +289,16 @@ enum Qwen4ExpWideGroupTail {
             let ys = l.matrix == nil && l.sharedReduce == nil
                 ? sharedProj([a[0], a[1], a[2], a[3]]) : nil
             let yp: [MLXArray]
+            // The shared expert's activations are packed beside the front's last launch, not beside the packets.
+            var ready: [MLXArray]?, xr = a[4]
+            if l.accel != nil, routed != nil, routedCount == 1, let matrix = l.matrix, Qwen4ExpWideGroupFront.sharedPlace != .graph {
+                let packed = matrix.prep([depends(input: a[0], dependencies: [xr])])
+                guard packed.count == 2 else { return nil }
+                ready = packed
+                xr = depends(input: xr, dependencies: [packed[0]])
+            }
             if let accel = l.accel, let routed, routedCount == 1,
-                let y = accel(a[4], a[6], a[7], scores: a[8], routed)
+                let y = accel(xr, a[6], a[7], scores: a[8], routed)
             {
                 yp = [y]
             } else if let pairs = l.pairs, let bank = pairs.bank.lookup(a[6], metadata) {
@@ -302,7 +310,7 @@ enum Qwen4ExpWideGroupTail {
             }
             guard yp.count == 1 else { return nil }
             if let matrix = l.matrix {
-                return matrix.apply(a, yp[0], a[8 + routedCount])
+                return matrix.apply(a, yp[0], a[8 + routedCount], packed: ready)
             }
             if let finish = l.sharedReduce {
                 return finish([a[0], a[1], a[2], a[3], yp[0], a[8 + routedCount]]).first
@@ -683,13 +691,13 @@ enum Qwen4ExpWideGroupTail {
             return bank.entries[id]
         }
 
-        func apply(_ a: [MLXArray], _ routed: MLXArray, _ gate: MLXArray) -> MLXArray? {
+        func apply(_ a: [MLXArray], _ routed: MLXArray, _ gate: MLXArray, packed ready: [MLXArray]? = nil) -> MLXArray? {
             guard bank.stream == .default, a[0].dtype == .bfloat16, a[0].size == rows * 512,
                 routed.dtype == .bfloat16, routed.size == rows * 8 * 2048,
                 gate.dtype == .bfloat16, gate.size == rows,
                 let table = bound ?? lookup(a[1], a[2], a[3]), table.count == 2
             else { return nil }
-            let packed = prep([a[0]])
+            let packed = ready ?? prep([a[0]])
             guard packed.count == 2 else { return nil }
             return finish([packed[0], table[0], table[1], packed[1], routed, gate]).first
         }
