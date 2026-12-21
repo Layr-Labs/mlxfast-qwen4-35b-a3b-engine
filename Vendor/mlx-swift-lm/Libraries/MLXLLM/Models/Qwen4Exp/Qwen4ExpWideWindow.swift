@@ -571,7 +571,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
             func apply(_ a: [MLXArray], sums: MLXArray? = nil, packed shared: [MLXArray]? = nil) -> [MLXArray]? {
                 guard a.count == 4, bank.stream == .default,
                     a[0].dtype == .bfloat16, a[0].shape == [1, w, bank.k],
-                    let id = MatrixBank.key(a[1], a[2], a[3]), let table = bank.entries[id]
+                    let table = bank.table(a[1], a[2], a[3], inTrace: true)
                 else {
                     Qwen4ExpLaunchLog.eager("fragments", w) { "\(bank.k)x\(bank.n) missed" }
                     return nil
@@ -1039,7 +1039,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
 
         func project(_ a: [MLXArray], sums: MLXArray, packed: [MLXArray]? = nil) -> [MLXArray] {
             if let y = matrix?.apply(a, sums: sums, packed: packed) { note("fragments", a); return y }
-            if let tiled, let table = tiled.bank.lookup(a[2], a[3]) {
+            if let tiled, let table = tiled.bank.lookup(a[2], a[3], inTrace: true) {
                 let y = tiled.launch([a[0], a[1], table, sums])
                 if y.count == 1 { note("tiled sums", a); return y }
             }
@@ -1517,9 +1517,9 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
         func callAsFunction(_ a: [MLXArray], packed: [MLXArray]? = nil) -> [MLXArray]? {
             guard a.count == 10, kv.stream == .default, index.stream == .default,
                 a[0].dtype == .bfloat16, a[0].shape == [1, w, 2048],
-                let ki = MatrixBank.key(a[1], a[2], a[3]), let kt = kv.entries[ki],
-                let vi = MatrixBank.key(a[4], a[5], a[6]), let vt = kv.entries[vi],
-                let ii = MatrixBank.key(a[7], a[8], a[9]), let it = index.entries[ii],
+                let kt = kv.table(a[1], a[2], a[3], inTrace: true),
+                let vt = kv.table(a[4], a[5], a[6], inTrace: true),
+                let it = index.table(a[7], a[8], a[9], inTrace: true),
                 kt.count == 2, vt.count == 2, it.count == 2
             else {
                 Qwen4ExpLaunchLog.eager("kvi-fragments", w) { "missed" }
@@ -1711,6 +1711,7 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
         // fragments here. Then both read one pack, checked for q as well.
         var shared = false
         if let (_, _, qk, qn) = asQ8(attn[0].qProj), qk == 2048,
+            !Qwen4ExpAccelQ8.plans(w, k: qk, n: qn),
             let qPlan = stateLock.withLock({ q8WithSums[q8Key(w, qk, qn)]?.matrix })
         {
             shared = (try? withError { fault -> Bool in
@@ -1870,10 +1871,10 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
                 x.shape == [1, query.w, 2048], x.dtype == .bfloat16,
                 let (q, qb, k, n) = asQ8(a.qProj), k == 2048, n == 8192,
                 let input = keyInputs(a, x),
-                let qid = MatrixBank.key(q.weight, q.scales, qb), let qp = query.bank.entries[qid],
-                let kid = MatrixBank.key(input[1], input[2], input[3]), let kp = other.kv.entries[kid],
-                let vid = MatrixBank.key(input[4], input[5], input[6]), let vp = other.kv.entries[vid],
-                let iid = MatrixBank.key(input[7], input[8], input[9]), let ip = other.index.entries[iid]
+                let qp = query.bank.table(q.weight, q.scales, qb, inTrace: true),
+                let kp = other.kv.table(input[1], input[2], input[3], inTrace: true),
+                let vp = other.kv.table(input[4], input[5], input[6], inTrace: true),
+                let ip = other.index.table(input[7], input[8], input[9], inTrace: true)
             else { return nil }
             var args = query.prep([x])
             guard args.count == 2 else { return nil }
@@ -1888,6 +1889,7 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
     nonisolated(unsafe) private static var qsaSet = [Int: QSAEntry]()
 
     static func attentionProjections(_ a: Qwen4ExpAttention, _ x: MLXArray) -> (query: MLXArray, keys: [MLXArray])? {
+        if let y = Qwen4ExpAccelQ8.serveQSA(a, x) { return y }
         let w = rows
         let (split, joint) = stateLock.withLock { (splitQSA[w], qsaSet[w]) }
         if let split, let y = split.apply(a, x) {
@@ -2168,6 +2170,43 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
         }
         stateLock.withLock { qsaSet = kept }
         prepareSplit(all, keys: keys, joint: kept, banks: other)
+        let splits = stateLock.withLock { splitQSA }
+        let qsaWidths = Set(keys.keys).union(fragments.keys).union(widths)
+            .filter { sums[q8Key($0, 2048, 8192)] != nil }.sorted()
+        let qsaWon = Qwen4ExpAccelQ8.prepareQSA(all, widths: qsaWidths) { w, a, x in
+            if let s = splits[w], let y = s.apply(a, x) { return y }
+            if let entry = kept[w], let y = entry.apply(a, x) { return y }
+            guard let pair = sums[q8Key(w, 2048, 8192)] else { return nil }
+            let y = separateQSA(a, x, pair, fragments[w], keys[w])
+            return y.count == 4 ? y : nil
+        }
+        var released = false
+        if !qsaWon.isEmpty {
+            stateLock.withLock {
+                for w in qsaWon {
+                    qsaSet[w] = nil
+                    splitQSA[w] = nil
+                    let key = q8Key(w, 2048, 8192)
+                    if q8WithSums[key]?.matrix?.bank.expanded == true { q8WithSums[key]?.matrix = nil }
+                }
+            }
+            for w in qsaWon { kept[w] = nil }
+            full = nil
+            Qwen4ExpAccelQ8.prunePlain(k: 2048, n: 8192, widths: qsaWon)
+            released = true
+        }
+        let dropSplitExpanded = stateLock.withLock { () -> Bool in
+            var any = false
+            for w in splits.keys where !qsaWon.contains(w) {
+                let key = q8Key(w, 2048, 8192)
+                if q8WithSums[key]?.matrix?.bank.expanded == true {
+                    q8WithSums[key]?.matrix = nil
+                    any = true
+                }
+            }
+            return any
+        }
+        if released || dropSplitExpanded { Memory.clearCache() }
     }
 
     private static func prepareKeys(
@@ -2308,7 +2347,8 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
             wideQ8Sets.removeAll(); q8WithSums.removeAll(); keySet.removeAll(); keyFragments.removeAll()
             q8Direct.removeAll(); qsaSet.removeAll(); splitQSA.removeAll()
         }
-        Qwen4ExpAccelQ8.reset()
+        Qwen4ExpAccelQ8.resetPlain()
+        Qwen4ExpAccelQ8.resetQSA()
         guard wideQ8Mode != "off", !CBv2CopiedWide.widths.isEmpty, raceMode != "off",
             Device.defaultDevice().deviceType == .gpu else { return }
         var byShape = [[Int]: [(QuantizedLinear, MLXArray)]]()
@@ -2633,10 +2673,38 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
         stateLock.withLock { wideQ8Sets = kept; q8WithSums = summed }
         for shape in Qwen4ExpAccelQ8.shapes {
             guard let all = byShape[shape] else { continue }
-            Qwen4ExpAccelQ8.prepare(all, k: shape[0], n: shape[1], widths: CBv2CopiedWide.widths) { w in
-                let key = q8Key(w, shape[0], shape[1])
-                if let pair = summed[key] { return { pair($0) } }
-                return kept[key].map { launch in { launch($0) } }
+            let (k, n) = (shape[0], shape[1])
+            let won = Qwen4ExpAccelQ8.prepare(
+                all, k: k, n: n, widths: CBv2CopiedWide.widths,
+                incumbent: { w in
+                    let key = q8Key(w, k, n)
+                    if let pair = summed[key] { return { pair($0) } }
+                    return kept[key].map { launch in { launch($0) } }
+                },
+                incumbentWithSums: { w in
+                    let key = q8Key(w, k, n)
+                    guard let pair = summed[key] else { return nil }
+                    return { pair.project($0, sums: $1) }
+                }
+            )
+            // Keep 2048x8192 matrix banks alive until prepareAttention finishes QSA/SplitQSA races.
+            if !(k == 2048 && n == 8192), !won.isEmpty {
+                let droppedExpanded = stateLock.withLock { () -> Bool in
+                    var released = false
+                    for w in won {
+                        let key = q8Key(w, k, n)
+                        if q8WithSums[key]?.matrix?.bank.expanded == true {
+                            q8WithSums[key]?.matrix = nil
+                            released = true
+                        }
+                        if summed[key]?.matrix?.bank.expanded == true {
+                            summed[key]?.matrix = nil
+                            released = true
+                        }
+                    }
+                    return released
+                }
+                if droppedExpanded { Memory.clearCache() }
             }
         }
         if enableKVIFragments {

@@ -48,9 +48,8 @@ enum Qwen4ExpWideGroupFront {
 
         func lookup(_ a: [MLXArray]) -> [MLXArray]? {
             guard bank.stream == .default, a.count == 6,
-                let g = Qwen4ExpWideWindow.MatrixBank.key(a[0], a[1], a[2]),
-                let u = Qwen4ExpWideWindow.MatrixBank.key(a[3], a[4], a[5]),
-                let gate = bank.entries[g], let up = bank.entries[u]
+                let gate = bank.table(a[0], a[1], a[2], inTrace: true),
+                let up = bank.table(a[3], a[4], a[5], inTrace: true)
             else { return nil }
             return gate + up
         }
@@ -95,6 +94,7 @@ enum Qwen4ExpWideGroupFront {
 
     struct Launches {
         var matrix: SharedPair?
+        var accelShared: Qwen4ExpAccelQ8.SharedPlan?
         let router: Launch
         let route: Launch
         let shared: Launch
@@ -128,8 +128,12 @@ enum Qwen4ExpWideGroupFront {
             return id
         }
 
-        func lookup(_ w: MLXArray) -> MLXArray? {
-            guard stream == .default, let id = Self.key(w) else { return nil }
+        func lookup(_ w: MLXArray, inTrace: Bool = false) -> MLXArray? {
+            guard stream == .default else { return nil }
+            if let id = Self.key(w) { return entries[id] }
+            guard inTrace else { return nil }
+            var id: UInt = 0, ok = false
+            guard _mlx_array_constant_cache_identity(&id, &ok, w.ctx) == 0 else { return nil }
             return entries[id]
         }
 
@@ -208,9 +212,15 @@ enum Qwen4ExpWideGroupFront {
             return Key(scale: s, bias: b)
         }
 
-        func lookup(_ scale: MLXArray, _ bias: MLXArray) -> MLXArray? {
-            guard stream == .default, let id = Self.key(scale, bias) else { return nil }
-            return entries[id]
+        func lookup(_ scale: MLXArray, _ bias: MLXArray, inTrace: Bool = false) -> MLXArray? {
+            guard stream == .default else { return nil }
+            if let id = Self.key(scale, bias) { return entries[id] }
+            guard inTrace else { return nil }
+            var s: UInt = 0, b: UInt = 0, ok = false
+            guard _mlx_array_constant_cache_identity(&s, &ok, scale.ctx) == 0,
+                _mlx_array_constant_cache_identity(&b, &ok, bias.ctx) == 0
+            else { return nil }
+            return entries[Key(scale: s, bias: b)]
         }
 
         /// One 128-byte strip covers all affine parameters for an 8x256
@@ -526,7 +536,21 @@ enum Qwen4ExpWideGroupFront {
         var shared = [MLXArray]()
         let scaled: [MLXArray]
         let packets: [MLXArray]
-        if let matrix = l.matrix {
+        if let accel = l.accelShared {
+            if !sharedLate {
+                guard let output = accel.apply(x, a) else { return nil }
+                shared = output
+            }
+            packets = l.route([ids])
+            guard packets.count == 3 else { return nil }
+            scaled = l.prep([x])
+            guard scaled.count == 2 else { return nil }
+            if shared.isEmpty {
+                let late = depends(input: x, dependencies: [packets[0], scaled[0]])
+                guard let output = accel.apply(late, a) else { return nil }
+                shared = output
+            }
+        } else if let matrix = l.matrix {
             if !sharedLate {
                 guard let output = matrix.apply(x, a) else { return nil }
                 shared = output
@@ -570,8 +594,8 @@ enum Qwen4ExpWideGroupFront {
             }
         }
         let p: [MLXArray]
-        if let paired = l.paired, let table = l.boundCoefficients ?? paired.bank.lookup(s_r, b_r) {
-            if let rows = l.packedRows, let w = l.boundRows ?? rows.bank.lookup(w_r) {
+        if let paired = l.paired, let table = l.boundCoefficients ?? paired.bank.lookup(s_r, b_r, inTrace: true) {
+            if let rows = l.packedRows, let w = l.boundRows ?? rows.bank.lookup(w_r, inTrace: true) {
                 var inputs = [scaled[0], scaled[1], w, table, b_r, packets[0], packets[1], packets[2]]
                 if let check = l.rangeCheck {
                     let outside = check([x])
@@ -704,6 +728,48 @@ enum Qwen4ExpWideGroupFront {
             }) ?? false
             if faster { l = trial }
         }
+        if rows >= 64 {
+            let accelSharedPlans = Qwen4ExpAccelQ8.makeSharedPlans(blocks, rows: rows)
+            if !accelSharedPlans.isEmpty {
+                let allBanks = blocks.compactMap { bankInputs($0) }
+                let perT = max(1, min(allBanks.count, 36) / 3)
+                let coldCases = allBanks.enumerated().map { idx, bank in
+                    let src = cases[idx % cases.count]
+                    return [src[0]] + bank + [src[13]]
+                }
+                for cand in accelSharedPlans {
+                    let prior = l
+                    var trial = prior
+                    trial.prep = routedPrep
+                    trial.matrix = nil
+                    trial.accelShared = cand
+                    trial.sharedFourSum8 = nil
+                    let faster = (try? withError { fault -> Bool in
+                        guard try matches(trial, stock, banks, rows: rows) else { return false }
+                        if Qwen4ExpAccelQ8.forced && prior.accelShared == nil { return true }
+                        guard !coldCases.isEmpty else { return false }
+                        let isolated = (rows == 24 || rows == 104 || rows == 128)
+                            && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_TIME_SHARED")
+                        let count = isolated ? 2 : 5
+                        // Cold multi-layer race (>= 36 distinct layers = ~94 MB AccelQ8 + ~76 MB incumbent >> 48 MB SLC).
+                        let won = try Qwen4ExpKernelChoice.preferAlternative(
+                            "accel-q8 shared_gate_up \(rows) \(cand.plan.kernel.label)", outputs: count * perT,
+                            timeGraphConstruction: !isolated, trials: isolated ? 16 : 12,
+                            cutoff: isolated ? 0.97 : 0.99
+                        ) { alt, t in
+                            (0 ..< perT).flatMap { j -> [MLXArray] in
+                                let ci = (perT * t + j) % coldCases.count
+                                guard let output = run(alt ? trial : prior, coldCases[ci]) else { return [] }
+                                return Array(output.prefix(count))
+                            }
+                        }
+                        try fault.check()
+                        return won
+                    }) ?? false
+                    if faster { l = trial }
+                }
+            }
+        }
         let wins = (try? withError { _ in
             try Qwen4ExpKernelChoice.preferAlternative(
                 rows <= 32 && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_COMPACT")
@@ -756,7 +822,7 @@ enum Qwen4ExpWideGroupFront {
                 }
             }
         }
-        if wins, (opening || rows == 104 || rows == 128), let pair = l.paired,
+        if wins, (opening || rows >= 96), let pair = l.paired,
             Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_FOUR_ROWS")
         {
             let incumbent = l
@@ -791,7 +857,7 @@ enum Qwen4ExpWideGroupFront {
         }
         // A layout alone can miss its cutoff even when the combination
         // wins. Compare the full projection with whichever path is active.
-        if wins, rows == 104 || rows == 128, let pair = l.paired,
+        if wins, rows >= 96, let pair = l.paired,
             Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_FOUR_ROWS"),
             Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_FRACTION"),
             let alt = launches(rows: rows, shared: shared, packetBand: l.packetBand,

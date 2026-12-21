@@ -4194,7 +4194,7 @@ extension Qwen4ExpHCFused {
             guard bank.stream == .default, a.count == 8,
                 a[0].shape == [1, width, 8192], a[0].dtype == .bfloat16,
                 a[7].shape == [width, 1024], a[7].dtype == .float32,
-                let key = Bank.key(a[1], a[2], a[3]), let table = bank.entries[key]
+                let table = bank.table(a[1], a[2], a[3], inTrace: true), table.count == 2
             else { return nil }
             return launch([a[0], table[0], table[1], a[4], a[5], a[6], a[7]])
         }
@@ -4296,7 +4296,7 @@ extension Qwen4ExpHCFused {
                 a[4].shape == [1, width, 8192], a[4].dtype == .bfloat16,
                 a[5].shape == [1, width, 256], a[5].dtype == .bfloat16,
                 a[6].shape == [width, 32], a[6].dtype == .float32,
-                let key = Bank.key(a[1], a[2], a[3]), let table = bank.entries[key]
+                let table = bank.table(a[1], a[2], a[3], inTrace: true), table.count == 2
             else { return nil }
             return launch([a[0], table[0], table[1], a[4], a[5], a[6]])
         }
@@ -4870,21 +4870,38 @@ else {
             let db = downW.biases, let ib = injW.biases
         else { return nil }
         let res = pending != nil
+        let useAccelDown = override == nil && Qwen4ExpAccelQ8.plansHCDown(w)
+        let normSums = set.sums && !useAccelDown
         let (inv, eps) = decodeConstants(hidden: 2048, eps: mixer.hcNorm.eps, short: false)
         let norm = wideNormLaunch(
-            tokens: w, weight: mixer.hcNorm.weight.dtype, residual: res, sums: set.sums)
+            tokens: w, weight: mixer.hcNorm.weight.dtype, residual: res, sums: normSums)
         let n = norm([
             hyper, pending?.branch ?? hyper, pending?.inject ?? hyper, mixer.hcNorm.weight, eps, inv,
         ])
+        let expectedNorm = normSums ? 3 : 2
         let expected = set.sums ? 3 : 2
-        guard n.count == expected else { return nil }
-        var down = [n[1], downW.weight, downW.scales, db, injW.weight, injW.scales, ib]
-        if set.sums { down.append(n[2]) }
-        let p = set.down?(down) ?? set.proj(down)
-        guard p.count == expected else { return nil }
-        var up = [p[0], plan.up.weight, plan.up.scales, ub, n[1], p[1]]
-        if set.sums { up.append(p[2]) }
-        let u = set.lift?(up) ?? set.up(up)
+        guard n.count == expectedNorm else { return nil }
+        let p: [MLXArray]
+        if override == nil,
+            let accelP = Qwen4ExpAccelQ8.serveHCDown(mixer, normed: n[1], injW: injW.weight, injS: injW.scales, injB: ib)
+        {
+            p = accelP
+        } else {
+            var down = [n[1], downW.weight, downW.scales, db, injW.weight, injW.scales, ib]
+            if normSums { down.append(n[2]) }
+            p = set.down?(down) ?? set.proj(down)
+        }
+        guard p.count >= expected else { return nil }
+        let u: [MLXArray]
+        if override == nil,
+            let accelU = Qwen4ExpAccelQ8.serveHCUp(mixer, combined: p[0], normed: n[1], act: p[1])
+        {
+            u = accelU
+        } else {
+            var up = [p[0], plan.up.weight, plan.up.scales, ub, n[1], p[1]]
+            if set.sums { up.append(p[2]) }
+            u = set.lift?(up) ?? set.up(up)
+        }
         guard u.count == 2 else { return nil }
         return (res ? n[0] : hyper, u[0], u[1])
     }
@@ -4948,6 +4965,7 @@ else {
         finalMixer: Qwen4ExpGatedResidual? = nil
     ) {
         launchCacheLock.withLock { wideHCSets = [:] }
+        Qwen4ExpAccelQ8.resetHC()
         guard wideHCMode != "off", !CBv2CopiedWide.widths.isEmpty, Qwen4ExpWideWindow.raceMode != "off",
             Device.defaultDevice().deviceType == .gpu, let hc4 = hcWindow.window(rows: 4)
         else { return }
@@ -5153,6 +5171,35 @@ else {
             }
             launchCacheLock.withLock { wideHCSets[w] = chosen?.set }
             FileHandle.standardError.write(Data("[qwen4-wide-hc] W=\(w): \(report.joined(separator: ", ")) -> \(chosen.map { "\($0.name) ENABLED" } ?? "off")\n".utf8))
+        }
+        let hcWidths = launchCacheLock.withLock { Array(wideHCSets.keys).sorted() }
+        let upWon = Qwen4ExpAccelQ8.prepareHCUp(banked, widths: hcWidths) { w, m, comb, norm, act in
+            guard let set = launchCacheLock.withLock({ wideHCSets[w] }),
+                let upW = m.inputMixWeightUp as? QuantizedLinear, let ub = upW.biases else { return nil }
+            var args = [comb, upW.weight, upW.scales, ub, norm, act]
+            if set.sums { args.append(Qwen4ExpAccelQ8.seqSum8(act)) }
+            return set.lift?(args) ?? set.up(args)
+        }
+        if !upWon.isEmpty {
+            var dropped = false
+            launchCacheLock.withLock {
+                for w in upWon where wideHCSets[w]?.lift?.bank.expanded == true {
+                    wideHCSets[w]?.lift = nil
+                    dropped = true
+                }
+            }
+            let anyExpandedLeft = launchCacheLock.withLock {
+                wideHCSets.values.contains { $0.lift?.bank.expanded == true }
+            }
+            if !anyExpandedLeft { expandedLift = nil }
+            if dropped || !anyExpandedLeft { Memory.clearCache() }
+        }
+        _ = Qwen4ExpAccelQ8.prepareHCDown(banked, widths: hcWidths) { w, m, normed, inj, injB in
+            guard let set = launchCacheLock.withLock({ wideHCSets[w] }),
+                let dnW = m.inputMixWeightDown as? QuantizedLinear, let db = dnW.biases else { return nil }
+            var args = [normed, dnW.weight, dnW.scales, db, inj.weight, inj.scales, injB]
+            if set.sums { args.append(Qwen4ExpAccelQ8.seqSum8(normed)) }
+            return set.down?(args) ?? set.proj(args)
         }
     }
 }

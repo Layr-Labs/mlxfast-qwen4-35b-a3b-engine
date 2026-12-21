@@ -481,10 +481,11 @@ enum Qwen4ExpWideGroupTail {
             }) ?? false
             if wins { best = trial }
         }
-        if (rows == 24 || rows == 104 || rows == 128), let incumbent = best, incumbent.sharedProj != nil,
+        let pairNR = rows <= 32 ? 16 : 32
+        if [24, 32, 64, 96, 104, 128].contains(rows), let incumbent = best, incumbent.sharedProj != nil,
             form != 2, incumbent.form == form, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_ROW_PAIRS"),
             let alt = splitLaunches(
-                rows: rows, form: 1, r: 2, s: 4, nr: rows == 24 ? 16 : 32,
+                rows: rows, form: 1, r: 2, s: 4, nr: pairNR,
                 packetBand: true, rowPairs: true)
         {
             let winner = try? withError { fault -> DownPairs? in
@@ -517,9 +518,9 @@ enum Qwen4ExpWideGroupTail {
                 notes.append("paired routed rows selected")
             }
         }
-        if (rows == 104 || rows == 128), let current = best, let pair = current.pairs,
+        if [32, 64, 96, 104, 128].contains(rows), let current = best, let pair = current.pairs,
             pair.bank.canShift, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_FRACTION"),
-            let alt = splitLaunches(rows: rows, form: 1, r: 2, s: 4, nr: 32,
+            let alt = splitLaunches(rows: rows, form: 1, r: 2, s: 4, nr: pairNR,
                 packetBand: true, rowPairs: true, fraction: true)
         {
             var trial = current
@@ -558,8 +559,8 @@ enum Qwen4ExpWideGroupTail {
         var bound: [MLXArray]?
 
         func lookup(_ w: MLXArray, _ s: MLXArray, _ b: MLXArray) -> [MLXArray]? {
-            guard bank.stream == .default, let id = Bank.key(w, s, b) else { return nil }
-            return bank.entries[id]
+            guard bank.stream == .default else { return nil }
+            return bank.table(w, s, b, inTrace: true)
         }
 
         func apply(_ a: [MLXArray], _ routed: MLXArray, _ gate: MLXArray) -> MLXArray? {

@@ -1013,6 +1013,11 @@ extension Qwen4ExpPairExperts {
                 matrix.bound = matrix.lookup([g.weight, g.scales, g.biases, u.weight, u.scales, u.biases])
                 plan.matrix = matrix
             }
+            if var accel = plan.accelShared {
+                let g = banks.gate, u = banks.up
+                accel.bound = accel.lookup([g.weight, g.scales, g.biases, u.weight, u.scales, u.biases])
+                plan.accelShared = accel
+            }
             front = plan
         }
         if var matrix = tail?.matrix {
