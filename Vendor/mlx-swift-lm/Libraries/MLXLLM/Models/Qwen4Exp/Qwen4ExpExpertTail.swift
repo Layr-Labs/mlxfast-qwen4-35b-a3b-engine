@@ -1775,10 +1775,10 @@ inline T tail_routed4_dot_half(
 }
 template <typename T, int R>
 inline void tail_shared8_blk(
-    const device T* xp, const thread half4* lo, const thread half4* hi,
-    const thread T* sc, const thread T* bs, thread float* acc) {
-  const device packed_ushort4* xa = (const device packed_ushort4*)xp;
-  const float4 v0 = float4(as_type<vec<T, 4>>(ushort4(xa[0]))), v1 = float4(as_type<vec<T, 4>>(ushort4(xa[1])));
+    const device T* xp, const thread float4* lo, const thread float4* hi,
+    const thread float* sc, const thread float* bs, thread float* acc) {
+  const uint4 pk = *(const device uint4*)xp;
+  const float4 v0 = float4(as_type<vec<T, 4>>(pk.xy)), v1 = float4(as_type<vec<T, 4>>(pk.zw));
   float sum = 0.0f;
   sum += v0[0]; sum += v0[1]; sum += v0[2]; sum += v0[3];
   sum += v1[0]; sum += v1[1]; sum += v1[2]; sum += v1[3];
@@ -1786,34 +1786,55 @@ inline void tail_shared8_blk(
   for (int r = 0; r < R; ++r) {
     float d = 0.0f;
     _Pragma("clang loop unroll(full)")
-    for (int i = 0; i < 4; ++i) d += v0[i] * float(lo[r][i]);
+    for (int i = 0; i < 4; ++i) d += v0[i] * lo[r][i];
     _Pragma("clang loop unroll(full)")
-    for (int i = 0; i < 4; ++i) d += v1[i] * float(hi[r][i]);
-    acc[r] += float(sc[r]) * d + sum * float(bs[r]);
+    for (int i = 0; i < 4; ++i) d += v1[i] * hi[r][i];
+    acc[r] += sc[r] * d + sum * bs[r];
   }
 }
 template <typename T, int R, int W>
 inline void tail_shared8_unpack_once(
     const device T* xs, const device uint* w_s, const device T* s_s, const device T* b_s,
     uint row0, uint lane, threadgroup T* shared_val) {
-  half4 lo0[R], hi0[R], lo1[R], hi1[R];
-  T s0[R], b0[R], s1[R], b1[R];
+  float4 lo0[R], hi0[R], lo1[R], hi1[R];
+  float s0[R], b0[R], s1[R], b1[R];
   _Pragma("clang loop unroll(full)")
   for (int r = 0; r < R; ++r) {
     const uint row = row0 + uint(r), p0 = row * 128u + lane * 2u, g0 = row * 4u + (lane >> 4);
-    const uint2 pw0 = uint2(*(const device packed_uint2*)(w_s + p0)), pw1 = uint2(*(const device packed_uint2*)(w_s + p0 + 64u));
-    lo0[r] = half4(as_type<uchar4>(pw0.x)); hi0[r] = half4(as_type<uchar4>(pw0.y));
-    lo1[r] = half4(as_type<uchar4>(pw1.x)); hi1[r] = half4(as_type<uchar4>(pw1.y));
-    s0[r] = s_s[g0]; b0[r] = b_s[g0]; s1[r] = s_s[g0 + 2u]; b1[r] = b_s[g0 + 2u];
+    const uint2 pw0 = *(const device uint2*)(w_s + p0), pw1 = *(const device uint2*)(w_s + p0 + 64u);
+    const half4 ev0 = as_type<half4>((pw0 & 0x00ff00ffu) | 0x64006400u) - half(1024);
+    const half4 od0 = as_type<half4>(((pw0 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+    lo0[r] = float4(float(ev0.x), float(od0.x), float(ev0.y), float(od0.y));
+    hi0[r] = float4(float(ev0.z), float(od0.z), float(ev0.w), float(od0.w));
+    const half4 ev1 = as_type<half4>((pw1 & 0x00ff00ffu) | 0x64006400u) - half(1024);
+    const half4 od1 = as_type<half4>(((pw1 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+    lo1[r] = float4(float(ev1.x), float(od1.x), float(ev1.y), float(od1.y));
+    hi1[r] = float4(float(ev1.z), float(od1.z), float(ev1.w), float(od1.w));
+    s0[r] = float(s_s[g0]); b0[r] = float(b_s[g0]); s1[r] = float(s_s[g0 + 2u]); b1[r] = float(b_s[g0 + 2u]);
   }
-  #pragma clang loop unroll(disable)
-  for (int t = 0; t < W; ++t) {
-    float acc[R] = {};
-    const device T* xt = xs + uint(t) * 512u + lane * 8u;
-    tail_shared8_blk<T, R>(xt, lo0, hi0, s0, b0, acc);
-    tail_shared8_blk<T, R>(xt + 256u, lo1, hi1, s1, b1, acc);
-    const T sval = T(qwen4_lane_sum<R>(acc, lane));
-    if (lane < uint(R)) shared_val[uint(t) * uint(R) + lane] = sval;
+  if constexpr (W * R <= 16 && (W & (W - 1)) == 0 && (R & (R - 1)) == 0) {
+    float flat[W * R];
+    _Pragma("clang loop unroll(full)")
+    for (int t = 0; t < W; ++t) {
+      float acc[R] = {};
+      const device T* xt = xs + uint(t) * 512u + lane * 8u;
+      tail_shared8_blk<T, R>(xt, lo0, hi0, s0, b0, acc);
+      tail_shared8_blk<T, R>(xt + 256u, lo1, hi1, s1, b1, acc);
+      _Pragma("clang loop unroll(full)")
+      for (int r = 0; r < R; ++r) flat[t * R + r] = acc[r];
+    }
+    const T sval = T(qwen4_lane_sum<W * R>(flat, lane));
+    if (lane < uint(W * R)) shared_val[lane] = sval;
+  } else {
+    #pragma clang loop unroll(disable)
+    for (int t = 0; t < W; ++t) {
+      float acc[R] = {};
+      const device T* xt = xs + uint(t) * 512u + lane * 8u;
+      tail_shared8_blk<T, R>(xt, lo0, hi0, s0, b0, acc);
+      tail_shared8_blk<T, R>(xt + 256u, lo1, hi1, s1, b1, acc);
+      const T sval = T(qwen4_lane_sum<R>(acc, lane));
+      if (lane < uint(R)) shared_val[uint(t) * uint(R) + lane] = sval;
+    }
   }
 }
 

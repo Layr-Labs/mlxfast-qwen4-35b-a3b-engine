@@ -2453,6 +2453,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// unambiguous long opening (W=128). Shorter or realigned seams that fall
     /// back to W=24+104 and break avoid synchronous settleDelayed replay.
     /// Set to 0 to restore delaying every seamSource prompt.
+    // When a shorter opening is likely, keep the prompt KV work overlapped
+    // but allow a verified copy to defer just the generated windows.
+    static let holdAfterPrime = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_HOLD_AFTER_PRIME")
     static let delayWideHeadLongOnly = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_DELAY_LONG_ONLY")
 
     /// This is bounded to two consecutive wide copies over one fresh prompt.
@@ -2460,6 +2463,11 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// materialize history before consulting the head, exactly as for a break.
     private func settleDelayed(_ state: RequestState) {
         guard state.delayedPrime, !state.roundInFlight else { return }
+        if state.delayedWindows.isEmpty, state.primedPrompt != nil {
+            // No copy was held. Preserve the eager prime and all its ownership.
+            state.delayedPrime = false
+            return
+        }
         let replay = RequestState(
             owner: state.owner, caches: state.caches, coldPromptReplayEligible: false)
         replay.backlogTokens = state.backlogTokens
@@ -2475,10 +2483,12 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         state.coldPromptReplayEligible = false
         if let first = state.delayedWindows.first {
             state.targetHiddenFrontier = nil
-            let output = moduleForwardLast(
+            // The copy already supplied this carry's proposal. Only its cache
+            // rows and index sidecars feed the following verification windows.
+            // Materialize them here before the next fold can trim or append.
+            _ = moduleForwardLast(
                 hidden: first.hidden, tokens: first.input, cache: replay.caches)
-            eval([output.mixed, output.residual]
-                + replay.caches.flatMap { $0.innerState() } + replay.qwen4Sidecars)
+            eval(replay.caches.flatMap { $0.innerState() } + replay.qwen4Sidecars)
         }
         for part in state.delayedWindows {
             guard let accepted = part.accepted else {
@@ -2547,6 +2557,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 backlog: state.backlogTokens, chunkTokens: primeChunkTokens),
             state.backlogInputCount >= Self.primeAheadMinimumTokens
         else { return [] }
+        var holdFromCarry = false
         if let copy = state.contextCopy, !copy.isPaused,
             copy.count == state.committedHostEnd,
             copy.seamSource(depth: Self.wideSeamReach, margin: Self.wideSeamMargin) != nil
@@ -2579,7 +2590,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                     longOpeningReady = true
                 }
             }
-            if longOpeningReady, Self.delayWideHead, Self.wideSeam, Self.prefoldSkipsHeadOnCopy,
+            if longOpeningReady || Self.holdAfterPrime, Self.delayWideHead, Self.wideSeam, Self.prefoldSkipsHeadOnCopy,
                 !Self.roundLog, compactsHistory, Self.shortlistSize == nil,
                 Self.resolvedPrefold(
                     modelType: target.configuration.modelType, override: Self.prefoldOverride),
@@ -2587,9 +2598,12 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 let attention = mtp.layers[0].selfAttn,
                 state.backlogInputCount < attention.indexer.tokenBudget - 2 * width
             {
-                state.delayedPrime = true
-                state.openingPrewarmWidth = width
-                return []
+                if longOpeningReady {
+                    state.delayedPrime = true
+                    state.openingPrewarmWidth = width
+                    return []
+                }
+                holdFromCarry = true
             }
             state.openingPrewarmWidth = CBv2CopiedWide.opening ?? CBv2CopiedWide.widths.last
         } else if state.contextCopy != nil {
@@ -2618,7 +2632,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         _ = Qwen4ExpPrimeQueryFree.$active.withValue(Qwen4ExpPrimeQueryFree.enabled) {
             moduleForward(hidden: hidden, tokens: tokens, cache: state.caches)
         }
+        // Unlike a deferred prompt, these cache rows already exist and the
+        // replay has no token backlog. Its first work is the carry itself.
         state.primedPrompt = (hidden, tokens, frontier)
+        state.delayedPrime = holdFromCarry
         state.backlogHidden.removeAll(keepingCapacity: true)
         state.backlogTokens.removeAll(keepingCapacity: true)
         state.roundBaseOffset = state.cacheOffset
