@@ -437,21 +437,6 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
             return Key(w: wi, s: si, b: bi)
         }
 
-        /// `key` declines while MLX traces a compiled function, so a table can
-        /// not be packed for a tracer. Reading one is different: `snapshots`
-        /// retains every packed source, hence an id found in `entries` is that
-        /// same constant, inside a trace too.
-        func table(_ w: MLXArray, _ s: MLXArray, _ b: MLXArray, inTrace: Bool) -> [MLXArray]? {
-            if let id = Self.key(w, s, b) { return entries[id] }
-            guard inTrace else { return nil }
-            var wi: UInt = 0, si: UInt = 0, bi: UInt = 0, ok = false
-            guard _mlx_array_constant_cache_identity(&wi, &ok, w.ctx) == 0,
-                _mlx_array_constant_cache_identity(&si, &ok, s.ctx) == 0,
-                _mlx_array_constant_cache_identity(&bi, &ok, b.ctx) == 0
-            else { return nil }
-            return entries[Key(w: wi, s: si, b: bi)]
-        }
-
         /// Shapes packed only with `DARKBLOOM_QWEN4_KVI_FRAGMENTS`: the KVI
         /// key/value and index-key projections, the PLE value and indexer
         /// projections (also served alone by `applyWideQ8`).
@@ -514,11 +499,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
                 guard a.count == 4, bank.stream == .default,
                     a[0].dtype == .bfloat16, a[0].shape == [1, w, bank.k],
                     let id = MatrixBank.key(a[1], a[2], a[3]), let table = bank.entries[id]
-                else {
-                    Qwen4ExpLaunchLog.eager("fragments", w) { "\(bank.k)x\(bank.n) missed" }
-                    return nil
-                }
-                Qwen4ExpLaunchLog.eager("fragments", w) { "\(bank.k)x\(bank.n) serving" }
+                else { return nil }
                 let packed: [MLXArray]
                 if let shared, MatrixBank.packedFits(shared, w: w, k: bank.k) {
                     packed = shared
@@ -1244,11 +1225,7 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
                 let vi = MatrixBank.key(a[4], a[5], a[6]), let vt = kv.entries[vi],
                 let ii = MatrixBank.key(a[7], a[8], a[9]), let it = index.entries[ii],
                 kt.count == 2, vt.count == 2, it.count == 2
-            else {
-                Qwen4ExpLaunchLog.eager("kvi-fragments", w) { "missed" }
-                return nil
-            }
-            Qwen4ExpLaunchLog.eager("kvi-fragments", w) { "\(name) serving" }
+            else { return nil }
             let p: [MLXArray]
             if let packed, MatrixBank.packedFits(packed, w: w, k: 2048) {
                 p = packed

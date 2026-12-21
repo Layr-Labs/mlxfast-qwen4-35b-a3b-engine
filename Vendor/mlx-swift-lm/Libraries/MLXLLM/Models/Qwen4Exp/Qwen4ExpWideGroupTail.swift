@@ -34,12 +34,6 @@ enum Qwen4ExpWideGroupTail {
     /// keeps the selected shared down projection: no fragment bank, check or race.
     static let sharedFragmentsEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SHARED_FRAGMENTS")
         && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_Q8_FRAGMENTS")
-    /// The decode MoE block runs as a compiled trace. `0` leaves the shared
-    /// fragments to eager calls only, where decode never reaches them.
-    static let sharedFragmentsInTrace = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SHARED_FRAGMENTS_TRACE")
-    private static func reportLaunch(_ rows: Int, _ text: String) {
-        Qwen4ExpLaunchLog.once("wide-grouped-tail", rows, text)
-    }
 
     /// The launches over `rows` rows. `form`: 0 dense routed scales and
     /// biases, 1 interleaved `(scale, bias)` words, 2 `SB20i` packets.
@@ -586,15 +580,8 @@ enum Qwen4ExpWideGroupTail {
         func inputs(_ xs: MLXArray, _ w: MLXArray, _ s: MLXArray, _ b: MLXArray) -> [MLXArray]? {
             let bank = plan.bank
             guard bank.stream == .default, xs.dtype == .bfloat16, xs.size == plan.w * bank.k,
-                let table = bank.table(w, s, b, inTrace: Qwen4ExpWideGroupTail.sharedFragmentsInTrace),
-                table.count == 2
-            else {
-                Qwen4ExpWideGroupTail.reportLaunch(plan.w, "shared fragment table missed, incumbent serving")
-                return nil
-            }
-            if Bank.key(w, s, b) == nil {
-                Qwen4ExpWideGroupTail.reportLaunch(plan.w, "shared fragments \(shape) serving inside a trace")
-            }
+                let id = Bank.key(w, s, b), let table = bank.entries[id], table.count == 2
+            else { return nil }
             let packed = plan.prep([xs])
             guard packed.count == 2 else { return nil }
             return [packed[0], table[0], table[1], packed[1]]

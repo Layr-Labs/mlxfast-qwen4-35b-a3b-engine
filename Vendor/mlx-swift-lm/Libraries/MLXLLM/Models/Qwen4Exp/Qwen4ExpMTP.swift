@@ -5086,9 +5086,22 @@ private enum Qwen4ExpMTPFullSeqSDPA {
     let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_FULLSEQ_SDPA"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
     return ["0", "false", "off", "no"].contains(r) ? .off : (r == "force" ? .force : .race)
   }()
-  private struct Key: Hashable { let wt: DType; let outL: Int; let sel: Bool }
+  private struct Key: Hashable { let wt: DType; let outL: Int; let sel: Bool; let parts: Int }
   private static let lock = NSLock()
   nonisolated(unsafe) private static var active = false
+  /// `sdpaSplitKernel`: threadgroups per head (0 = off) and the shortest
+  /// history it runs on, both set at load. `DARKBLOOM_QWEN4_MTP_SDPA_SPLIT=0`
+  /// keeps `sdpaKernel`; `2`/`4` pins the split; `force` skips the race.
+  private static let splitMode: String = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_SDPA_SPLIT"]?
+    .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+  nonisolated(unsafe) private static var splitParts = 0
+  nonisolated(unsafe) private static var splitMinFrontier = Int.max
+  nonisolated(unsafe) private static var splitSlot: Int32 = 0
+  /// Arrival counters (two alternating slots of 4 rows x 16 heads) and the
+  /// published per-SIMD-group states; every split launch takes both as
+  /// mutable inputs, so MLX orders those launches one after another.
+  nonisolated(unsafe) private static let splitCounters: MLXArray = { let z = MLXArray([UInt32](repeating: 0, count: 128)); eval(z); return z }()
+  nonisolated(unsafe) private static let splitScratch: MLXArray = { let z = MLXArray.zeros([4 * 16 * 8_256], dtype: .float32); eval(z); return z }()
   nonisolated(unsafe) private static var checked = false
   nonisolated(unsafe) private static var launches: [Key: MLXFast.MLXFastKernel.Launch] = [:]
   nonisolated(unsafe) private static let zeroI32: MLXArray = { let z = MLXArray([Int32(0)]); eval(z); return z }()
@@ -5109,20 +5122,36 @@ private enum Qwen4ExpMTPFullSeqSDPA {
   }
   private static func launch(
     _ xq: MLXArray, _ xk: MLXArray, _ xv: MLXArray, _ g: MLXArray, _ kb: MLXArray, _ vb: MLXArray,
-    fr: Int, qL: Int, cap: Int, sel: MLXArray?, prev: MLXArray?, a: Qwen4ExpAttention
+    fr: Int, qL: Int, cap: Int, sel: MLXArray?, prev: MLXArray?, a: Qwen4ExpAttention, parts: Int? = nil
   ) -> (out: MLXArray, fence: MLXArray) {
-    let hs = sel != nil, outL = hs ? 1 : qL, wt = a.qNorm.weight.dtype, k = Key(wt: wt, outL: outL, sel: hs)
+    let chosen: Int = parts ?? lock.withLock { fr >= splitMinFrontier ? splitParts : 0 }
+    let split = chosen == 2 || chosen == 4
+    let hs = sel != nil, outL = hs ? 1 : qL, wt = a.qNorm.weight.dtype
+    let k = Key(wt: wt, outL: outL, sel: hs, parts: split ? chosen : 0)
     let fn: MLXFast.MLXFastKernel.Launch = lock.withLock {
       if let hit = launches[k] { return hit }
-      let b = sdpaKernel.prepare(
-        template: [("T", DType.bfloat16), ("WT", wt), ("UNR", 2), ("RB", 3), ("HAS_SELECT", hs)],
-        grid: (16_384, outL, 1), threadGroup: (1024, 1, 1),
-        outputShapes: [[1, outL, 4_096], [1]], outputDTypes: [.bfloat16, .int32])
-      if launches.count < 16 { launches[k] = b }; return b
+      let b = split
+        ? sdpaSplitKernel.prepare(
+          template: [("T", DType.bfloat16), ("WT", wt), ("UNR", 2), ("HAS_SELECT", hs), ("SPLIT", chosen)],
+          grid: (16_384, outL, 1), threadGroup: (1024 / chosen, 1, 1),
+          outputShapes: [[1, outL, 4_096], [1]], outputDTypes: [.bfloat16, .int32])
+        : sdpaKernel.prepare(
+          template: [("T", DType.bfloat16), ("WT", wt), ("UNR", 2), ("RB", 3), ("HAS_SELECT", hs)],
+          grid: (16_384, outL, 1), threadGroup: (1024, 1, 1),
+          outputShapes: [[1, outL, 4_096], [1]], outputDTypes: [.bfloat16, .int32])
+      if launches.count < 32 { launches[k] = b }; return b
     }
     let cs = Qwen4ExpRMSNormKernel.cachedScalar
-    let r = fn([xq, xk, xv, g, kb, vb, MLXArray([Int32(fr), Int32(qL), Int32(cap)]), sel ?? zeroI32, prev ?? zeroI32,
-                cs(a.scale), a.qNorm.weight, a.kNorm.weight, cs(a.qNorm.eps), cs(log2(a.ropeBase))])
+    let common: [MLXArray] = [sel ?? zeroI32, prev ?? zeroI32, cs(a.scale), a.qNorm.weight, a.kNorm.weight,
+                              cs(a.qNorm.eps), cs(log2(a.ropeBase))]
+    let r: [MLXArray]
+    if split {
+      let slot: Int32 = lock.withLock { splitSlot ^= 1; return splitSlot }
+      let meta = MLXArray([Int32(fr), Int32(qL), Int32(cap), slot])
+      r = fn([xq, xk, xv, g, kb, vb, meta] + common + [splitCounters, splitScratch])
+    } else {
+      r = fn([xq, xk, xv, g, kb, vb, MLXArray([Int32(fr), Int32(qL), Int32(cap)])] + common)
+    }
     return (r[0], r[1])
   }
   static func runLayer(
@@ -5224,7 +5253,79 @@ private enum Qwen4ExpMTPFullSeqSDPA {
     }
     lock.withLock { checked = true; active = ok && won }
     FileHandle.standardError.write(Data("[qwen4-mtp-fullseq-sdpa] load-time self-check: \(ok ? "ok (active=\(won))" : "mismatched \(failTag) (off)")\n".utf8))
+    if ok && won { preCheckSplit(a) }
     return ok
+  }
+
+  /// Bit-checks `sdpaSplitKernel` (2 and 4 threadgroups per head) against
+  /// `sdpaKernel` on the same caches: outputs, fences and whole K/V buffers.
+  /// Then races it on a 1,536-key history (on from there), then 1,024 and
+  /// 512 keys (each win lowers the shortest history it runs on).
+  private static func preCheckSplit(_ a: Qwen4ExpAttention) {
+    guard !["0", "false", "off", "no"].contains(splitMode) else { return }
+    func rnd(_ sh: [Int], _ s: UInt64, _ sc: Float = 0.6) -> MLXArray { (MLXRandom.normal(sh, key: MLXRandom.key(s)) * sc).asType(.bfloat16) }
+    func same(_ x: MLXArray, _ y: MLXArray) -> Bool {
+      eval(x, y); return x.shape == y.shape && all(x.view(dtype: .uint16) .== y.view(dtype: .uint16)).item(Bool.self)
+    }
+    let probes: [(Int, Int, Int?, Float)] = [
+      (0, 1, nil, 0.6), (17, 1, nil, 0.6), (31, 2, nil, 1e-30), (33, 3, 1, 30), (65, 4, nil, 0.6), (65, 4, 2, 0.6),
+      (511, 1, nil, 0.05), (1_023, 4, 3, 0.6), (1_500, 1, nil, 4), (2_043, 4, nil, 0.6),
+    ]
+    var verified: [Int] = []
+    var failTag = ""
+    for parts in [4, 2] {
+      var ok = true
+      for (p, (fr, qL, si, sc)) in probes.enumerated() where ok {
+        let cap = max(128, fr + qL + 16), s = UInt64(0x4D53_5300 + p * 8 + parts)
+        let qP = rnd([1, qL, 8_192], s, sc), kR = rnd([1, qL, 2, 256], s + 1, sc), vR = rnd([1, qL, 2, 256], s + 2, sc)
+        let hist = rnd([1, 2, cap, 256], s + 3, 0.4), histV = rnd([1, 2, cap, 256], s + 4, 0.4)
+        let selA = si.map { MLXArray([Int32($0)]) }, qs = qP.reshaped(1, qL, 16, 512).split(parts: 2, axis: -1)
+        let kb1 = hist + MLXArray(0, dtype: .bfloat16), vb1 = histV + MLXArray(0, dtype: .bfloat16)
+        let kb2 = hist + MLXArray(0, dtype: .bfloat16), vb2 = histV + MLXArray(0, dtype: .bfloat16)
+        eval(kb1, vb1, kb2, vb2)
+        let r = launch(qs[0], kR, vR, qs[1], kb1, vb1, fr: fr, qL: qL, cap: cap, sel: selA, prev: nil, a: a, parts: 0)
+        eval(r.out, r.fence)
+        let matched = try? withError { error -> Bool in
+          let c = launch(qs[0], kR, vR, qs[1], kb2, vb2, fr: fr, qL: qL, cap: cap, sel: selA, prev: nil, a: a, parts: parts)
+          try error.check()
+          try checkedEval([c.out, c.fence, kb2, vb2])
+          return same(r.out, c.out) && same(r.fence, c.fence) && same(kb1, kb2) && same(vb1, vb2)
+        }
+        ok = matched ?? false
+        if !ok { failTag += " split\(parts) p\(p)(fr=\(fr),qL=\(qL))" }
+      }
+      if ok { verified.append(parts) }
+    }
+    var chosen = 0, minFrontier = Int.max
+    if let pinned = Int(splitMode), verified.contains(pinned) {
+      chosen = pinned; minFrontier = 0
+    } else if !verified.isEmpty {
+      func race(_ parts: Int, frontier fr: Int) -> Bool {
+        if splitMode == "force" { return true }
+        let cap = fr + 16, kb = rnd([1, 2, cap, 256], 0x4D53_5500 + UInt64(fr), 0.4), vb = rnd([1, 2, cap, 256], 0x4D53_5501 + UInt64(fr), 0.4)
+        var qs = [MLXArray](), ks = [MLXArray](), vs = [MLXArray]()
+        for i in 0 ..< 3 {
+          qs.append(rnd([1, 1, 8_192], UInt64(0x4D53_5510 + i), 1)); ks.append(rnd([1, 1, 2, 256], UInt64(0x4D53_5520 + i), 1)); vs.append(rnd([1, 1, 2, 256], UInt64(0x4D53_5530 + i), 1))
+        }
+        eval([kb, vb] + qs + ks + vs)
+        return (try? Qwen4ExpKernelChoice.preferAlternative(
+          "mtp fullseq sdpa split\(parts) W=1 fr=\(fr)", outputs: 1, cutoff: 0.99
+        ) { alt, i in
+          let sp = qs[i].reshaped(1, 1, 16, 512).split(parts: 2, axis: -1)
+          return [launch(sp[0], ks[i], vs[i], sp[1], kb, vb, fr: fr, qL: 1, cap: cap, sel: nil, prev: nil, a: a, parts: alt ? parts : 0).out]
+        }) ?? false
+      }
+      for parts in verified where race(parts, frontier: 1_536) {
+        chosen = parts
+        minFrontier = !race(parts, frontier: 1_024) ? 1_536 : (race(parts, frontier: 512) ? 0 : 1_024)
+        break
+      }
+    }
+    lock.withLock { splitParts = chosen; splitMinFrontier = minFrontier }
+    let exact: String = verified.map { "split\($0)" }.joined(separator: ",")
+    let pick: String = chosen == 0 ? "kept sdpaKernel" : "split\(chosen) selected for histories >= \(minFrontier)"
+    let state: String = verified.isEmpty ? "mismatched\(failTag) (off)" : "bit-exact \(exact); \(pick)"
+    FileHandle.standardError.write(Data("[qwen4-mtp-sdpa-split] load-time self-check: \(state)\n".utf8))
   }
 
   private static let sdpaHeader = """
@@ -5337,6 +5438,121 @@ if (lid<8) {
 }
 """,
     header: sdpaHeader, ensureRowContiguous: false, mutableInputs: ["k_buf", "v_buf"])
+
+  // `sdpaKernel` with each head's 32 SIMD groups spread over SPLIT
+  // threadgroups (1024 / SPLIT threads each). SIMD group s of a head still
+  // visits keys s, s + 32, ... in the same order with the same code, so its
+  // (max, sum, o[8]) are those of `sdpaKernel`. Each threadgroup publishes
+  // them; the head's last threadgroup to arrive (an arrival counter that it
+  // clears) reads them back and merges them with `sdpaKernel`'s arithmetic on
+  // the same lanes: reader (s, l) holds source SIMD group l's lane s, scaled
+  // by l's factor, then `simd_sum` over lanes. The published values travel
+  // through device-coherent memory, ordered by the counter's fences. Every value, order and
+  // rounding is `sdpaKernel`'s, so the outputs and cache rows are bitwise
+  // the same. No threadgroup waits for another.
+  private static let sdpaSplitKernel = MLXFast.metalKernel(
+    name: "qwen4_mtp_fullseq_direct_sdpa_split",
+    inputNames: ["xq","xk","xv","gate","k_buf","v_buf","meta","sel_row","previous","scale","wq","wk","eps","log_base","counters","scratch"],
+    outputNames: ["out","fence"],
+    source: """
+constexpr int BN=32, D=256, HQ=16, GQA=8, ROT=64, HALF=32, SGT=32/SPLIT, TPT=1024/SPLIT, CTR=4*HQ, SLOT=BN*BN*8+2*BN;
+alignas(16) threadgroup T qrow[D], krow[4][D];
+threadgroup uint arrival[1];
+const int tgx=int(threadgroup_position_in_grid.x), qh=tgx/SPLIT, part=tgx%SPLIT, gy=int(threadgroup_position_in_grid.y);
+const int qs=HAS_SELECT?int(sel_row[0]):gy, os=HAS_SELECT?0:gy;
+const uint lin=thread_index_in_threadgroup, sgl=simdgroup_index_in_threadgroup, lid=thread_index_in_simdgroup;
+const uint sg=uint(part)*uint(SGT)+sgl;
+const int fr=meta[0], qL=meta[1], cap=meta[2], kvh=qh/GQA, d0=int(lid)*8, jl=int(lid&7u);
+if (int(sgl)<=qL) {
+  const bool isq=(sgl==0); const int l=isq?qs:(int(sgl)-1);
+  const int64_t base=isq?int64_t(l)*xq_strides[1]+int64_t(qh)*xq_strides[2]:int64_t(l)*xk_strides[1]+int64_t(kvh)*xk_strides[2];
+  const int64_t step=isq?xq_strides[3]:xk_strides[3];
+  const float pos=float(l+fr); float ct[4], st[4], vals[8], wvs[8], tot=0;
+  for (int i2=0;i2<4;++i2) { float th=pos*metal::precise::exp2(-(float(int(lid)*4+i2)/32.0f)*log_base[0]); ct[i2]=metal::fast::cos(th); st[i2]=metal::fast::sin(th); }
+  for (int blk=0;blk<2;++blk) for (int i2=0;i2<4;++i2) { int idx=blk*128+int(lid)*4+i2; wvs[blk*4+i2]=float(isq?wq[idx]:wk[idx]); }
+  {
+#pragma clang fp reassociate(off)
+#pragma clang fp contract(off)
+    for (int blk=0;blk<2;++blk) for (int i2=0;i2<4;++i2) { int idx=blk*128+int(lid)*4+i2; float v0=float(isq?xq[base+idx*step]:xk[base+idx*step]); vals[blk*4+i2]=v0; tot=(v0*v0)+tot; }
+    tot=0.0f+tot;
+  }
+  tot=simd_sum(tot); T nrm[8], pt[4];
+  {
+#pragma clang fp reassociate(off)
+#pragma clang fp contract(off)
+    float inv=metal::precise::rsqrt(tot*(1.0f/256.0f)+eps[0]);
+    for (int e=0;e<8;++e) nrm[e]=static_cast<T>((vals[e]*inv)*(1.0f+wvs[e]));
+  }
+  threadgroup T* row=isq?qrow:krow[sgl-1];
+  for (int i2=0;i2<4;++i2) pt[i2]=as_type<T>(simd_shuffle_down(as_type<ushort>(nrm[i2]),ushort(8)));
+  for (int blk=0;blk<2;++blk) for (int i2=0;i2<4;++i2) {
+    int d=blk*128+int(lid)*4+i2;
+    if (d>=ROT) row[d]=nrm[blk*4+i2];
+    else if (d<HALF) { float x1=float(nrm[i2]), x2=float(pt[i2]); row[d]=static_cast<T>(x1*ct[i2]-x2*st[i2]); row[d+HALF]=static_cast<T>(x1*st[i2]+x2*ct[i2]); }
+  }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (gy==0 && (qh%GQA)==0 && part==0) {
+  int64_t vs1=xv_strides[1], vs2=xv_strides[2], vs3=xv_strides[3];
+  for (int vi=int(lin);vi<qL*32;vi+=TPT) {
+    int vd=vi&31, wt=vi>>5; size_t dst=(size_t(kvh)*size_t(cap)+size_t(fr+wt))*D+size_t(vd)*8;
+    *((device uint4*)(k_buf+dst))=*((const threadgroup uint4*)(&krow[wt][vd*8]));
+    fs_c8<T>(v_buf+dst,xv,int64_t(wt)*vs1+int64_t(kvh)*vs2+int64_t(vd*8)*vs3,vs3);
+  }
+  if (qh==0 && lin==0) fence[0]=previous[0]+1;
+}
+float qv[8], o[8], kv[8], vv[8], qsc=scale[0], ms=-metal::numeric_limits<float>::max(), se=0;
+_Pragma("clang loop unroll(full)") for (int j=0;j<8;++j) { qv[j]=qsc*float(qrow[d0+j]); o[j]=0; }
+const device T* kb=k_buf+size_t(kvh)*size_t(cap)*D+size_t(d0);
+const device T* vb=v_buf+size_t(kvh)*size_t(cap)*D+size_t(d0);
+int i=int(sg);
+for (;i+BN*(UNR-1)<fr;i+=BN*UNR) {
+  uint4 kp[UNR], vp[UNR]; float sc[UNR];
+  _Pragma("clang loop unroll(full)") for (int u=0;u<UNR;++u) { size_t src=size_t(i+BN*u)*D; kp[u]=*((const device uint4*)(kb+src)); vp[u]=*((const device uint4*)(vb+src)); }
+  _Pragma("clang loop unroll(full)") for (int u=0;u<UNR;++u) { fs_u8<T>(kp[u],kv); sc[u]=fs_d8(qv,kv); }
+  _Pragma("clang loop unroll(full)") for (int u=0;u<UNR;++u) { fs_u8<T>(vp[u],vv); fs_upd(sc[u],vv,ms,se,o); }
+}
+for (;i<fr;i+=BN) { size_t src=size_t(i)*D; fs_u8<T>(*((const device uint4*)(kb+src)),kv); fs_u8<T>(*((const device uint4*)(vb+src)),vv); fs_upd(fs_d8(qv,kv),vv,ms,se,o); }
+if (i<fr+qs+1) {
+  int wt=i-fr; int64_t v0=int64_t(wt)*xv_strides[1]+int64_t(kvh)*xv_strides[2]+int64_t(d0)*xv_strides[3], vs=xv_strides[3];
+  _Pragma("clang loop unroll(full)") for (int j=0;j<8;++j) { kv[j]=float(krow[wt][d0+j]); vv[j]=float(xv[v0+int64_t(j)*vs]); }
+  fs_upd(fs_d8(qv,kv),vv,ms,se,o);
+}
+coherent(device) device float4* slot=(coherent(device) device float4*)scratch+size_t(gy*HQ+qh)*size_t(SLOT/4);
+slot[(size_t(sg)*BN+size_t(lid))*2]=float4(o[0],o[1],o[2],o[3]);
+slot[(size_t(sg)*BN+size_t(lid))*2+1]=float4(o[4],o[5],o[6],o[7]);
+coherent(device) device float* stat=(coherent(device) device float*)(slot+BN*BN*2);
+if (lid==0) { stat[sg]=ms; stat[BN+sg]=se; }
+const uint sl=uint(meta[3])&1u;
+device atomic_uint* ctr=(device atomic_uint*)counters+sl*uint(CTR)+uint(gy*HQ+qh);
+device atomic_uint* spare=(device atomic_uint*)counters+(1u-sl)*uint(CTR)+uint(gy*HQ+qh);
+threadgroup_barrier(mem_flags::mem_device|mem_flags::mem_threadgroup);
+if (lin==0) {
+  atomic_thread_fence(mem_flags::mem_device,memory_order_seq_cst,thread_scope_device);
+  arrival[0]=atomic_fetch_add_explicit(ctr,1u,memory_order_relaxed);
+  atomic_thread_fence(mem_flags::mem_device,memory_order_seq_cst,thread_scope_device);
+}
+threadgroup_barrier(mem_flags::mem_device|mem_flags::mem_threadgroup);
+if (arrival[0]!=uint(SPLIT-1)) return;
+if (lin==0) { atomic_store_explicit(ctr,0u,memory_order_relaxed); atomic_store_explicit(spare,0u,memory_order_relaxed); }
+const float m=stat[lid], s0=stat[BN+lid];
+const float nm=simd_max(m), fac=metal::fast::exp(m-nm), tsum=simd_sum(s0*fac);
+_Pragma("clang loop unroll(full)") for (int k=0;k<SPLIT;++k) {
+  const int vsg=int(sgl)+k*SGT, od0=vsg*8;
+  const float4 lo=slot[(size_t(lid)*BN+size_t(vsg))*2], hi=slot[(size_t(lid)*BN+size_t(vsg))*2+1];
+  const float y[8]={lo.x,lo.y,lo.z,lo.w,hi.x,hi.y,hi.z,hi.w};
+  float x[8];
+  _Pragma("clang loop unroll(full)") for (int j=0;j<8;++j) x[j]=y[j]*fac;
+  float acc=0; _Pragma("clang loop unroll(full)") for (int j=0;j<8;++j) { float t=simd_sum(x[j]); acc=(jl==j)?t:acc; }
+  const float val=tsum==0.0f?acc:metal::precise::divide(acc,tsum);
+  if (lid<8) {
+    T gv=gate[int64_t(qs)*gate_strides[1]+int64_t(qh)*gate_strides[2]+int64_t(od0+int(lid))*gate_strides[3]];
+    MTPFSSig sig; out[(size_t(os)*size_t(HQ)+size_t(qh))*D+size_t(od0)+size_t(lid)]=static_cast<T>(val)*sig(gv);
+  }
+}
+""",
+    header: sdpaHeader, ensureRowContiguous: false,
+    mutableInputs: ["k_buf", "v_buf", "counters", "scratch"])
 }
 
 // Targeted on-load in-memory affine requantization (`groupSize == 64` only) of
