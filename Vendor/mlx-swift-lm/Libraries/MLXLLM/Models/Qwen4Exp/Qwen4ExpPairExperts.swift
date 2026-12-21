@@ -1012,12 +1012,22 @@ extension Qwen4ExpPairExperts {
                 let routed = banks.routed.gateUp
                 plan.accel?.bound = accel.table(routed.weight, routed.scales, routed.biases)
             }
+            if var accel = plan.accelShared {
+                let g = banks.gate, u = banks.up
+                accel.bound = accel.lookup([g.weight, g.scales, g.biases, u.weight, u.scales, u.biases])
+                plan.accelShared = accel
+            }
             if var matrix = plan.matrix {
                 let g = banks.gate, u = banks.up
                 matrix.bound = matrix.lookup([g.weight, g.scales, g.biases, u.weight, u.scales, u.biases])
                 plan.matrix = matrix
             }
             front = plan
+        }
+        if var accel = tail?.accelFinish {
+            let d = banks.down
+            accel.bound = accel.lookup(d.weight, d.scales, d.biases)
+            tail?.accelFinish = accel
         }
         if var matrix = tail?.matrix {
             let d = banks.down
@@ -1095,6 +1105,8 @@ extension Qwen4ExpPairExperts {
         let experts = model.layers.map(\.mlp)
         let frontBank = Qwen4ExpWideWindow.MatrixBank.sharedBank(experts, down: false)
         let downBank = Qwen4ExpWideWindow.MatrixBank.sharedBank(experts, down: true)
+        let accelFrontTables = Qwen4ExpAccelHCShared.prepareSharedGUTables(experts)
+        let accelDownTables = Qwen4ExpAccelHCShared.prepareSharedDownTables(experts)
         for n in [6, 8, 16, 24, 26, 32] where n <= wideWindows && CBv2CopiedWide.widths.contains(4 * n) {
             let rows = 4 * n
             guard let baseFront = Qwen4ExpExpertFront.wideWindowsLaunch(rows: rows),
@@ -1102,7 +1114,7 @@ extension Qwen4ExpPairExperts {
             else { report.append("\(rows) unavail"); continue }
             Qwen4ExpWideGroupTail.prepare(
                 model.layers.map(\.mlp), rows: rows, form: tailSB20 ? 2 : (useSB ? 1 : 0), stock: tail,
-                packedDown: &packedDown, sharedBank: downBank)
+                packedDown: &packedDown, sharedBank: downBank, accelDownTables: accelDownTables)
             wideLock.withLock { wideSelected[n] = (baseFront, tail, useSB, tailSB20, nil, nil, nil) }
             var ok = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
             if !ok, Qwen4ExpWideGroupTail.drop(rows: rows) {
@@ -1198,7 +1210,7 @@ extension Qwen4ExpPairExperts {
                     let sf = sel.front, sr = sel.route, ss = sel.sums, ssh4 = sel.sharedFour
                     Qwen4ExpWideGroupFront.prepare(
                         model.layers.map(\.mlp), rows: rows, resident: &gateUpCoefficients,
-                        rowTiles: &rowTiles, accelTables: &accelTables, sharedBank: frontBank,
+                        rowTiles: &rowTiles, accelTables: &accelTables, sharedBank: frontBank, accelSharedTables: accelFrontTables,
                         stock: { a in
                             if let route = sr, let sh4 = ssh4 {
                                 let r = route([a[13]])

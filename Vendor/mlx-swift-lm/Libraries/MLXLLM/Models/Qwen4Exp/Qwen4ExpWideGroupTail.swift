@@ -36,6 +36,7 @@ enum Qwen4ExpWideGroupTail {
     struct Launches {
         let route: Launch
         let sharedProj: Launch?
+        var accelFinish: Qwen4ExpAccelHCShared.SharedDownBank? = nil
         var matrix: MatrixFinish?
         // Optional replacement for sharedProj + reduce on a split winner.
         var sharedReduce: Launch? = nil
@@ -286,7 +287,7 @@ enum Qwen4ExpWideGroupTail {
             } else {
                 metadata = Array(a[7 ..< 7 + routedCount])
             }
-            let ys = l.matrix == nil && l.sharedReduce == nil
+            let ys = l.accelFinish == nil && l.matrix == nil && l.sharedReduce == nil
                 ? sharedProj([a[0], a[1], a[2], a[3]]) : nil
             let yp: [MLXArray]
             if let accel = l.accel, let routed, routedCount == 1,
@@ -301,6 +302,9 @@ enum Qwen4ExpWideGroupTail {
                         + [a[7 + routedCount], r[0], r[1], r[2]])
             }
             guard yp.count == 1 else { return nil }
+            if let accel = l.accelFinish {
+                return accel.apply(a, yp[0], a[8 + routedCount])
+            }
             if let matrix = l.matrix {
                 return matrix.apply(a, yp[0], a[8 + routedCount])
             }
@@ -325,7 +329,8 @@ enum Qwen4ExpWideGroupTail {
     static func prepare(
         _ blocks: [Qwen35SparseMoeBlock], rows: Int, form: Int, stock: Launch,
         packedDown: inout DownPairs?,
-        sharedBank: Qwen4ExpWideWindow.MatrixBank? = nil
+        sharedBank: Qwen4ExpWideWindow.MatrixBank? = nil,
+        accelDownTables: [Qwen4ExpWideWindow.MatrixBank.Key: Qwen4ExpAccelHCShared.Table]? = nil
     ) {
         _ = drop(rows: rows)
         guard enabled, blocks.count >= 3 else { return }
@@ -565,6 +570,24 @@ enum Qwen4ExpWideGroupTail {
             if useFraction {
                 best = trial
                 notes.append("fractional codes selected")
+            }
+        }
+        if var current = best, current.sharedProj != nil, let accelDownTables {
+            if let accel = Qwen4ExpAccelHCShared.raceSharedDown(
+                rows: rows, blocks: blocks, tables: accelDownTables,
+                incumbent: { b, x, yp, gate in
+                    guard let d = Qwen4ExpMoEDecodeFolds.qmvPacking(b.sharedExpert.downProj, rows: 4) else { return nil }
+                    let a = [x, d.weight, d.scales, d.biases]
+                    if let matrix = current.matrix { return matrix.apply(a, yp, gate) }
+                    if let finish = current.sharedReduce { return finish([x, d.weight, d.scales, d.biases, yp, gate]).first }
+                    guard let sp = current.sharedProj, let ys = sp([x, d.weight, d.scales, d.biases]).first else { return nil }
+                    return current.reduce([yp, ys, gate]).first
+                })
+            {
+                current.accelFinish = accel
+                current.sharedReduce = nil
+                best = current
+                notes.append("accel shared down \(accel.plan.tag)")
             }
         }
         if let best { lock.withLock { selected[rows] = best } }

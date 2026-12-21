@@ -4473,6 +4473,8 @@ extension Qwen4ExpHCFused {
         let sums: Bool
         var down: WideDown? = nil
         var lift: WideUp? = nil
+        var accelDown: Qwen4ExpAccelHCShared.HCDownBank? = nil
+        var accelUp: Qwen4ExpAccelHCShared.HCUpBank? = nil
     }
 
     nonisolated(unsafe) private static var wideHCSets: [Int: WideSet] = [:]
@@ -4871,20 +4873,22 @@ else {
         else { return nil }
         let res = pending != nil
         let (inv, eps) = decodeConstants(hidden: 2048, eps: mixer.hcNorm.eps, short: false)
+        let needNormSums = set.sums && set.accelDown == nil
         let norm = wideNormLaunch(
-            tokens: w, weight: mixer.hcNorm.weight.dtype, residual: res, sums: set.sums)
+            tokens: w, weight: mixer.hcNorm.weight.dtype, residual: res, sums: needNormSums)
         let n = norm([
             hyper, pending?.branch ?? hyper, pending?.inject ?? hyper, mixer.hcNorm.weight, eps, inv,
         ])
-        let expected = set.sums ? 3 : 2
-        guard n.count == expected else { return nil }
+        let normExpected = needNormSums ? 3 : 2
+        guard n.count == normExpected else { return nil }
         var down = [n[1], downW.weight, downW.scales, db, injW.weight, injW.scales, ib]
-        if set.sums { down.append(n[2]) }
-        let p = set.down?(down) ?? set.proj(down)
-        guard p.count == expected else { return nil }
+        if needNormSums { down.append(n[2]) }
+        let p = set.accelDown?.apply(down, down: downW) ?? set.down?(down) ?? set.proj(down)
+        let downExpected = (set.sums || set.accelDown != nil) ? 3 : 2
+        guard p.count == downExpected else { return nil }
         var up = [p[0], plan.up.weight, plan.up.scales, ub, n[1], p[1]]
         if set.sums { up.append(p[2]) }
-        let u = set.lift?(up) ?? set.up(up)
+        let u = set.accelUp?.apply(up, up: plan.up) ?? set.lift?(up) ?? set.up(up)
         guard u.count == 2 else { return nil }
         return (res ? n[0] : hyper, u[0], u[1])
     }
@@ -4957,6 +4961,8 @@ else {
         let banked = mixers + finalMixerBank(finalMixer)
         let matrix = WideDown.prepare(banked)
         let liftBank = WideDown.prepare(banked, up: true)
+        let accelDownTables = Qwen4ExpAccelHCShared.prepareHCDownTables(banked)
+        let accelUpTables = Qwen4ExpAccelHCShared.prepareHCUpTables(banked)
         var expandedLift: Qwen4ExpWideWindow.MatrixBank?
         if let liftBank, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_Q8_EXPANDED"),
             CBv2CopiedWide.widths.contains(where: { $0 == 104 || $0 == 128 })
@@ -5150,6 +5156,47 @@ else {
                 }
                 for (k, c) in passed.enumerated() { report.append(String(format: "%@ ratio=%.4f", c.name, ratios[k])) }
                 if let k = ratios.indices.min(by: { ratios[$0] < ratios[$1] }), ratios[k] < 0.985 { chosen = passed[k] }
+            }
+            if var picked = chosen {
+                if let tables = accelDownTables, let sampleInj = banked.compactMap({ $0.blockInjectWeight as? QuantizedLinear }).first {
+                    let baseSet = picked.set
+                    if let ad = Qwen4ExpAccelHCShared.raceHCDown(
+                        width: w, mixers: banked, cold: cold, tables: tables,
+                        incumbent: { m, x, ns in
+                            guard let dq = m.inputMixWeightDown as? QuantizedLinear, let db = dq.biases else { return nil }
+                            let iq = (m.blockInjectWeight as? QuantizedLinear) ?? sampleInj
+                            guard let ib = iq.biases else { return nil }
+                            var a = [x, dq.weight, dq.scales, db, iq.weight, iq.scales, ib]
+                            if baseSet.sums { a.append(ns) }
+                            let out = baseSet.down?(a) ?? baseSet.proj(a)
+                            if out.count == 3 { return out }
+                            if out.count == 2 {
+                                let sums = MLX.sum(out[1].asType(.float32).reshaped(w, 32, 8), axis: 2)
+                                return [out[0], out[1], sums]
+                            }
+                            return nil
+                        })
+                    {
+                        picked.set.accelDown = ad
+                        report.append("accel_down \(ad.plan.tag)")
+                    }
+                }
+                if let tables = accelUpTables {
+                    let baseSet = picked.set
+                    if let au = Qwen4ExpAccelHCShared.raceHCUp(
+                        width: w, mixers: banked, cold: cold, tables: tables,
+                        incumbent: { m, combined, normed, act, actSums in
+                            guard let uq = m.inputMixWeightUp as? QuantizedLinear, let ub = uq.biases else { return nil }
+                            var a = [combined, uq.weight, uq.scales, ub, normed, act]
+                            if baseSet.sums { a.append(actSums) }
+                            return baseSet.lift?(a) ?? baseSet.up(a)
+                        })
+                    {
+                        picked.set.accelUp = au
+                        report.append("accel_up \(au.plan.tag)")
+                    }
+                }
+                chosen = picked
             }
             launchCacheLock.withLock { wideHCSets[w] = chosen?.set }
             FileHandle.standardError.write(Data("[qwen4-wide-hc] W=\(w): \(report.joined(separator: ", ")) -> \(chosen.map { "\($0.name) ENABLED" } ?? "off")\n".utf8))

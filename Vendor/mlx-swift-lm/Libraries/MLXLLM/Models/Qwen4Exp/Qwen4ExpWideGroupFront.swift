@@ -94,6 +94,7 @@ enum Qwen4ExpWideGroupFront {
     }
 
     struct Launches {
+        var accelShared: Qwen4ExpAccelHCShared.SharedGUBank? = nil
         var matrix: SharedPair?
         let router: Launch
         let route: Launch
@@ -546,7 +547,21 @@ enum Qwen4ExpWideGroupFront {
         var shared = [MLXArray]()
         let scaled: [MLXArray]
         let packets: [MLXArray]
-        if let matrix = l.matrix {
+        if let accel = l.accelShared {
+            if !sharedLate {
+                guard let output = accel.apply(x, a) else { return nil }
+                shared = output
+            }
+            packets = cut()
+            guard packets.count == 3 else { return nil }
+            scaled = l.prep([x])
+            guard scaled.count == 2 else { return nil }
+            if shared.isEmpty, routed == nil {
+                let late = depends(input: x, dependencies: [packets[0], scaled[0]])
+                guard let output = accel.apply(late, a) else { return nil }
+                shared = output
+            }
+        } else if let matrix = l.matrix {
             if !sharedLate {
                 guard let output = matrix.apply(x, a) else { return nil }
                 shared = output
@@ -616,7 +631,9 @@ enum Qwen4ExpWideGroupFront {
         if shared.isEmpty {
             // Beside the tiles and the packets, as the last of them: `yr` lets `finish` start only after it.
             let late = depends(input: x, dependencies: [yr])
-            if let matrix = l.matrix {
+            if let accel = l.accelShared {
+                shared = accel.apply(late, a) ?? []
+            } else if let matrix = l.matrix {
                 shared = matrix.apply(late, a) ?? []
             } else if let fourSum8 {
                 shared = fourSum8([late, scaled[2]] + a[1 ..< 10])
@@ -643,6 +660,7 @@ enum Qwen4ExpWideGroupFront {
         _ blocks: [Qwen35SparseMoeBlock], rows: Int, resident: inout Coefficients?,
         rowTiles: inout RowTiles?, accelTables: inout Qwen4ExpAccelFront.Tables?,
         sharedBank: Qwen4ExpWideWindow.MatrixBank? = nil,
+        accelSharedTables: [Qwen4ExpWideWindow.MatrixBank.Key: Qwen4ExpAccelHCShared.Table]? = nil,
         stock: ([MLXArray]) -> [MLXArray]
     ) {
         _ = drop(rows: rows)
@@ -876,6 +894,29 @@ enum Qwen4ExpWideGroupFront {
             }
         }
         if wins { accelerate(&l, blocks, rows: rows, banks: banks, tables: &accelTables, stock: stock) }
+        if wins, let accelSharedTables {
+            let prior = l
+            if let accel = Qwen4ExpAccelHCShared.raceSharedGU(
+                rows: rows, blocks: blocks, tables: accelSharedTables,
+                incumbent: { b, x in
+                    guard let bank = bankInputs(b) else { return nil }
+                    let a = [x] + bank + [MLXArray.zeros([1, rows, 256], dtype: .bfloat16)]
+                    if let matrix = prior.matrix { return matrix.apply(x, a) }
+                    if let fourSum8 = prior.sharedFourSum8 {
+                        let sc = prior.prep([x])
+                        guard sc.count == 3 else { return nil }
+                        return fourSum8([x, sc[2]] + Array(a[1 ..< 10]))
+                    }
+                    if let four = prior.sharedFour { return four(Array(a[0 ..< 10])) }
+                    return prior.shared(Array(a[0 ..< 10]))
+                })
+            {
+                l.accelShared = accel
+                l.prep = routedPrep
+                l.sharedFourSum8 = nil
+                report(rows, "accel shared gate+up \(accel.plan.tag) selected")
+            }
+        }
         if wins { lock.withLock { selected[rows] = l } }
         report(rows, "bit-exact \(wins ? "selected" : "slower")")
     }
