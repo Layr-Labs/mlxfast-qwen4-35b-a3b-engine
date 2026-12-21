@@ -42,6 +42,12 @@ enum Qwen4ExpHCPrefillDown {
         return raw == "1"
     }()
 
+    // When no buffer count was requested, let the one-buffer stock
+    // projection compete as well as the staged layouts. An explicit
+    // DARKBLOOM_QWEN4_HC_DOWN_SINGLE retains the original choice.
+    private static let raceSingle =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_DOWN_SINGLE"] == nil
+
     private enum Mode16K { case off, race, force16k, forcePref, force8k }
 
     private static let mode16K: Mode16K = {
@@ -166,8 +172,11 @@ enum Qwen4ExpHCPrefillDown {
         let baseTpl: [(String, any KernelTemplateArg)] = [
             ("T", DType.bfloat16), ("P", 4), ("IP", 32), ("S", 4), ("KI", 8192),
         ]
-        let tpl = mode == 0 ? baseTpl + [("SB", singleBuffer)] : baseTpl + [("DB", mode != 3), ("PREF_A", mode == 2)]
-        return (mode == 0 ? joint : jointBCF)(
+        let stock = mode == 0 || mode == 4
+        let tpl = stock
+            ? baseTpl + [("SB", mode == 4 || singleBuffer)]
+            : baseTpl + [("DB", mode != 3), ("PREF_A", mode == 2)]
+        return (stock ? joint : jointBCF)(
             inputs, template: tpl, grid: ((tiles + groups) * 128, 1, 1), threadGroup: (128, 1, 1),
             outputShapes: [[4, rows, 256], [rows, 4]], outputDTypes: [.float32, .bfloat16])
     }
@@ -209,7 +218,7 @@ enum Qwen4ExpHCPrefillDown {
         guard enabled, let mixer, let inject = mixer.blockInjectWeight, mixer.hcCount == 4 else { return }
         let down = mixer.inputMixWeightDown
         var pickMode = 0, pickVecSilu = false, raceInfo = ""
-        let labels = ["stock", "bcf16k", "bcf16k_pref", "bcf8k"]
+        let labels = ["stock", "bcf16k", "bcf16k_pref", "bcf8k", "stock9k"]
         let ok = (try? withError { fault -> Bool in
             var xs: [MLXArray] = [], wantActs: [MLXArray] = [], wantRaws: [MLXArray] = []
             for (seed, rows) in [481, 496, 512, 512].enumerated() {
@@ -224,8 +233,9 @@ enum Qwen4ExpHCPrefillDown {
                 xs.append(x); wantActs.append(wa); wantRaws.append(wr)
             }
             if mode16K != .off, let dB = bank(down, outputs: 256), let iB = bank(inject, outputs: 4) {
-                var mOK: [Bool] = [true, true, true, true], siluOK = true
-                for m in 1 ... 3 {
+                var mOK: [Bool] = [true, true, true, true, raceSingle && mode16K == .race]
+                var siluOK = true
+                for m in 1 ... 4 where mOK[m] {
                     for idx in 0 ..< xs.count {
                         guard let g = launch(xs[idx], down: down, inject: inject, mode: m) else { mOK[m] = false; break }
                         try fault.check(); try checkedEval(g.0, g.1)
@@ -246,7 +256,7 @@ enum Qwen4ExpHCPrefillDown {
                 case .off: break
                 case .race:
                     var notes: [String] = []
-                    if mOK[1] || mOK[2] || mOK[3] {
+                    if mOK[1] || mOK[2] || mOK[3] || mOK[4] {
                         let n = 16, zU = MLXArray(UInt32(0)), zB = MLXArray(Float(0)).asType(.bfloat16)
                         try checkedEval(zU, zB)
                         var cX: [MLXArray] = [], cD: [Bank] = [], cI: [Bank] = []
@@ -257,13 +267,22 @@ enum Qwen4ExpHCPrefillDown {
                             cD.append(try Qwen4ExpHCPrefillNax.cloneBank(dB.weight, dB.scales, dB.biases, zeroU: zU, zeroB: zB))
                             cI.append(try Qwen4ExpHCPrefillNax.cloneBank(iB.weight, iB.scales, iB.biases, zeroU: zU, zeroB: zB))
                         }
-                        for m in 1 ... 3 where mOK[m] {
-                            let r = try Qwen4ExpHCPrefillNax.coldRace(pairs: 10, warmup: 2, cutoff: 0.985) { alt in
+                        for m in 1 ... 4 where mOK[m] {
+                            func trial(_ alt: Bool) -> [MLXArray] {
                                 var outs: [MLXArray] = []
                                 for idx in 0 ..< n {
                                     outs.append(contentsOf: runJoint(cX[idx], down: cD[idx], inject: cI[idx], rows: 512, mode: alt ? m : pickMode))
                                 }
                                 return outs
+                            }
+                            let r: (won: Bool, ratio: Double)
+                            if m == 4 {
+                                let q = try Qwen4ExpHCPrefillNax.minRace(
+                                    pairs: 10, warmup: 2, cutoff: 0.99, run: trial)
+                                r = (q.won, q.ratio)
+                            } else {
+                                r = try Qwen4ExpHCPrefillNax.coldRace(
+                                    pairs: 10, warmup: 2, cutoff: 0.985, run: trial)
                             }
                             notes.append(String(format: "%@=%.4f", labels[m], r.ratio))
                             if r.won { pickMode = m }
