@@ -1976,12 +1976,12 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
             if ok { passed.insert(w) }
             FileHandle.standardError.write(Data(String(format: "[qwen4-wide-race] W=%d: %.3f vs w8 %.3f ms/tok (ratio=%.3f, cut=%.2f) -> %@\n", w, wPerTok, w8PerTok, ratio, raceCutoff, ok ? "ENABLED" : "REJECTED").utf8))
         }
-        // The short opening must save most of its eight rows, else the 32-row one is better.
+        // The short opening must be faster than the 32-row one; at cutoff 0.99 it must save at least 1%.
         if let short = CBv2CopiedWide.opening, passed.contains(short), passed.contains(32) {
             let cost = [short, 32].map { (tot[$0] ?? 0) * 0.5 + (sdpaAdd[$0] ?? 0) }
             let ratio: Double = cost[1] > 0 ? cost[0] / cost[1] : 9.9
-            if ratio > 0.9 { passed.remove(short) }
-            FileHandle.standardError.write(Data(String(format: "[qwen4-wide-race] opening %d vs 32 rows: ratio=%.3f -> %@\n", short, ratio, ratio > 0.9 ? "32" : "used").utf8))
+            if ratio > 0.99 { passed.remove(short) }
+            FileHandle.standardError.write(Data(String(format: "[qwen4-wide-race] opening %d vs 32 rows: ratio=%.3f -> %@\n", short, ratio, ratio > 0.99 ? "32" : "used").utf8))
         }
         // A single wide pass has to beat the existing split on this
         // device. Compare at the same total row count, including SDPA.
