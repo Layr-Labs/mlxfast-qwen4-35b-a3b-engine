@@ -50,12 +50,6 @@ enum Qwen4ExpPLEConvKernel {
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var verifiedChannels: Set<Int> = []
-    nonisolated(unsafe) private static var compactWidths: [Int: Set<Int>] = [:]
-    private static let compactWide = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PLE_COMPACT_WIDE")
-
-    static func compactReplayChecked(channels: Int, width: Int) -> Bool {
-        compactWide && lock.withLock { compactWidths[channels]?.contains(width) == true }
-    }
     nonisolated(unsafe) private static var launches: [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
     nonisolated(unsafe) private static var widthScalars: [Int: MLXArray] = [:]
 
@@ -171,12 +165,9 @@ enum Qwen4ExpPLEConvKernel {
         if lock.withLock({ verifiedChannels.contains(channels) }) { return true }
 
         var ok = true
-        var probes = [(1, Float(0.9)), (4, Float(2.1)), (16, Float(0.4))]
-        if compactWide {
-            probes += CBv2CopiedWide.widths.filter { $0 > 16 }.map { ($0, Float(0.75)) }
-        }
-        var qualified = Set<Int>()
-        for (probe, (width, scale)) in probes.enumerated() where ok {
+        for (probe, (width, scale)) in [(1, Float(0.9)), (4, Float(2.1)), (16, Float(0.4))]
+            .enumerated()
+        where ok {
             let st = (MLXRandom.normal(
                 [1, stateLen, channels], key: MLXRandom.key(UInt64(0x5043_5630 + probe * 4))) * scale)
                 .asType(.bfloat16)
@@ -210,11 +201,9 @@ enum Qwen4ExpPLEConvKernel {
                 || !all(refNoRes.view(dtype: .uint16) .== fwdNoRes[0].view(dtype: .uint16))
                     .item(Bool.self)
             {
-                if width > 16 { continue }
                 ok = false
                 break
             }
-            if width > 16 { qualified.insert(width) }
 
             if width <= 8 {
                 let refStack = concatenated(
@@ -237,10 +226,7 @@ enum Qwen4ExpPLEConvKernel {
             }
         }
         if ok {
-            lock.withLock {
-                _ = verifiedChannels.insert(channels)
-                compactWidths[channels] = qualified
-            }
+            lock.withLock { _ = verifiedChannels.insert(channels) }
         }
         FileHandle.standardError.write(
             Data(

@@ -790,33 +790,27 @@ struct Qwen4ExpDraftListQMV {
             }
             if won { best = trial }
         }
-        if best != nil, rescoreFastMode != .off, k <= 64 {
-            // Only the 16-candidate stock-confidence path uses the packed order.
-            // The second comparison races the actual winner of the first one.
-            let offerPacked = k == 16 && confMode == .stock && rescoreFastMode == .auto
-            for packed in (offerPacked ? [false, true] : [false]) {
-                guard let cur = best else { break }
-                var fastTrial = cur
-                fastTrial.rescore = makeRescoreLaunch(
-                    listed: listed, confidence: confidence, vocab: head.vocab,
-                    k: k, tiles: cur.tiles, confMode: confMode, fast: true, packed: packed)
-                fastTrial.fastRescore = true
-                if try checkRescore(fastTrial, base: cur) {
-                    let fTag = cur.sb20 ? "sb20_t" : (cur.panel ? "panel_t" : "t")
-                    let fLabel = "draft Q4 rescore \(packed ? "packed" : "v2") \(fTag)\(cur.tiles) tail=\(listed) confidence=\(confidence) k=\(k)"
-                    let fWon = try (rescoreFastMode == .force) || Qwen4ExpKernelChoice.preferAlternative(
-                        fLabel, outputs: confidence ? 2 : 1, trials: 16, cutoff: 0.99) { alt, i in
-                        let p = probes[i]
-                        let pick = (alt ? fastTrial : cur).runRescored(
-                            p.x, bank: bank, prefixWeight: prefix.weight, factors: factors,
-                            panelArr: panelArr, sb20Arr: sb20Arr, entries: p.entries, head: head)
-                        guard let pick else { return [] }
-                        return pick.confidence != nil ? [pick.token, pick.confidence!] : [pick.token]
-                    }
-                    if fWon { best = fastTrial }
-                } else {
-                    FileHandle.standardError.write(Data("[qwen4-draft-rescore-fused] \(packed ? "packed" : "v2") self-check failed tail=\(listed) confidence=\(confidence) k=\(k) tiles=\(cur.tiles)\n".utf8))
+        if let cur = best, rescoreFastMode != .off, k <= 64 {
+            var fastTrial = cur
+            fastTrial.rescore = makeRescoreLaunch(
+                listed: listed, confidence: confidence, vocab: head.vocab,
+                k: k, tiles: cur.tiles, confMode: confMode, fast: true)
+            fastTrial.fastRescore = true
+            if try checkRescore(fastTrial, base: cur) {
+                let fTag = cur.sb20 ? "sb20_t" : (cur.panel ? "panel_t" : "t")
+                let fLabel = "draft Q4 rescore v2 \(fTag)\(cur.tiles) tail=\(listed) confidence=\(confidence) k=\(k)"
+                let fWon = try (rescoreFastMode == .force) || Qwen4ExpKernelChoice.preferAlternative(
+                    fLabel, outputs: confidence ? 2 : 1, trials: 16, cutoff: 0.99) { alt, i in
+                    let p = probes[i]
+                    let pick = (alt ? fastTrial : cur).runRescored(
+                        p.x, bank: bank, prefixWeight: prefix.weight, factors: factors,
+                        panelArr: panelArr, sb20Arr: sb20Arr, entries: p.entries, head: head)
+                    guard let pick else { return [] }
+                    return pick.confidence != nil ? [pick.token, pick.confidence!] : [pick.token]
                 }
+                if fWon { best = fastTrial }
+            } else {
+                FileHandle.standardError.write(Data("[qwen4-draft-rescore-fused] v2 self-check failed tail=\(listed) confidence=\(confidence) k=\(k) tiles=\(cur.tiles)\n".utf8))
             }
         }
         if let w = best {
@@ -862,10 +856,10 @@ struct Qwen4ExpDraftListQMV {
 
     private static func makeRescoreLaunch(
         listed: Bool, confidence: Bool, vocab: Int, k: Int, tiles: Int,
-        confMode: RescoreConfMode, fast: Bool = false, packed: Bool = false
+        confMode: RescoreConfMode, fast: Bool = false
     ) -> MLXFast.MLXFastKernel.Launch {
         let parts = fusedParts(listed: listed, tiles: tiles), selfCand = tiles < 8
-        let sfx = (packed ? "_rank16" : (fast ? "_v2" : "")) + (tiles == 8 ? "" : "_t\(tiles)")
+        let sfx = (fast ? "_v2" : "") + (tiles == 8 ? "" : "_t\(tiles)")
             + (listed ? "_tail" : "") + (confidence ? "_gate" + confMode.suffix : "")
         let ins = ["x", "out_peak", "out_best"] + (confidence ? ["out_sum"] : [])
             + ["cand_peak", "cand_best", "head_w", "head_s", "head_b"] + (listed ? ["entries"] : [])
@@ -873,7 +867,7 @@ struct Qwen4ExpDraftListQMV {
             name: "qwen4_draft_rescore_fused\(sfx)", inputNames: ins,
             outputNames: confidence ? ["token", "probability"] : ["token"],
             source: fast
-                ? rescoreFusedFastSource(listed: listed, confidence: confidence, confMode: confMode, selfCand: selfCand, packed: packed)
+                ? rescoreFusedFastSource(listed: listed, confidence: confidence, confMode: confMode, selfCand: selfCand)
                 : rescoreFusedSource(listed: listed, confidence: confidence, confMode: confMode, selfCand: selfCand),
             header: fast ? Qwen4ExpMagicDecodeExt.function : "",
             ensureRowContiguous: true
@@ -930,7 +924,7 @@ struct Qwen4ExpDraftListQMV {
     /// `4` for `selfCand && confidence` vs `19-21` in v1) + 3 coalesced 128-bit
     /// `uint4` burst loads per SG into SG-private TGP + `qwen4_magic_u` 6-bit dot.
     private static func rescoreFusedFastSource(
-        listed: Bool, confidence: Bool, confMode: RescoreConfMode, selfCand: Bool, packed: Bool = false
+        listed: Bool, confidence: Bool, confMode: RescoreConfMode, selfCand: Bool
     ) -> String {
         let customConf = confidence && confMode != .stock
         let trackP4 = customConf && confMode.needsP4
@@ -997,32 +991,40 @@ threadgroup_barrier(mem_flags::mem_threadgroup);
                 dest: "cand_ids[0]", listed: listed, confidence: confidence,
                 saveState: customConf, savePeak0: trackP4)
         }
-        // The partials are BF16 peaks promoted to float, or the -FLT_MAX
-        // sentinel. Their monotone keys stay distinct in the high 20 bits.
-        // NaNs are signaled in the ID. Canonicalize zeros before ranking.
-        // A lower index wins a tie. All four grids have at most 1544 entries.
-        let mapLane = mapColExpr("col", dest: "cand_ids[1u + lane]", listed: listed)
-        let localRanking = packed ? """
-uint rank[MAX_E];
+        return """
+constexpr uint MAX_E = (uint(N_CAND) + 255u) / 256u, SG_TK = 8u * uint(K);
+static_assert(3u * SG_TK <= 8u * 96u * 4u, "tg_tk alias fits in tg_w (K <= 64)");
+threadgroup float tg_xt[8][8][32], tg_sum[8][32], tg_rv[8], cand_scores[K + 1];
+threadgroup uint tg_ri[8], tg_nu;
+threadgroup int cand_ids[K + 1], uniq_ids[K + 1];
+threadgroup uint4 tg_w[8][96];
+threadgroup T tg_s[8][32], tg_b[8][32];
+\(extraTG)threadgroup float* tg_tk_v = (threadgroup float*)tg_w;
+threadgroup uint* tg_tk_i = ((threadgroup uint*)tg_w) + SG_TK;
+threadgroup uint* tg_tk_b = ((threadgroup uint*)tg_w) + 2u * SG_TK;
+const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup, tid = sg * 32u + lane;
+{
+  const device T* xp = x + sg * 256u + lane * 8u;
+  float sum = 0.0f, xt[8];
+  _Pragma("clang loop unroll(full)")
+  for (int i = 0; i < 8; i += 4) {
+    const float x0 = float(xp[i]), x1 = float(xp[i+1]), x2 = float(xp[i+2]), x3 = float(xp[i+3]);
+    sum += x0 + x1 + x2 + x3;
+    xt[i] = x0; xt[i+1] = x1 / 64.0f; xt[i+2] = x2 / 16.0f; xt[i+3] = x3 / 4.0f;
+  }
+  _Pragma("clang loop unroll(full)")
+  for (int i = 0; i < 8; ++i) tg_xt[sg][i][lane] = xt[i];
+  tg_sum[sg][lane] = sum;
+}
+float lpk[MAX_E]; uint lbest[MAX_E], amask = 0u;\(selfCand ? " float pk0 = -metal::numeric_limits<float>::max();" : "")
 _Pragma("clang loop unroll(full)")
 for (uint e = 0u; e < MAX_E; ++e) {
-  uint bits = as_type<uint>(lpk[e]);
-  if (lpk[e] == 0.0f) bits = 0u;
-  const uint key = (bits & 0x80000000u) ? ~bits : bits ^ 0x80000000u;
-  rank[e] = lbest[e] == 0xffffffffu ? 0u :
-      ((key & 0xfffff000u) | (4095u - (tid + e * 256u)));
+  const uint idx = tid + e * 256u, b = idx < uint(N_CAND) ? cand_best[idx] : 0xffffffffu;
+  const float pv = b != 0xffffffffu ? cand_peak[idx] : -INFINITY;
+  lbest[e] = b; lpk[e] = pv;
+  if (b != 0xffffffffu) { amask |= (1u << e);\(selfCand ? " pk0 = metal::max(pk0, pv);" : "") }
 }
-_Pragma("clang loop unroll(disable)")
-for (uint iter = 0u; iter < uint(K); ++iter) {
-  uint best = 0u;
-  _Pragma("clang loop unroll(full)")
-  for (uint e = 0u; e < MAX_E; ++e) best = metal::max(best, rank[e]);
-  const uint win = simd_max(best);
-  if (lane == iter) tg_tk_i[sg * uint(K) + iter] = win;
-  _Pragma("clang loop unroll(full)")
-  for (uint e = 0u; e < MAX_E; ++e) if (rank[e] == win) rank[e] = 0u;
-}
-""" : """
+\(preBarrier1)
 _Pragma("clang loop unroll(disable)")
 for (uint iter = 0u; iter < uint(K); ++iter) {
   float tv = -INFINITY; uint ti = 0xffffffffu, tb = 0xffffffffu, ts = MAX_E;
@@ -1042,41 +1044,10 @@ for (uint iter = 0u; iter < uint(K); ++iter) {
     tg_tk_v[sg * uint(K) + iter] = -INFINITY; tg_tk_i[sg * uint(K) + iter] = 0xffffffffu; tg_tk_b[sg * uint(K) + iter] = 0xffffffffu;
   }
 }
-"""
-        let mergeRanking = packed ? """
-  uint best4[4], picked = 0u;
-  _Pragma("clang loop unroll(full)")
-  for (uint j = 0; j < 4; ++j) best4[j] = tg_tk_i[lane + j * 32u];
-  _Pragma("clang loop unroll(full)")
-  for (uint iter = 0u; iter < 16u; ++iter) {
-    const uint local = metal::max(metal::max(best4[0], best4[1]), metal::max(best4[2], best4[3]));
-    const uint mx = simd_max(local);
-    if (lane == iter) picked = mx;
-    _Pragma("clang loop unroll(full)")
-    for (uint j = 0; j < 4; ++j) if (best4[j] == mx) best4[j] = 0u;
-  }
-  simdgroup_barrier(mem_flags::mem_threadgroup);
-  if (lane < 16u) {
-    if (picked != 0u) {
-      const uint index = 4095u - (picked & 4095u);
-      const uint col = cand_best[index] & 0x7fffffffu; \(mapLane)
-    } else { cand_ids[1u + lane] = cand_ids[0]; }
-  }
-  simdgroup_barrier(mem_flags::mem_threadgroup);
-  {
-    const int id = lane <= uint(K) ? cand_ids[lane] : -1;
-    uint keep = lane <= uint(K) ? 1u : 0u;
-    _Pragma("clang loop unroll(full)")
-    for (uint i = 0u; i < uint(K); ++i) {
-      const int prior = simd_shuffle(id, ushort(i));
-      if (lane > i && prior == id) keep = 0u;
-    }
-    const uint pos = simd_prefix_exclusive_sum(keep);
-    const uint count = simd_sum(keep);
-    if (keep) uniq_ids[pos] = id;
-    if (lane == 0u) tg_nu = count;
-  }
-""" : """
+threadgroup_barrier(mem_flags::mem_threadgroup);
+\(midFinish)
+if (sg == 0u) {
+\(sg0Finish)
   // 8-way merge of the 8 per-SG sorted top-K lists (O(K), 4 scalar regs vs O(K*M_E) & 48 regs).
   uint ptr = 0u;
   float tv = -INFINITY;
@@ -1118,47 +1089,6 @@ for (uint iter = 0u; iter < uint(K); ++iter) {
     }
     if (lane == 0u) tg_nu = nu;
   }
-"""
-        return """
-constexpr uint MAX_E = (uint(N_CAND) + 255u) / 256u, SG_TK = 8u * uint(K);
-static_assert(3u * SG_TK <= 8u * 96u * 4u, "tg_tk alias fits in tg_w (K <= 64)");
-threadgroup float tg_xt[8][8][32], tg_sum[8][32], tg_rv[8], cand_scores[K + 1];
-threadgroup uint tg_ri[8], tg_nu;
-threadgroup int cand_ids[K + 1], uniq_ids[K + 1];
-threadgroup uint4 tg_w[8][96];
-threadgroup T tg_s[8][32], tg_b[8][32];
-\(extraTG)threadgroup float* tg_tk_v = (threadgroup float*)tg_w;
-threadgroup uint* tg_tk_i = ((threadgroup uint*)tg_w) + SG_TK;
-threadgroup uint* tg_tk_b = ((threadgroup uint*)tg_w) + 2u * SG_TK;
-const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup, tid = sg * 32u + lane;
-{
-  const device T* xp = x + sg * 256u + lane * 8u;
-  float sum = 0.0f, xt[8];
-  _Pragma("clang loop unroll(full)")
-  for (int i = 0; i < 8; i += 4) {
-    const float x0 = float(xp[i]), x1 = float(xp[i+1]), x2 = float(xp[i+2]), x3 = float(xp[i+3]);
-    sum += x0 + x1 + x2 + x3;
-    xt[i] = x0; xt[i+1] = x1 / 64.0f; xt[i+2] = x2 / 16.0f; xt[i+3] = x3 / 4.0f;
-  }
-  _Pragma("clang loop unroll(full)")
-  for (int i = 0; i < 8; ++i) tg_xt[sg][i][lane] = xt[i];
-  tg_sum[sg][lane] = sum;
-}
-float lpk[MAX_E]; uint lbest[MAX_E], amask = 0u;\(selfCand ? " float pk0 = -metal::numeric_limits<float>::max();" : "")
-_Pragma("clang loop unroll(full)")
-for (uint e = 0u; e < MAX_E; ++e) {
-  const uint idx = tid + e * 256u, b = idx < uint(N_CAND) ? cand_best[idx] : 0xffffffffu;
-  const float pv = b != 0xffffffffu ? cand_peak[idx] : -INFINITY;
-  lbest[e] = b; lpk[e] = pv;
-  if (b != 0xffffffffu) { amask |= (1u << e);\(selfCand ? " pk0 = metal::max(pk0, pv);" : "") }
-}
-\(preBarrier1)
-\(localRanking)
-threadgroup_barrier(mem_flags::mem_threadgroup);
-\(midFinish)
-if (sg == 0u) {
-\(sg0Finish)
-\(mergeRanking)
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 const uint nu = tg_nu;

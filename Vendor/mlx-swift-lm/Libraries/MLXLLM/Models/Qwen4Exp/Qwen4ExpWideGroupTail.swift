@@ -109,10 +109,8 @@ enum Qwen4ExpWideGroupTail {
     }
 
     /// Split 0-spill wide-amortized shared down (`ST=4, R=2, NR=16`, `SG=8/12`) +
-    /// packet-specialized routed down (`C=1/2/3/4`, compact BF16 `xraw`, `R=4, NR=8`).
-    static func splitLaunches(
-        rows: Int, form: Int, r: Int, s: Int, nr: Int, packetBand: Bool = false
-    ) -> Launches? {
+    /// packet-specialized routed down (`C=1/2/4`, compact BF16 `xraw`, `R=4, NR=8`).
+    static func splitLaunches(rows: Int, form: Int, r: Int, s: Int, nr: Int) -> Launches? {
         guard enabled, splitEnabled, rows % 4 == 0, (16 ... 128).contains(rows), (0 ... 2).contains(form),
             r == 2 || r == 4, (1 ... 8).contains(s), nr >= 1, 2048 % (r * s * nr) == 0,
             let base = Qwen4ExpExpertTail.wideGroupedHeader(sb20i: form == 2)
@@ -143,13 +141,7 @@ enum Qwen4ExpWideGroupTail {
             name: "qwen4_wide_group_tail_reduce", inputNames: ["yp", "ys", "gate"],
             outputNames: ["y"], source: reduceSource,
             header: Qwen4ExpMoEFrontDedup.frontDedupHeader, ensureRowContiguous: true)
-        let originalJobs = loopPackets && s >= 2 ? (s == 4 ? min(112, 3 * rows) : min(160, 2 * rows + 32)) : (tall ? (8 * rows + 768) / 4 : 256)
-        // Visit a single down-projection tile over a contiguous band of
-        // expert packets. Pad only the dispatch grid, never the data.
-        let maxJobs = packetBand ? (tall ? 192 : 96) : originalJobs
-        let oldBand = maxJobs % 8 == 0 && s >= 2 && tall ? 8 : 1
-        let band = packetBand ? (tall ? 64 : 16) : oldBand
-        guard maxJobs % band == 0 else { return nil }
+        let maxJobs = loopPackets && s >= 2 ? (s == 4 ? min(112, 3 * rows) : min(160, 2 * rows + 32)) : (tall ? (8 * rows + 768) / 4 : 256)
         let tiles = 2048 / (r * s * nr)
         return Launches(
             route: routeLaunch(rows: rows, name: "qwen4_wide_group_tail_route"),
@@ -160,7 +152,7 @@ enum Qwen4ExpWideGroupTail {
             proj: routedKernel.prepare(
                 template: [
                     ("T", DType.bfloat16), ("N", 2048), ("R", r), ("S", s), ("NR", nr),
-                    ("TALL", tall ? 1 : 0), ("JG", maxJobs), ("BAND", band),
+                    ("TALL", tall ? 1 : 0), ("JG", maxJobs),
                 ],
                 grid: (32, s, tiles * maxJobs), threadGroup: (32, s, 1),
                 outputShapes: [[8 * rows, 2048]], outputDTypes: [.bfloat16]),
@@ -232,16 +224,9 @@ enum Qwen4ExpWideGroupTail {
         }
         if splitEnabled {
             let packetShapes = splitShapes + (loopPackets ? [(r: 4, s: 4, nr: 8)] : [])
-            var variants = packetShapes.map { (shape: $0, band: false) }
-            if loopPackets, rows >= 24, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_PACKET_BAND") {
-                variants.append(((r: 4, s: 2, nr: 8), true))
-            }
-            for (shape, band) in variants {
-                let kind = band ? "band" : "pkt"
-                let label = "\(kind)_r\(shape.r)s\(shape.s)n\(shape.nr)"
-                guard let l = splitLaunches(
-                    rows: rows, form: form, r: shape.r, s: shape.s, nr: shape.nr, packetBand: band
-                ) else {
+            for shape in packetShapes {
+                let label = "pkt_r\(shape.r)s\(shape.s)n\(shape.nr)"
+                guard let l = splitLaunches(rows: rows, form: form, r: shape.r, s: shape.s, nr: shape.nr) else {
                     notes.append("\(label) unavailable"); continue
                 }
                 let exact = (try? withError { _ in try matches(l, stock, banks, rows: rows) }) ?? false
@@ -465,78 +450,13 @@ enum Qwen4ExpWideGroupTail {
         }
         """
 
-    // The packet layout is shared by the grouped front and down projection.
-    // Order within an expert is free. Each original token/rank owns its result.
-    private static let packetOffsets = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PACKET_OFFSETS")
-    private static let packetRouteSource = """
-        constexpr uint SLOTS = uint(W) * 8u, PASSES = (SLOTS + 255u) / 256u;
-        constexpr uint ROOM = SLOTS + 3u * 256u;
-        const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
-        const uint tid = sg * 32u + lane;
-        threadgroup atomic_uint counts[256];
-        threadgroup uint base[256], totals[8];
-        // Each expert can leave at most three padding slots. Clear
-        // those slots too, including the last packet of a short bucket.
-        threadgroup ushort4 packet[ROOM / 4u];
-        for (uint k = tid; k < ROOM / 4u; k += 256u) packet[k] = ushort4(0);
-        atomic_store_explicit(&counts[tid], 0u, memory_order_relaxed);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint expert[PASSES], pos[PASSES];
-        _Pragma("clang loop unroll(full)")
-        for (uint q = 0; q < PASSES; ++q) {
-          const uint at = tid + 256u * q;
-          if (at < SLOTS) {
-            const uint e = idx[at] & 255u;
-            expert[q] = e;
-            pos[q] = atomic_fetch_add_explicit(&counts[e], 1u, memory_order_relaxed);
-          }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        // Count only whole packets. The dense slot offset is four times
-        // the packet offset, so we need only one prefix scan.
-        const uint count = atomic_load_explicit(&counts[tid], memory_order_relaxed);
-        const uint jobsHere = (count + 3u) / 4u;
-        const uint offset = simd_prefix_exclusive_sum(jobsHere);
-        if (lane == 31u) totals[sg] = offset + jobsHere;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        // Each SIMD group scans the eight totals without a second
-        // write to shared memory. Group zero publishes the final count.
-        const uint before = simd_prefix_exclusive_sum(lane < 8u ? totals[lane] : 0u);
-        const uint first = simd_broadcast(before, ushort(sg)) + offset;
-        if (tid == 8u) job_count[0] = before;
-        base[tid] = first * 4u;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        _Pragma("clang loop unroll(full)")
-        for (uint q = 0; q < PASSES; ++q) {
-          const uint at = tid + 256u * q;
-          if (at < SLOTS) {
-            // Atomic ticket positions are unique within an expert.
-            const uint dest = base[expert[q]] + pos[q];
-            ((threadgroup ushort*)packet)[dest] = ushort(at);
-          }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint q = 0; q < jobsHere; ++q) {
-          const uint n = min(4u, count - 4u * q);
-          const uint dst = first + q;
-          jobs[dst] = (tid << 8) | n;
-          const ushort4 group = packet[dst];
-          if constexpr (W <= 32) {
-            slots[dst] = as_type<uint>(uchar4(group));
-          } else {
-            ((device uint2*)slots)[dst] = as_type<uint2>(group);
-          }
-        }
-        """
-
     /// Expert packets over `rows` rows: `routeSource` up to 32 rows, else
     /// `tallRouteSource`, whose slot ids take 16 bits (two words per packet).
     static func routeLaunch(rows: Int, name: String) -> Launch {
         let tall = rows > 32
         let kernel = MLXFast.metalKernel(
-            name: name + (packetOffsets ? "_packet_offsets" : (tall ? "_tall" : "")), inputNames: ["idx"],
-            outputNames: ["jobs", "slots", "job_count"],
-            source: packetOffsets ? packetRouteSource : (tall ? tallRouteSource : routeSource),
+            name: name + (tall ? "_tall" : ""), inputNames: ["idx"],
+            outputNames: ["jobs", "slots", "job_count"], source: tall ? tallRouteSource : routeSource,
             header: "using namespace metal;\n", ensureRowContiguous: true)
         // At most 256 experts hold 8 * rows slots, so ceil(c / 4) sums to at
         // most (8 * rows + 3 * 256) / 4.
@@ -733,7 +653,7 @@ enum Qwen4ExpWideGroupTail {
         }
         """
 
-    // Split 0-spill shared down + packet-specialized routed down (C=1/2/3/4, compact BF16 xraw).
+    // Split 0-spill shared down + packet-specialized routed down (C=1/2/4, compact BF16 xraw).
     // Bit-identical to `tail_load_vector` + `gt_decode4/8` + `gt_qdot4/8` across all GT_FORM modes.
     static let splitPacketHeader = """
         template <typename T>
@@ -765,34 +685,27 @@ enum Qwen4ExpWideGroupTail {
             const device T* scores, const thread uint* sl, uint cnt,
             uint ebase, uint nb, uint lane, device T* yp) {
           ushort4 xraw[C][4];
-          float4 xfloat[C][4];
           float xsum[C];
           _Pragma("clang loop unroll(full)")
           for (uint j = 0; j < uint(C); ++j) {
-            xsum[j] = gt_load_bf16<T>(xr + sl[j] * 512u + lane * 16u, xraw[j]);
-          }
-          _Pragma("clang loop unroll(full)")
-          for (uint j = 0; j < uint(C); ++j) {
-            _Pragma("clang loop unroll(full)")
-            for (int h = 0; h < 4; ++h) xfloat[j][h] = float4(as_type<vec<T,4>>(xraw[j][h]));
+            if (j < cnt) {
+              xsum[j] = gt_load_bf16<T>(xr + sl[j] * 512u + lane * 16u, xraw[j]);
+            } else {
+              xsum[j] = 0.0f;
+              _Pragma("clang loop unroll(full)")
+              for (int h = 0; h < 4; ++h) xraw[j][h] = ushort4(0);
+            }
           }
         #if GT_FORM == 2
           const uint lut = mt_r[lane];
         #endif
-          // Each call has C live slots. Read the output gate once, before
-          // the row loop. The extra lanes only supply the reduction.
-          const uint owner = min(lane / uint(R), uint(C-1));
-          const uint slot = sl[owner];
-          const float gate = float(scores[slot]);
           #pragma clang loop unroll(disable)
           for (uint i = 0; i < uint(NR); ++i) {
             const uint n0 = nb + i * uint(R), first = ebase + n0;
         #if GT_FORM == 2
             const uint pw0 = lane < uint(R * 5) ? pk_r[(first + lane / 5u) * 5u + (lane % 5u)] : 0u;
         #endif
-            // The three-slot case needs a power-of-two butterfly.
-            // Its fourth row group participates with zero accumulators.
-            float acc[(C == 3 ? 4 : C) * R] = {};
+            float acc[C * R];
             _Pragma("clang loop unroll(full)")
             for (uint r = 0; r < uint(R); ++r) {
               const uint2 pw = uint2(*(const device packed_uint2*)(w_r + (first + r) * 64u + lane * 2u));
@@ -818,8 +731,8 @@ enum Qwen4ExpWideGroupTail {
                 const float4 wd1(float(da.y), float(db.y), float(dc.y), float(dd.y));
                 _Pragma("clang loop unroll(full)")
                 for (uint j = 0; j < uint(C); ++j) {
-                  const float4 vx0 = xfloat[j][2u * widx];
-                  const float4 vx1 = xfloat[j][2u * widx + 1u];
+                  const vec<T, 4> vx0 = as_type<vec<T, 4>>(xraw[j][2u * widx]);
+                  const vec<T, 4> vx1 = as_type<vec<T, 4>>(xraw[j][2u * widx + 1u]);
                   q[j] += (float(vx0[0]) * wd0.x + float(vx0[1]) * wd0.y + float(vx0[2]) * wd0.z + float(vx0[3]) * wd0.w);
                   q[j] += (float(vx1[0]) * wd1.x + float(vx1[1]) * wd1.y + float(vx1[2]) * wd1.z + float(vx1[3]) * wd1.w);
                 }
@@ -829,9 +742,10 @@ enum Qwen4ExpWideGroupTail {
             }
             // One butterfly per packet. Lane j*R+r writes row r of slot j.
             // Re-read the selected scalar to avoid an array indexed by lane.
-            const T value = T(qwen4_lane_sum<(C == 3 ? 4 : C) * R>(acc, lane));
-            if (lane < uint(C * R)) {
-              yp[slot * 2048u + n0 + lane % uint(R)] = T(float(value) * gate);
+            const T value = T(qwen4_lane_sum<C * R>(acc, lane));
+            if (lane < cnt * uint(R)) {
+              const uint j = lane / uint(R);
+              yp[sl[j] * 2048u + n0 + lane % uint(R)] = T(float(value) * float(scores[sl[j]]));
             }
           }
         }
@@ -910,11 +824,12 @@ enum Qwen4ExpWideGroupTail {
         }
         """
 
-    // Dedicated packet-specialized routed down (grid.z = JG * TILES, C=1/2/3/4).
+    // Dedicated packet-specialized routed down (grid.z = JG * TILES, C=1/2/4).
     static let splitRoutedSource = """
         constexpr uint TILES = uint(N) / uint(S * R * NR);
-        // BAND divides the job stride. The last pass may end inside a band.
-        constexpr uint B = uint(BAND);
+        // Consecutive groups now share a row tile and walk eight packets.
+        // Neighboring packets of a popular expert can share its cached words.
+        constexpr uint B = JG % 8 == 0 && S >= 2 && TALL != 0 ? 8u : 1u;
         const uint z = threadgroup_position_in_grid.z;
         const uint tile = (z / B) % TILES;
         const uint firstJob = (z / (B * TILES)) * B + z % B;
@@ -940,10 +855,8 @@ enum Qwen4ExpWideGroupTail {
         #else
         #define GT_R_ARGS xr, w_r, pk_r, mt_r, scores, sl, cnt, ebase, nb, lane, yp
         #endif
-        if (cnt == 4u) {
+        if (cnt > 2u) {
           gt_routed_packet<T, 4, R, NR>(GT_R_ARGS);
-        } else if (cnt == 3u) {
-          gt_routed_packet<T, 3, R, NR>(GT_R_ARGS);
         } else if (cnt == 2u) {
           gt_routed_packet<T, 2, R, NR>(GT_R_ARGS);
         } else {

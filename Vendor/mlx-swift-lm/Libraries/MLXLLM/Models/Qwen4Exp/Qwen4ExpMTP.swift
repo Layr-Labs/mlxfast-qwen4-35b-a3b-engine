@@ -2411,7 +2411,6 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     static let primeAhead = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_PRIME_AHEAD")
     /// Shorter prompt histories stay with the first round.
     static let primeAheadMinimumTokens = 16
-    static let primeHeadRoom = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_PRIME_HEADROOM")
 
     /// The final prompt chunk was observed: run the head over the queued
     /// prompt pairs now (the same `moduleForward` the first round would run
@@ -2445,18 +2444,6 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         let tokens =
             state.backlogTokens.count == 1
             ? state.backlogTokens[0] : concatenated(state.backlogTokens, axis: 1)
-        // Only a prompt-primed direct head can avoid a synchronous
-        // concat on its first draft. Keep all other row policies intact.
-        let length = tokens.dim(1)
-        if Self.primeHeadRoom, compactsHistory, length >= Self.cacheAllocationStep,
-            hidden.dtype == .bfloat16, mtp.layers.count == 1, !mtp.layers[0].hasPLE,
-            let attention = mtp.layers[0].selfAttn,
-            Qwen4ExpMTPFullSeqSDPA.canPrime(attention, positions: length),
-            state.caches.count == 1, let layer = state.caches[0] as? CBv2LayerCache,
-            layer.rows.count == 1, let row = layer.rows[0] as? CBv2FullSequenceKV
-        {
-            row.reserveInitialPrompt(length)
-        }
         // Only the cache arrays below are evaluated: no Q projection
         // (`Qwen4ExpPrimeQueryFree`, checked at load).
         _ = Qwen4ExpPrimeQueryFree.$active.withValue(Qwen4ExpPrimeQueryFree.enabled) {
@@ -4614,7 +4601,6 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
         state.postBreakWideBurst = 0
     }
 
-    static let openingLead = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_OPENING_LEAD")
     static let wideLeadEarly: Bool = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_LEAD_EARLY"] == "1"
     /// The next round's wide window, when the round in flight is a full copy
     /// and the record's gate passes on the counts finalize records if it holds.
@@ -4633,16 +4619,6 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
             state.copiesFullLongWindow, !state.roundCopyTiny,
             let copy = state.contextCopy
         else { return nil }
-        let shortfall = state.openingShortfall
-        let projectedOpening = Self.openingLead && depth + 1 == CBv2CopiedWide.opening
-            && width == CBv2CopiedWide.maximumWidth && state.roundCopy.count == depth
-            && state.copyWindowsHeld == 0 && state.copiedTokensHeld == 0
-            && state.copyWindowsBroken == 0 && state.copySpansBroken == 0
-            && state.nonCopyRounds == 0 && copy.count == state.committedHostEnd
-            && Qwen4ExpCopyPrefix.wideLeadLayers == 1 && Self.wideSeam
-        // Apply exactly the held opening's credit, then restore it before returning.
-        if projectedOpening { state.openingShortfall = 32 - (depth + 1) }
-        defer { state.openingShortfall = shortfall }
         let saved = (
             state.copyWindowsHeld, state.copiedTokensHeld, state.fullCopyStreak,
             state.copyPrefixMissCooldown,
@@ -4675,8 +4651,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
             && !Self.seamForbids(copy, ahead: depth + 1, width: width)
         // Below 48 held drafts `wideCopySpan` also needs the post-commit raw anchor match, which is
         // not known yet: no lead there (an unadopted lead ends leads for the request).
-        let early = state.copySpansBroken == 0 && state.copiedTokensHeld < 48
-            && !Self.wideLeadEarly && !projectedOpening
+        let early = state.copySpansBroken == 0 && state.copiedTokensHeld < 48 && !Self.wideLeadEarly
         (
             state.copyWindowsHeld, state.copiedTokensHeld, state.fullCopyStreak,
             state.copyPrefixMissCooldown,
@@ -4685,16 +4660,6 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
         guard opens, !early, let next = copy.wideContinuation(after: state.roundCopy, width: width),
             !next.contains(where: stopTokens.contains)
         else { return nil }
-        if projectedOpening {
-            // Validate the current drafts, the predicted bonus and the entire next
-            // window against the same seam. Adoption still requires the real tokens.
-            guard seamOpens, let source = copy.unambiguousOpening(
-                minLength: Qwen4ExpMTPContextCopy.maximumMatch, lookahead: depth + width,
-                margin: Self.wideSeamMargin),
-                source.prefix(depth).elementsEqual(state.roundCopy, by: { Int($0) == $1 }),
-                source.dropFirst(depth).elementsEqual(next, by: { Int($0) == $1 })
-            else { return nil }
-        }
         return next
     }
 
@@ -4807,9 +4772,6 @@ private enum Qwen4ExpMTPFullSeqSDPA {
     if let lc = c as? CBv2LayerCache, lc.rows.count == 1, let f = lc.rows[0] as? CBv2FullSequenceKV, f.directOffsetNeedsSync {
       lc.setRows(lc.rows); f.directOffsetNeedsSync = false
     }
-  }
-  static func canPrime(_ a: Qwen4ExpAttention, positions: Int) -> Bool {
-    positions < a.indexer.tokenBudget && lock.withLock({ active }) && okAttn(a)
   }
   private static func okAttn(_ a: Qwen4ExpAttention) -> Bool {
     Device.defaultDevice().deviceType == .gpu && a.attentionHeads == 16 && a.kvHeads == 2 && a.headDim == 256

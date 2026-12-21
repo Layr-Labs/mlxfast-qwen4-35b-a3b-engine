@@ -79,8 +79,8 @@ enum Qwen4ExpGDNPrefillSeq {
     }
 
     enum FastKind: String, CaseIterable, Sendable {
-        case p8v, p8g1, p8g2, p8g8, p8g16, p8d2, p8d4, p4v, p8i4, p8i8, p8next
-        var compact: Bool { self == .p8i4 || self == .p8i8 || self == .p8next }
+        case p8v, p8g1, p8g2, p8g8, p8g16, p8d2, p8d4, p4v, p8i4, p8i8
+        var compact: Bool { self == .p8i4 || self == .p8i8 }
         var rowsPerSG: Int { self == .p4v ? 8 : 4 }
         var tgSG: Int {
             switch self {
@@ -520,10 +520,6 @@ enum Qwen4ExpGDNPrefillSeq {
     private static func cachedFastLaunch(
         _ kind: FastKind, B: Int, T: Int, Hk: Int, Hv: Int, Dk: Int, Dv: Int, dtype: DType
     ) -> MLXFast.MLXFastKernel.Launch {
-        // Limit extra specialization to complete blocks. Other shapes use
-        // the same compact four-SIMD-group kernel tested in chooseFast.
-        let useBlocks = T > 0 && T <= 1024 && T % 128 == 0
-        let kind: FastKind = kind == .p8next && !useBlocks ? .p8i4 : kind
         let key = "\(kind.rawValue)_\(B)_\(T)_\(Hk)_\(Hv)_\(Dk)_\(Dv)_\(dtype)"
         return lock.withLock {
             if let l = fastLaunches[key] { return l }
@@ -537,14 +533,8 @@ enum Qwen4ExpGDNPrefillSeq {
                 fastKernels[kind] = built
                 return built
             }()
-            var args: [(String, any KernelTemplateArg)] = [
-                ("InT", dtype), ("Dk", Dk), ("Dv", Dv), ("Hk", Hk), ("Hv", Hv),
-            ]
-            if kind == .p8next {
-                args.append(("STEPS", T))
-            }
             let l = k.prepare(
-                template: args,
+                template: [("InT", dtype), ("Dk", Dk), ("Dv", Dv), ("Hk", Hk), ("Hv", Hv)],
                 grid: (32, Dv / kind.rowsPerSG, Hv * B),
                 threadGroup: (32, kind.tgSG, 1),
                 outputShapes: [[B, T, Hv, Dv], [B, Hv, Dv, Dk]],
@@ -664,93 +654,6 @@ enum Qwen4ExpGDNPrefillSeq {
 }
 
 private func gdnPrefillFastSource(_ kind: Qwen4ExpGDNPrefillSeq.FastKind) -> String {
-    if kind == .p8next {
-        // As in p8i4, each row uses eight lanes with sixteen keys each.
-        // Adjacent lanes now cover adjacent V rows. Move both butterflies
-        // to bits 1..3 so the additions keep exactly the same order.
-        // Load the next step during the independent output reduction.
-        return """
-            constexpr int T = STEPS;
-            const uint n = threadgroup_position_in_grid.z;
-            const uint hv = n % Hv, hk = hv / (Hv / Hk), b = n / Hv;
-            const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
-            const uint lr = (lane >> 1u) & 7u, rg = (lane & 1u) + ((lane >> 4u) << 1u);
-            const uint dv = (threadgroup_position_in_grid.y * 4u + sg) * 4u + rg;
-            const uint qk = (b * T * Hk + hk) * Dk + lr * 16u;
-            const uint vy = (b * T * Hv + hv) * Dv + dv;
-            const uint gb = b * T * Hv + hv;
-            const uint sb = (n * Dv + dv) * Dk + lr * 16u;
-            float4 st[4];
-            #pragma clang loop unroll(full)
-            for (int c = 0; c < 4; ++c) st[c] = *(const device float4*)(state_in + sb + c * 4);
-            if (T > 0) {
-              uint4 nk0 = *(const device uint4*)(k + qk);
-              uint4 nk1 = *(const device uint4*)(k + qk + 8);
-              uint4 nq0 = *(const device uint4*)(q + qk);
-              uint4 nq1 = *(const device uint4*)(q + qk + 8);
-              float ng = g[gb], nb = beta[gb], nv = float(v[vy]);
-              #pragma clang loop unroll_count(2)
-              for (int t = 0; t < T; ++t) {
-                const uint4 kr0 = nk0, kr1 = nk1, qr0 = nq0, qr1 = nq1;
-                const float gt = ng, bt = nb, vt = nv;
-                float kv;
-                {
-                  #pragma clang fp reassociate(off)
-                  #pragma clang fp contract(off)
-                  float kc[4];
-                  #pragma clang loop unroll(full)
-                  for (int c = 0; c < 4; ++c) {
-                    const uint2 kw = (c == 0) ? kr0.xy : (c == 1) ? kr0.zw : (c == 2) ? kr1.xy : kr1.zw;
-                    const float4 kf = float4(as_type<vec<InT,4>>(kw));
-                    st[c][0] *= gt;
-                    float cs = 0.0f + st[c][0] * kf[0], cp = 0.0f;
-                    #pragma clang loop unroll(full)
-                    for (int i = 1; i < 4; ++i) {
-                      st[c][i] *= gt;
-                      float pr = st[c][i] * kf[i], cr = pr - cp, ns = cs + cr;
-                      cp = (ns - cs) - cr; cs = ns;
-                    }
-                    kc[c] = cs;
-                  }
-                  kv = (kc[0] + kc[1]) + (kc[2] + kc[3]);
-                }
-                kv += simd_shuffle_xor(kv, 2); kv += simd_shuffle_xor(kv, 4); kv += simd_shuffle_xor(kv, 8);
-                const float delta = (vt - kv) * bt;
-                // The last iteration preloads row zero and discards it.
-                const uint step = uint(t + 1 == T ? 0 : t + 1);
-                const uint next = qk + step * (Hk * Dk);
-                nk0 = *(const device uint4*)(k + next);
-                nk1 = *(const device uint4*)(k + next + 8);
-                nq0 = *(const device uint4*)(q + next);
-                nq1 = *(const device uint4*)(q + next + 8);
-                ng = g[gb + step * Hv];
-                nb = beta[gb + step * Hv];
-                nv = float(v[vy + step * (Hv * Dv)]);
-                float oc[4];
-                #pragma clang loop unroll(full)
-                for (int c = 0; c < 4; ++c) {
-                  const uint2 kw = (c == 0) ? kr0.xy : (c == 1) ? kr0.zw : (c == 2) ? kr1.xy : kr1.zw;
-                  const uint2 qw = (c == 0) ? qr0.xy : (c == 1) ? qr0.zw : (c == 2) ? qr1.xy : qr1.zw;
-                  const float4 kf = float4(as_type<vec<InT,4>>(kw));
-                  const float4 qf = float4(as_type<vec<InT,4>>(qw));
-                  float co = 0.0f;
-                  #pragma clang loop unroll(full)
-                  for (int i = 0; i < 4; ++i) { st[c][i] += kf[i] * delta; co += st[c][i] * qf[i]; }
-                  oc[c] = co;
-                }
-                float out;
-                {
-                  #pragma clang fp reassociate(off)
-                  out = (oc[0] + oc[1]) + (oc[2] + oc[3]);
-                }
-                out += simd_shuffle_xor(out, 2); out += simd_shuffle_xor(out, 4); out += simd_shuffle_xor(out, 8);
-                if (lr == 0) y[vy + uint(t) * (Hv * Dv)] = InT(out);
-              }
-            }
-            #pragma clang loop unroll(full)
-            for (int c = 0; c < 4; ++c) *(device float4*)(state_out + sb + c * 4) = st[c];
-            """
-    }
     if kind == .p4v {
         return """
             const int T = q_shape[1];

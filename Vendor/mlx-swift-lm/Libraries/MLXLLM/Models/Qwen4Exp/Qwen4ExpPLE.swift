@@ -1770,8 +1770,6 @@ final class Qwen4ExpPLELayer: Module {
         return addResidual ? hidden + result : result
     }
 
-    private static let windowViews = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PLE_WINDOW_VIEWS")
-
     /// Per-position conv/SSM stacks for Lightning MTP rectangular verify.
     /// Same recurrence as `cbv2Forward`; commit picks the accepted column.
     func cbv2ForwardCaptured(
@@ -1861,11 +1859,7 @@ final class Qwen4ExpPLELayer: Module {
         // partial acceptance from the two input strips. Both convolution
         // forms have already been checked by the PLE preparation step.
         let context = tables.contextLen
-        // The wide compact path must have passed the convolution checks
-        // for this channel count and this exact number of positions.
-        if batch == 1, context > 0, shortConvStateLen > 0,
-            (2 ... 4).contains(width)
-                || Qwen4ExpPLEConvKernel.compactReplayChecked(channels: hidden.dim(-1), width: width),
+        if batch == 1, (2 ... 4).contains(width), context > 0, shortConvStateLen > 0,
             Qwen4ExpGDNDeferred.active(positions: width),
             let fast = Qwen4ExpPLEConvKernel.applyForward(
                 hidden: hidden, gated: gated, normed: normed, convState: convState,
@@ -1904,51 +1898,6 @@ final class Qwen4ExpPLELayer: Module {
                 preconditionFailure("Qwen4 PLE compact replay stage failed: \(error)")
             }
             return fast.output
-        }
-        // Wide fallback. A prefix ending at position p reads state rows
-        // p+1 through p+stateLen, all in the same read-only contiguous strip.
-        // The last prefix ends at the last row. Preserve the transaction mode.
-        if batch == 1, width > Qwen4ExpPLEFusedChains.maximumWidth,
-            Self.windowViews, CBv2CopiedWide.widths.contains(width),
-            context > 0, shortConvStateLen > 0, !fused,
-            Qwen4ExpDecodeProfile.dumpDirectory == nil,
-            convState.shape == [1, shortConvStateLen, hidden.dim(-1)],
-            normed.shape == hidden.shape, hidden.dim(1) == width,
-            history.shape == [1, width + context]
-        {
-            let channels = hidden.dim(-1)
-            let strip = concatenated([convState, normed], axis: 1)
-            let conv = asStrided(
-                strip, [width, shortConvStateLen, channels],
-                strides: [channels, channels, 1], offset: channels)
-            let ssm = asStrided(
-                history.asType(.float32), [width, 1, 1, context],
-                strides: [1, context, context, 1], offset: 1)
-            let replay = Qwen4ExpGDNDeferred.active(positions: width)
-            do {
-                if replay {
-                    try Qwen4ExpGDNDeferred.stageAsReplay(
-                        recurrentState[0], modelLayerIndex: pleIndex, positions: width,
-                        convStack: conv, ssmStack: ssm)
-                } else {
-                    try recurrentState[0].stageCaptured(
-                        modelLayerIndex: pleIndex, conv: conv, ssm: ssm, positions: width)
-                }
-            } catch {
-                preconditionFailure("Qwen4 PLE view stage failed at layer \(modelLayerIndex): \(error)")
-            }
-            // A verified forward convolution also works without deferred GDN.
-            // A replay that reached this point already missed the fast route.
-            if !replay, Qwen4ExpPLEConvKernel.compactReplayChecked(channels: channels, width: width),
-                let fast = Qwen4ExpPLEConvKernel.applyForward(
-                    hidden: hidden, gated: gated, normed: normed, convState: convState,
-                    conv1d: conv1d, shortConvStateLen: shortConvStateLen,
-                    convDilation: convDilation, addResidual: addResidual)
-            {
-                return fast.output
-            }
-            let branch = gated + silu(conv1d(strip))
-            return addResidual ? hidden + branch : branch
         }
         if let fast = Qwen4ExpPLEConvKernel.applyCaptured(
             hidden: hidden, gated: gated, normed: normed, convState: convState,

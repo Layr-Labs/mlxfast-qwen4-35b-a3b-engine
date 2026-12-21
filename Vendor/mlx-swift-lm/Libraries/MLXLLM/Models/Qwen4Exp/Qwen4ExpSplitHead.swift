@@ -760,27 +760,26 @@ if (hit != 0u) atomic_store_explicit(&list[1u + at], row | (open << 18u), memory
 const uint lane = thread_index_in_simdgroup, total = list[0];
 constexpr int B4 = K4 / 256, B2 = K2 / 256;
 uint scored = 0u;
-_Pragma("clang loop unroll(disable)")
 for (uint i = threadgroup_position_in_grid.x; i < total; i += uint(WORKERS)) {
 const uint item = list[1u + i], row = item & 0x3ffffu, open = item >> 18u;
 const device ushort* codes = (const device ushort*)(r2 + row * uint(K2 / 4));
 const device half2* fine = (const device half2*)rs + row * uint(B2);
-// A list entry can be open at several positions. Visit set bits
-// in increasing order, decoding the fine codes only where needed.
-for (uint mask = open; mask != 0u; mask &= mask - 1u) {
-const uint t = ctz(mask);
-const uint bar = seeds[t];
+float4 q[B2][2];
+for (int b = 0; b < B2; ++b) {
+const uint4 c = uint4(uint(codes[b * 32 + int(lane)]));
+const float s = float(fine[b].x);
+q[b][0] = (float4((c >> uint4(0, 2, 4, 6)) & 3u) - 1.5f) * s;
+q[b][1] = (float4((c >> uint4(8, 10, 12, 14)) & 3u) - 1.5f) * s;
+}
+for (uint t = 0; t < 8u; ++t) {
+if ((open & (1u << t)) == 0u) continue;
 const device float* mt = meta + t * 24u;
 if (isfinite(mt[8])) {
 float more = 0.0f, less = 0.0f;
-_Pragma("clang loop unroll(full)") for (int b = 0; b < B2; ++b) {
-const uint4 c = uint4(uint(codes[b * 32 + int(lane)]));
-const float s = float(fine[b].x);
-const float4 q0 = (float4((c >> uint4(0, 2, 4, 6)) & 3u) - 1.5f) * s;
-const float4 q1 = (float4((c >> uint4(8, 10, 12, 14)) & 3u) - 1.5f) * s;
+for (int b = 0; b < B2; ++b) {
 const device half4* x =
 (const device half4*)(scan_x + t * 2048u + uint(K4 + b * 256) + lane * 8u);
-more += dot(q0, float4(x[0])) + dot(q1, float4(x[1]));
+more += dot(q[b][0], float4(x[0])) + dot(q[b][1], float4(x[1]));
 less += float(fine[b].y) * mt[B4 + b];
 }
 more = simd_sum(more);
@@ -789,7 +788,7 @@ const uint key = uint(limits[row * 8u + t]);
 const float was = float(as_type<bfloat>(ushort(key >= 0x8000u ? key ^ 0x8000u : ~key)));
 const float now = was + metal::abs(was) * 0x1p-8f
 + (more - less * (1.0f - 0x1p-10f) + 0x1p-18f) * mt[8];
-if (isfinite(now) && plane_key(T(now)) < bar) continue;
+if (isfinite(now) && plane_key(T(now)) < seeds[t]) continue;
 }
 ++scored;
 const T value = T(plane_exact_row_raw<T>(w, scales, biases, terms, row, t, lane));
@@ -799,7 +798,7 @@ atomic_store_explicit(&state[32u + t], 1u, memory_order_relaxed);
 continue;
 }
 const uint key = plane_key(value);
-if (key < bar) continue;
+if (key < seeds[t]) continue;
 atomic_fetch_max_explicit(&state[t * 4u + (row >> 16u)],
 (key << 16) | (65535u - (row & 65535u)), memory_order_relaxed);
 }

@@ -1557,9 +1557,7 @@ final class Qwen4ExpAttention: Module {
             } : (folded?[0] ?? qwen4Linear(qProj, x))
         let qSplit = q.reshaped(B, L, attentionHeads, -1).split(parts: 2, axis: -1)
         let qsaType = Qwen4ExpNativeSparseGQA.activationType(x.dtype)
-        let joinedKeys = denseIndexKeyOnly && folded == nil && Qwen4ExpWideWindow.rows == L
-            ? Qwen4ExpWideWindow.keyProjections(self, x) : nil
-        let keyProjection = (folded?[1] ?? joinedKeys?[0] ?? qwen4Linear(kProj, x)).reshaped(B, L, kvHeads, -1)
+        let keyProjection = (folded?[1] ?? qwen4Linear(kProj, x)).reshaped(B, L, kvHeads, -1)
         // B1 text positions: the q/k norms and the rope in one launch
         // (`Qwen4ExpQSAQKKernel`, the same values); `attendProjected` then
         // skips its rope.
@@ -1590,8 +1588,7 @@ final class Qwen4ExpAttention: Module {
             ? copyCache.project(self, x, offsets: cache.positionOffsets) : nil
         let keys =
             copied?.keys ?? prepared?.keys ?? kNorm(keyProjection).transposed(0, 2, 1, 3).asType(qsaType)
-        let valueProjection = copied?.values ?? folded?[2] ?? joinedKeys?[1] ?? qwen4Linear(vProj, x)
-        let values = valueProjection.reshaped(B, L, kvHeads, -1)
+        let values = (copied?.values ?? folded?[2] ?? qwen4Linear(vProj, x)).reshaped(B, L, kvHeads, -1)
             .transposed(0, 2, 1, 3)
             .asType(qsaType)
         var alreadyGated = false
@@ -1608,9 +1605,7 @@ final class Qwen4ExpAttention: Module {
             let rawIndexKeysArg: MLXArray?
             if denseIndexKeyOnly {
                 indexProjectionArg = nil
-                if let joinedKeys {
-                    rawIndexKeysArg = joinedKeys[2]
-                } else if let copied {
+                if let copied {
                     rawIndexKeysArg = copied.index
                 } else if let f = folded {
                     if denseFoldKeyLinear != nil || localDenseFold != nil || tile3 != nil {
@@ -5788,11 +5783,9 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         Qwen4ExpWideWindow.prepareWideQ8(model.layers)
         Qwen4ExpHCPrefillNax.preCheckStaged(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCPrefillNax.preCheckLate(model.layers.first?.attnHyperConnection)
-        Qwen4ExpHCPrefillNax.prepareResident(model.layers)
         Qwen4ExpHCFused.preCheckSharedBranch(model.layers.first?.attnHyperConnection.hcNorm)
         Qwen4ExpHCFused.preCheckDoubleInject(model.layers.first?.attnHyperConnection.hcNorm)
         Qwen4ExpHCPrefillDown.preCheck(model.layers.first?.attnHyperConnection)
-        Qwen4ExpHCPrefillDown.prepareResident(model.layers)
         Qwen4ExpFinalHCFused.preCheck(model.hyperConnectionMixer)
         Qwen4ExpLastLayerTail.preCheckTail320(model.layers.last)
         Qwen4ExpLastLayerTail.preCheckOneRowMoE(model.layers.last)
