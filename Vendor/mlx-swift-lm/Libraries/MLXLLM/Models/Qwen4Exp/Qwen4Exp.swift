@@ -5822,7 +5822,8 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         Qwen4ExpHCFused.preCheckQuadUpmix(model.layers.prefix(3).map(\.attnHyperConnection))
         Qwen4ExpHCFused.preCheckPairUpmix8(
             model.layers.prefix(3).flatMap { [$0.attnHyperConnection, $0.mlpHyperConnection] })
-        Qwen4ExpHCFused.prepareWideHC(model.layers, hcWindow: hcWindow)
+        Qwen4ExpHCFused.prepareWideHC(
+            model.layers, hcWindow: hcWindow, finalMixer: model.hyperConnectionMixer)
         Qwen4ExpWideWindow.prepareWideQ8(model.layers)
         Qwen4ExpHCPrefillNax.preCheckStaged(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCPrefillNax.preCheckLate(model.layers.first?.attnHyperConnection)

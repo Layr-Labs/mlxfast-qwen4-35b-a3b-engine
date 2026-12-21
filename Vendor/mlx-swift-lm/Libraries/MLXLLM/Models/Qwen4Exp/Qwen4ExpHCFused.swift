@@ -4920,14 +4920,43 @@ else {
         return WideSet(proj: proj, up: up, sums: true)
     }
 
-    static func prepareWideHC(_ layers: [Qwen4ExpDecoderLayer], hcWindow: Qwen4ExpHCWindow) {
+    private static func packable(_ q: QuantizedLinear, scales shape: [Int]) -> Bool {
+        guard let biases = q.biases else { return false }
+        guard q.weight.dtype == .uint32 else { return false }
+        guard q.scales.shape == shape, q.scales.dtype == .bfloat16 else { return false }
+        return biases.shape == shape && biases.dtype == .bfloat16
+    }
+
+    /// The final mixer when its two projections have the layer mixers' shapes, for
+    /// their fragment tables: it runs the launches selected for them.
+    /// `DARKBLOOM_QWEN4_FINAL_HC_FRAGMENTS=0` leaves it out, so it misses them.
+    private static func finalMixerBank(_ mixer: Qwen4ExpGatedResidual?) -> [Qwen4ExpGatedResidual] {
+        guard Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FINAL_HC_FRAGMENTS"), let mixer,
+            let down = mixer.inputMixWeightDown as? QuantizedLinear,
+            let up = mixer.inputMixWeightUp as? QuantizedLinear,
+            down.bits == 8, up.bits == 8, down.groupSize == 64, up.groupSize == 64,
+            down.mode == .affine, up.mode == .affine, down.bias == nil, up.bias == nil,
+            down.weight.shape == [256, 2048], up.weight.shape == [8192, 64],
+            // One bank that cannot be packed would cost every mixer its table.
+            packable(down, scales: [256, 128]), packable(up, scales: [8192, 4])
+        else { return [] }
+        return [mixer]
+    }
+
+    static func prepareWideHC(
+        _ layers: [Qwen4ExpDecoderLayer], hcWindow: Qwen4ExpHCWindow,
+        finalMixer: Qwen4ExpGatedResidual? = nil
+    ) {
         launchCacheLock.withLock { wideHCSets = [:] }
         guard wideHCMode != "off", !CBv2CopiedWide.widths.isEmpty, Qwen4ExpWideWindow.raceMode != "off",
             Device.defaultDevice().deviceType == .gpu, let hc4 = hcWindow.window(rows: 4)
         else { return }
         let mixers = layers.flatMap { [$0.attnHyperConnection, $0.mlpHyperConnection] }
-        let matrix = WideDown.prepare(mixers)
-        let liftBank = WideDown.prepare(mixers, up: true)
+        // The tables and their bit checks take the final mixer too; the timing
+        // below stays on the layer mixers.
+        let banked = mixers + finalMixerBank(finalMixer)
+        let matrix = WideDown.prepare(banked)
+        let liftBank = WideDown.prepare(banked, up: true)
         var expandedLift: Qwen4ExpWideWindow.MatrixBank?
         if let liftBank, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_Q8_EXPANDED"),
             CBv2CopiedWide.widths.contains(where: { $0 == 104 || $0 == 128 })
@@ -5020,7 +5049,7 @@ else {
             if let matrix, let down = WideDown.make(w, bank: matrix),
                 var candidate = cands.first(where: { $0.name == "lane_quarters" })?.set
                     ?? cands.first(where: { $0.name == "lane_sums" })?.set,
-                down.agrees(mixers, inputs: samples.map { $0.0 }, using: candidate.proj)
+                down.agrees(banked, inputs: samples.map { $0.0 }, using: candidate.proj)
             {
                 candidate.down = down
                 cands.append((name: "down_fragments", set: candidate))
@@ -5028,7 +5057,7 @@ else {
             if let liftBank, let lift = WideUp.make(w, bank: liftBank),
                 var candidate = cands.first(where: { $0.name == "lane_quarters" })?.set
                     ?? cands.first(where: { $0.name == "lane_sums" })?.set,
-                lift.agrees(mixers, inputs: samples.map { $0.0 }, using: candidate.up)
+                lift.agrees(banked, inputs: samples.map { $0.0 }, using: candidate.up)
             {
                 candidate.lift = lift
                 cands.append((name: "up_fragments", set: candidate))
@@ -5037,7 +5066,7 @@ else {
                     cands.append((name: "both_fragments", set: candidate))
                     if (w == 104 || w == 128), let expandedLift,
                         let alt = WideUp.make(w, bank: expandedLift),
-                        alt.agrees(mixers, inputs: samples.map { $0.0 }, using: candidate.up)
+                        alt.agrees(banked, inputs: samples.map { $0.0 }, using: candidate.up)
                     {
                         candidate.lift = alt
                         cands.append((name: "expanded_fragments", set: candidate))
@@ -5051,8 +5080,8 @@ else {
                     ?? cands.first(where: { $0.name == "lane_sums" })?.set,
                 let down = WideDown.make(w, bank: matrix, small: true),
                 let lift = WideUp.make(w, bank: liftBank, small: true),
-                down.agrees(mixers, inputs: samples.map { $0.0 }, using: candidate.proj),
-                lift.agrees(mixers, inputs: samples.map { $0.0 }, using: candidate.up)
+                down.agrees(banked, inputs: samples.map { $0.0 }, using: candidate.proj),
+                lift.agrees(banked, inputs: samples.map { $0.0 }, using: candidate.up)
             {
                 candidate.down = down
                 candidate.lift = lift

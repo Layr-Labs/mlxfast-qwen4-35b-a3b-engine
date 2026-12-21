@@ -504,7 +504,8 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
             let shared = (k == 2048 && n == 512) || (k == 512 && n == 2048)
             guard group == 64 || (group == 128 && shared),
                 shared || mixer || extra || (k == 2048 && (n == 12352 || n == 8192 || n == 512 || n == 128)) || (k == 4096 && n == 2048),
-                !all.isEmpty, all.count <= (mixer || group == 128 ? 80 : 64), Device.defaultDevice().deviceType == .gpu
+                // 40 layers of two mixers, and the final one.
+                !all.isEmpty, all.count <= (mixer || group == 128 ? 81 : 64), Device.defaultDevice().deviceType == .gpu
             else { return nil }
             let stream = StreamOrDevice.default
             let bytes = n * k + n * (k / 64) * 4
@@ -1400,6 +1401,9 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
     /// `DARKBLOOM_QWEN4_WIDE_QSA_KEY=0` keeps the index key projection in 16-row chunks.
     static let wideQSAKey = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_QSA_KEY")
     static let widePLEValue = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_PLE_VALUE")
+    /// The PLE key projection is in the checked set and has its own table. `0`: it
+    /// still runs the launches selected for its shape, but misses every table.
+    static let widePLEKey = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_PLE_KEY")
 
     // Dense attention also needs the raw key used to update its index. Keep
     // three independent destinations and the normal eight-row dot products.
@@ -2171,6 +2175,9 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
                 if wideQSAKey, Qwen4ExpDenseIndexKeyOnly.isEnabled { add(a.indexer.denseKeyOnlyLinear()) }
             }
         }
+        // The PLE key projection has the query projections' shape and runs on their
+        // launches. After them, so their own places in the races do not move.
+        if widePLEKey { for l in layers { add(l.ple?.keyProj) } }
         func base(_ q: QuantizedLinear, _ x: MLXArray) -> MLXArray {
             let w = x.dim(1)
             return $rows.withValue(0) {

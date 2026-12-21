@@ -1500,6 +1500,10 @@ extension Qwen4ExpVerifyTile8 {
         if ["0", "false", "no", "off"].contains(r) { return "off" }
         return r == "inter" ? "inter" : (["sb20", "force", "1", "true", "on", "yes"].contains(r) ? "sb20" : "race")
     }()
+    /// `DARKBLOOM_QWEN4_Q8_SB_OUT_SB20=1`: `sb20` may win an output projection again.
+    private static let outputSB20Off: Bool = !["1", "true", "yes", "on"].contains(
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_Q8_SB_OUT_SB20"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "")
     private struct Q8SBEntry: @unchecked Sendable {
         let w: MLXArray; let s: MLXArray; let b: MLXArray
         var inter: MLXArray?; var sb20: MLXArray?; var meta: MLXArray?
@@ -1661,7 +1665,11 @@ inline void q8_sb20i_r8(const device T* x,const device T* x2,const device uint* 
             return want
         }
         let r1 = interOK ? coldRace(count: count) { run($0 ? 1 : 0, $1) } : (false, 1.0)
-        let r2 = sb20OK ? coldRace(count: count) { run($0 ? 2 : 0, $1) } : (false, 1.0)
+        var r2 = sb20OK ? coldRace(count: count) { run($0 ? 2 : 0, $1) } : (false, 1.0)
+        // The narrow output projections keep their race but not an `sb20` pick: it won by
+        // chance in about one load of three, and whole narrow decodes were then about 1 %
+        // slower.
+        if outputSB20Off, lbl.hasPrefix("out_proj"), !lbl.hasSuffix("r8") { r2.0 = false }
         let (w, vs): (Int, String) = (r1.0 && r2.0) ? { let x = coldRace(count: count) { run($0 ? 2 : 1, $1) }; return (x.0 ? 2 : 1, String(format: " sb20/inter=%.4f", x.1)) }() : (r2.0 ? 2 : (r1.0 ? 1 : 0), "")
         FileHandle.standardError.write(Data(String(format: "[qwen4-q8-sb] %@ (%d): inter=%.4f sb20=%.4f%@ -> %@\n", lbl, count, r1.1, r2.1, vs, w == 2 ? "sb20" : (w == 1 ? "inter" : "dense")).utf8))
         return w

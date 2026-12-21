@@ -85,6 +85,13 @@ enum Qwen4ExpGDNDeferred {
         return !["0", "false", "no", "off"].contains(raw ?? "")
     }()
 
+    /// The replay binds the previous tape as it is: a launch's whole output, rows
+    /// `a ..< b` of one with a leading 1, or a concatenation, all dense. MLX's
+    /// `contiguous` copies a dense array too when its buffer came back from the
+    /// cache more than 16 KB too large. `DARKBLOOM_QWEN4_GDN_TAPE_IN_PLACE=0`
+    /// keeps the call.
+    static let tapeInPlace = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_TAPE_IN_PLACE")
+
     /// Maximum cumulative previous accepted steps replayed in registers inside
     /// `stepWithPrevReplay` before materializing a standalone `fold` flush.
     static let maxFusedReplayKeep = 6
@@ -403,9 +410,11 @@ enum Qwen4ExpGDNDeferred {
                 ],
                 outputDTypes: [.bfloat16, .bfloat16, .float32, .bfloat16, .float32])
         }
+        let boundTape: MLXArray = tapeInPlace ? prevTape : contiguous(prevTape)
+        let boundGB: MLXArray = tapeInPlace ? prevTapeGB : contiguous(prevTapeGB)
         var inputs = [
             qkv, z, a, b, convState, convWeight, baseSSM, aLog, dtBias, qScale.reshaped([1]),
-            normWeight, epsilon, contiguous(prevTape), contiguous(prevTapeGB),
+            normWeight, epsilon, boundTape, boundGB,
         ]
         if usePacked { inputs.append(keepScalars[prevKeep - 1]) }
         let o = launch(inputs)
