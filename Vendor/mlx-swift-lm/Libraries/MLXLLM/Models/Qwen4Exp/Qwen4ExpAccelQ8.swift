@@ -37,8 +37,14 @@ enum Qwen4ExpAccelQ8 {
     static let enabled = !["0", "false", "off", "no"].contains(mode)
     static let three = mode == "three"
     /// `redo` with the octet sums from `rows` and a shorter form of its products; `DARKBLOOM_QWEN4_WIDE_Q8_BRIEF_REDO=0`: as before.
-    static let brief = !["0", "false", "off", "no"].contains(
-        (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_Q8_BRIEF_REDO"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    private static func flagOn(_ key: String) -> Bool {
+        let raw = (Qwen4ExpEnvironment.snapshot[key] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw)
+    }
+    static let brief = flagOn("DARKBLOOM_QWEN4_WIDE_Q8_BRIEF_REDO")
+    static let colRedoEnabled = enabled && brief && flagOn("DARKBLOOM_QWEN4_WIDE_Q8_COL_REDO")
+    static let extraTilesEnabled = enabled && flagOn("DARKBLOOM_QWEN4_WIDE_Q8_TILES")
 
     /// One projection's immutable tables, made once at load.
     struct Table {
@@ -113,8 +119,13 @@ enum Qwen4ExpAccelQ8 {
     static let queryPartsEnabled = brief && !["0", "false", "off", "no"].contains(
         (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_QSA_PARTS"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
 
+    struct TileSpec: Hashable {
+        let mt, nt, sg: Int
+    }
+
     struct Plan {
         let w: Int, k: Int, n: Int
+        let label: String
         let rows, product, redo: Launch
         /// The product again, with the places of its results compared (CHECK).
         let checked: Launch
@@ -261,6 +272,24 @@ enum Qwen4ExpAccelQ8 {
         return (site, plan)
     }
 
+    static func candidateSpecs(w: Int, k: Int, n: Int) -> [(TileSpec, Bool)] {
+        let p = rowsLaunched(w)
+        let def = tile(p)
+        let defTile = TileSpec(mt: def.0, nt: def.1, sg: def.2)
+        var out: [(TileSpec, Bool)] = [(defTile, false)]
+        if colRedoEnabled && k == 2048 {
+            out.append((defTile, true))
+        }
+        if extraTilesEnabled && k == 2048 {
+            if p == 128 && n % 64 == 0 {
+                out.append((TileSpec(mt: 64, nt: 64, sg: 4), colRedoEnabled))
+            } else if p == 64 || p == 96 {
+                out.append((TileSpec(mt: 32, nt: 32, sg: 2), colRedoEnabled))
+            }
+        }
+        return out
+    }
+
     /// Builds the tables, compares every layer at every width with the kernel that serves it now, bit for bit, and keeps
     /// a width where it is also faster. Any failure leaves the shape or the width to that kernel.
     static func prepare(
@@ -286,42 +315,112 @@ enum Qwen4ExpAccelQ8 {
         guard let made, made.count == all.count else { return say("no table: a layer is outside the checked range") }
         var kept = [[Int]: Plan]()
         for w in widths where served.contains(w) {
-            guard let plan = makePlan(w: w, k: k, n: n), let now = incumbent(w) else {
-                say("W=\(w) -> not tried: no tile or no present kernel")
+            guard let now = incumbent(w) else {
+                say("W=\(w) -> not tried: no present kernel")
                 continue
             }
             let xs = probes(w: w, k: k)
-            guard let first = made[ObjectIdentifier(all[0].0)], (try? withError { _ in try plan.placesAgree(xs[0], first.table) }) == true else {
+            guard let first = made[ObjectIdentifier(all[0].0)] else { continue }
+            var tileOK = [TileSpec: Bool]()
+            var candidates = [Plan]()
+            for (ts, useCol) in candidateSpecs(w: w, k: k, n: n) {
+                guard let plan = makePlan(w: w, k: k, n: n, tile: ts, colRedo: useCol) else { continue }
+                let ok: Bool
+                if let cached = tileOK[ts] {
+                    ok = cached
+                } else {
+                    let agreed = (try? withError { _ in try plan.placesAgree(xs[0], first.table) }) == true
+                    tileOK[ts] = agreed
+                    ok = agreed
+                }
+                if ok { candidates.append(plan) }
+            }
+            guard !candidates.isEmpty else {
                 say("W=\(w) -> not tried: the products do not place their results alike")
                 continue
             }
-            func got(_ i: Int, _ x: MLXArray) -> [MLXArray] {
+            func evalWhole(_ plan: Plan, _ i: Int, _ x: MLXArray) -> [MLXArray] {
                 made[ObjectIdentifier(all[i].0)].flatMap { plan(x, $0.table) }.map { [$0] } ?? []
+            }
+            func evalRace(_ plan: Plan, _ i: Int, _ x: MLXArray) -> [MLXArray] {
+                guard let site = made[ObjectIdentifier(all[i].0)] else { return [] }
+                if !plan.parts.isEmpty {
+                    return plan.apart(x, site.table, nil, lastFirst: n == 12_352)?.parts ?? []
+                }
+                return plan(x, site.table).map { [$0] } ?? []
             }
             func want(_ i: Int, _ x: MLXArray) -> [MLXArray] { now([x, all[i].0.weight, all[i].0.scales, all[i].1]) }
             var differs = ""
-            let wins = (try? withError { fault -> Bool in
+            let picked: Plan? = try? withError { fault -> Plan? in
                 try checkedEval(xs)
+                // Quick layer-0 5-probe 0-ULP filter across candidates before head-to-head racing.
+                let ref0: [MLXArray] = try xs.map { x in
+                    guard let b = want(0, x).first else { throw CancellationError() }
+                    try checkedEval(b)
+                    try fault.check()
+                    return b
+                }
+                var verified = [Plan]()
+                for cand in candidates {
+                    var ok = true
+                    for (j, x) in xs.enumerated() where ok {
+                        guard let a = evalWhole(cand, 0, x).first else { ok = false; break }
+                        let same = arrayEqual(a.view(dtype: .uint16), ref0[j].view(dtype: .uint16))
+                        try checkedEval(same)
+                        try fault.check()
+                        if !same.item(Bool.self) { ok = false }
+                    }
+                    if ok { verified.append(cand) }
+                }
+                guard !verified.isEmpty else { differs = ", layer 0 probe differs"; return nil }
+                // Head-to-head tournament on the actual served schedule (apart when split parts exist, else whole).
+                var best = verified[0]
+                if verified.count > 1 {
+                    let outs = best.parts.isEmpty ? 4 : 4 * best.parts.count
+                    for cand in verified.dropFirst() where cand.parts.count == best.parts.count {
+                        let beats = try Qwen4ExpKernelChoice.preferAlternative(
+                            "wide Q8 accel\(w) \(k)x\(n) \(cand.label) vs \(best.label)",
+                            outputs: outs, timeGraphConstruction: false, trials: 12, cutoff: 0.985
+                        ) { alt, t in
+                            let p = alt ? cand : best
+                            return (0 ..< 4).flatMap { j -> [MLXArray] in
+                                let i = (4 * t + j) % all.count
+                                return evalRace(p, i, xs[j % 2])
+                            }
+                        }
+                        try fault.check()
+                        if beats { best = cand }
+                    }
+                }
+                // Full all-layer x all-5-probe 0-ULP bit-check on the selected candidate.
                 for i in all.indices {
                     for (j, x) in xs.enumerated() {
-                        guard let a = got(i, x).first, let b = want(i, x).first else { differs = ", no output"; return false }
+                        guard let a = evalWhole(best, i, x).first, let b = want(i, x).first else {
+                            differs = ", no output"; return nil
+                        }
                         let same = arrayEqual(a.view(dtype: .uint16), b.view(dtype: .uint16))
                         try checkedEval(same)
                         try fault.check()
-                        guard same.item(Bool.self) else { differs = ", layer \(i) input \(j) differs"; return false }
+                        guard same.item(Bool.self) else { differs = ", layer \(i) input \(j) differs"; return nil }
                     }
                 }
-                return try Qwen4ExpKernelChoice.preferAlternative(
+                let wins = try Qwen4ExpKernelChoice.preferAlternative(
                     "wide Q8 accel\(w) \(k)x\(n)", outputs: 4, timeGraphConstruction: false, trials: 12, cutoff: 0.985
                 ) { alt, t in
                     (0 ..< 4).flatMap { j -> [MLXArray] in
                         let i = (4 * t + j) % all.count
-                        return alt ? got(i, xs[j % 2]) : want(i, xs[j % 2])
+                        return alt ? evalWhole(best, i, xs[j % 2]) : want(i, xs[j % 2])
                     }
                 }
-            }) ?? false
-            if wins { kept[[w, k, n]] = plan }
-            say("W=\(w) \(three ? "three integers" : "mixed") -> \(wins ? "serves" : "present kernel stays\(differs)")")
+                try fault.check()
+                return wins ? best : nil
+            }
+            if let picked {
+                kept[[w, k, n]] = picked
+                say("W=\(w) \(three ? "three integers" : "mixed") \(picked.label) -> serves")
+            } else {
+                say("W=\(w) \(three ? "three integers" : "mixed") -> present kernel stays\(differs)")
+            }
         }
         guard !kept.isEmpty else { return }
         lock.withLock { sites.merge(made) { $1 }; plans.merge(kept) { $1 } }
@@ -356,8 +455,11 @@ enum Qwen4ExpAccelQ8 {
     /// Nothing writes or reads those rows outside the product, and no row of a product depends on another.
     static func rowsLaunched(_ w: Int) -> Int { w == 104 ? 128 : w }
 
-    static func makePlan(w: Int, k: Int, n: Int) -> Plan? {
-        let p = rowsLaunched(w), (mt, nt, sg) = tile(p), span = 1
+    static func makePlan(w: Int, k: Int, n: Int, tile ts: TileSpec? = nil, colRedo: Bool = false) -> Plan? {
+        let p = rowsLaunched(w)
+        let def = tile(p)
+        let chosen = ts ?? TileSpec(mt: def.0, nt: def.1, sg: def.2)
+        let (mt, nt, sg) = (chosen.mt, chosen.nt, chosen.sg), span = 1
         guard p >= w, p % mt == 0, n % nt == 0, n % 32 == 0, k % 2048 == 0 else { return nil }
         func product(_ kernel: MLXFast.MLXFastKernel, check: Int, _ part: Cut) -> Launch {
             kernel.prepare(
@@ -367,7 +469,13 @@ enum Qwen4ExpAccelQ8 {
                 outputShapes: [[1, p, part.count], [p, part.count / 4]], outputDTypes: [.bfloat16, .uint8])
         }
         func redo(_ part: Cut) -> Launch {
-            (brief ? briefKernel : redoKernel).prepare(
+            if colRedo && brief && k == 2048 {
+                return colBriefKernel.prepare(
+                    template: [("K", k), ("N", part.count), ("W", w), ("LOW", part.low), ("SKIP", part.skip), ("GAP", part.gap)],
+                    grid: (256 * (part.count / 32), 1, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [[1, w, part.count]], outputDTypes: [.bfloat16])
+            }
+            return (brief ? briefKernel : redoKernel).prepare(
                 template: [("K", k), ("N", part.count), ("SPAN", span), ("LOW", part.low), ("SKIP", part.skip), ("GAP", part.gap)],
                 grid: (32 * w, (part.count + 32 * span - 1) / (32 * span), 1), threadGroup: (32, 1, 1),
                 outputShapes: [[1, w, part.count]], outputDTypes: [.bfloat16])
@@ -377,6 +485,7 @@ enum Qwen4ExpAccelQ8 {
         guard cuts.allSatisfy({ $0.count % nt == 0 && $0.low % nt == 0 && $0.count % 32 == 0 && $0.low % 32 == 0 }) else { return nil }
         return Plan(
             w: w, k: k, n: n,
+            label: "\(mt)x\(nt)s\(sg)+\(colRedo && brief && k == 2048 ? "col32" : (brief ? "brief" : "orig"))",
             rows: (three ? rowsThree : rowsMixed).prepare(
                 template: [("W", p), ("K", k), ("LIM", factors(k))], grid: (w * 256, 1, 1), threadGroup: (256, 1, 1),
                 outputShapes: [[p, k], three ? [2, p, k] : [p, k], [p, k / 64, 2], [p, factors(k)]] + (brief ? [[p, k / 8 + k / 64]] : []),
@@ -420,6 +529,9 @@ enum Qwen4ExpAccelQ8 {
     private static let briefKernel = MLXFast.metalKernel(
         name: "qwen4_accel_q8_redo_brief", inputNames: ["x", "w", "sc", "bi", "mask", "y1", "octets"], outputNames: ["y"],
         source: briefSource, header: "using namespace metal;\n", ensureRowContiguous: true)
+    private static let colBriefKernel = MLXFast.metalKernel(
+        name: "qwen4_accel_q8_redo_col_brief", inputNames: ["x", "w", "sc", "bi", "mask", "y1", "octets"], outputNames: ["y"],
+        source: colBriefSource, header: "using namespace metal;\n", ensureRowContiguous: true)
 
     /// Load only. The integer sums are exact; a norm adds 2^-20 of the terms it was formed from before it is rounded up.
     private static let columns = MLXFast.metalKernel(
@@ -738,5 +850,137 @@ enum Qwen4ExpAccelQ8 {
         #define APART const float4 pa = a * float4(as_type<uchar4>(ww.x)), pb = b * float4(as_type<uchar4>(ww.y)); \\
           q = pa.x; q += pa.y; q += pa.z; q += pa.w; q += pb.x; q += pb.y; q += pb.z; q += pb.w;
         if (simd_all(octet[uint(K / 8) + lane] >= 0x1p-93f)) { RECOMPUTE(BRIEF, 0x1p24f) } else { RECOMPUTE(APART, 1.0f) }
+        """
+
+    /// Column-major work-stealing weight-reusing brief redo for K == 2048.
+    /// Caches each dirty column's full weight row (16 regs) + scales/biases once across all dirty rows, reads precomputed
+    /// octet sums from `rows`, uses half-precision byte decode when row min-|x| >= 2^-93, and falls back per-row to exact
+    /// APART order otherwise. Bit-identical to `briefSource` for every whole projection and every `Cut` (LOW/SKIP/GAP).
+    private static let colBriefSource = """
+        const uint lane = thread_index_in_simdgroup, sid = simdgroup_index_in_threadgroup;
+        const uint nb = threadgroup_position_in_grid.x * 32u;
+        if (nb >= uint(N)) return;
+
+        threadgroup uint tg_dirty[32][4];
+        threadgroup uint tg_row_brief[4];
+        threadgroup atomic_uint tg_next;
+        if (sid == 0u && lane == 0u) atomic_store_explicit(&tg_next, 0u, memory_order_relaxed);
+        if (sid < 4u && lane == 0u) tg_row_brief[sid] = 0xffffffffu;
+
+        // Phase 1a: Coalesced copy y1 -> y across 8 SIMD groups (256 threads).
+        for (uint m = sid; m < uint(W); m += 8u) {
+          y[m * uint(N) + nb + lane] = y1[m * uint(N) + nb + lane];
+        }
+
+        // Phase 1b: Transpose per-row dirty masks into per-column 128-bit bitmasks via simd_ballot (zero atomics).
+        if (sid < 4u) {
+          const uint my_row = sid * 32u + lane;
+          _Pragma("clang loop unroll(full)")
+          for (uint q = 0u; q < 8u; ++q) {
+            const uchar b = (my_row < uint(W)) ? mask[my_row * uint(N / 4) + (nb >> 2u) + q] : uchar(0);
+            const uint m0 = uint(simd_vote::vote_t(simd_ballot((b & 1u) != 0u)));
+            const uint m1 = uint(simd_vote::vote_t(simd_ballot((b & 2u) != 0u)));
+            const uint m2 = uint(simd_vote::vote_t(simd_ballot((b & 4u) != 0u)));
+            const uint m3 = uint(simd_vote::vote_t(simd_ballot((b & 8u) != 0u)));
+            if (lane == 0u) {
+              tg_dirty[q * 4u + 0u][sid] = m0; tg_dirty[q * 4u + 1u][sid] = m1;
+              tg_dirty[q * 4u + 2u][sid] = m2; tg_dirty[q * 4u + 3u][sid] = m3;
+            }
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Phase 1c: Check per-row brief eligibility (all 32 group min-|x| >= 2^-93) across 8 SIMD groups.
+        for (uint m = sid; m < uint(W); m += 8u) {
+          const bool ok = simd_all(octets[m * uint(K / 8 + K / 64) + uint(K / 8) + lane] >= 0x1p-93f);
+          if (!ok && lane == 0u) {
+            atomic_fetch_and_explicit((threadgroup atomic_uint*)&tg_row_brief[m >> 5u], ~(1u << (m & 31u)), memory_order_relaxed);
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+        const bool all_brief = (tg_row_brief[0] & tg_row_brief[1] & tg_row_brief[2] & tg_row_brief[3]) == 0xffffffffu;
+
+        constexpr uint P = uint(K / 256);
+        const uint skip = (nb >= uint(LOW) ? uint(SKIP) : 0u) + (nb >> 8u) * uint(GAP);
+
+        // Phase 2: Dynamic work-stealing across 32 columns; cache full K=2048 weight row once per dirty column.
+        while (true) {
+          uint c = 0u;
+          if (lane == 0u) c = atomic_fetch_add_explicit(&tg_next, 1u, memory_order_relaxed);
+          c = simd_broadcast_first(c);
+          if (c >= 32u) break;
+          uint b0 = tg_dirty[c][0], b1 = tg_dirty[c][1], b2 = tg_dirty[c][2], b3 = tg_dirty[c][3];
+          if ((b0 | b1 | b2 | b3) == 0u) continue;
+          const uint n = nb + c;
+          const uint tbl_n = n + skip;
+          const device int8_t* wr = w + tbl_n * uint(K) + lane * 8u;
+          const uint c0 = tbl_n * uint(K / 64) + (lane >> 3u);
+
+          uint2 ww[P]; float sc_v[P], bi_v[P];
+          _Pragma("clang loop unroll(full)")
+          for (uint i = 0u; i < P; ++i) {
+            ww[i] = *(const device uint2*)(wr + i * 256u) ^ 0x80808080u;
+            sc_v[i] = float(sc[c0 + i * 4u]);
+            bi_v[i] = float(bi[c0 + i * 4u]);
+          }
+          if (all_brief) {
+            _Pragma("clang loop unroll(full)")
+            for (uint i = 0u; i < P; ++i) sc_v[i] *= 0x1p24f;
+            while ((b0 | b1 | b2 | b3) != 0u) {
+              uint r0 = 0u;
+              if (b0) { r0 = ctz(b0); b0 &= b0 - 1u; }
+              else if (b1) { r0 = 32u + ctz(b1); b1 &= b1 - 1u; }
+              else if (b2) { r0 = 64u + ctz(b2); b2 &= b2 - 1u; }
+              else { r0 = 96u + ctz(b3); b3 &= b3 - 1u; }
+              const device bfloat* xr = x + r0 * uint(K) + lane * 8u;
+              const device float* oc = octets + r0 * uint(K / 8 + K / 64) + lane;
+              float sum = 0.0f;
+              _Pragma("clang loop unroll(full)")
+              for (uint i = 0u; i < P; ++i) {
+                const uint4 xw = *(const device uint4*)(xr + i * 256u);
+                const float4 a = float4(as_type<bfloat4>(xw.xy)), b = float4(as_type<bfloat4>(xw.zw));
+                const uint2 even = ww[i] & 0x00FF00FFu, odd = (ww[i] >> 8u) & 0x00FF00FFu;
+                const half2 h0 = as_type<half2>(even.x), h1 = as_type<half2>(odd.x), h2 = as_type<half2>(even.y), h3 = as_type<half2>(odd.y);
+                float q = a.x * float(h0.x); q = fma(a.y, float(h1.x), q); q = fma(a.z, float(h0.y), q); q = fma(a.w, float(h1.y), q);
+                q = fma(b.x, float(h2.x), q); q = fma(b.y, float(h3.x), q); q = fma(b.z, float(h2.y), q); q = fma(b.w, float(h3.y), q);
+                sum += fma(sc_v[i], q, oc[i * 32u] * bi_v[i]);
+              }
+              sum += simd_shuffle_xor(sum, 1); sum += simd_shuffle_xor(sum, 2); sum += simd_shuffle_xor(sum, 4);
+              sum += simd_shuffle_xor(sum, 8); sum += simd_shuffle_xor(sum, 16);
+              if (lane == 0u) y[r0 * uint(N) + n] = bfloat(sum);
+            }
+          } else {
+            while ((b0 | b1 | b2 | b3) != 0u) {
+              uint r0 = 0u;
+              if (b0) { r0 = ctz(b0); b0 &= b0 - 1u; }
+              else if (b1) { r0 = 32u + ctz(b1); b1 &= b1 - 1u; }
+              else if (b2) { r0 = 64u + ctz(b2); b2 &= b2 - 1u; }
+              else { r0 = 96u + ctz(b3); b3 &= b3 - 1u; }
+              const bool rb = ((tg_row_brief[r0 >> 5u] >> (r0 & 31u)) & 1u) != 0u;
+              const device bfloat* xr = x + r0 * uint(K) + lane * 8u;
+              const device float* oc = octets + r0 * uint(K / 8 + K / 64) + lane;
+              float sum = 0.0f;
+              _Pragma("clang loop unroll(full)")
+              for (uint i = 0u; i < P; ++i) {
+                const uint4 xw = *(const device uint4*)(xr + i * 256u);
+                const float4 a = float4(as_type<bfloat4>(xw.xy)), b = float4(as_type<bfloat4>(xw.zw));
+                if (rb) {
+                  const uint2 even = ww[i] & 0x00FF00FFu, odd = (ww[i] >> 8u) & 0x00FF00FFu;
+                  const half2 h0 = as_type<half2>(even.x), h1 = as_type<half2>(odd.x), h2 = as_type<half2>(even.y), h3 = as_type<half2>(odd.y);
+                  float q = a.x * float(h0.x); q = fma(a.y, float(h1.x), q); q = fma(a.z, float(h0.y), q); q = fma(a.w, float(h1.y), q);
+                  q = fma(b.x, float(h2.x), q); q = fma(b.y, float(h3.x), q); q = fma(b.z, float(h2.y), q); q = fma(b.w, float(h3.y), q);
+                  sum += fma(sc_v[i] * 0x1p24f, q, oc[i * 32u] * bi_v[i]);
+                } else {
+                  const float4 pa = a * float4(as_type<uchar4>(ww[i].x)), pb = b * float4(as_type<uchar4>(ww[i].y));
+                  float q = pa.x; q += pa.y; q += pa.z; q += pa.w; q += pb.x; q += pb.y; q += pb.z; q += pb.w;
+                  sum += fma(sc_v[i], q, oc[i * 32u] * bi_v[i]);
+                }
+              }
+              sum += simd_shuffle_xor(sum, 1); sum += simd_shuffle_xor(sum, 2); sum += simd_shuffle_xor(sum, 4);
+              sum += simd_shuffle_xor(sum, 8); sum += simd_shuffle_xor(sum, 16);
+              if (lane == 0u) y[r0 * uint(N) + n] = bfloat(sum);
+            }
+          }
+        }
         """
 }
