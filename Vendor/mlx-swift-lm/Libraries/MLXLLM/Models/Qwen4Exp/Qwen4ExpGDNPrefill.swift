@@ -1133,6 +1133,9 @@ private struct PromptDelta {
     private typealias Launch = MLXFast.MLXFastKernel.Launch
     private static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_PROMPT_XOR")
     private static let ilpEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_PROMPT_ILP")
+    /// Two value rows per lane (`mrSource`): one k/q load and widening serves
+    /// both rows. Kill: DARKBLOOM_QWEN4_GDN_PROMPT_MR=0.
+    private static let mrEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_PROMPT_MR")
     private static let lock = NSLock()
     nonisolated(unsafe) private static var prepared: (Device, [Int: Launch])?
 
@@ -1224,6 +1227,24 @@ private struct PromptDelta {
                                 ("T", DType.bfloat16), ("STEPS", t), ("KEEP_ZERO", keepZero),
                             ],
                             grid: (32, 32, 32), threadGroup: (32, tgY, 1),
+                            outputShapes: [[1, t, 32, 128], [1, 32, 128, 128]],
+                            outputDTypes: [.bfloat16, .float32])
+                    }))
+                }
+            }
+            if mrEnabled {
+                for (tag, keepZero, tgY) in [
+                    ("mr2-k0-tg4", true, 4),
+                    ("mr2-n0-tg4", false, 4),
+                    ("mr2-n0-tg8", false, 8),
+                ] {
+                    candidates.append((tag, {
+                        mrKernel.prepare(
+                            template: [
+                                ("T", DType.bfloat16), ("STEPS", t), ("KEEP_ZERO", keepZero),
+                                ("R", 2),
+                            ],
+                            grid: (32, 16, 32), threadGroup: (32, tgY, 1),
                             outputShapes: [[1, t, 32, 128], [1, 32, 128, 128]],
                             outputDTypes: [.bfloat16, .float32])
                     }))
@@ -1332,6 +1353,91 @@ private struct PromptDelta {
         outputNames: ["y", "state_out"], source: ilpSource,
         header: ilpHeader,
         ensureRowContiguous: true, mathMode: .safe)
+
+    private static let mrKernel = MLXFast.metalKernel(
+        name: "qwen4_gdn_prompt_xor_mr",
+        inputNames: ["q", "k", "v", "g", "beta", "state_in"],
+        outputNames: ["y", "state_out"], source: mrSource,
+        header: ilpHeader,
+        ensureRowContiguous: true, mathMode: .safe)
+
+    // `ilpSource` with R value rows per lane: lane (lr, rg) of SIMD group y
+    // keeps rows dv = (y * 4 + rg) * R + r, r < R, all with the same 16-key
+    // slice (lr * 16). Each row's state, operations, order and butterflies
+    // are ilpSource's; only the k/q loads and their widening are shared.
+    private static let mrSource = """
+        static_assert(STEPS == 256 || STEPS == 512, "prompt geometry");
+        static_assert(R == 2 || R == 4, "rows per lane");
+        const uint lane = thread_index_in_simdgroup;
+        const uint hv = thread_position_in_grid.z;
+        const uint lr = lane & 7u;
+        const uint d = lr * 16u;
+        const uint row0 = hv * 128u + (thread_position_in_grid.y * 4u + (lane >> 3)) * R;
+        const uint qk = (hv >> 1) * 128u + d;
+        float4 s[R][4];
+        float pending[R];
+        #pragma clang loop unroll(full)
+        for (int r = 0; r < R; ++r) {
+            const uint base = (row0 + r) * 128u + d;
+            #pragma clang loop unroll(full)
+            for (int c = 0; c < 4; ++c) s[r][c] = *(const device float4*)(state_in + base + 4 * c);
+            pending[r] = 0.0f;
+        }
+        #pragma clang loop unroll_count(4)
+        for (uint t = 0; t < STEPS; ++t) {
+            const uint off = t * 2048u + qk;
+            const float gt = g[t * 32u + hv];
+            const float bt = beta[t * 32u + hv];
+            float vt[R];
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < R; ++r) vt[r] = float(v[t * 4096u + row0 + r]);
+            const uint4 kr0 = *(const device uint4*)(k + off);
+            const uint4 kr1 = *(const device uint4*)(k + off + 8);
+            const uint4 qr0 = *(const device uint4*)(q + off);
+            const uint4 qr1 = *(const device uint4*)(q + off + 8);
+            const float4 kf0 = float4(as_type<vec<T, 4>>(kr0.xy));
+            const float4 kf1 = float4(as_type<vec<T, 4>>(kr0.zw));
+            const float4 kf2 = float4(as_type<vec<T, 4>>(kr1.xy));
+            const float4 kf3 = float4(as_type<vec<T, 4>>(kr1.zw));
+            const float4 qf0 = float4(as_type<vec<T, 4>>(qr0.xy));
+            const float4 qf1 = float4(as_type<vec<T, 4>>(qr0.zw));
+            const float4 qf2 = float4(as_type<vec<T, 4>>(qr1.xy));
+            const float4 qf3 = float4(as_type<vec<T, 4>>(qr1.zw));
+            float mem[R];
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < R; ++r) {
+                mem[r] = qwen4_kahan4x4_ilp<KEEP_ZERO>(
+                    s[r][0], s[r][1], s[r][2], s[r][3], gt, kf0, kf1, kf2, kf3);
+            }
+            #pragma clang loop unroll(full)
+            for (ushort m = 1; m < 8; m *= 2) {
+                #pragma clang loop unroll(full)
+                for (int r = 0; r < R; ++r) {
+                    mem[r] += simd_shuffle_xor(mem[r], m);
+                    pending[r] += simd_shuffle_xor(pending[r], m);
+                }
+            }
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < R; ++r) {
+                const float delta = (vt[r] - mem[r]) * bt;
+                if (t != 0 && lr == 0) y[(t - 1) * 4096u + row0 + r] = T(pending[r]);
+                pending[r] = qwen4_update_dot4x4_ilp(
+                    s[r][0], s[r][1], s[r][2], s[r][3], kf0, kf1, kf2, kf3,
+                    qf0, qf1, qf2, qf3, delta);
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (int r = 0; r < R; ++r) {
+            float p = pending[r];
+            p += simd_shuffle_xor(p, 1);
+            p += simd_shuffle_xor(p, 2);
+            p += simd_shuffle_xor(p, 4);
+            if (lr == 0) y[(STEPS - 1) * 4096u + row0 + r] = T(p);
+            const uint base = (row0 + r) * 128u + d;
+            #pragma clang loop unroll(full)
+            for (int c = 0; c < 4; ++c) *(device float4*)(state_out + base + 4 * c) = s[r][c];
+        }
+        """
 
     private static let ilpHeader = """
         #include <metal_stdlib>

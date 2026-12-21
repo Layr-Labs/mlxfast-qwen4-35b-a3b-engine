@@ -9,6 +9,9 @@
 // gate never falling as its argument rises. The sigmoid has that property, its approximation need not, so the table of the gate over
 // all 65,536 bf16 numbers is made with the reference's own function at load and read through once: any fall, and the present kernel stays.
 //
+// The single form takes x itself through one product, as `Qwen4ExpAccelQ8` does for its split projections, with that form's rows pass and
+// allowance. `DARKBLOOM_QWEN4_SINGLE_DOT_UP=0`: the product of the bytes and the one of the rest, as before.
+//
 // `DARKBLOOM_QWEN4_HC_UP_ACCEL=0` turns it off.
 //
 //   rows: act bf16 [1, W, 256] -> top int8 [W, 256], rest bf16 [W, 256], grp f32 [W, 4, 2], lim bf16 [W, 16]
@@ -24,6 +27,7 @@ enum Qwen4ExpAccelUp {
     typealias Bank = Qwen4ExpWideWindow.MatrixBank
 
     static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_ACCEL") && Qwen4ExpAccelQ8.enabled && !Qwen4ExpAccelQ8.three
+    static let singleEnabled = enabled && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SINGLE_DOT_UP")
     static let widths: Set<Int> = [32, 104, 128]
     private static let k = 256, n = 8192, tile = (rows: 16, columns: 32)
 
@@ -108,11 +112,23 @@ enum Qwen4ExpAccelUp {
 
     struct Plan {
         let width: Int
+        let single: Bool
         fileprivate let rows, main, probe, all: Launch
         fileprivate let tables: Tables
 
         /// `a`: combined, the up bank's weight, scales and biases, the normed streams, act; as the present up kernels take them.
         func callAsFunction(_ a: [MLXArray]) -> [MLXArray]? { run(a, main) }
+
+        /// `a`: combined, the up bank's weight, scales and biases, the normed streams. `r`: the outputs of `Qwen4ExpAccelQ8.lateRowsLaunch`.
+        func late(_ a: [MLXArray], rows r: [MLXArray]) -> [MLXArray]? {
+            guard single, a.count == 5, r.count == 4, a[0].shape == [1, width, 260], a[0].dtype == .bfloat16, a[4].shape == [1, width, 8192],
+                a[4].dtype == .bfloat16, r[0].shape == [1, width, k], r[0].dtype == .bfloat16, let t = tables.lookup(a[1], a[2], a[3])
+            else { return nil }
+            let y = main([r[0], r[1], r[2], t.codes, t.pairs, t.singleCaps, tables.gate, a[0], a[4], r[0]])
+            guard y.count == 2 else { return nil }
+            Qwen4ExpServedLog.note(.hcUp, "matrix units, one product, late sums", (k, n, width))
+            return y
+        }
 
         private func run(_ a: [MLXArray], _ launch: Launch) -> [MLXArray]? {
             guard a.count >= 6, a[0].shape == [1, width, 260], a[0].dtype == .bfloat16, a[4].shape == [1, width, 8192], a[4].dtype == .bfloat16,
@@ -120,9 +136,9 @@ enum Qwen4ExpAccelUp {
             else { return nil }
             let r = rows([a[5]])
             guard r.count == 4 else { return nil }
-            let y = launch(r + [t.codes, t.pairs, t.caps, tables.gate, a[0], a[4], a[5]])
+            let y = launch((single ? Array(r[0 ..< 3]) : r) + [t.codes, t.pairs, single ? t.singleCaps : t.caps, tables.gate, a[0], a[4], a[5]])
             guard y.count == 2 else { return nil }
-            Qwen4ExpServedLog.note(.hcUp, "matrix units", (k, n, width))
+            Qwen4ExpServedLog.note(.hcUp, single ? "matrix units, one product" : "matrix units", (k, n, width))
             return y
         }
 
@@ -176,17 +192,19 @@ enum Qwen4ExpAccelUp {
         }
     }
 
-    static func makePlan(rows w: Int, tables: Tables) -> Plan? {
+    static func makePlan(rows w: Int, tables: Tables, single: Bool = false) -> Plan? {
         guard enabled, widths.contains(w) else { return nil }
         guard w >= tile.rows else { return nil }
+        let own = single ? (singleEnabled ? Qwen4ExpAccelQ8.singleRowsLaunch(w: w, k: k) : nil) : Qwen4ExpAccelQ8.rowsLaunch(w: w, padded: w, k: k)
+        guard let own else { return nil }
         func main(probe: Int = 0, all: Int = 0) -> Launch {
-            mainKernel.prepare(
+            (single ? singleKernel : mainKernel).prepare(
                 template: [("K", k), ("W", w), ("MT", tile.rows), ("NT", tile.columns), ("PROBE", probe), ("ALL", all)],
                 grid: (32 * ((w + tile.rows - 1) / tile.rows), n / tile.columns, 1), threadGroup: (32, 1, 1),
                 outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16])
         }
         return Plan(
-            width: w, rows: Qwen4ExpAccelQ8.rowsLaunch(w: w, padded: w, k: k), main: main(), probe: main(probe: 1), all: main(all: 1), tables: tables)
+            width: w, single: single, rows: own, main: main(), probe: main(probe: 1), all: main(all: 1), tables: tables)
     }
 
     // MARK: Kernels
@@ -200,7 +218,12 @@ enum Qwen4ExpAccelUp {
         name: "qwen4_accel_up",
         inputNames: ["top", "rest", "grp", "lim", "codes", "pairs", "caps", "gate", "combined", "normed", "act"],
         outputNames: ["mixed", "injection"], source: mainSource,
-        header: "using namespace metal;\n" + Qwen4ExpLaneSums.header + own, ensureRowContiguous: true)
+        header: "using namespace metal;\n#define SINGLE 0\n" + Qwen4ExpLaneSums.header + own, ensureRowContiguous: true)
+    private static let singleKernel = MLXFast.metalKernel(
+        name: "qwen4_accel_up_single",
+        inputNames: ["rest", "grp", "lim", "codes", "pairs", "caps", "gate", "combined", "normed", "act"],
+        outputNames: ["mixed", "injection"], source: mainSource,
+        header: "using namespace metal;\n#define SINGLE 1\n" + Qwen4ExpLaneSums.header + own, ensureRowContiguous: true)
 
     private static let own = """
         #include <metal_tensor>
@@ -217,14 +240,21 @@ enum Qwen4ExpAccelUp {
         threadgroup ushort open[MT * NT];
         uint count = 0u; bool every = false;
         {
+          #if !SINGLE
           tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> H(const_cast<device int8_t*>(top) + m0 * uint(K), dextents<int32_t, 2>(K, MT));
+          #endif
           tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> L(const_cast<device bfloat*>(rest) + m0 * uint(K), dextents<int32_t, 2>(K, MT));
           tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> Y(const_cast<device int8_t*>(codes) + n0 * uint(K), dextents<int32_t, 2>(K, NT));
           constexpr auto desc = matmul2d_descriptor(MT, NT, 64, false, true, false, matmul2d_descriptor::mode::multiply);
           matmul2d<desc, metal::execution_simdgroup> op;
-          auto h0 = H.template slice<64, MT>(0, 0); auto l0 = L.template slice<64, MT>(0, 0); auto y0 = Y.template slice<64, NT>(0, 0);
-          auto ih = op.template get_destination_cooperative_tensor<decltype(h0), decltype(y0), int32_t>();
+          auto l0 = L.template slice<64, MT>(0, 0); auto y0 = Y.template slice<64, NT>(0, 0);
           auto il = op.template get_destination_cooperative_tensor<decltype(l0), decltype(y0), float>();
+          #if SINGLE
+          #define ih il
+          #else
+          auto h0 = H.template slice<64, MT>(0, 0);
+          auto ih = op.template get_destination_cooperative_tensor<decltype(h0), decltype(y0), int32_t>();
+          #endif
           // The allowance: 16 row factors times 16 column factors, all non-negative, bf16 and rounded up; the closing factor below carries 2^-6.
           tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> P(const_cast<device bfloat*>(lim) + m0 * 16u, dextents<int32_t, 2>(16, MT));
           tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> Z(const_cast<device bfloat*>(caps) + n0 * 16u, dextents<int32_t, 2>(16, NT));
@@ -257,8 +287,11 @@ enum Qwen4ExpAccelUp {
           if (!every) {
           _Pragma("clang loop unroll(disable)")
           for (int g = 0; g < K / 64; ++g) {
-            auto hs = H.template slice<64, MT>(g * 64, 0); auto ls = L.template slice<64, MT>(g * 64, 0); auto ys = Y.template slice<64, NT>(g * 64, 0);
+            auto ls = L.template slice<64, MT>(g * 64, 0); auto ys = Y.template slice<64, NT>(g * 64, 0);
+            #if !SINGLE
+            auto hs = H.template slice<64, MT>(g * 64, 0);
             op.run(hs, ys, ih);
+            #endif
             op.run(ls, ys, il);
             _Pragma("clang loop unroll(full)")
             for (uint16_t c = 0; c < C / 4; ++c) {
@@ -267,7 +300,12 @@ enum Qwen4ExpAccelUp {
               const float2 gx = ((const device float2*)grp)[(m0 + mi[c]) * uint(K / 64) + uint(g)];
               // sum x (s q + b) = s sum x (q - 128) + (b + 128 s) sum x
               const float4 bp = fma(sv, 128.0f, bv);
+              #if SINGLE
+              const float4 dg = float4(il[4 * c], il[4 * c + 1], il[4 * c + 2], il[4 * c + 3]);
+              run[c] += gx.y * abs(sv);   // what the product itself can lose, from the rows pass
+              #else
               const float4 dg = fma(float4(int4(ih[4 * c], ih[4 * c + 1], ih[4 * c + 2], ih[4 * c + 3])), gx.y, float4(il[4 * c], il[4 * c + 1], il[4 * c + 2], il[4 * c + 3]));
+              #endif
               const float4 t = fma(dg, sv, gx.x * bp);
               tot[c] += t;
               run[c] += fma(abs(t), 5.0f, abs(tot[c]));
