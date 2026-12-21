@@ -357,60 +357,60 @@ enum Qwen4ExpWideGroupFront {
 
     // MARK: - Shared expert, four tokens per weight read
 
-    // One SIMD group decodes four gate rows and four up rows once and applies
-    // them to four tokens. Its 32 sums end one per lane. Products, their order
+    // One SIMD group decodes two gate rows and two up rows once and applies
+    // them to eight tokens. Its 32 sums end one per lane. Products, their order
     // and the butterfly are the stock tile's. The last tile is the gate logit.
     private static let sharedFourHeader = """
 
         template <typename T>
-        __attribute__((always_inline)) inline void gf_shared_four(
+        __attribute__((always_inline)) inline void gf_shared_eight(
             const device T* x, const device uint* w_g, const device T* s_g, const device T* b_g,
             const device uint* w_u, const device T* s_u, const device T* b_u,
             device T* y, uint tile, uint t0, uint lane) {
-          const uint r0 = 4u * tile;
+          const uint r0 = 2u * tile;
           float acc[32] = {};
           #pragma clang loop unroll(disable)
           for (uint k = 0u; k < 2048u; k += 256u) {
             const uint col = k + 8u * lane;
-            float4 u[4], v[4];
-            float sm[4];
+            float4 lof[4], hif[4];
+            float sc[4], bi[4];
             _Pragma("clang loop unroll(full)")
-            for (int t = 0; t < 4; ++t) {
-              const uint4 pk = *(const device uint4*)(x + size_t(t0 + uint(t)) * 2048u + col);
-              u[t] = float4(as_type<vec<T, 4>>(pk.xy));
-              v[t] = float4(as_type<vec<T, 4>>(pk.zw));
-              float s = 0.0f;
-              _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) s += u[t][j];
-              _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) s += v[t][j];
-              sm[t] = s;
-            }
-            _Pragma("clang loop unroll(full)")
-            for (int r = 0; r < 8; ++r) {
-              const bool up = r >= 4;
-              const uint row = r0 + uint(r & 3), g = row * 16u + (col >> 7u);
+            for (int r = 0; r < 4; ++r) {
+              const bool up = r >= 2;
+              const uint row = r0 + uint(r & 1), g = row * 16u + (col >> 7u);
               const uint2 pw = uint2(*(const device packed_uint2*)(
                   (up ? w_u : w_g) + row * 512u + (col >> 2u)));
               const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
               const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
-              const float4 lof(float(ev.x), float(od.x), float(ev.y), float(od.y));
-              const float4 hif(float(ev.z), float(od.z), float(ev.w), float(od.w));
-              const float sc = float((up ? s_u : s_g)[g]), bi = float((up ? b_u : b_g)[g]);
+              lof[r] = float4(float(ev.x), float(od.x), float(ev.y), float(od.y));
+              hif[r] = float4(float(ev.z), float(od.z), float(ev.w), float(od.w));
+              sc[r] = float((up ? s_u : s_g)[g]);
+              bi[r] = float((up ? b_u : b_g)[g]);
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int t = 0; t < 8; ++t) {
+              const uint4 pk = *(const device uint4*)(x + size_t(t0 + uint(t)) * 2048u + col);
+              const float4 u = float4(as_type<vec<T, 4>>(pk.xy));
+              const float4 v = float4(as_type<vec<T, 4>>(pk.zw));
+              float s = 0.0f;
+              _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) s += u[j];
+              _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) s += v[j];
               _Pragma("clang loop unroll(full)")
-              for (int t = 0; t < 4; ++t) {
+              for (int r = 0; r < 4; ++r) {
                 float q = 0.0f;
-                _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) q += u[t][j] * lof[j];
-                _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) q += v[t][j] * hif[j];
-                acc[8 * t + r] += sc * q + sm[t] * bi;
+                _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) q += u[j] * lof[r][j];
+                _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) q += v[j] * hif[r][j];
+                acc[4 * t + 2 * (r & 1) + (r >= 2 ? 1 : 0)] += sc[r] * q + s * bi[r];
               }
             }
           }
           const float own = Qwen4LaneHalve<32, 1>::run(acc, lane);
-          const float other = simd_shuffle_xor(own, ushort(4));
-          if ((lane & 4u) == 0u) {
+          const float other = simd_shuffle_xor(own, ushort(1));
+          if ((lane & 1u) == 0u) {
             const T g = T(own);
             const T sv = Qwen4SharedSigmoid()(g);
             const T gv = g * sv;
-            y[size_t(t0 + (lane >> 3u)) * 512u + r0 + (lane & 3u)] = gv * T(other);
+            y[size_t(t0 + (lane >> 2u)) * 512u + r0 + ((lane >> 1u) & 1u)] = gv * T(other);
           }
         }
         """
@@ -421,20 +421,20 @@ enum Qwen4ExpWideGroupFront {
     }
 
     private static func sharedFourLaunch(rows: Int, header: String) -> Launch? {
-        guard sharedFourEnabled, rows % 4 == 0 else { return nil }
+        guard sharedFourEnabled, rows % 8 == 0 else { return nil }
         let logitPacks = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
         let kernel = MLXFast.metalKernel(
-            name: "qwen4_wide_group_front_shared4",
+            name: "qwen4_wide_group_front_shared8",
             inputNames: ["x", "w_g", "s_g", "b_g", "w_u", "s_u", "b_u", "w_l", "s_l", "b_l"],
             outputNames: ["y", "yl"],
             source: """
                 const uint tile = threadgroup_position_in_grid.z;
-                const uint t0 = threadgroup_position_in_grid.y * 4u;
+                const uint t0 = threadgroup_position_in_grid.y * 8u;
                 const uint lane = thread_index_in_simdgroup;
-                if (tile < 128u) {
-                  gf_shared_four<T>(x, w_g, s_g, b_g, w_u, s_u, b_u, y, tile, t0, lane);
+                if (tile < 256u) {
+                  gf_shared_eight<T>(x, w_g, s_g, b_g, w_u, s_u, b_u, y, tile, t0, lane);
                 } else {
-                  for (uint t = t0; t < t0 + 4u; ++t) {
+                  for (uint t = t0; t < t0 + 8u; ++t) {
                     float logit[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                     qwen4_qmv_rows<T, 8, 64, PPT2, 2048, 1>(
                         x + size_t(t) * 2048u, w_l, s_l, b_l, 0, lane, logit);
@@ -446,7 +446,7 @@ enum Qwen4ExpWideGroupFront {
             header: header + sharedFourHeader, ensureRowContiguous: true)
         return kernel.prepare(
             template: [("T", DType.bfloat16), ("PPT2", logitPacks)],
-            grid: (32, rows / 4, 129), threadGroup: (32, 1, 1),
+            grid: (32, rows / 8, 257), threadGroup: (32, 1, 1),
             outputShapes: [[1, rows, 512], [1, rows, 1]], outputDTypes: [.bfloat16, .bfloat16])
     }
 
