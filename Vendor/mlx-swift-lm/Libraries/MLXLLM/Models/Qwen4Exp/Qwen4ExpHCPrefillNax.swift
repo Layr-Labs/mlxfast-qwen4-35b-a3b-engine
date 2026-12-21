@@ -124,10 +124,13 @@ enum Qwen4ExpHCPrefillNax {
     private static let stagedRaceMode: StagedMode = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_PREFILL_NAX_RACE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        // Default (unset): the 64-row 16 KiB staged tile, still 0-ULP checked at load.
+        // The cold race split loads between 16k and 8k; 16k is faster in prompt timing.
+        // `race` restores the cold race, `force8k` the 8 KiB tile, `0`/`off` the plain store.
         if raw == "force8k" { return .force8k }
-        if raw == "force" || raw == "force16k" { return .force16k }
+        if raw == "race" { return .race }
         if ["0", "false", "off", "no"].contains(raw ?? "") { return .off }
-        return .race
+        return .force16k
     }()
 
     private static let stagedEnabled: Bool = {
@@ -145,11 +148,12 @@ enum Qwen4ExpHCPrefillNax {
 
     /// Pre-decode immutable 8-bit prefill HC weights (`down`, `inject`, `up`)
     /// into resident BF16 at model load (0-ULP bit-checked + load-raced).
-    /// Off (`0`/`false`/`off`/`no`) allocates nothing and restores today's path.
+    /// Opt-in (`1`/`true`/`on`/`yes`). Default off: allocates nothing and uses the
+    /// staged 8-bit up-tail, which is faster in prompt timing than the resident copy.
     static let residentEnabled: Bool = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_PREFILL_RESIDENT"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "off", "no"].contains(raw ?? "")
+        return ["1", "true", "on", "yes"].contains(raw ?? "")
     }()
 
     static func residentMemoryFits(bytes: Int) -> Bool {
