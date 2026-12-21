@@ -1239,7 +1239,19 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
         name: "qwen4_pfmoe_panels_sb20_nax",
         inputNames: ["x", "panels", "meta", "tiles", "tile_count", "row_map"], outputNames: ["y"],
         source: """
-            qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTES, true>(
+            qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTES, true, false, FRACTION>(
+                x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y,
+                threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, meta);
+            """,
+        header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header,
+        ensureRowContiguous: true, mathMode: .safe)
+
+    /// `panelMergedKernel` with `SB20` lossless 20-bit scale/bias compression (-4.17% = -755 MB DRAM across 40L) + `FRACTION`.
+    private static let panelMergedSB20Kernel = MLXFast.metalKernel(
+        name: "qwen4_pfmoe_panels_merged_sb20_nax",
+        inputNames: ["x", "panels", "meta", "tiles", "tile_count", "row_map"], outputNames: ["y"],
+        source: """
+            qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTES, true, true, FRACTION>(
                 x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y,
                 threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, meta);
             """,
@@ -1359,7 +1371,7 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                     outputShapes: outShape, outputDTypes: [.bfloat16])[0]
             }
             let groups = (sorted.maxTiles + gx - 1) / gx * (n / 64)
-            let kernel = sb20 ? panelSB20Kernel : (merged ? panelMergedKernel : (pairedK ? pairedKKernel : panelKernel))
+            let kernel = sb20 ? (merged ? panelMergedSB20Kernel : panelSB20Kernel) : (merged ? panelMergedKernel : (pairedK ? pairedKKernel : panelKernel))
             return kernel(
                 inputs,
                 template: [
@@ -1416,6 +1428,10 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
     /// Two 32-row tiles of one expert in one launch when that wins its load race.
     private static let mergeTiles = Qwen4ExpPrefillMoE.flag(
         "DARKBLOOM_QWEN4_PFMOE_PANEL_MERGE")
+    /// Cold-race `SB20` (-755 MB across 40L) with `MERGE` (`m64`) and `FRACTION` inside `panelTournament`.
+    /// Kill: `DARKBLOOM_QWEN4_PFMOE_PANEL_SB20=0`.
+    private static let tournamentSB20 = Qwen4ExpPrefillMoE.flag(
+        "DARKBLOOM_QWEN4_PFMOE_PANEL_SB20")
 
     private static func buildSB20Lut(_ scales: MLXArray, _ biases: MLXArray) throws -> MLXArray {
         let st = max(1, scales.size / 65536)
@@ -1661,6 +1677,48 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                                     if r.won { winner = trial }
                                 }
                             }
+                            if tournamentSB20,
+                                let (sbData, sbMeta) = try packSB20(bank, gateUp: gateUp, bytePairs: winner.bytePairs)
+                            {
+                                let canFrac = !winner.bytePairs && ((try? supportsFractions(bank)) == true)
+                                var sbCands: [Panel] = []
+                                if mergeTiles {
+                                    for a in [1, 2] {
+                                        var p = Panel(
+                                            bank: bank, data: sbData, meta: sbMeta, gateUp: gateUp,
+                                            ahead: a, bytePairs: winner.bytePairs, bn256: false,
+                                            gx: winner.gx, merged: true)
+                                        p.fractional = canFrac && winner.fractional
+                                        sbCands.append(p)
+                                    }
+                                }
+                                var pUnmerged = Panel(
+                                    bank: bank, data: sbData, meta: sbMeta, gateUp: gateUp,
+                                    ahead: winner.ahead, bytePairs: winner.bytePairs, bn256: false,
+                                    gx: winner.gx, merged: false)
+                                pUnmerged.fractional = canFrac && winner.fractional
+                                sbCands.append(pUnmerged)
+                                sbCands.append(Panel(
+                                    bank: bank, data: sbData, meta: sbMeta, gateUp: gateUp,
+                                    ahead: 1, bytePairs: winner.bytePairs, bn256: true, gx: 32))
+                                for alt in sbCands {
+                                    guard try checkExact(alt) else {
+                                        log("panels \(alt.label) gateUp=\(gateUp) mismatch")
+                                        continue
+                                    }
+                                    let raceProbes = (alt.merged != winner.merged)
+                                        ? promptLike
+                                        : (winner.merged ? (timed + promptLike) : timed)
+                                    let r = try coldRace(pairs: 16, cutoff: 0.99) { useAlt in
+                                        let p = useAlt ? alt : winner
+                                        return raceProbes.map { p.project($0.x, $0.sorted, $0.rowMap) }
+                                    }
+                                    log(String(
+                                        format: "panels %@ vs %@ gateUp=%@ ratio=%.4f",
+                                        alt.label, winner.label, "\(gateUp)", r.ratio))
+                                    if r.won { winner = alt }
+                                }
+                            }
                             log("panels \(winner.label) gx=\(winner.gx) gateUp=\(gateUp) forced")
                             return winner
                         }
@@ -1718,9 +1776,13 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                 var panel: Panel
                 if winner.matches(bank) {
                     panel = winner
-                } else if winner.sb20 {
-                    guard let (data, meta) = try? withError({ try packSB20(bank, gateUp: gateUp, bytePairs: winner.bytePairs) }) else { break }
-                    panel = Panel(bank: bank, data: data, meta: meta, gateUp: gateUp, ahead: winner.ahead, bytePairs: winner.bytePairs, bn256: winner.bn256, gx: winner.gx)
+                } else if winner.sb20,
+                    let (data, meta) = try? withError({ try packSB20(bank, gateUp: gateUp, bytePairs: winner.bytePairs) })
+                {
+                    panel = Panel(bank: bank, data: data, meta: meta, gateUp: gateUp, ahead: winner.ahead, bytePairs: winner.bytePairs, bn256: winner.bn256, gx: winner.gx, merged: winner.merged)
+                    if winner.fractional {
+                        panel.fractional = (try? withError { try supportsFractions(bank) }) == true
+                    }
                 } else {
                     guard let data = try? withError({ try pack(bank, gateUp: gateUp, bytePairs: winner.bytePairs) }) else { break }
                     panel = Panel(bank: bank, data: data, meta: nil, gateUp: gateUp, ahead: winner.ahead, bytePairs: winner.bytePairs, bn256: winner.bn256, gx: winner.gx, pairedK: winner.pairedK, merged: winner.merged)
