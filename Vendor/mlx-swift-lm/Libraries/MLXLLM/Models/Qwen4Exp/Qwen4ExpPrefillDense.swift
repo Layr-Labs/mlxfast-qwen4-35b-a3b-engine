@@ -117,23 +117,25 @@ enum Qwen4ExpPrefillDense {
         return run(e.kind, e.bank, x, variant: e.variant, expanded: e.expanded, panel: e.panel)
     }
 
-    /// `x` `[rows, K]` bf16 -> `[rows, N]`.
+    /// `x` `[rows, K]` bf16 -> `[rows, N]`. `n`: the bank's own output width
+    /// (a `Cut` block), else `kind.n`.
     private static func run(
         _ kind: Kind, _ bank: QuantizedLinear, _ x: MLXArray, variant: Variant = .stock,
-        expanded: MLXArray? = nil, panel: Panel? = nil
+        expanded: MLXArray? = nil, panel: Panel? = nil, n: Int? = nil
     ) -> MLXArray {
         let rows = x.dim(0)
+        let n = n ?? kind.n
         if let expanded {
-            if let panel { return project(panel, kind, x, expanded) }
+            if let panel { return project(panel, kind, x, expanded, n: n) }
             let sm = 32
             let sg = kind.k == 2048 ? 4 : 2
             if rows % (sm * sg) == 0 {
                 return direct(
                     [x, expanded], template: [
-                        ("T", x.dtype), ("K", kind.k), ("N", kind.n),
+                        ("T", x.dtype), ("K", kind.k), ("N", n),
                         ("SM", sm), ("SN", 32), ("SG", sg),
-                    ], grid: (32 * sg * (kind.n / 32), rows / (sm * sg), 1),
-                    threadGroup: (32 * sg, 1, 1), outputShapes: [[rows, kind.n]],
+                    ], grid: (32 * sg * (n / 32), rows / (sm * sg), 1),
+                    threadGroup: (32 * sg, 1, 1), outputShapes: [[rows, n]],
                     outputDTypes: [x.dtype])[0]
             }
         }
@@ -141,21 +143,106 @@ enum Qwen4ExpPrefillDense {
             return kernelBCF(
                 [x, bank.weight, bank.scales, bank.biases!],
                 template: [
-                    ("T", x.dtype), ("K", kind.k), ("N", kind.n), ("BAND", band),
+                    ("T", x.dtype), ("K", kind.k), ("N", n), ("BAND", band),
                     ("DB", variant == .bcf16k),
                 ],
-                grid: (kind.n / 64 * 128, (rows + 63) / 64, 1),
-                threadGroup: (128, 1, 1), outputShapes: [[rows, kind.n]],
+                grid: (n / 64 * 128, (rows + 63) / 64, 1),
+                threadGroup: (128, 1, 1), outputShapes: [[rows, n]],
                 outputDTypes: [x.dtype])[0]
         }
         return kernel(
             [x, bank.weight, bank.scales, bank.biases!],
             template: [
-                ("T", x.dtype), ("K", kind.k), ("N", kind.n), ("BAND", band),
+                ("T", x.dtype), ("K", kind.k), ("N", n), ("BAND", band),
             ],
-            grid: (kind.n / 64 * 128, (rows + 63) / 64, 1),
-            threadGroup: (128, 1, 1), outputShapes: [[rows, kind.n]],
+            grid: (n / 64 * 128, (rows + 63) / 64, 1),
+            threadGroup: (128, 1, 1), outputShapes: [[rows, n]],
             outputDTypes: [x.dtype])[0]
+    }
+
+    // MARK: Late Z (`Qwen4ExpGDNPrefill.lateZEnabled`)
+
+    /// Column blocks of a gdn_in bank: q|k|v, z, b|a (`projectInputs` order).
+    enum Cut: Int, CaseIterable {
+        case qkv, z, ba
+        var columns: Range<Int> { [0 ..< 8192, 8192 ..< 12288, 12288 ..< 12352][rawValue] }
+    }
+    /// Per GDN layer: its served gdn_in bank as one bank per `Cut`, made of row
+    /// views of the same arrays (no copy). The kernels own one output tile per
+    /// threadgroup and run the same K loop, so a block's columns are the
+    /// fused bank's bits; checked per layer at load.
+    nonisolated(unsafe) private static var cuts: [ObjectIdentifier: [Bank]] = [:]
+
+    static func hasCuts(_ layer: AnyObject) -> Bool {
+        lock.withLock { cuts[ObjectIdentifier(layer)] != nil }
+    }
+
+    /// `x` `[rows, K]` (512 or 256 rows) -> `[rows, cut.columns.count]`.
+    static func applyGDNInCut(_ layer: AnyObject, _ cut: Cut, _ x: MLXArray) -> MLXArray? {
+        guard x.dtype == .bfloat16, x.ndim == 2, x.dim(1) == Kind.gdnIn.k,
+            parts.contains(x.dim(0)),
+            let banks = lock.withLock({ cuts[ObjectIdentifier(layer)] })
+        else { return nil }
+        let e = banks[cut.rawValue]
+        return run(
+            e.kind, e.bank, x, variant: e.variant, expanded: e.expanded, panel: e.panel,
+            n: cut.columns.count)
+    }
+
+    private static func cutBank(_ e: Bank, _ cut: Cut) -> Bank {
+        let r = cut.columns
+        let q = e.bank
+        let view = QuantizedLinear(
+            weight: q.weight[r], bias: nil, scales: q.scales[r], biases: q.biases.map { $0[r] },
+            groupSize: q.groupSize, bits: q.bits, mode: q.mode)
+        let rows = e.expanded.map { $0[r] }
+        var views: [MLXArray] = [view.weight, view.scales]
+        if let biases = view.biases { views.append(biases) }
+        if let rows { views.append(rows) }
+        eval(views)
+        return (e.kind, view, e.variant, rows, e.panel)
+    }
+
+    /// The three blocks side by side against the fused bank, whole window and halves.
+    private static func agreesCut(_ e: Bank, _ banks: [Bank], seed: Int) -> Bool {
+        (try? withError { error -> Bool in
+            let scale = Float(seed % 2 == 0 ? 1 : 24)
+            let flat = (MLXRandom.normal([512, e.kind.k], key: MLXRandom.key(UInt64(8700 + seed)))
+                * scale).asType(.bfloat16)
+            var want = [MLXArray]()
+            var got = [MLXArray]()
+            for x in [flat, flat[..<256], flat[256...]] {
+                want.append(
+                    run(e.kind, e.bank, x, variant: e.variant, expanded: e.expanded, panel: e.panel))
+                var blocks = [MLXArray]()
+                for (cut, b) in zip(Cut.allCases, banks) {
+                    let y = run(
+                        b.kind, b.bank, x, variant: b.variant, expanded: b.expanded,
+                        panel: b.panel, n: cut.columns.count)
+                    blocks.append(y)
+                }
+                got.append(concatenated(blocks, axis: 1))
+            }
+            try error.check()
+            return try Qwen4ExpGDNPrefill.sameBits(got, want)
+        }) ?? false
+    }
+
+    private static func prepareCuts(
+        _ layers: [(Qwen35GatedDeltaNet, Linear)], table: [ObjectIdentifier: Bank]
+    ) {
+        var next = [ObjectIdentifier: [Bank]]()
+        for (i, (layer, linear)) in layers.enumerated() {
+            guard let e = table[ObjectIdentifier(linear)], e.kind == .gdnIn,
+                layer.keyDim * 2 + layer.valueDim == Cut.qkv.columns.count,
+                layer.valueDim == Cut.z.columns.count, layer.numVHeads * 2 == Cut.ba.columns.count
+            else { continue }
+            let banks = Cut.allCases.map { cutBank(e, $0) }
+            if agreesCut(e, banks, seed: i) { next[ObjectIdentifier(layer)] = banks }
+        }
+        lock.withLock { cuts = next }
+        FileHandle.standardError.write(
+            Data("[qwen4-prefill-dense] late-Z cuts bit-identical: \(next.count) of \(layers.count)\n".utf8))
     }
 
     // MARK: Load
@@ -166,13 +253,17 @@ enum Qwen4ExpPrefillDense {
         // The fused in-projection is private to its layer: a call of
         // `projectInputs` passes it through `apply`. Nothing is evaluated.
         var jobs = [(Kind, Linear)]()
+        var gdnIn = [(Qwen35GatedDeltaNet, Linear)]()
         for layer in gdn {
             capturing = true
             captured = []
             _ = layer.projectInputs(
                 MLXArray.zeros([1, 512, Kind.gdnIn.k], dtype: .bfloat16), B: 1, S: 512)
             capturing = false
-            if captured.count == 1 { jobs.append((.gdnIn, captured[0])) }
+            if captured.count == 1 {
+                jobs.append((.gdnIn, captured[0]))
+                gdnIn.append((layer, captured[0]))
+            }
         }
         captured = []
         jobs += gdn.map { (.gdnOut, $0.outProj) }
@@ -212,6 +303,7 @@ enum Qwen4ExpPrefillDense {
             }
         }
         lock.withLock { table = next }
+        if Qwen4ExpGDNPrefill.lateZEnabled { prepareCuts(gdnIn, table: next) }
         let cached = next.values.filter { $0.expanded != nil }.count
         FileHandle.standardError.write(Data("[qwen4-prefill-dense] resident BF16 \(cached)/\(next.count)\n".utf8))
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
@@ -430,16 +522,17 @@ enum Qwen4ExpPrefillDense {
     }
 
     private static func project(
-        _ panel: Panel, _ kind: Kind, _ x: MLXArray, _ w: MLXArray
+        _ panel: Panel, _ kind: Kind, _ x: MLXArray, _ w: MLXArray, n: Int? = nil
     ) -> MLXArray {
         let m = x.dim(0)
         let bm = panel.rows
+        let n = n ?? kind.n
         return directPanel(
             [x, w], template: [
-                ("T", x.dtype), ("K", kind.k), ("N", kind.n),
+                ("T", x.dtype), ("K", kind.k), ("N", n),
                 ("SM", panel.sm), ("SN", panel.sn), ("SG", panel.sg), ("BAND", panel.band),
-            ], grid: (32 * panel.sg * (kind.n / panel.sn), m / bm, 1),
-            threadGroup: (32 * panel.sg, 1, 1), outputShapes: [[m, kind.n]],
+            ], grid: (32 * panel.sg * (n / panel.sn), m / bm, 1),
+            threadGroup: (32 * panel.sg, 1, 1), outputShapes: [[m, n]],
             outputDTypes: [x.dtype])[0]
     }
 

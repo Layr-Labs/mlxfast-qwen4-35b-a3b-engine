@@ -857,6 +857,7 @@ enum Qwen4ExpPrefillMoERegFast {
         tileMajorVerified = ok && tileMajorOK
         if ok, splitEarlyMode != .force {
             Qwen4ExpPrefillMoEAhead.preparePanels(layers, probes: panelProbes)
+            Qwen4ExpPrefillExpertWarm.prepare(layers)
         }
         log(
             "load-time check against the register kernel: \(ok ? "ok" : "failed, off"); "

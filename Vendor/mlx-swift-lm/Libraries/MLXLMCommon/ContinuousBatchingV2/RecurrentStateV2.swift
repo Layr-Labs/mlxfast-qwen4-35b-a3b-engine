@@ -703,6 +703,33 @@ public final class CBv2RecurrentRequestState {
             requiredLayers: Set(layerIndices))
     }
 
+    /// A detached evaluation over `layerIndices` seeded with the states a plain
+    /// (prompt) generation staged, the newest pending one. A plain commit keeps
+    /// these very objects (`committed = first.layers`), so the next binding's
+    /// identity check holds exactly when nothing else was staged in between.
+    /// Like the full-accept variant it holds no binding and has no side effect.
+    package func makeDetachedPlainPendingEvaluation(
+        layerIndices: [Int]
+    ) -> CBv2RecurrentStateEvaluation? {
+        guard !isReleased, !bindingOpen, !layerIndices.isEmpty,
+            let newest = pending.last,
+            newest.prefixReplay == nil, newest.capturedPositions == nil
+        else { return nil }
+        var input: [Int: CBv2RecurrentLayerState] = [:]
+        input.reserveCapacity(layerIndices.count)
+        for index in layerIndices {
+            guard requiredLayers.contains(index),
+                let layer = newest.layers[index],
+                layer.pendingReplay == nil, !layer.ssmUnbuilt,
+                let conv = layer.conv, let ssm = layer.ssm
+            else { return nil }
+            input[index] = CBv2RecurrentLayerState(conv: conv, ssm: ssm)
+        }
+        return CBv2RecurrentStateEvaluation(
+            detachedInput: input,
+            requiredLayers: Set(layerIndices))
+    }
+
     /// Test/integration inspection of the latest visible state.
     public func state(modelLayerIndex: Int) -> CBv2RecurrentLayerState? {
         let layer = pending.last?.layers[modelLayerIndex] ?? committed[modelLayerIndex]

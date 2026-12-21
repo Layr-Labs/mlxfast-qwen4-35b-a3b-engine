@@ -529,6 +529,74 @@ extension EngineLoopV2 {
                     }
                 }
             }
+            // Prefill lead: the opening wide round's first recurrent layer runs
+            // behind the prompt's last chunk, while the host reads the first token
+            // back and plans. The window is predicted from the prompt; the round
+            // adopts it only if tokens, position and state identity all match.
+            if pendingMTPCopyPrefix == nil, graph.verify == nil, !adjacent.started,
+                graph.seedRows.isEmpty, graph.prefillCarries.count == 1,
+                let sampled = graph.sampledTokens,
+                let id = graph.prefillCarries.first?.id,
+                CBv2DeferredHostFill.current == nil,
+                mtp.config.acceptance == .exact,
+                mtp.config.verificationMode != .serialTarget,
+                logitDiagnostic == nil, !CBv2StepProfiler.enabled,
+                scheduler.runningCount == 1, scheduler.waitingCount == 0,
+                let targetProvider = mtp.model as? any CBv2MTPCopyPrefixTargetProviding,
+                targetProvider.cbv2MTPCopyPrefixEnabled,
+                targetProvider.cbv2MTPWideLeadLayers > 0,
+                let server = mtp.model as? any CBv2MTPWideVerifyServing,
+                let predictor = mtp.drafter as? any CBv2MTPCopyPrefixPredicting,
+                let assistantState = graph.committedObservationRows.last(where: { $0.id == id })?
+                    .assistantState,
+                let record = scheduler.record(for: id),
+                !record.cancelRequested, !record.isPaused,
+                record.request.tokenConstraint == nil,
+                record.request.multimodal == nil,
+                record.request.positionState == nil,
+                record.request.sampling.temperature == 0,
+                record.request.sampling.topLogprobs == 0,
+                record.request.sampling.logitBias.isEmpty,
+                !CBv2MTPVerifyPenalties.appliesAny(record.request.sampling),
+                let kvState = kvStates[id],
+                let recurrentState = recurrentStates[id],
+                let nextTokens = predictor.predictOpeningLeadWindow(
+                    requestState: assistantState, position: Self.positionOffset(kvState),
+                    remaining: record.request.maxTokens - record.generatedTokenCount - 1,
+                    stopTokens: record.request.stopTokens),
+                CBv2CopiedWide.fits(
+                    width: nextTokens.count, generated: record.generatedTokenCount + 1,
+                    remaining: record.request.maxTokens - record.generatedTokenCount - 1),
+                server.cbv2ServesWideVerify(
+                    width: nextTokens.count, position: Self.positionOffset(kvState)),
+                let detachedEvaluation = recurrentState.makeDetachedPlainPendingEvaluation(
+                    layerIndices: targetProvider.cbv2MTPWideLeadStateIndices),
+                (try? requireNativeWork()) != nil,
+                let prefix = targetProvider.cbv2BuildMTPWideLead(
+                    requestID: id,
+                    tokens: nextTokens,
+                    expectedPosition: Self.positionOffset(kvState),
+                    detachedEvaluation: detachedEvaluation,
+                    sortMinimumAssignments: CBv2CopiedWide.sortMinimumAssignments(
+                        rows: 1, width: nextTokens.count,
+                        drafter: mtp.drafter.verifySortMinimumAssignments),
+                    after: sampled)
+            {
+                if let handle = retainNativeWork(prefix.evaluationRoots, owners: [prefix]) {
+                    step.nativeRootIDs.append(handle)
+                }
+                do {
+                    try withError { fault in
+                        asyncEval(prefix.evaluationRoots)
+                        try fault.check()
+                    }
+                    _ = try? nativeWorkSubmitted()
+                    // Not marked outstanding: a miss here leaves later wide leads as in the record.
+                    pendingMTPCopyPrefix = prefix
+                } catch {
+                    // Not staged: the opening round runs from layer 0.
+                }
+            }
             shapes?.attach()
             return step
         } catch {
