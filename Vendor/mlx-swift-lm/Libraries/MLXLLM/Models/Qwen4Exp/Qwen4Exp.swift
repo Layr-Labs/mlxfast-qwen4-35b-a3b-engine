@@ -5799,6 +5799,8 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         Qwen4ExpLastLayerTail.preCheckOneRowMoE(model.layers.last)
         Qwen4ExpGDNPromptPlan.prepare(model.layers.first(where: { $0.linearAttn != nil })?.linearAttn)
         prepareRouterGEMVSelfChecks()
+        Qwen4ExpRouterGEMV.prepareFoldedRouter(
+            model.layers.map { $0.mlp.gate }, widths: Array(CBv2CopiedWide.widths))
         if configuration.modelType.hasPrefix("qwen4_moe") {
             CBv2ParallelArgMax.prepareGreedyWindows()
         }

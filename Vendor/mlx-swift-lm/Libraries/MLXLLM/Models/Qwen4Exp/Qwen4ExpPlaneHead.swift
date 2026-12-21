@@ -482,6 +482,7 @@ builtPlanes = fb
 }
 guard let planes = builtPlanes else { return nil }
 var routes: [Int: Route] = [:]
+var verifiedRoute4: Route? = nil
 for rows in 2 ... 4 {
 var route = split
 ? Self.route3(rows: rows, limit: limit)
@@ -612,6 +613,7 @@ FileHandle.standardError.write(Data(
 }
 }
 if !served { guard try verifyAgainstFull(route) else { continue } }
+if rows == 4 { verifiedRoute4 = route }
 // The first three probes have a clear winner, as accepted text does.
 let label = split
 ? "plane head 3 bits rows=\(rows)"
@@ -633,7 +635,7 @@ guard !routes.isEmpty else { return nil }
 var pair8: Pair8? = nil
 if v3, Self.pair8Enabled, Qwen4ExpHCPrefillNax.available,
 Qwen4ExpCopyPrefix.enabledByEnvironment, Qwen4ExpCopyPrefix.adjacentLayers > 0,
-Qwen4ExpCopyPrefix.pairLast, let route4 = routes[4]
+Qwen4ExpCopyPrefix.pairLast, let route4 = routes[4] ?? verifiedRoute4
 {
 pair8 = Self.preparePair8(
 sources: sources, planes: planes, route4: route4, limit: limit, full: full)

@@ -1007,6 +1007,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         var delayedWindows: [DelayedWindow] = []
         var delayedCurrent: DelayedWindow?
         var delayedRows = 0
+        var openingPrewarmWidth: Int? = nil
+        var preferredOpeningPrewarmWidth: Int? { openingPrewarmWidth }
         let owner: ObjectIdentifier
         var caches: [any KVCache]
         var backlogHidden: [MLXArray] = []
@@ -1353,6 +1355,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             delayedCurrent = nil
             delayedWindows.removeAll()
             delayedRows = 0
+            openingPrewarmWidth = nil
             prefold = nil
             heldPrefold = nil
             primedPrompt = nil
@@ -2446,6 +2449,11 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// Avoid computing unused head rows on a fresh long copy. Set to 0 for
     /// the eager prime and eager verification folds.
     static let delayWideHead = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_DELAY_WIDE_HEAD")
+    /// Only defer prompt priming when pre-carry history also supports an
+    /// unambiguous long opening (W=128). Shorter or realigned seams that fall
+    /// back to W=24+104 and break avoid synchronous settleDelayed replay.
+    /// Set to 0 to restore delaying every seamSource prompt.
+    static let delayWideHeadLongOnly = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_DELAY_LONG_ONLY")
 
     /// This is bounded to two consecutive wide copies over one fresh prompt.
     /// A planning probe may ask for a draft after a realignment. In that case
@@ -2539,19 +2547,53 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 backlog: state.backlogTokens, chunkTokens: primeChunkTokens),
             state.backlogInputCount >= Self.primeAheadMinimumTokens
         else { return [] }
-        if Self.delayWideHead, Self.wideSeam, Self.prefoldSkipsHeadOnCopy,
-            !Self.roundLog, compactsHistory, Self.shortlistSize == nil,
-            Self.resolvedPrefold(
-                modelType: target.configuration.modelType, override: Self.prefoldOverride),
-            prefoldStorage.forTesting == nil, mtp.layers.count == 1, !mtp.layers[0].hasPLE,
-            let attention = mtp.layers[0].selfAttn,
-            state.backlogInputCount < attention.indexer.tokenBudget - 2 * CBv2CopiedWide.maximumWidth,
-            let copy = state.contextCopy, !copy.isPaused,
+        if let copy = state.contextCopy, !copy.isPaused,
             copy.count == state.committedHostEnd,
             copy.seamSource(depth: Self.wideSeamReach, margin: Self.wideSeamMargin) != nil
         {
-            state.delayedPrime = true
-            return []
+            let width = CBv2CopiedWide.maximumWidth
+            var longOpeningReady = !Self.delayWideHeadLongOnly
+            if !longOpeningReady, width == 128, Self.longOpening, Self.wideSeam,
+                let remaining = copy.seamRemaining(),
+                remaining >= 1 + Self.wideSeamMargin
+            {
+                let remainingPost = remaining - 1
+                let usablePost = remainingPost - Self.wideSeamMargin
+                let postRun: Int
+                if usablePost >= width && usablePost < 2 * width {
+                    postRun = max(Qwen4ExpMTPContextCopy.maximumMatch, (usablePost + 1) / 2)
+                } else {
+                    postRun = width
+                }
+                let minLen = max(
+                    Qwen4ExpMTPContextCopy.enterMatch,
+                    Qwen4ExpMTPContextCopy.maximumMatch - 1)
+                let reqRun = max(1, postRun - 1)
+                if let raw = copy.unambiguousOpeningPreCarry(
+                    minLength: minLen, lookahead: width,
+                    margin: Self.wideSeamMargin, requiredRun: reqRun),
+                    let seam = copy.seamSource(
+                        depth: max(width, Self.wideSeamReach), margin: Self.wideSeamMargin),
+                    seam.prefix(width).elementsEqual(raw)
+                {
+                    longOpeningReady = true
+                }
+            }
+            if longOpeningReady, Self.delayWideHead, Self.wideSeam, Self.prefoldSkipsHeadOnCopy,
+                !Self.roundLog, compactsHistory, Self.shortlistSize == nil,
+                Self.resolvedPrefold(
+                    modelType: target.configuration.modelType, override: Self.prefoldOverride),
+                prefoldStorage.forTesting == nil, mtp.layers.count == 1, !mtp.layers[0].hasPLE,
+                let attention = mtp.layers[0].selfAttn,
+                state.backlogInputCount < attention.indexer.tokenBudget - 2 * width
+            {
+                state.delayedPrime = true
+                state.openingPrewarmWidth = width
+                return []
+            }
+            state.openingPrewarmWidth = CBv2CopiedWide.opening ?? CBv2CopiedWide.widths.last
+        } else if state.contextCopy != nil {
+            state.openingPrewarmWidth = 0
         }
         let hidden =
             state.backlogHidden.count == 1

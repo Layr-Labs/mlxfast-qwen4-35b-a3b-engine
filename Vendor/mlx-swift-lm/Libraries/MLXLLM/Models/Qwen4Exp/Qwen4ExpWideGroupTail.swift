@@ -36,6 +36,8 @@ enum Qwen4ExpWideGroupTail {
     struct Launches {
         let route: Launch
         let sharedProj: Launch?
+        // Optional replacement for sharedProj + reduce on a split winner.
+        var sharedReduce: Launch? = nil
         let proj: Launch
         let reduce: Launch
         let form: Int
@@ -180,12 +182,15 @@ enum Qwen4ExpWideGroupTail {
         let r = packets ?? l.route([a[5]])
         guard r.count == 3 else { return nil }
         if let sharedProj = l.sharedProj {
-            let ys = sharedProj([a[0], a[1], a[2], a[3]])
-            guard ys.count == 1 else { return nil }
+            let ys = l.sharedReduce == nil ? sharedProj([a[0], a[1], a[2], a[3]]) : nil
             let yp = l.proj(
                 [a[4], a[6]] + Array(a[7 ..< 7 + routedCount])
                     + [a[7 + routedCount], r[0], r[1], r[2]])
             guard yp.count == 1 else { return nil }
+            if let finish = l.sharedReduce {
+                return finish([a[0], a[1], a[2], a[3], yp[0], a[8 + routedCount]]).first
+            }
+            guard let ys, ys.count == 1 else { return nil }
             return l.reduce([yp[0], ys[0], a[8 + routedCount]]).first
         }
         let p = l.proj(
@@ -260,6 +265,32 @@ enum Qwen4ExpWideGroupTail {
                 }) ?? false
                 notes.append("\(label) bit-exact \(wins ? "selected" : "kept")")
                 if wins { best = l }
+            }
+        }
+        // The shared projection can absorb the final reduction, but must then
+        // wait for routed output. Compare the whole tail on the selected shape.
+        if let incumbent = best, incumbent.sharedProj != nil, rows >= 64, rows % 8 == 0,
+            Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_SHARED_REDUCE")
+        {
+            var fused = incumbent
+            fused.sharedReduce = sharedReduceLaunch(rows: rows)
+            let exact = (try? withError { _ in try matches(fused, stock, banks, rows: rows) }) ?? false
+            if exact {
+                let wins = (try? withError { _ in
+                    // The grouped front hands the tail its completed packets.
+                    let packets = cases.map { incumbent.route([$0[5]]) }
+                    try checkedEval(packets.flatMap { $0 })
+                    return try Qwen4ExpKernelChoice.preferAlternative(
+                        "shared projection and reduction \(rows)", outputs: 1,
+                        timeGraphConstruction: false, trials: 24, cutoff: 0.993
+                    ) { alt, i in
+                        run(alt ? fused : incumbent, cases[i], packets: packets[i]).map { [$0] } ?? []
+                    }
+                }) ?? false
+                notes.append("shared reduction bit-exact \(wins ? "selected" : "kept")")
+                if wins { best = fused }
+            } else {
+                notes.append("shared reduction MISMATCH")
             }
         }
         if let best { lock.withLock { selected[rows] = best } }
@@ -837,9 +868,26 @@ enum Qwen4ExpWideGroupTail {
         }
         """
 
+    static func sharedReduceLaunch(rows: Int) -> Launch {
+        let kernel = MLXFast.metalKernel(
+            name: "qwen4_wide_group_tail_shared_reduce",
+            inputNames: ["xs", "w_s", "s_s", "b_s", "yp", "gate"],
+            outputNames: ["y"], source: splitSharedSource,
+            header: Qwen4ExpMoEFrontDedup.frontDedupHeader + "\n" + Qwen4ExpLaneSums.header
+                + "\n#define QWEN4_GT_SHARED_REDUCE 1\n", ensureRowContiguous: true)
+        return kernel.prepare(
+            template: [("T", DType.bfloat16), ("SG", 2)],
+            grid: (32, 2, rows / 8 * 64), threadGroup: (32, 2, 1),
+            outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])
+    }
+
     // Dedicated 0-spill wide-amortized 8-bit shared down (ST=4, R=2, NR=16; SG=8/12 SGs share L1).
     static let splitSharedSource = """
+        #ifdef QWEN4_GT_SHARED_REDUCE
+        constexpr uint ST = 4u, R = 4u, NR = 8u, TILES = 2048u / (R * NR);
+        #else
         constexpr uint ST = 4u, R = 2u, NR = 16u, TILES = 2048u / (R * NR);
+        #endif
         const uint z = threadgroup_position_in_grid.z;
         const uint grp = z / TILES, tile = z % TILES;
         const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
@@ -863,6 +911,10 @@ enum Qwen4ExpWideGroupTail {
           }
           sum0[j] = s0; sum1[j] = s1;
         }
+        #ifdef QWEN4_GT_SHARED_REDUCE
+        const uint token = t0 + min(lane / R, ST - 1u);
+        const T scale = DedupSharedSigmoid()(gate[token]);
+        #endif
         #pragma clang loop unroll(disable)
         for (uint i = 0; i < NR; ++i) {
           const uint n0 = nb + i * R;
@@ -895,6 +947,25 @@ enum Qwen4ExpWideGroupTail {
               acc[j * R + r] = v;
             }
           }
+        #ifdef QWEN4_GT_SHARED_REDUCE
+          // Lane 4j+r owns token j, channel r. Keep the intermediate BF16
+          // product rounded before adding it to the eight rank-ordered terms.
+          const T value = T(qwen4_lane_sum<ST * R>(acc, lane));
+          if (lane < ST * R) {
+            const uint c = n0 + lane % R;
+            T out = T(0.0f);
+            _Pragma("clang loop unroll(full)")
+            for (uint h = 0; h < 8u; ++h) {
+              out = T(float(out) + float(yp[(token * 8u + h) * 2048u + c]));
+            }
+            {
+              #pragma clang fp reassociate(off)
+              #pragma clang fp contract(off)
+              const T weighted = scale * value;
+              y[token * 2048u + c] = out + weighted;
+            }
+          }
+        #else
           // Lanes 2j and 2j+1 own both output rows of token j. The same
           // butterfly folds all eight values together while dropping replicas.
         #if \(Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_FOLD8") ? 1 : 0)
@@ -906,6 +977,7 @@ enum Qwen4ExpWideGroupTail {
             const T value = T(qwen4_lane_sum<R>(acc + j * R, lane));
             if (lane < R) ys[(t0 + j) * 2048u + n0 + lane] = value;
           }
+        #endif
         #endif
         }
         """

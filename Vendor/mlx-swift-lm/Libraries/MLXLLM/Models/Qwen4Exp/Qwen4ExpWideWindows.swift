@@ -323,6 +323,11 @@ enum Qwen4ExpGDNWideSplit {
         inputNames: ["state_in", "tape", "tape_gb"],
         outputNames: ["y", "state_final"], source: pairSource, header: header,
         ensureRowContiguous: true)
+    private static let openingPair = MLXFast.metalKernel(
+        name: "qwen4_gdn_wide_pair_opening",
+        inputNames: ["state_in", "tape", "tape_gb"],
+        outputNames: ["y", "state_final"], source: pairSource, header: header + "\n#define QWEN4_PAIR_PREFETCH 1\n",
+        ensureRowContiguous: true)
     private static let norm = MLXFast.metalKernel(
         name: "qwen4_gdn_wide_split_norm", inputNames: ["yr", "zg", "nw", "eps"],
         outputNames: ["y", "y_sums"], source: normSource, header: header,
@@ -421,6 +426,37 @@ enum Qwen4ExpGDNWideSplit {
             if let faster { lock.withLock { launches[w] = (makeTape, faster, normalize) } }
         } catch {
             Qwen4ExpWideWindows.report("gdn paired rows=\(w)", "kept original")
+        }
+        guard w == 24, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_OPENING_PAIR") else { return }
+        // The two-step register queue is only competitive at short widths.
+        // Time it against the installed winner, even when the first pair lost.
+        let installed = launch(w).1
+        do {
+            let best = try withError { error -> Launch? in
+                let rows = makeTape(inputs)
+                guard rows.count == 3 else { return nil }
+                let args = [state, rows[1], rows[2]]
+                let candidate = openingPair.prepare(
+                    template: [("T", DType.bfloat16), ("S", w)],
+                    grid: (32, 32, 32), threadGroup: (32, 1, 1),
+                    outputShapes: [[1, w, 32, 128], [1, 32, 128, 128]],
+                    outputDTypes: [.bfloat16, .float32])
+                let reference = original(args), got = candidate(args)
+                try error.check()
+                guard reference.count == 2, try Qwen4ExpWideWindows.bitEqual(reference, got) else { return nil }
+                let wins = try Qwen4ExpKernelChoice.preferAlternative(
+                    "gdn opening pair rows=\(w)", outputs: 8,
+                    timeGraphConstruction: false, trials: 28, cutoff: 0.985
+                ) { alt, _ in
+                    let run = alt ? candidate : installed
+                    return run(args) + run(args) + run(args) + run(args)
+                }
+                try error.check()
+                return wins ? candidate : nil
+            }
+            if let best { lock.withLock { launches[w] = (makeTape, best, normalize) } }
+        } catch {
+            Qwen4ExpWideWindows.report("gdn opening pair rows=\(w)", "kept prior")
         }
     }
 
@@ -700,7 +736,11 @@ enum Qwen4ExpGDNWideSplit {
         using V = metal::vec<T, 4>;
         const uint lane = thread_index_in_simdgroup, hv = threadgroup_position_in_grid.z;
         const uint cl = lane & 15u, part = lane / 16u;
+        #if defined(QWEN4_PAIR_PREFETCH)
+        const uint row = (threadgroup_position_in_grid.y * 1u + simdgroup_index_in_threadgroup) * 4u + part * R;
+        #else
         const uint row = (threadgroup_position_in_grid.y * 2u + simdgroup_index_in_threadgroup) * 4u + part * R;
+        #endif
         const uint loc = cl & 1u;
         const device float* sp = state_in + (hv * D + row) * D;
         float4 state[R * H];
@@ -710,10 +750,24 @@ enum Qwen4ExpGDNWideSplit {
         const device T* vp = tape + (2 * HV + hv) * D + row;
         const device float2* gp = (const device float2*)tape_gb + hv;
         device T* yp = y + hv * D + row + loc;
+        #if defined(QWEN4_PAIR_PREFETCH)
+        constexpr int L=2;
+        float2 betas[L];
+        uint4 keys[L], queries[L];
+        T inputs[L];
+        _Pragma("clang loop unroll(full)")
+        for(int i=0; i<L; ++i){
+            betas[i]=gp[i*HV];
+            keys[i]=*(const device uint4*)(tp + (3u*i+1u)*HV*D);
+            queries[i]=*(const device uint4*)(tp + 3u*i*HV*D);
+            inputs[i]=vp[i*3u*HV*D+loc];
+        }
+        #else
         float2 ngb = *gp;
         uint4 rk, rq;
         rk = *(const device uint4*)(tp + HV * D); rq = *(const device uint4*)tp;
         T nv = vp[loc];
+        #endif
         auto reduce = [&](thread float* v) {
           // First add adjacent four-column partials, then share
           // both rows' next exchange between even and odd lanes.
@@ -725,11 +779,18 @@ enum Qwen4ExpGDNWideSplit {
         };
         _Pragma("clang loop unroll_count(8)")
         for (int s = 0; s < S; ++s) {
+        #if defined(QWEN4_PAIR_PREFETCH)
+          const float2 gb_ = betas[0]; const float g_v = gb_.x, beta_v = gb_.y;
+          const uint4 rk=keys[0],rq=queries[0];
+          const T v_here=inputs[0];
+        #else
           const float2 gb_ = ngb; const float g_v = gb_.x, beta_v = gb_.y;
           const T v_here = nv;
+        #endif
           float4 k_vec[H], q_vec[H];
           k_vec[0] = float4(as_type<V>(rk.xy)); k_vec[1] = float4(as_type<V>(rk.zw));
           q_vec[0] = float4(as_type<V>(rq.xy)); q_vec[1] = float4(as_type<V>(rq.zw));
+        #if !defined(QWEN4_PAIR_PREFETCH)
           if (S >= 24 || s + 1 < S) {
             const uint n = min(uint(s + 1), uint(S - 1));
             tp = tape + hv * D + 4 * H * cl + n * 3u * HV * D;
@@ -739,6 +800,7 @@ enum Qwen4ExpGDNWideSplit {
             rk = *(const device uint4*)(tp + HV * D); rq = *(const device uint4*)tp;
             nv = vp[loc];
           }
+        #endif
           float kv_mem[R * H], out[R * H];
           _Pragma("clang loop unroll(full)")
           for (int r = 0; r < R * H; ++r) {
@@ -774,6 +836,18 @@ enum Qwen4ExpGDNWideSplit {
             for (int i = 0; i < 4; ++i) o_ += state[r][i] * q_vec[r % H][i];
             out[r] = o_;
           }
+        #if defined(QWEN4_PAIR_PREFETCH)
+          _Pragma("clang loop unroll(full)")
+          for(int idx=0;idx+1<L;++idx){
+              keys[idx]=keys[idx+1];queries[idx]=queries[idx+1];
+              inputs[idx]=inputs[idx+1];betas[idx]=betas[idx+1];
+          }
+          const uint n=min(uint(s+L),uint(S-1));
+          betas[L-1]=gp[n*HV];
+          keys[L-1]=*(const device uint4*)(tp+(3u*n+1u)*HV*D);
+          queries[L-1]=*(const device uint4*)(tp+3u*n*HV*D);
+          inputs[L-1]=vp[3u*n*HV*D+loc];
+        #endif
           const float mine = reduce(out);
           if (cl < R) *yp = static_cast<T>(mine);
           yp += HV * D;

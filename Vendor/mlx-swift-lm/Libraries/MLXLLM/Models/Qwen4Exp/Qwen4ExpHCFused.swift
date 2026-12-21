@@ -4362,11 +4362,16 @@ else {
 }
 """
     }
-    private static func wideUpSplitSource(width w: Int, singleRead: Bool = false) -> String? {
+    private static func wideUpSplitSource(
+        width w: Int, singleRead: Bool = false, quarters: Bool = false
+    ) -> String? {
         let src = wideUpSource(width: w)
         let a1 = "for (int h = 0; h < W / 4; ++h) {", a2 = " if (sg == 0u) for (uint l = lane;"
         guard src.components(separatedBy: a1).count == 2, src.components(separatedBy: a2).count == 2, w % 8 == 0 else { return nil }
-        let hpz = w == 96 ? 3 : 1
+        // Each group in a 128-row quarter consumes four successive octets.
+        // Keep the ordinary 16 slices available on the same device.
+        guard !quarters || (w == 128 && !singleRead) else { return nil }
+        let hpz = quarters ? 4 : (w == 96 ? 3 : 1)
         let parts = w / (8 * hpz)
         // All 32 lanes own a token/stream pair. The four streams in a quad
         // still produce one channel in the same order.
@@ -4392,7 +4397,7 @@ else {
             .replacingOccurrences(of: "tg == 512u", with: "tg == 128u")
             .replacingOccurrences(of: "column = tg * 4u + sg", with: "column = tg * 16u + sg")
         // Consecutive groups reuse the same columns on each token chunk.
-        guard w <= 32 || w == 96 else { return chunk }
+        guard quarters || w <= 32 || w == 96 else { return chunk }
         return chunk
             .replacingOccurrences(of: "threadgroup_position_in_grid.z",
                 with: "(threadgroup_position_in_grid.y % \(parts)u)")
@@ -4452,7 +4457,9 @@ else {
     }
     // The lane projection has both eight output rows and a full warp.
     // Share the input sums with the next stage without another dispatch.
-    private static func wideSummedSet(_ w: Int, upSplit: String, singleRead: Bool = false) -> WideSet {
+    private static func wideSummedSet(
+        _ w: Int, upSplit: String, singleRead: Bool = false, quarters: Bool = false
+    ) -> WideSet {
         let defines = sumsDefine + (singleRead ? "#define HC_WIDE_COLUMNS\n" : "")
         let pk = MLXFast.metalKernel(
             name: "qwen4_hc_wide_proj_sums_\(w)" + (singleRead ? "_columns" : ""),
@@ -4462,12 +4469,12 @@ else {
             header: defines + wideLaneHeader,
             ensureRowContiguous: true)
         let uk = MLXFast.metalKernel(
-            name: "qwen4_hc_wide_up_sums_\(w)" + (singleRead ? "_single" : ""),
+            name: "qwen4_hc_wide_up_sums_\(w)" + (singleRead ? "_single" : (quarters ? "_quarters" : "")),
             inputNames: ["combined", "w", "scales", "biases", "normed", "act", "act_sums"],
             outputNames: ["mixed", "injection"], source: upSplit,
             header: defines + upmixHeader + Qwen4ExpLaneSums.header, ensureRowContiguous: true)
-        let linear = w <= 32 || w == 96
-        let groups = singleRead ? 1 : (w == 96 ? 4 : w / 8)
+        let linear = quarters || w <= 32 || w == 96
+        let groups = singleRead ? 1 : (quarters || w == 96 ? 4 : w / 8)
         let proj = pk.prepare(
             template: [("T", DType.bfloat16)], grid: (32, (w / 4) * 33, 1),
             threadGroup: (32, singleRead ? 2 : 1, 1),
@@ -4544,6 +4551,12 @@ else {
                         up: up2, sums: false)))
                     if wideSumsEnabled {
                         cands.append((name: "lane_sums", set: wideSummedSet(w, upSplit: upSplit)))
+                        if w == 128, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_QUARTERS"),
+                            let quarters = wideUpSplitSource(width: w, quarters: true)
+                        {
+                            cands.append((name: "lane_quarters",
+                                set: wideSummedSet(w, upSplit: quarters, quarters: true)))
+                        }
                         if Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_SINGLE_READ"),
                             let single = wideUpSplitSource(width: w, singleRead: true)
                         {

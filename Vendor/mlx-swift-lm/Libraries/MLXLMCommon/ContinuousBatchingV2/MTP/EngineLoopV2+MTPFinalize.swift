@@ -111,6 +111,28 @@ extension EngineLoopV2 {
         }
     }
 
+    /// While a lone row's first-token step runs, warm the buffer cache for the opening wide round.
+    func mtpPrewarmOpening(_ step: CBv2InFlightStep, while pending: MLXArray) {
+        guard let mtp, let round = step.mtpRound, round.verify == nil,
+            round.seedRows.count + round.prefillCarries.count == 1,
+            let id = round.seedRows.first?.id ?? round.prefillCarries.first?.id,
+            let server = mtp.model as? any CBv2MTPWideVerifyServing,
+            let record = scheduler.record(for: id)
+        else { return }
+        let preferred =
+            (round.committedObservationRows.last(where: { $0.id == id })?.assistantState
+            as? any CBv2MTPCopyWindowState)?.preferredOpeningPrewarmWidth
+        guard
+            let width = CBv2WidePrewarm.claimOpening(
+                id: id, generated: record.generatedTokenCount,
+                maxTokens: record.request.maxTokens, preferredWidth: preferred)
+        else { return }
+        server.cbv2PrewarmWideVerify(width: width) {
+            var ready = false
+            return _mlx_array_is_available(&ready, pending.ctx) == 0 && !ready
+        }
+    }
+
     /// Runs at the step's existing host-sync boundary after ordinary sampled
     /// rows finalize and before deferred KV releases.
     func finalizeMTPRound(_ step: CBv2InFlightStep) {
@@ -252,9 +274,26 @@ extension EngineLoopV2 {
                     seconds: CFAbsoluteTimeGetCurrent() - acceptanceStart)
             }
         }
+        // While the GPU runs a wide round, warm the buffer cache for the wide round after it.
+        if CBv2CopiedWide.widths.contains(k + 1), verify.rows.count == 1,
+            let server = mtp.model as? any CBv2MTPWideVerifyServing,
+            let record = scheduler.record(for: verify.rows[0].id),
+            let next = CBv2WidePrewarm.claim(
+                id: verify.rows[0].id, after: k + 1, generated: record.generatedTokenCount,
+                maxTokens: record.request.maxTokens)
+        {
+            let packet = verify.acceptancePacket
+            server.cbv2PrewarmWideVerify(width: next) {
+                var ready = false
+                return _mlx_array_is_available(&ready, packet.ctx) == 0 && !ready
+            }
+        }
         guard
             completedNativeReadback({
-                CBv2ReadbackSpin.spinUntilAvailable([verify.acceptancePacket])
+                CBv2ReadbackSpin.spinUntilAvailable(
+                    [verify.acceptancePacket],
+                    budget: CBv2CopiedWide.widths.contains(k + 1)
+                        ? CBv2ReadbackSpin.wideBudget : CBv2ReadbackSpin.budget)
                 host = verify.acceptancePacket.asArray(Int32.self)
                 CBv2EngineWorkInterval.shared?.restartPeriod()
                 CBv2CoreInstrumentation.recordHostSync()
