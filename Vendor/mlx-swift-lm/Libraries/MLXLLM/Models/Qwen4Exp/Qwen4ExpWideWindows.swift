@@ -469,7 +469,7 @@ enum Qwen4ExpGDNWideSplit {
                 return wins ? trial : nil
             }
             if let pick { lock.withLock { launches[w] = (makeTape, pick, normalize) } }
-            guard w == 24 || w == 104 || w == 128,
+            guard w == 24 || w >= 64,
                 Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_PAIR_STORE")
             else { return }
             let active = pick ?? prior

@@ -688,7 +688,7 @@ enum Qwen4ExpWideGroupFront {
                 // The traced block reuses its graph and may change its routed
                 // projection below. Time only the two results computed here.
                 // The check above still covers the whole front on each bank.
-                let isolated = (rows == 24 || rows == 104 || rows == 128)
+                let isolated = (rows == 24 || rows == 96 || rows == 104 || rows == 128)
                     && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_TIME_SHARED")
                 let count = isolated ? 2 : 5
                 let won = try Qwen4ExpKernelChoice.preferAlternative(
@@ -756,7 +756,7 @@ enum Qwen4ExpWideGroupFront {
                 }
             }
         }
-        if wins, (opening || rows == 104 || rows == 128), let pair = l.paired,
+        if wins, (opening || rows == 96 || rows == 104 || rows == 128), let pair = l.paired,
             Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_FOUR_ROWS")
         {
             let incumbent = l
@@ -791,7 +791,7 @@ enum Qwen4ExpWideGroupFront {
         }
         // A layout alone can miss its cutoff even when the combination
         // wins. Compare the full projection with whichever path is active.
-        if wins, rows == 104 || rows == 128, let pair = l.paired,
+        if wins, rows == 96 || rows == 104 || rows == 128, let pair = l.paired,
             Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_FOUR_ROWS"),
             Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_FRACTION"),
             let alt = launches(rows: rows, shared: shared, packetBand: l.packetBand,

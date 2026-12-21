@@ -481,7 +481,8 @@ enum Qwen4ExpWideGroupTail {
             }) ?? false
             if wins { best = trial }
         }
-        if (rows == 24 || rows == 104 || rows == 128), let incumbent = best, incumbent.sharedProj != nil,
+        if (rows == 24 || rows == 32 || rows == 64 || rows == 96 || rows == 104 || rows == 128),
+            let incumbent = best, incumbent.sharedProj != nil,
             form != 2, incumbent.form == form, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_ROW_PAIRS"),
             let alt = splitLaunches(
                 rows: rows, form: 1, r: 2, s: 4, nr: rows == 24 ? 16 : 32,
@@ -517,7 +518,7 @@ enum Qwen4ExpWideGroupTail {
                 notes.append("paired routed rows selected")
             }
         }
-        if (rows == 104 || rows == 128), let current = best, let pair = current.pairs,
+        if (rows == 64 || rows == 96 || rows == 104 || rows == 128), let current = best, let pair = current.pairs,
             pair.bank.canShift, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_FRACTION"),
             let alt = splitLaunches(rows: rows, form: 1, r: 2, s: 4, nr: 32,
                 packetBand: true, rowPairs: true, fraction: true)
