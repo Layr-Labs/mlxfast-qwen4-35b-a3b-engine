@@ -667,8 +667,38 @@ enum Qwen4ExpWideGroupTail {
                     return run(alt ? candidate : prior, a, packets: r.all, routed: r).map { [$0] } ?? []
                 }
                 try fault.check()
-                note = "bit-exact on \(all.count) layers, \(won ? "selected" : "slower")"
-                return won ? candidate : nil
+                var chosen = candidate
+                var orderNote = ""
+                if won, Qwen4ExpAccelTail.tilesFirst,
+                    let planTF = Qwen4ExpAccelTail.makePlan(rows: rows, tables: tables, tilesFirst: true)
+                {
+                    var candidateTF = chosen
+                    candidateTF.accel = planTF
+                    var exactTF = true
+                    for idx in [0, cases.count - 1] {
+                        let (a, r) = cases[idx]
+                        guard let want = run(chosen, a, packets: r.all, routed: r),
+                            let got = run(candidateTF, a, packets: r.all, routed: r),
+                            try Qwen4ExpExpertFront.matches([want], [got])
+                        else { exactTF = false; break }
+                    }
+                    try fault.check()
+                    if exactTF {
+                        let tfWon = try Qwen4ExpKernelChoice.preferAlternative(
+                            "routed down tiles-first \(rows)", outputs: 1, timeGraphConstruction: false, trials: 16, cutoff: 0.992
+                        ) { alt, i in
+                            let (a, r) = cases[i % cases.count]
+                            return run(alt ? candidateTF : chosen, a, packets: r.all, routed: r).map { [$0] } ?? []
+                        }
+                        try fault.check()
+                        if tfWon {
+                            chosen = candidateTF
+                            orderNote = ", tiles-first selected"
+                        }
+                    }
+                }
+                note = "bit-exact on \(all.count) layers, \(won ? "selected" : "slower")\(orderNote)"
+                return won ? chosen : nil
             }
         } catch {
             note = "error: \(String(describing: error).prefix(300))"

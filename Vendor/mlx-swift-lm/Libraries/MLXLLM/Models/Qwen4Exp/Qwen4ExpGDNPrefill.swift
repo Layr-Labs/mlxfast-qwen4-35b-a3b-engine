@@ -1138,6 +1138,7 @@ private struct PromptDelta {
 
     static func reset() {
         lock.withLock { prepared = nil }
+        Qwen4ExpGDNPrefillWY.reset()
     }
 
     private func incumbent(_ layer: Qwen35GatedDeltaNet) -> (MLXArray, MLXArray) {
@@ -1165,6 +1166,11 @@ private struct PromptDelta {
     }
 
     func update(_ layer: Qwen35GatedDeltaNet) -> (MLXArray, MLXArray) {
+        if let wy = Qwen4ExpGDNPrefillWY.update(
+            q: q, k: k, v: v, a: a, b: b, aLog: layer.aLog, dtBias: layer.dtBias, state: state)
+        {
+            return wy
+        }
         let t = q.dim(1)
         if Self.enabled, t == 256 || t == 512,
             let (device, winners) = Self.lock.withLock({ Self.prepared }),
@@ -1276,6 +1282,10 @@ private struct PromptDelta {
             }
         }
         lock.withLock { prepared = (device, winners) }
+        Qwen4ExpGDNPrefillWY.prepare(layer) { q, k, v, a, b, state in
+            let r = PromptDelta(q: q, k: k, v: v, a: a, b: b, state: state).update(layer)
+            return [r.0, r.1]
+        }
     }
 
     private typealias Probe = (input: PromptDelta, reference: [MLXArray])

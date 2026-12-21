@@ -422,7 +422,7 @@ struct AheadLoader {
   }
 };
 
-template <typename T, bool EPI, int N_C, int K_C, int BN, int AHEAD, bool EARLY, short kF, bool BYTES = false, bool PANEL = false, bool SB20 = false, bool FRACTION = false>
+template <typename T, bool EPI, int N_C, int K_C, int BN, int AHEAD, bool EARLY, short kF, bool BYTES = false, bool PANEL = false, bool SB20 = false, bool FRACTION = false, bool COMPACT = false>
 METAL_FUNC void ahead_loop(
     const device T* x, const thread uint (*x_off)[2],
     const thread AheadLoader<T, EPI, N_C, K_C, BN, PANEL, SB20>& loader,
@@ -430,7 +430,9 @@ METAL_FUNC void ahead_loop(
     const uint sgid, const uint lane, const device uint* meta = nullptr) {
   const uint lut = SB20 ? meta[lane] : 0u;
   constexpr int K_it = K_C / kBK;
-  constexpr bool kSplitFetch = (AHEAD > 1);
+  // One panel loop for 1..32 rows. Retire each half before fetching its successor.
+  constexpr bool kSplitFetch = COMPACT || AHEAD > 1;
+  const bool second = COMPACT ? rows > 16 : kF > 1;
   constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
       16, 32, 16, false, true, true,
       mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
@@ -473,7 +475,7 @@ METAL_FUNC void ahead_loop(
       if constexpr (EARLY) {
         a00 = *(const device vec<T, 4>*)(x + x_off[0][0] + k);
         a01 = *(const device vec<T, 4>*)(x + x_off[0][1] + k);
-        if constexpr (kF > 1) {
+        if (second) {
           a10 = *(const device vec<T, 4>*)(x + x_off[1][0] + k);
           a11 = *(const device vec<T, 4>*)(x + x_off[1][1] + k);
         }
@@ -526,7 +528,7 @@ METAL_FUNC void ahead_loop(
       }
       STEEL_PRAGMA_UNROLL for (short c = 0; c < 4; c++) { ct_a[c] = a00[c]; ct_a[4 + c] = a01[c]; }
       op.run(ct_a, ct_b, c0);
-      if constexpr (kF > 1) {
+      if (second) {
         if constexpr (!EARLY) {
           a10 = *(const device vec<T, 4>*)(x + x_off[1][0] + k);
           a11 = *(const device vec<T, 4>*)(x + x_off[1][1] + k);
@@ -588,7 +590,8 @@ METAL_FUNC void ahead_loop(
       }
     }
     device T* yb = y + size_t(row_start) * size_t(NO) + col_block * (BN / 2) + 16 * sgid;
-    if (rows >= kF * 16) act.store(yb, NO); else act.store_safe(yb, NO, short2(16, short(rows)));
+    if constexpr (COMPACT) act.store_rows(yb, NO, short(rows));
+    else if (rows >= kF * 16) act.store(yb, NO); else act.store_safe(yb, NO, short2(16, short(rows)));
   } else {
     NAXTile<float, kF, 2> D;
     STEEL_PRAGMA_UNROLL for (short e = 0; e < 8; e++) {
@@ -598,11 +601,12 @@ METAL_FUNC void ahead_loop(
       if constexpr (kF > 3) { D.frag_at(3, 0)[e] = c3[e]; D.frag_at(3, 1)[e] = c3[8 + e]; }
     }
     device T* yb = y + size_t(row_start) * size_t(N_C) + col_block * BN + kSN * sgid;
-    if (rows >= kF * 16) D.store(yb, N_C); else D.store_safe(yb, N_C, short2(kSN, short(rows)));
+    if constexpr (COMPACT) D.store_rows(yb, N_C, short(rows));
+    else if (rows >= kF * 16) D.store(yb, N_C); else D.store_safe(yb, N_C, short2(kSN, short(rows)));
   }
 }
 
-template <typename T, bool ROW_MAP, bool EPI, int N_C, int K_C, int BN, int AHEAD, bool EARLY, int GX, bool PANEL = false, bool BYTES = false, bool SB20 = false, bool MERGE = false, bool FRACTION = false>
+template <typename T, bool ROW_MAP, bool EPI, int N_C, int K_C, int BN, int AHEAD, bool EARLY, int GX, bool PANEL = false, bool BYTES = false, bool SB20 = false, bool MERGE = false, bool FRACTION = false, bool COMPACT = false>
 METAL_FUNC void run_tile(
     const device T* x, const device uint32_t* w, const device T* scales,
     const device T* biases, const device uint32_t* tiles, const uint32_t tc,
@@ -656,10 +660,10 @@ METAL_FUNC void run_tile(
       return;
     }
   }
-  if (m_frags <= 1) {
+  if (!COMPACT && m_frags <= 1) {
     ahead_loop<T, EPI, N_C, K_C, BN, AHEAD, EARLY, 1, BYTES, PANEL, SB20, FRACTION>(x, x_off, loader, y, row_start, rows, col_block, sgid, lane, meta);
   } else {
-    ahead_loop<T, EPI, N_C, K_C, BN, AHEAD, EARLY, 2, BYTES, PANEL, SB20, FRACTION>(x, x_off, loader, y, row_start, rows, col_block, sgid, lane, meta);
+    ahead_loop<T, EPI, N_C, K_C, BN, AHEAD, EARLY, 2, BYTES, PANEL, SB20, FRACTION, COMPACT>(x, x_off, loader, y, row_start, rows, col_block, sgid, lane, meta);
   }
 }
 }
@@ -1269,6 +1273,20 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
         header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header,
         ensureRowContiguous: true, mathMode: .safe)
 
+    private static let panelCompactEnabled = Qwen4ExpPrefillMoE.flag(
+        "DARKBLOOM_QWEN4_PFMOE_PANEL_COMPACT")
+
+    private static let panelCompactKernel = MLXFast.metalKernel(
+        name: "qwen4_pfmoe_panels_compact_nax",
+        inputNames: ["x", "panels", "tiles", "tile_count", "row_map"], outputNames: ["y"],
+        source: """
+            qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTES, false, false, FRACTION, true>(
+                x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y,
+                threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+            """,
+        header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header,
+        ensureRowContiguous: true, mathMode: .safe)
+
     // Unroll two 64-column blocks together and issue a load in
     // both halves. Clamp the last (unused) prefetch within its panel.
     private static let pairedKHeader = header.replacingOccurrences(
@@ -1330,13 +1348,14 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
         var pairedK = false
         var merged = false
         var fractional = false
+        var compact = false
 
         var sb20: Bool { meta != nil }
         var label: String {
             let s = sb20 ? "-s20" : (pairedK ? "-k2" : "")
             return bn256
                 ? "bn256-gx\(gx)-b\(bytePairs ? 1 : 0)\(s)"
-                : "bn64-gx\(gx)-a\(ahead)-b\(bytePairs ? 1 : 0)\(s)\(merged ? "-m64" : "")\(fractional ? "-frac" : "")"
+                : "bn64-gx\(gx)-a\(ahead)-b\(bytePairs ? 1 : 0)\(s)\(merged ? "-m64" : "")\(fractional ? "-frac" : "")\(compact ? "-cmp" : "")"
         }
 
         func project(_ x: MLXArray, _ sorted: Qwen4ExpPrefillMoE.Sorted, _ rowMap: MLXArray?)
@@ -1359,7 +1378,7 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                     outputShapes: outShape, outputDTypes: [.bfloat16])[0]
             }
             let groups = (sorted.maxTiles + gx - 1) / gx * (n / 64)
-            let kernel = sb20 ? panelSB20Kernel : (merged ? panelMergedKernel : (pairedK ? pairedKKernel : panelKernel))
+            let kernel = sb20 ? panelSB20Kernel : (merged ? panelMergedKernel : (pairedK ? pairedKKernel : (compact ? panelCompactKernel : panelKernel)))
             return kernel(
                 inputs,
                 template: [
@@ -1550,6 +1569,26 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                             // Bit-exact on every probe just above. If it was not, a later
                             // candidate is here and the races below decide as before.
                             if pinDownPanel, !gateUp, candidate.label == "bn64-gx384-a1-b0" {
+                                if panelCompactEnabled {
+                                    var cmp = candidate
+                                    cmp.compact = true
+                                    var cmpExact = true
+                                    for (pr, want) in zip(probes, reference) {
+                                        let got = cmp.project(pr.x, pr.sorted, pr.rowMap)
+                                        try checkedEval(got)
+                                        if !Qwen4ExpPrefillMoE.sameBits(want, got) { cmpExact = false; break }
+                                    }
+                                    if cmpExact {
+                                        let set = timed + promptLike
+                                        let r = try coldRace(pairs: 20, cutoff: 0.99) { useAlt in
+                                            let p = useAlt ? cmp : candidate
+                                            return set.map { p.project($0.x, $0.sorted, $0.rowMap) }
+                                        }
+                                        log(String(format: "panels %@ vs %@ gateUp=false ratio=%.4f",
+                                                   cmp.label, candidate.label, r.ratio))
+                                        if r.won { return cmp }
+                                    }
+                                }
                                 log("panels \(candidate.label) gateUp=false bit-exact, pinned")
                                 return candidate
                             }
@@ -1659,6 +1698,21 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                                     log(String(format: "panels %@ gateUp=%@ ratio=%.4f",
                                                trial.label, "\(gateUp)", r.ratio))
                                     if r.won { winner = trial }
+                                }
+                            }
+                            if panelCompactEnabled, !winner.sb20, !winner.merged {
+                                var cmp = winner
+                                cmp.pairedK = false
+                                cmp.compact = true
+                                if try checkExact(cmp) {
+                                    let set = timed + promptLike
+                                    let r = try coldRace(pairs: 20, cutoff: 0.99) { useAlt in
+                                        let p = useAlt ? cmp : winner
+                                        return set.map { p.project($0.x, $0.sorted, $0.rowMap) }
+                                    }
+                                    log(String(format: "panels %@ vs %@ gateUp=%@ ratio=%.4f",
+                                               cmp.label, winner.label, "\(gateUp)", r.ratio))
+                                    if r.won { winner = cmp }
                                 }
                             }
                             log("panels \(winner.label) gx=\(winner.gx) gateUp=\(gateUp) forced")

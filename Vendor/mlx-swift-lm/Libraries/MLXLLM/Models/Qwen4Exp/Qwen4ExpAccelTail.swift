@@ -19,6 +19,7 @@ enum Qwen4ExpAccelTail {
     typealias Launch = MLXFast.MLXFastKernel.Launch
 
     static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_TAIL_ACCEL")
+    static let tilesFirst = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_TAIL_TILES_FIRST")
 
     // MARK: Tables
 
@@ -132,7 +133,7 @@ enum Qwen4ExpAccelTail {
         }
     }
 
-    static func makePlan(rows w: Int, tables: Tables) -> Plan? {
+    static func makePlan(rows w: Int, tables: Tables, tilesFirst: Bool = false) -> Plan? {
         guard enabled, Qwen4ExpAccelFront.widths.contains(w), let mainKernel else { return nil }
         let s = 8 * w
         return Plan(
@@ -143,7 +144,8 @@ enum Qwen4ExpAccelTail {
             // One threadgroup for each piece of work: at most (S + 3 * 256) / 4 packets of 16 pieces, and a tile has no more
             // than the packets of its rows would.
             main: mainKernel.prepare(
-                template: [("VEC", tables.columnsPerLane)], grid: (64 * 4 * (s + 768), 1, 1), threadGroup: (64, 1, 1),
+                template: [("VEC", tables.columnsPerLane), ("TILES_FIRST", tilesFirst ? 1 : 0)],
+                grid: (64 * 4 * (s + 768), 1, 1), threadGroup: (64, 1, 1),
                 outputShapes: [[s, 2048]], outputDTypes: [.bfloat16]),
             tables: tables)
     }
@@ -368,12 +370,14 @@ enum Qwen4ExpAccelTail {
         // The routed down projection: the packets of the experts with few slots, then the tiles of the busy ones, in one list of work items.
         // A packet has 16 items of 128 outputs (64 for each SIMD group), a tile of 16 rows 32 items of 64 outputs; a tile of 32 rows is two of 16.
         const uint lane = thread_index_in_simdgroup, sid = simdgroup_index_in_threadgroup;
-        const uint P = count2[0] * 16u, wide = 2u * tile_count[0], ALL = P + (wide + tile_count[1]) * 32u;
+        const uint P = count2[0] * 16u, wide = 2u * tile_count[0], TILES = (wide + tile_count[1]) * 32u, ALL = P + TILES;
         // One threadgroup an item. 4 (8 W + 768) threadgroups cover every route: 256 experts of up to R - 1 <= 15 slots beside the tiles make at most
         // (8 W + 3 * 256) / 4 packets, and a tile has no more items than the packets of its rows.
-        const uint at = threadgroup_position_in_grid.x;
-        if (at >= ALL) return;
-        if (at < P) {
+        const uint raw_at = threadgroup_position_in_grid.x;
+        if (raw_at >= ALL) return;
+        const bool is_pkt = (TILES_FIRST != 0) ? (raw_at >= TILES) : (raw_at < P);
+        if (is_pkt) {
+          const uint at = (TILES_FIRST != 0) ? (raw_at - TILES) : raw_at;
           // one strip of outputs over up to 64 packets, then the next strip
           const uint band = at / 1024u, in = at % 1024u, size = min(64u, count2[0] - 64u * band), job = 64u * band + in % size, part = in / size;
           const uint info = jobs2[job], cnt = info & 255u, ebase = (info >> 8) * 2048u, nb = (part * 2u + sid) * 64u;
@@ -402,7 +406,8 @@ enum Qwen4ExpAccelTail {
           }
           return;
         }
-        const uint tile = (at - P) >> 5u, part = (at - P) & 31u, skip = tile < wide ? 16u * (tile & 1u) : 0u;
+        const uint tat = (TILES_FIRST != 0) ? raw_at : (raw_at - P);
+        const uint tile = tat >> 5u, part = tat & 31u, skip = tile < wide ? 16u * (tile & 1u) : 0u;
         threadgroup ushort open[1024]; threadgroup atomic_uint tally;
         const device uint2* list = (const device uint2*)(tile < wide ? tiles32 : tiles16);
         const uint2 d = list[tile < wide ? tile >> 1u : tile - wide];           // expert | its first packet << 8, first place | rows << 16
