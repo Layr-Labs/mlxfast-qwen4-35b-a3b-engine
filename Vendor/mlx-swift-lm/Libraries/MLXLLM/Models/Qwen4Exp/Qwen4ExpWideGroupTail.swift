@@ -36,6 +36,7 @@ enum Qwen4ExpWideGroupTail {
     struct Launches {
         let route: Launch
         let sharedProj: Launch?
+        var matrix: MatrixFinish?
         // Optional replacement for sharedProj + reduce on a split winner.
         var sharedReduce: Launch? = nil
         let proj: Launch
@@ -196,11 +197,15 @@ enum Qwen4ExpWideGroupTail {
             } else {
                 metadata = Array(a[7 ..< 7 + routedCount])
             }
-            let ys = l.sharedReduce == nil ? sharedProj([a[0], a[1], a[2], a[3]]) : nil
+            let ys = l.matrix == nil && l.sharedReduce == nil
+                ? sharedProj([a[0], a[1], a[2], a[3]]) : nil
             let yp = l.proj(
                 [a[4], a[6]] + metadata
                     + [a[7 + routedCount], r[0], r[1], r[2]])
             guard yp.count == 1 else { return nil }
+            if let matrix = l.matrix {
+                return matrix.apply(a, yp[0], a[8 + routedCount])
+            }
             if let finish = l.sharedReduce {
                 return finish([a[0], a[1], a[2], a[3], yp[0], a[8 + routedCount]]).first
             }
@@ -219,7 +224,10 @@ enum Qwen4ExpWideGroupTail {
     /// Bit-check each shape against the stock wide tail `stock` on three
     /// layers' real down banks (every output, edge routes included), then race
     /// the first exact shape against it on cold banks. Selects at most one.
-    static func prepare(_ blocks: [Qwen35SparseMoeBlock], rows: Int, form: Int, stock: Launch) {
+    static func prepare(
+        _ blocks: [Qwen35SparseMoeBlock], rows: Int, form: Int, stock: Launch,
+        sharedBank: Qwen4ExpWideWindow.MatrixBank? = nil
+    ) {
         _ = drop(rows: rows)
         guard enabled, blocks.count >= 3 else { return }
         let picks = [blocks[0], blocks[blocks.count / 2], blocks[blocks.count - 1]]
@@ -366,8 +374,80 @@ enum Qwen4ExpWideGroupTail {
                 }
             }
         }
+        if let incumbent = best, incumbent.sharedProj != nil, let sharedBank,
+            let matrix = sharedPlan(sharedBank, rows: rows)
+        {
+            var trial = incumbent
+            trial.sharedReduce = nil
+            trial.matrix = matrix
+            let original = form == 2 && incumbent.form == 0 ? picks.compactMap { bankInputs($0, form: 0) } : []
+            let wins = (try? withError { fault -> Bool in
+                if form == 2 && incumbent.form == 0 && original.count != 3 { return false }
+                guard try matches(trial, stock, banks, rows: rows, original: original) else { return false }
+                let packets = cases.map { incumbent.route([$0[5]]) }
+                try checkedEval(packets.flatMap { $0 })
+                let won = try Qwen4ExpKernelChoice.preferAlternative(
+                    "wide grouped down fragments \(rows)", outputs: 1,
+                    timeGraphConstruction: true, trials: 20, cutoff: 0.993
+                ) { alt, i in
+                    let dense = original.isEmpty ? nil : (original[i][4], original[i][5])
+                    return run(alt ? trial : incumbent, cases[i], packets: packets[i], original: dense)
+                        .map { [$0] } ?? []
+                }
+                try fault.check()
+                return won
+            }) ?? false
+            if wins { best = trial }
+        }
         if let best { lock.withLock { selected[rows] = best } }
         report(rows, notes.joined(separator: ", "))
+    }
+
+    // Retain each slot in top-k order, rounding the running sum at
+    // every step and the scaled shared term before the last addition.
+    struct MatrixFinish {
+        typealias Bank = Qwen4ExpWideWindow.MatrixBank
+        let bank: Bank
+        let rows: Int
+        let prep: Launch, finish: Launch
+        var bound: [MLXArray]?
+
+        func lookup(_ w: MLXArray, _ s: MLXArray, _ b: MLXArray) -> [MLXArray]? {
+            guard bank.stream == .default, let id = Bank.key(w, s, b) else { return nil }
+            return bank.entries[id]
+        }
+
+        func apply(_ a: [MLXArray], _ routed: MLXArray, _ gate: MLXArray) -> MLXArray? {
+            guard bank.stream == .default, a[0].dtype == .bfloat16, a[0].size == rows * 512,
+                routed.dtype == .bfloat16, routed.size == rows * 8 * 2048,
+                gate.dtype == .bfloat16, gate.size == rows,
+                let table = bound ?? lookup(a[1], a[2], a[3]), table.count == 2
+            else { return nil }
+            let packed = prep([a[0]])
+            guard packed.count == 2 else { return nil }
+            return finish([packed[0], table[0], table[1], packed[1], routed, gate]).first
+        }
+    }
+
+    static func sharedPlan(_ bank: Qwen4ExpWideWindow.MatrixBank, rows: Int) -> MatrixFinish? {
+        guard bank.k == 512, bank.n == 2048, rows % 8 == 0, (24 ... 128).contains(rows) else { return nil }
+        let p = rows % 16 == 0 ? 2 : 1
+        let groups = rows == 104 ? 4 : 8
+        let header = "#include <metal_simdgroup_matrix>\n#define Q8_ORDERED_MIX 1\n"
+            + (groups == 4 ? "#define Q8_FOUR_GROUPS 1\n" : "")
+            + Qwen4ExpMoEFrontDedup.frontDedupHeader
+        let kernel = MLXFast.metalKernel(
+            name: "qwen4_ordered_shared_fragments_\(groups)",
+            inputNames: ["x", "w", "params", "sums", "yp", "gate"],
+            outputNames: ["y"], source: MatrixFinish.Bank.dotSource, header: header, ensureRowContiguous: true)
+        let prep = MatrixFinish.Bank.activationPack.prepare(
+            template: [("K", 512)], grid: (rows * 64, 1, 1), threadGroup: (128, 1, 1),
+            outputShapes: [[rows * 256], [rows * 64]], outputDTypes: [.uint32, .float32])
+        let finish = kernel.prepare(
+            template: [("K", 512), ("N", 2048), ("W", rows), ("P", p), ("Q", 2)],
+            grid: (32, groups, (rows / (8 * p)) * 128), threadGroup: (32, groups, 1),
+            outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])
+        return MatrixFinish(bank: bank, rows: rows, prep: prep, finish: finish)
     }
 
     private static func report(_ rows: Int, _ text: String) {
