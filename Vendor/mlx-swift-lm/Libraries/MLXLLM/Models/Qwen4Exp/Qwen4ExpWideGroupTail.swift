@@ -240,6 +240,17 @@ enum Qwen4ExpWideGroupTail {
             var variants = packetShapes.map { (shape: $0, band: false) }
             if loopPackets, rows >= 24, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_PACKET_BAND") {
                 variants.append(((r: 4, s: 2, nr: 8), true))
+                // Keep 32 outputs per SIMD group. A wider group can reuse
+                // the packet's activations while advancing more row tiles.
+                // After #788's shape experiments, test longer two-row loops
+                // on wide spans and more parallel four-row packets on short ones.
+                if Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_BAND_LONG") {
+                    if rows > 32 {
+                        variants.append(((r: 2, s: 4, nr: 16), true))
+                    } else {
+                        variants.append(((r: 4, s: 8, nr: 8), true))
+                    }
+                }
             }
             for (shape, band) in variants {
                 let kind = band ? "band" : "pkt"
@@ -893,7 +904,7 @@ enum Qwen4ExpWideGroupTail {
         const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
         const uint t0 = (grp * uint(SG) + sg) * ST;
         const uint nb = tile * (R * NR);
-        ushort4 x0[ST][2], x1[ST][2];
+        float4 x0[ST][2], x1[ST][2];
         float sum0[ST], sum1[ST];
         _Pragma("clang loop unroll(full)")
         for (uint j = 0; j < ST; ++j) {
@@ -902,11 +913,11 @@ enum Qwen4ExpWideGroupTail {
           float s0 = 0.0f, s1 = 0.0f;
           _Pragma("clang loop unroll(full)")
           for (int h = 0; h < 2; ++h) {
-            x0[j][h] = ushort4(p0[h]);
-            const float4 f0 = float4(as_type<vec<T, 4>>(x0[j][h]));
+            x0[j][h] = float4(as_type<vec<T, 4>>(ushort4(p0[h])));
+            const float4 f0 = x0[j][h];
             s0 += f0[0]; s0 += f0[1]; s0 += f0[2]; s0 += f0[3];
-            x1[j][h] = ushort4(p1[h]);
-            const float4 f1 = float4(as_type<vec<T, 4>>(x1[j][h]));
+            x1[j][h] = float4(as_type<vec<T, 4>>(ushort4(p1[h])));
+            const float4 f1 = x1[j][h];
             s1 += f1[0]; s1 += f1[1]; s1 += f1[2]; s1 += f1[3];
           }
           sum0[j] = s0; sum1[j] = s1;
@@ -927,14 +938,20 @@ enum Qwen4ExpWideGroupTail {
             const uint2 pw1 = uint2(*(const device packed_uint2*)(w_s + p0 + 64u));
             const float sc0 = float(s_s[g0]), bi0 = float(b_s[g0]);
             const float sc1 = float(s_s[g0 + 2u]), bi1 = float(b_s[g0 + 2u]);
-            const float4 lo0f = float4(half4(as_type<uchar4>(pw0.x))), hi0f = float4(half4(as_type<uchar4>(pw0.y)));
-            const float4 lo1f = float4(half4(as_type<uchar4>(pw1.x))), hi1f = float4(half4(as_type<uchar4>(pw1.y)));
+            const half4 even0 = as_type<half4>((pw0 & 0x00ff00ffu) | 0x64006400u) - half(1024);
+            const half4 odd0 = as_type<half4>(((pw0 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+            const float4 lo0f(even0.x, odd0.x, even0.y, odd0.y);
+            const float4 hi0f(even0.z, odd0.z, even0.w, odd0.w);
+            const half4 even1 = as_type<half4>((pw1 & 0x00ff00ffu) | 0x64006400u) - half(1024);
+            const half4 odd1 = as_type<half4>(((pw1 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+            const float4 lo1f(even1.x, odd1.x, even1.y, odd1.y);
+            const float4 hi1f(even1.z, odd1.z, even1.w, odd1.w);
             _Pragma("clang loop unroll(full)")
             for (uint j = 0; j < ST; ++j) {
-              const float4 a0 = float4(as_type<vec<T, 4>>(x0[j][0]));
-              const float4 b0 = float4(as_type<vec<T, 4>>(x0[j][1]));
-              const float4 a1 = float4(as_type<vec<T, 4>>(x1[j][0]));
-              const float4 b1 = float4(as_type<vec<T, 4>>(x1[j][1]));
+              const float4 a0 = x0[j][0];
+              const float4 b0 = x0[j][1];
+              const float4 a1 = x1[j][0];
+              const float4 b1 = x1[j][1];
               float q0 = 0.0f;
               _Pragma("clang loop unroll(full)") for (int k = 0; k < 4; ++k) q0 += a0[k] * lo0f[k];
               _Pragma("clang loop unroll(full)") for (int k = 0; k < 4; ++k) q0 += b0[k] * hi0f[k];
