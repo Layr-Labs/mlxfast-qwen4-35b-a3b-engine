@@ -78,8 +78,13 @@ enum Qwen4ExpPrefillDense {
     private static let parts = [512, 256]
 
     private typealias Bank = (
-        kind: Kind, bank: QuantizedLinear, variant: Variant, expanded: MLXArray?, panel: Panel?
+        kind: Kind, bank: QuantizedLinear, variant: Variant, expanded: MLXArray?, panel: Panel?,
+        w8Panel: MLXArray?, w8Spec: Panel?
     )
+    /// 0-TGP 0-barrier pre-interleaved 32x64 W8 NAX panels (`1.34 GB` vs `2.52 GB` BF16),
+    /// cold-raced across distinct layers against BF16 `directPanel` and `kernelBCF`.
+    /// Kill: `DARKBLOOM_QWEN4_DENSE_W8_PANEL=0`.
+    private static let w8PanelEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_DENSE_W8_PANEL")
     private static let lock = NSLock()
     /// The bank object is kept with its entry, so its identity stays its own.
     nonisolated(unsafe) private static var table: [ObjectIdentifier: Bank] = [:]
@@ -105,7 +110,7 @@ enum Qwen4ExpPrefillDense {
         else { return nil }
         let rows = x.dim(-2)
         guard rows == 512 || (e.kind == .gdnIn && parts.contains(rows)) else { return nil }
-        return run(e.kind, e.bank, x.reshaped([rows, e.kind.k]), variant: e.variant, expanded: e.expanded, panel: e.panel)
+        return run(e.kind, e.bank, x.reshaped([rows, e.kind.k]), variant: e.variant, expanded: e.expanded, panel: e.panel, w8Panel: e.w8Panel, w8Spec: e.w8Spec)
             .reshaped(Array(x.shape.dropLast()) + [e.kind.n])
     }
 
@@ -114,15 +119,19 @@ enum Qwen4ExpPrefillDense {
         guard let e = entry(for: bank), e.kind == .gdnOut, x.dtype == .bfloat16, x.ndim == 2,
             x.dim(1) == e.kind.k, parts.contains(x.dim(0))
         else { return nil }
-        return run(e.kind, e.bank, x, variant: e.variant, expanded: e.expanded, panel: e.panel)
+        return run(e.kind, e.bank, x, variant: e.variant, expanded: e.expanded, panel: e.panel, w8Panel: e.w8Panel, w8Spec: e.w8Spec)
     }
 
     /// `x` `[rows, K]` bf16 -> `[rows, N]`.
     private static func run(
         _ kind: Kind, _ bank: QuantizedLinear, _ x: MLXArray, variant: Variant = .stock,
-        expanded: MLXArray? = nil, panel: Panel? = nil
+        expanded: MLXArray? = nil, panel: Panel? = nil,
+        w8Panel: MLXArray? = nil, w8Spec: Panel? = nil
     ) -> MLXArray {
         let rows = x.dim(0)
+        if let w8Panel, let w8Spec {
+            return projectW8(w8Spec, kind, x, w8Panel)
+        }
         if let expanded {
             if let panel { return project(panel, kind, x, expanded) }
             let sm = 32
@@ -201,24 +210,30 @@ enum Qwen4ExpPrefillDense {
             for (linear, q) in list {
                 if verify(kind, linear, q, variant: picked) {
                     let expanded = predecode(kind, q, linear: linear)
-                    next[ObjectIdentifier(linear)] = (kind, q, picked, expanded, nil)
+                    next[ObjectIdentifier(linear)] = (kind, q, picked, expanded, nil, nil, nil)
                     same[kind, default: 0] += 1
                 } else if picked != .stock, verify(kind, linear, q, variant: .stock) {
-                    next[ObjectIdentifier(linear)] = (kind, q, .stock, nil, nil)
+                    next[ObjectIdentifier(linear)] = (kind, q, .stock, nil, nil, nil, nil)
                     same[kind, default: 0] += 1
                 } else {
                     different[kind, default: 0] += 1
                 }
             }
+            let ids = list.map { ObjectIdentifier($0.0) }
             if Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_DENSE_PANEL") {
-                let ids = list.map { ObjectIdentifier($0.0) }
                 preparePanel(kind, ids: ids, table: &next)
+            }
+            // A phased input uses its original contiguous rows. Only the
+            // unphased producer can retire a resident bank in favor of W8.
+            if w8PanelEnabled && (kind != .gdnIn || Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_PHASES"] != "1") {
+                prepareW8Panel(kind, ids: ids, table: &next)
             }
         }
         lock.withLock { table = next }
         preparePhases(inputs, banks: next)
         let cached = next.values.filter { $0.expanded != nil }.count
-        FileHandle.standardError.write(Data("[qwen4-prefill-dense] resident BF16 \(cached)/\(next.count)\n".utf8))
+        let cachedW8 = next.values.filter { $0.w8Panel != nil }.count
+        FileHandle.standardError.write(Data("[qwen4-prefill-dense] resident BF16 \(cached)/\(next.count), W8 panels \(cachedW8)/\(next.count)\n".utf8))
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         let list = Kind.allCases.map { kind -> String in
             let bad = different[kind] ?? 0
@@ -256,8 +271,8 @@ enum Qwen4ExpPrefillDense {
         if bcfMode == .force16k || bcfMode == .force8k {
             return verifiedCands[0]
         }
-        // Cold-race across distinct layers (stride over up to 4 banks so 48 MB SLC stays cold).
-        let raceCount = min(banks.count, kind.k * kind.n >= 16_000_000 ? 3 : 6)
+        // Cold-race across distinct layers (>= 100 MB >> 48+ MB M5 Max SLC).
+        let raceCount = min(banks.count, kind.k * kind.n >= 16_000_000 ? 6 : 12)
         let raceBanks = (0 ..< raceCount).map { banks[$0 * banks.count / raceCount].1 }
         let x512 = MLXRandom.normal([512, kind.k], key: MLXRandom.key(UInt64(8400 + kind.rawValue)))
             .asType(.bfloat16)
@@ -540,7 +555,7 @@ enum Qwen4ExpPrefillDense {
                 return ok ? packed : nil
             }
             if let checked {
-                table[id] = (kind, bank.bank, bank.variant, checked, picked)
+                table[id] = (kind, bank.bank, bank.variant, checked, picked, nil, nil)
             }
         }
     }
@@ -736,6 +751,291 @@ enum Qwen4ExpPrefillDense {
             if let checked { verified[ObjectIdentifier(layer)] = (layer, checked) }
         }
     }
+
+    static func packW8Raw(
+        weight: MLXArray, scales: MLXArray, biases: MLXArray, n: Int, k: Int
+    ) -> MLXArray? {
+        guard n > 0, k > 0, k % 64 == 0, n % 32 == 0,
+            weight.dtype == .uint32, scales.dtype == .bfloat16, biases.dtype == .bfloat16,
+            weight.shape == [n, k / 4], scales.shape == [n, k / 64], biases.shape == [n, k / 64]
+        else { return nil }
+        let groups = (n / 32) * (k / 64)
+        return packW8Kernel(
+            [weight, scales, biases],
+            template: [("T", DType.bfloat16), ("N", n), ("K", k)],
+            grid: (32, groups, 1), threadGroup: (32, 1, 1),
+            outputShapes: [[n / 32, k / 64, 544]], outputDTypes: [.uint32]).first
+    }
+
+    private static func packW8(_ kind: Kind, _ q: QuantizedLinear) -> MLXArray? {
+        guard let bias = q.biases else { return nil }
+        return packW8Raw(weight: q.weight, scales: q.scales, biases: bias, n: kind.n, k: kind.k)
+    }
+
+    private static func projectW8(
+        _ panel: Panel, _ kind: Kind, _ x: MLXArray, _ w8: MLXArray
+    ) -> MLXArray {
+        let m = x.dim(0)
+        let bm = panel.rows
+        return directPanelW8(
+            [x, w8], template: [
+                ("T", x.dtype), ("K", kind.k), ("N", kind.n),
+                ("SM", panel.sm), ("SN", panel.sn), ("SG", panel.sg), ("BAND", panel.band),
+            ], grid: (32 * panel.sg * (kind.n / panel.sn), m / bm, 1),
+            threadGroup: (32 * panel.sg, 1, 1), outputShapes: [[m, kind.n]],
+            outputDTypes: [x.dtype])[0]
+    }
+
+    private static func agreesW8(
+        _ panel: Panel, _ kind: Kind, _ x: MLXArray, _ bank: Bank, _ w8: MLXArray
+    ) throws -> Bool {
+        let rows = [x, x[..<256], x[256...]]
+        let a = rows.map { projectW8(panel, kind, $0, w8) }
+        let b = rows.map { run(kind, bank.bank, $0, variant: bank.variant, expanded: bank.expanded, panel: bank.panel) }
+        return try Qwen4ExpGDNPrefill.sameBits(a, b)
+    }
+
+    /// Cold multi-layer race (>160-300 MB >> 48 MB SLC) comparing 0-TGP W8 NAX panels
+    /// against active BF16 `directPanel`/`direct` and W8 staged `kernelBCF`.
+    /// For `gdnIn`/`gdnOut`, runs all `n` first halves (`M=256`) before all `n` second halves
+    /// (`M=256`) so other layers naturally evict the 48+ MB SLC with zero dummy bandwidth.
+    /// Releases BF16 copy when W8 wins (`-1.18 GB` across 80 dense banks).
+    private static func prepareW8Panel(
+        _ kind: Kind, ids: [ObjectIdentifier], table: inout [ObjectIdentifier: Bank]
+    ) {
+        guard Qwen4ExpHCPrefillNax.available else { return }
+        var known = Set<ObjectIdentifier>()
+        let validIDs = ids.filter { table[$0] != nil && known.insert($0).inserted }
+        guard validIDs.count >= 6 else { return }
+        let n = min(validIDs.count, kind == .gdnIn ? 6 : 10)
+        let w8BankBytes = (kind.n / 32) * (kind.k / 64) * 544 * 4
+        let memCap = min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory))
+        guard Memory.activeMemory + n * w8BankBytes + (16 << 30) < memCap else { return }
+        let sampleIDs = (0 ..< n).map { validIDs[$0 * validIDs.count / n] }
+        var sample: [Bank] = sampleIDs.compactMap { table[$0] }
+        guard sample.count == n else { return }
+        let x = (0 ..< n).map {
+            (MLXRandom.normal([512, kind.k], key: MLXRandom.key(UInt64(8770 + kind.rawValue * 32 + $0))) * Float(12))
+                .asType(.bfloat16)
+        }
+        var packed = sample.compactMap { packW8(kind, $0.bank) }
+        guard packed.count == n, (try? checkedEval(x + packed)) != nil else { return }
+        let isSplitGDN = (kind == .gdnIn || kind == .gdnOut)
+
+        let candidates: [Panel] = [.squareBand2, .sg2Band2, .wide64Band2, .wide64Sg2Band2].filter {
+            kind.n % $0.sn == 0 && 256 % $0.rows == 0
+        }
+        var best: Panel?
+        var bestRatio = 0.985
+        for cand in candidates {
+            let ratio: Double? = try? withError { fault -> Double? in
+                for i in 0 ..< min(n, 3) {
+                    if try !agreesW8(cand, kind, x[i], sample[i], packed[i]) { return nil }
+                }
+                try fault.check()
+                let r = try Qwen4ExpHCPrefillNax.minRace(pairs: 10, warmup: 2, cutoff: bestRatio) { alt in
+                    if isSplitGDN {
+                        var y0s = [MLXArray]()
+                        y0s.reserveCapacity(n)
+                        for i in 0 ..< n {
+                            let b = sample[i]
+                            let h0 = x[i][..<256]
+                            y0s.append(alt
+                                ? projectW8(cand, kind, h0, packed[i])
+                                : run(kind, b.bank, h0, variant: b.variant, expanded: b.expanded, panel: b.panel))
+                        }
+                        var outs = y0s
+                        outs.reserveCapacity(n * 2)
+                        for i in 0 ..< n {
+                            let b = sample[i]
+                            let h1 = depends(input: x[i][256...], dependencies: y0s)
+                            outs.append(alt
+                                ? projectW8(cand, kind, h1, packed[i])
+                                : run(kind, b.bank, h1, variant: b.variant, expanded: b.expanded, panel: b.panel))
+                        }
+                        return outs
+                    } else {
+                        return (0 ..< n).map { i in
+                            let b = sample[i]
+                            return alt
+                                ? projectW8(cand, kind, x[i], packed[i])
+                                : run(kind, b.bank, x[i], variant: b.variant, expanded: b.expanded, panel: b.panel)
+                        }
+                    }
+                }
+                try fault.check()
+                FileHandle.standardError.write(Data(String(
+                    format: "[qwen4-prefill-dense-w8] %@ panel=%d cold(%d banks) ratio=%.4f (%@)\n",
+                    kind.name, cand.rawValue, n, r.ratio, r.won ? "won" : "lost"
+                ).utf8))
+                return r.won ? r.ratio : nil
+            }
+            if let ratio, ratio < bestRatio {
+                best = cand
+                bestRatio = ratio
+            }
+        }
+        guard let picked = best else { return }
+        var reused = [ObjectIdentifier: MLXArray](uniqueKeysWithValues: zip(sampleIDs, packed))
+        // Drop strong references to sampled BF16 banks before install so overwriting `table[id]` frees BF16 immediately.
+        sample.removeAll()
+        packed.removeAll()
+        var installed = 0
+        for (i, id) in validIDs.enumerated() {
+            guard let b = table[id] else { continue }
+            let cached = reused.removeValue(forKey: id)
+            if cached == nil, Memory.activeMemory + w8BankBytes + (16 << 30) >= memCap { break }
+            guard let w8 = cached ?? packW8(kind, b.bank) else { continue }
+            let ok: Bool = (try? withError { fault -> Bool in
+                if cached == nil { try checkedEval(w8) }
+                let probe = (MLXRandom.normal([512, kind.k], key: MLXRandom.key(UInt64(8910 + i))) * Float(24)).asType(.bfloat16)
+                let match = try agreesW8(picked, kind, probe, b, w8)
+                try fault.check()
+                return match
+            }) ?? false
+            if ok {
+                table[id] = (kind, b.bank, b.variant, nil, nil, w8, picked)
+                installed += 1
+            }
+        }
+        if installed > 0 { Memory.clearCache() }
+        FileHandle.standardError.write(Data(String(
+            format: "[qwen4-prefill-dense-w8] %@ installed %d/%d (ratio=%.4f, released BF16)\n",
+            kind.name, installed, ids.count, bestRatio
+        ).utf8))
+    }
+
+    private static let packW8Kernel = MLXFast.metalKernel(
+        name: "qwen4_pack_dense_w8_panel",
+        inputNames: ["w", "scales", "biases"], outputNames: ["panels"],
+        source: """
+            constexpr uint KG = uint(K) / 64u;
+            constexpr uint KW = uint(K) / 4u;
+            const uint n32 = threadgroup_position_in_grid.y / KG;
+            const uint kg = threadgroup_position_in_grid.y % KG;
+            const uint lane = thread_index_in_simdgroup;
+            device uint32_t* dst = panels + (size_t(n32) * size_t(KG) + size_t(kg)) * 544u;
+            const size_t sb_idx = size_t(n32 * 32u + lane) * size_t(KG) + size_t(kg);
+            dst[lane] = uint(as_type<ushort>(scales[sb_idx]))
+                | (uint(as_type<ushort>(biases[sb_idx])) << 16u);
+            const short2 co = BaseNAXFrag::get_coord();
+            const uint kw_base = kg * 16u + (uint(co.x) >> 2u);
+            #pragma clang loop unroll(full)
+            for (uint sub = 0u; sub < 2u; ++sub) {
+              const size_t r0 = size_t(n32 * 32u + sub * 16u + uint(co.y)) * size_t(KW);
+              const size_t r1 = size_t(n32 * 32u + sub * 16u + uint(co.y) + 8u) * size_t(KW);
+              *(device uint4*)(dst + 32u + sub * 128u + lane * 4u) = uint4(
+                  w[r0 + kw_base + 0u], w[r1 + kw_base + 0u],
+                  w[r0 + kw_base + 4u], w[r1 + kw_base + 4u]);
+              *(device uint4*)(dst + 288u + sub * 128u + lane * 4u) = uint4(
+                  w[r0 + kw_base + 8u], w[r1 + kw_base + 8u],
+                  w[r0 + kw_base + 12u], w[r1 + kw_base + 12u]);
+            }
+            """,
+        header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n",
+        ensureRowContiguous: true)
+
+    private static let directPanelW8Source = """
+            using Frag = typename BaseNAXFrag::template dtype_frag_t<T>;
+            constexpr int BM = SM * SG;
+            constexpr uint KG = uint(K) / 64u;
+            uint gx = threadgroup_position_in_grid.x, gy = threadgroup_position_in_grid.y;
+            if constexpr (BAND > 0) {
+              const uint nx = threadgroups_per_grid.x, ny = threadgroups_per_grid.y;
+              const uint idx = gy * nx + gx;
+              const uint first = idx / (uint(BAND) * ny) * uint(BAND);
+              const uint width = min(uint(BAND), nx - first);
+              const uint rem = idx - first * ny;
+              gx = first + rem % width;
+              gy = rem / width;
+            }
+            const uint m0 = gy * uint(BM) + simdgroup_index_in_threadgroup * uint(SM);
+            const uint n0 = gx * SN;
+            const uint lane = thread_index_in_simdgroup;
+            const short2 co = BaseNAXFrag::get_coord();
+            const ushort l_r0 = ushort(co.y), l_r1 = ushort(co.y + 8);
+            const ushort l_r2 = ushort(co.y + 16), l_r3 = ushort(co.y + 24);
+            NAXTile<float, SM / 16, SN / 16> tile;
+            tile.clear();
+            #pragma clang loop unroll(disable)
+            for (uint kg = 0u; kg < KG; ++kg) {
+              const uint k_base = kg * 64u;
+              uint4 sb_pk[SN / 32];
+              uint4 w01_a[SN / 32], w01_b[SN / 32];
+              #pragma clang loop unroll(full)
+              for (int p = 0; p < SN / 32; ++p) {
+                const uint n32 = (n0 >> 5u) + uint(p);
+                const device uint32_t* gp = panels + (size_t(n32) * size_t(KG) + size_t(kg)) * 544u;
+                const uint sb_raw = gp[lane];
+                sb_pk[p] = uint4(
+                    simd_shuffle(sb_raw, l_r0), simd_shuffle(sb_raw, l_r1),
+                    simd_shuffle(sb_raw, l_r2), simd_shuffle(sb_raw, l_r3));
+                w01_a[p] = *(const device uint4*)(gp + 32u + lane * 4u);
+                w01_b[p] = *(const device uint4*)(gp + 160u + lane * 4u);
+              }
+              #pragma clang loop unroll(full)
+              for (int kh = 0; kh < 2; ++kh) {
+                if (kh == 1) {
+                  #pragma clang loop unroll(full)
+                  for (int p = 0; p < SN / 32; ++p) {
+                    const uint n32 = (n0 >> 5u) + uint(p);
+                    const device uint32_t* gp = panels + (size_t(n32) * size_t(KG) + size_t(kg)) * 544u;
+                    w01_a[p] = *(const device uint4*)(gp + 288u + lane * 4u);
+                    w01_b[p] = *(const device uint4*)(gp + 416u + lane * 4u);
+                  }
+                }
+                #pragma clang loop unroll(full)
+                for (int s = 0; s < 2; ++s) {
+                  const uint off = k_base + uint(kh * 32 + s * 16);
+                  Frag a[SM / 16];
+                  #pragma clang loop unroll(full)
+                  for (int i = 0; i < SM / 16; ++i) {
+                    #pragma clang loop unroll(full)
+                    for (int v = 0; v < 2; ++v) {
+                      const size_t base = size_t(m0 + uint(i) * 16u + uint(co.y) + uint(v) * 8u) * size_t(K) + off + uint(co.x);
+                      const vec<T, 4> av = *(const device vec<T, 4>*)(x+base);
+                      for (int t = 0; t < 4; ++t) a[i][4 * v + t] = av[t];
+                    }
+                  }
+                  #pragma clang loop unroll(full)
+                  for (int p = 0; p < SN / 32; ++p) {
+                    Frag b[2];
+                    const ushort2 u0 = as_type<ushort2>(sb_pk[p].x), u1 = as_type<ushort2>(sb_pk[p].y);
+                    const ushort2 u2 = as_type<ushort2>(sb_pk[p].z), u3 = as_type<ushort2>(sb_pk[p].w);
+                    const float s0 = float(as_type<T>(u0.x)), b0 = float(as_type<T>(u0.y));
+                    const float s1 = float(as_type<T>(u1.x)), b1 = float(as_type<T>(u1.y));
+                    const float s2 = float(as_type<T>(u2.x)), b2 = float(as_type<T>(u2.y));
+                    const float s3 = float(as_type<T>(u3.x)), b3 = float(as_type<T>(u3.y));
+                    const uint2 r0 = (s == 0) ? w01_a[p].xy : w01_a[p].zw;
+                    const uint2 r1 = (s == 0) ? w01_b[p].xy : w01_b[p].zw;
+                    const uchar4 q0 = as_type<uchar4>(r0.x), q1 = as_type<uchar4>(r0.y);
+                    const uchar4 q2 = as_type<uchar4>(r1.x), q3 = as_type<uchar4>(r1.y);
+                    b[0][0] = T(s0 * float(q0.x) + b0); b[0][1] = T(s0 * float(q0.y) + b0);
+                    b[0][2] = T(s0 * float(q0.z) + b0); b[0][3] = T(s0 * float(q0.w) + b0);
+                    b[0][4] = T(s1 * float(q1.x) + b1); b[0][5] = T(s1 * float(q1.y) + b1);
+                    b[0][6] = T(s1 * float(q1.z) + b1); b[0][7] = T(s1 * float(q1.w) + b1);
+                    b[1][0] = T(s2 * float(q2.x) + b2); b[1][1] = T(s2 * float(q2.y) + b2);
+                    b[1][2] = T(s2 * float(q2.z) + b2); b[1][3] = T(s2 * float(q2.w) + b2);
+                    b[1][4] = T(s3 * float(q3.x) + b3); b[1][5] = T(s3 * float(q3.y) + b3);
+                    b[1][6] = T(s3 * float(q3.z) + b3); b[1][7] = T(s3 * float(q3.w) + b3);
+                    #pragma clang loop unroll(full)
+                    for (int i = 0; i < SM / 16; ++i) {
+                      BaseNAXFrag::mma(
+                          tile.frag_at(i, p * 2), tile.frag_at(i, p * 2 + 1), a[i],
+                          metal::bool_constant<false>{}, b[0], b[1], metal::bool_constant<true>{});
+                    }
+                  }
+                }
+              }
+            }
+            tile.store(y+m0*N+n0,N);
+            """
+
+    private static let directPanelW8 = MLXFast.metalKernel(
+        name: "qwen4_prompt_dense_panel_w8", inputNames: ["x", "panels"], outputNames: ["y"],
+        source: directPanelW8Source,
+        header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n",
+        ensureRowContiguous: true)
 
     private static let kernel = MLXFast.metalKernel(
         name: "qwen4_prefill_dense",

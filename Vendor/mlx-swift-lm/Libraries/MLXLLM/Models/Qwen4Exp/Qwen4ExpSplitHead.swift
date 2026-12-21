@@ -67,7 +67,8 @@ return out.count == 3 ? out : nil
 /// Reuses this `197 MB` bank (`0` extra weight bytes) for `W=1..4` and `Wide32`.
 func withExtra(
 widths: [Int], wide32 hasW32: Bool, limit: Int, sources: [MLXArray],
-probes8: [MLXArray], full: @escaping (MLXArray) -> MLXArray
+probes8: [MLXArray], full: @escaping (MLXArray) -> MLXArray,
+incumbent: (Int, MLXArray, MLXArray) -> [MLXArray]
 ) -> Qwen4ExpSplitHead {
 guard Self.mode != "pair8", Self.enabled, !probes8.isEmpty else { return self }
 var copy = self
@@ -108,11 +109,13 @@ merge: Self.mergeGenKernel.prepare(
 template: [("TC", tc)], grid: (tc, 1, 1), threadGroup: (tc, 1, 1),
 outputShapes: [[tc], [tc]], outputDTypes: [.int32, .int32]))
 }
-let targets = widths.filter { (1 ... 4).contains($0) }.sorted() + (hasW32 ? [32] : [])
+let targets = widths.filter { (2 ... 4).contains($0) }.sorted() + (hasW32 ? [32] : [])
 for tc in targets {
 let ex = makePlan(tc)
 let groups = tc == 32 ? min(26, probes8.count / 4) : probes8.count
+var verified = false
 let ok = (try? withError { error in
+var samples = [(MLXArray, MLXArray)]()
 let none = MLXArray([Int32](repeating: -1, count: tc))
 for i in 0 ..< groups {
 let x = tc == 32
@@ -125,15 +128,29 @@ let other = MLXArray((0 ..< tc).map { Int32($0 == tc - 1 ? Self.n - 1 : (i * 131
 var checks = [MLXArray]()
 for hint in i % 8 == 0 ? [none, want.tokens.asType(.int32), other] : [none] {
 let got = copy.runExtra(ex, x, sources, seedTokens: hint)
-guard got.count == 3 else { return false }
-checks += [all(got[1] .== want.nonFinite), all((got[0] .== want.tokens) .|| (want.nonFinite .!= 0))]
+let previous = incumbent(tc, x, hint)
+guard got.count == 3, previous.count == 2 else { return false }
+checks += [all(got[1] .== want.nonFinite), all((got[0] .== want.tokens) .|| (want.nonFinite .!= 0)),
+           arrayEqual(got[1], previous[1]), all((got[0] .== previous[0]) .|| (want.nonFinite .!= 0))]
 }
 eval(checks); try error.check()
 if !checks.allSatisfy({ $0.item(Bool.self) }) { return false }
+if i < 3 { samples.append((x, i == 1 ? other : none)) }
 }
-return groups > 0
+guard samples.count == 3 else { return false }
+verified = true
+try checkedEval(samples.flatMap { [$0.0, $0.1] })
+let won = try Qwen4ExpKernelChoice.preferAlternative(
+    "plane head split verified rows=\(tc)", outputs: 2, trials: 16, cutoff: 0.985
+) { alternate, i in
+    let (x, hint) = samples[i]
+    if alternate { return Array(copy.runExtra(ex, x, sources, seedTokens: hint).prefix(2)) }
+    return incumbent(tc, x, hint)
+}
+try error.check()
+return won
 }) ?? false
-logs.append("w\(tc)=\(ok ? "ON" : "MISMATCH")")
+logs.append("w\(tc)=\(ok ? "ON" : (verified ? "kept" : "declined"))")
 if ok { if tc == 32 { copy.wide32 = ex } else { copy.small[tc] = ex } }
 }
 FileHandle.standardError.write(
@@ -487,17 +504,21 @@ uint at = 0u;
 if (lane == 0u) at = atomic_fetch_add_explicit(&list[0], count, memory_order_relaxed);
 at = simd_broadcast_first(at) + simd_prefix_exclusive_sum(hit);
 if (hit != 0u) {
-if (WIDE) { atomic_store_explicit(&list[1u + at], row, memory_order_relaxed); open_mask[row] = open; }
+if (WIDE) { atomic_store_explicit(&list[1u + at], row, memory_order_relaxed); WRITE_OPEN_MASK }
 else atomic_store_explicit(&list[1u + at], row | (open << 18u), memory_order_relaxed);
 }
 """
 private static let listGenKernel = MLXFast.metalKernel(
 name: "qwen4_split_head_list_gen", inputNames: ["limits", "seeds"], outputNames: ["list"],
-source: listGenSource.replacingOccurrences(of: "open_mask[row] = open;", with: ""),
+source: listGenSource.replacingOccurrences(of: "WRITE_OPEN_MASK", with: ""),
 ensureRowContiguous: true, atomicOutputs: true)
 private static let listWideKernel = MLXFast.metalKernel(
 name: "qwen4_split_head_list_wide", inputNames: ["limits", "seeds"], outputNames: ["list", "open_mask"],
-source: listGenSource, ensureRowContiguous: true, atomicOutputs: true)
+// Both outputs of this launch have atomic element types. One lane owns
+// each row. The next launch reads the finished list and its masks.
+source: listGenSource.replacingOccurrences(
+    of: "WRITE_OPEN_MASK", with: "atomic_store_explicit(&open_mask[row], open, memory_order_relaxed);"),
+ensureRowContiguous: true, atomicOutputs: true)
 private static let refineGenSource = """
 const uint lane = thread_index_in_simdgroup, total = list[0];
 constexpr int B4 = K4 / 256, B2 = K2 / 256;
@@ -556,7 +577,8 @@ header: Qwen4ExpPlaneHead.headerV3, ensureRowContiguous: true, atomicOutputs: tr
 private static let mergeGenKernel = MLXFast.metalKernel(
 name: "qwen4_split_head_merge_gen", inputNames: ["state"], outputNames: ["tokens", "flags"],
 source: """
-const uint t = threadgroup_position_in_grid.x;
+// The merge has one group and one thread per live row.
+const uint t = thread_position_in_grid.x;
 uint best = 0u, bp = 0u;
 for (uint p = 0; p < 4u; ++p) {
 const uint c = state[t * 4u + p];

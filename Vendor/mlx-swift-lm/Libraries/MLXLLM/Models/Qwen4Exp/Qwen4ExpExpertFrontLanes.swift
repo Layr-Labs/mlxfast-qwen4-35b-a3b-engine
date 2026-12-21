@@ -162,7 +162,7 @@ extension Qwen4ExpExpertFront {
         inputNames: lanesInputs + ["u_info", "u_ranks", "u_count"],
         outputNames: ["y", "yl", "yr"],
         source: singleDedupFrontSource,
-        header: lanesHeader + "\n" + pairHeader + "\n" + dedupFrontHelpers(paired: false) + "\n"
+        header: lanesHeader + "\n" + pairHeader + "\n" + dedupFrontHelpers + "\n"
             + Qwen4ExpLaneSums.header,
         ensureRowContiguous: true)
 
@@ -792,7 +792,7 @@ extension Qwen4ExpExpertFront {
         else { return nil }
         let names = ["x", "x2"] + Array(lanesInputs.dropFirst()) + ["u_info", "u_ranks", "u_count"]
         let header =
-            lanesHeader + "\n" + pairHeader + "\n" + dedupFrontHelpers(paired: true) + "\n"
+            lanesHeader + "\n" + pairHeader + "\n" + dedupFrontHelpers + "\n"
             + Qwen4ExpLaneSums.header
         let kernel = MLXFast.metalKernel(
             name: "qwen4_moe_front_paired_dedup",
@@ -839,7 +839,7 @@ extension Qwen4ExpExpertFront {
         src = src.replacingOccurrences(of: oldQ, with: newP).replacingOccurrences(of: oldS, with: "")
         let names = ["x", "x2", "w_g", "s_g", "b_g", "w_u", "s_u", "b_u", "w_l", "s_l", "b_l",
                      "w_r", "pk_r", "mt_r", "u_info", "u_ranks", "u_count"]
-        let header = lanesHeader + "\n" + pairHeader + "\n" + dedupFrontHelpers(paired: true) + "\n"
+        let header = lanesHeader + "\n" + pairHeader + "\n" + dedupFrontHelpers + "\n"
             + Qwen4ExpLaneSums.header + "\n" + Qwen4ExpSB20Interleaved.decodeHeader
         let kernel = MLXFast.metalKernel(
             name: "qwen4_moe_front_paired_dedup_sb20i", inputNames: names,
@@ -2028,8 +2028,7 @@ inline void pair_rows_sb20i(const device T* x_row, const device float* sums_row,
         """
     }()
 
-    private static func dedupFrontHelpers(paired: Bool) -> String {
-        """
+    private static let dedupFrontHelpers = """
         template <typename T>
         inline void step_shared8_1row(
             const device T* xp,
@@ -2060,7 +2059,7 @@ inline void pair_rows_sb20i(const device T* x_row, const device float* sums_row,
             thread float& g_acc, thread float& u_acc) {
           const device packed_ushort4* xa = (const device packed_ushort4*)xp;
           float sum = 0.0f, ag = 0.0f, au = 0.0f;
-          #pragma clang loop unroll(\(paired ? "full" : "disable"))
+          #pragma clang loop unroll(disable)
           for (int j = 0; j < 4; ++j) {
             const float4 vx = float4(as_type<vec<T, 4>>(ushort4(xa[j])));
             sum += vx[0] + vx[1] + vx[2] + vx[3];
@@ -2082,7 +2081,6 @@ inline void pair_rows_sb20i(const device T* x_row, const device float* sums_row,
           u_acc += float(us) * au + sum * float(ub);
         }
         """
-    }
 
     private static let pairedDedupFrontSource = """
         const uint tile = threadgroup_position_in_grid.z;
@@ -2157,7 +2155,7 @@ inline void pair_rows_sb20i(const device T* x_row, const device float* sums_row,
             if (rem != 0u) { pack_t |= (ctz(rem) << (i * 4u)); rem &= rem - 1u; cnt += 1u; }
           }
           float g0 = 0.0f, u0 = 0.0f, g1 = 0.0f, u1 = 0.0f, g2 = 0.0f, u2 = 0.0f, g3 = 0.0f, u3 = 0.0f;
-          #pragma clang loop unroll(disable)
+          #pragma clang loop unroll(full)
           for (int k = 0; k < 2048; k += 512) {
             const device uint8_t* g8 = (const device uint8_t*)w_r
                 + size_t(row_idx) * 1024u + size_t(lane) * 8u + size_t(k >> 1);

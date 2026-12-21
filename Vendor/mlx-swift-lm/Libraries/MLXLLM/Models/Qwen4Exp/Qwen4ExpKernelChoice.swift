@@ -563,7 +563,7 @@ enum Qwen4ExpKernelChoice {
 
     static func preferAlternative(
         _ label: String, outputs: Int, timeGraphConstruction: Bool = true,
-        trials customTrials: Int? = nil, cutoff: Double = 0.98,
+        trials customTrials: Int? = nil, cutoff: Double = 0.98, rotateCases: Bool = false,
         run: (Bool, Int) throws -> [MLXArray]
     ) throws -> Bool {
         if let force = forced.first(where: { label.hasPrefix($0.prefix) }) {
@@ -579,14 +579,14 @@ enum Qwen4ExpKernelChoice {
         let deep = deepTrials.first { label.hasPrefix($0.prefix) && label.hasSuffix($0.suffix) }
         let pairCount = max(
             customTrials.map { max(trials, min($0, 400)) } ?? trials, deep?.pairs ?? 0)
-        func sample(_ alternative: Bool) throws -> Double? {
+        func sample(_ alternative: Bool, firstCase: Int) throws -> Double? {
             var results = [MLXArray]()
             results.reserveCapacity(3 * outputs)
             // Compiled serving replays a cached graph. For those paths, build
             // fresh lazy graphs first so per-call Swift setup cannot decide a win.
             let beforeBuild = timeGraphConstruction ? DispatchTime.now().uptimeNanoseconds : nil
             for i in 0 ..< 3 {
-                let arrays = try run(alternative, i)
+                let arrays = try run(alternative, firstCase + i)
                 guard arrays.count == outputs else { return nil }
                 results.append(contentsOf: arrays)
             }
@@ -600,8 +600,9 @@ enum Qwen4ExpKernelChoice {
         var ratios = [Double]()
         for trial in 0 ..< pairCount {
             let alternativeFirst = trial % 2 == 1
-            guard let first = try sample(alternativeFirst),
-                let second = try sample(!alternativeFirst)
+            let firstCase = rotateCases ? 3 * trial : 0
+            guard let first = try sample(alternativeFirst, firstCase: firstCase),
+                let second = try sample(!alternativeFirst, firstCase: firstCase)
             else { return false }
             ratios.append(alternativeFirst ? first / second : second / first)
         }

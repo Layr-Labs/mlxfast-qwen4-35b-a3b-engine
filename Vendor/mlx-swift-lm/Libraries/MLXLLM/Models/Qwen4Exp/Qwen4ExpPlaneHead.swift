@@ -660,11 +660,18 @@ if let pair8, !CBv2CopiedWide.widths.isEmpty {
 made.wide = Self.prepareWide(pair8, sources: sources, limit: limit)
 }
 if let s = made.split {
-let extraWidths = CBv2CopiedWide.widths.contains(32) ? [32] : []
+let previous32 = made.wide[32]
 made.split = s.withExtra(
-widths: extraWidths, wide32: made.wide[32] != nil, limit: limit,
-sources: sources, probes8: Self.probes(rows: 8, limit: limit, sources: sources),
-full: full)
+    widths: Array(routes.keys), wide32: previous32 != nil, limit: limit,
+    sources: sources, probes8: Self.probes(rows: 8, limit: limit, sources: sources),
+    full: full
+) { rows, x, hints in
+    if rows == 32, let wide = previous32, let screen = wide.screen(x, launch: wide.runScan) {
+        return Array(wide.run(screen, sources, seedTokens: hints).prefix(2))
+    }
+    guard let route = routes[rows] else { return [] }
+    return Array(route.run(x, planes, sources, seedTokens: hints).prefix(2))
+}
 }
 if Self.wideExtEnabled, made.wide.keys.contains(where: { $0 > 32 }) {
 made.wide = Self.raceWideDirect(made, probes8: Self.probes(rows: 8, limit: limit, sources: sources))
@@ -3296,6 +3303,34 @@ let tShift = tileN == 64 ? 4 : 5, ltMask = tileN / 4 - 1
           if (lt == 0u) part_best[((t >> 3u) * uint(PC) + tg) * 8u + (t & 7u)] = best_w;
         }
         """
+// Sixteen vocabulary rows mean four adjacent quartets, hence four
+// cooperating lanes per token. The last two exchanges still select
+// the same first maximum. Keep the scan and its seed launch together
+// since the smaller tile increases the number of partial winners.
+private static func smallColumnScan(_ groups: Int, compact: Bool = false) -> MLXFast.MLXFastKernel? {
+guard groups == 1 || groups == 2,
+    let source = Qwen4ExpWideWindows.edited(scanWide32Columns, [
+        ("tg * 32u", "tg * 16u"),
+        ("WD, 32,", "WD, 16,"),
+        ("simdgroups<4>", "simdgroups<\(groups)>"),
+        ("keys[WD][32]", "keys[WD][16]"),
+        ("n < 32u", "n < 16u"),
+        ("tid >> 3u", "tid >> 2u"),
+        ("tid & 7u", "tid & 3u"),
+        ("t += 16u", "t += \(groups * 8)u"),
+        ("best_w = metal::max(best_w, simd_shuffle_xor(best_w, 4));", "")
+    ]) else { return nil }
+// On a single SIMD group the 104-row epilogue has 52 values per
+// lane. Restrict unrolling to shorten the live ranges for each bound.
+let body = compact ? source.replacingOccurrences(
+    of: "clang loop unroll(full)", with: "clang loop unroll_count(8)") : source
+let suffix = compact ? "_u8" : ""
+return MLXFast.metalKernel(
+name: "qwen4_plane_head_scan_wide_n16_s\(groups)\(suffix)",
+inputNames: ["scan_x", "meta", "w_nax", "row_scale", "bounds"],
+outputNames: ["limits", "part_best"],
+source: body, header: headerPair8NAX, ensureRowContiguous: true)
+}
 private static func columnScan(_ groups: Int) -> MLXFast.MLXFastKernel {
 // The epilogue consumes eight adjacent lanes per row. Each extra
 // SIMD group therefore covers four more rows before the next pass.
@@ -3366,6 +3401,16 @@ options = [
 ]
 if wide.rows == 128 && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PLANE_HEAD_COLUMNS_8") {
     options.append(("n32_s8_four", 32, 8, columnScan(8)))
+}
+if (wide.rows == 104 || wide.rows == 128),
+    Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PLANE_HEAD_COLUMNS_16") {
+    let smallGroups = wide.rows == 128 ? 2 : 1
+    if let scan = smallColumnScan(smallGroups) {
+        options.append(("n16_s\(smallGroups)_four", 16, smallGroups, scan))
+    }
+    if wide.rows == 104, let scan = smallColumnScan(1, compact: true) {
+        options.append(("n16_s1_u8_four", 16, 1, scan))
+    }
 }
 }
 for entry in options where Self.n % entry.n == 0 {
