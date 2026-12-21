@@ -81,6 +81,20 @@ enum Qwen4ExpWideGroupFront {
             return entries[id]
         }
 
+        /// `lookup` that also answers inside a compiled trace, where `key`
+        /// always declines (the C call reports "not cacheable" while tracing).
+        /// Read-only, so that report does not matter here: `snapshots` retains
+        /// every packed source, hence an equal id is that same constant.
+        func lookupInTrace(_ scale: MLXArray, _ bias: MLXArray) -> MLXArray? {
+            if let table = lookup(scale, bias) { return table }
+            guard Qwen4ExpWideGroupFront.tableInTrace, stream == .default else { return nil }
+            var s: UInt = 0, b: UInt = 0, ok = false
+            guard _mlx_array_constant_cache_identity(&s, &ok, scale.ctx) == 0,
+                _mlx_array_constant_cache_identity(&b, &ok, bias.ctx) == 0
+            else { return nil }
+            return entries[Key(scale: s, bias: b)]
+        }
+
         /// One 128-byte strip covers all affine parameters for an 8x256
         /// Q8 weight tile. Reuse it across verify widths on the same stream.
         static func packQ8(
@@ -156,8 +170,22 @@ enum Qwen4ExpWideGroupFront {
         }
     }
 
+    /// The selected coefficient table also serves the compiled decode trace.
+    /// `0`: a trace misses the table and runs the native kernel.
+    static let tableInTrace =
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_GF_TABLE_TRACE"] != "0"
+
     private static let lock = NSLock()
     nonisolated(unsafe) private static var selected = [Int: Launches]()
+    nonisolated(unsafe) private static var projectionReports = Set<String>()
+
+    /// Once per width and outcome: which projection a launch really built,
+    /// as opposed to what was installed at load.
+    private static func reportProjection(_ rows: Int, _ text: String) {
+        if lock.withLock({ projectionReports.insert("\(rows) \(text)").inserted }) {
+            report(rows, "projection launched: \(text)")
+        }
+    }
 
     /// The grouped launches serving `rows` rows, if selected at load.
     static func served(rows: Int) -> Launches? { lock.withLock { selected[rows] } }
@@ -393,9 +421,15 @@ enum Qwen4ExpWideGroupFront {
             }
         }
         let p: [MLXArray]
-        if let paired = l.paired, let table = paired.bank.lookup(s_r, b_r) {
+        if let paired = l.paired, let table = paired.bank.lookupInTrace(s_r, b_r) {
+            if paired.bank.lookup(s_r, b_r) == nil {
+                reportProjection(l.rows, "record coefficient table serving inside a trace")
+            }
             p = paired.projection([scaled[0], scaled[1], w_r, table, b_r, packets[0], packets[1], packets[2]])
         } else {
+            if l.paired != nil {
+                reportProjection(l.rows, "coefficient table missed, native record kernel serving")
+            }
             p = l.proj([scaled[0], scaled[1], w_r, s_r, b_r, packets[0], packets[1], packets[2]])
         }
         guard p.count == 1 else { return nil }

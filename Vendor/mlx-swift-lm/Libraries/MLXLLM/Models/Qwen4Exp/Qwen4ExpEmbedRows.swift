@@ -126,7 +126,8 @@ final class Qwen4ExpEmbedRows: @unchecked Sendable {
         let groups = embed.scales.dim(1)
         let vocab = embed.weight.dim(0)
         guard groups * embed.groupSize == width,
-            biases.shape == embed.scales.shape
+            biases.shape == embed.scales.shape,
+            width % 4 == 0, embed.groupSize % 4 == 0
         else { return nil }
         let tokens = ids.size
         let flat = ids.reshaped(tokens).asType(.int32)
@@ -140,8 +141,8 @@ final class Qwen4ExpEmbedRows: @unchecked Sendable {
                     ("WIDTH", width), ("GROUPS", groups),
                     ("GS", embed.groupSize),
                 ],
-                grid: (width, tokens, 1),
-                threadGroup: (min(width, 256), 1, 1),
+                grid: (width / 4, tokens, 1),
+                threadGroup: (min(width / 4, 256), 1, 1),
                 outputShapes: [[tokens, width]],
                 outputDTypes: [.bfloat16])
             if launchCache.count < 64 { launchCache[key] = built }
@@ -151,26 +152,45 @@ final class Qwen4ExpEmbedRows: @unchecked Sendable {
         return out.reshaped(ids.dim(0), ids.dim(1), width)
     }
 
-    /// One thread per output element. MLX's 8-bit `affine_dequantize`:
-    /// `uint8_t d = w[offset]; out = scale * d + bias`.
+    /// One thread per four output elements (VEC = 4). MLX's 8-bit
+    /// `affine_dequantize`: `uint8_t d = w[offset]; out = scale * d + bias`.
+    /// Each lane keeps the reference operand types and expression. The four
+    /// bytes are one 32-bit load, the scale and bias are one pair shared by the four elements (GS is a
+    /// multiple of 4, so all four lie in one group), and the four outputs are
+    /// one 8-byte packed store.
     private static let kernel = MLXFast.metalKernel(
         name: "qwen4_embed_rows_q8",
         inputNames: ["ids", "w", "scales", "biases"],
         outputNames: ["out"],
         source: """
-                const uint e = thread_position_in_grid.x;
+                constexpr int VEC = 4;
+                const uint e = thread_position_in_grid.x * uint(VEC);
                 const uint t = thread_position_in_grid.y;
                 int64_t row = int64_t(ids[t]);
                 if (row < 0) row += VOCAB;
+                device T* dst = out + int64_t(t) * WIDTH + e;
                 if (row < 0 || row >= VOCAB) {
-                    out[int64_t(t) * WIDTH + e] = T(0);
+                    *reinterpret_cast<device vec<T, VEC>*>(dst) =
+                        vec<T, VEC>(T(0), T(0), T(0), T(0));
                     return;
                 }
                 const device uint8_t* wb = (const device uint8_t*)w;
                 const T scale = scales[row * GROUPS + e / GS];
                 const T bias = biases[row * GROUPS + e / GS];
-                uint8_t d = wb[row * WIDTH + e];
-                out[int64_t(t) * WIDTH + e] = scale * d + bias;
+                const uint32_t word = *reinterpret_cast<const device uint32_t*>(
+                    wb + row * WIDTH + e);
+                const uint8_t d0 = uint8_t(word & 0xFFu);
+                const uint8_t d1 = uint8_t((word >> 8) & 0xFFu);
+                const uint8_t d2 = uint8_t((word >> 16) & 0xFFu);
+                const uint8_t d3 = uint8_t((word >> 24) & 0xFFu);
+                // Preserve the reference operands (T, uint8_t, T), conversions,
+                // and scalar expression for each lane. Do not model its rounding
+                // in the vector kernel.
+                const T v0 = scale * d0 + bias;
+                const T v1 = scale * d1 + bias;
+                const T v2 = scale * d2 + bias;
+                const T v3 = scale * d3 + bias;
+                *reinterpret_cast<device vec<T, VEC>*>(dst) = vec<T, VEC>(v0, v1, v2, v3);
             """,
         ensureRowContiguous: true)
 }
