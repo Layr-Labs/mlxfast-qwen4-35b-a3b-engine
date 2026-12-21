@@ -64,6 +64,7 @@ enum Qwen4ExpHCPrefillDown {
         let inject: QuantizedLinear
         let downBF16: MLXArray
         let injectBF16: MLXArray
+        let packed: Bool
     }
     nonisolated(unsafe) private static var residentTable: [ObjectIdentifier: ResidentEntry] = [:]
 
@@ -118,7 +119,7 @@ enum Qwen4ExpHCPrefillDown {
             {
                 let out = runDirect(
                     normed.reshaped([512, 8192]),
-                    downBF16: entry.downBF16, injectBF16: entry.injectBF16)
+                    downBF16: entry.downBF16, injectBF16: entry.injectBF16, packed: entry.packed)
                 if out.count == 2 {
                     return (out[0].reshaped([1, 512, 256]), out[1].reshaped([1, 512, 4]))
                 }
@@ -129,8 +130,17 @@ enum Qwen4ExpHCPrefillDown {
         return launch(normed, down: down, inject: inject, mode: state.1, vecSilu: state.2)
     }
 
+    // The M dimension moves fastest in the new dispatch. Each group
+    // reads 64 weight rows in SIMD order as 4 fragments per K slice.
+    private static func packDown(_ w: MLXArray) -> MLXArray {
+        contiguous(
+            w.reshaped([4, 4, 2, 2, 4, 512, 2, 2, 4])
+                .transposed(0, 5, 1, 3, 6, 4, 7, 2, 8)
+        ).reshaped(256, 8192)
+    }
+
     private static func runDirect(
-        _ x2d: MLXArray, downBF16: MLXArray, injectBF16: MLXArray
+        _ x2d: MLXArray, downBF16: MLXArray, injectBF16: MLXArray, packed: Bool = false
     ) -> [MLXArray] {
         let rows: Int = x2d.dim(0)
         let tiles: Int = (256 / 64) * (rows / 16)
@@ -138,7 +148,8 @@ enum Qwen4ExpHCPrefillDown {
         let tpl: [(String, any KernelTemplateArg)] = [
             ("T", DType.bfloat16), ("P", 4), ("IP", 32), ("S", 4), ("KI", 8192),
         ]
-        return directJoint(
+        let kernel = packed ? packedJoint : directJoint
+        return kernel(
             [x2d, downBF16, injectBF16],
             template: tpl,
             grid: ((tiles + groups) * 128, 1, 1),
@@ -363,9 +374,9 @@ enum Qwen4ExpHCPrefillDown {
             }
 
             func verifyCandidate(
-                _ c: Candidate, dBF: MLXArray, iBF: MLXArray, alsoMLX: Bool
+                _ c: Candidate, dBF: MLXArray, iBF: MLXArray, alsoMLX: Bool, packed: Bool = false
             ) throws -> Bool {
-                let got = runDirect(x2, downBF16: dBF, injectBF16: iBF)
+                let got = runDirect(x2, downBF16: dBF, injectBF16: iBF, packed: packed)
                 let ref = runOld(c)
                 try fault.check()
                 guard got.count == 2, ref.count == 2 else { return false }
@@ -427,11 +438,49 @@ enum Qwen4ExpHCPrefillDown {
             raceSummary = String(
                 format: "race min ratio=%.4f (old=%.0fus new=%.0fus across %d banks)",
                 r.ratio, oldUs, newUs, raceItems.count)
-            guard r.won else { return false }
-
-            for (c, dBF, iBF) in raceItems {
+            // Measure the rearranged layout against whichever original
+            // path won. Keep only the winner's weights after this race.
+            var packed: [MLXArray] = []
+            var usePacked = false
+            if Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_DOWN_PACKED") {
+                for (idx, item) in raceItems.enumerated() {
+                    guard Qwen4ExpHCPrefillNax.residentMemoryFits(bytes: bankBytes) else { break }
+                    let w = packDown(item.1)
+                    try checkedEval(w)
+                    try fault.check()
+                    guard try verifyCandidate(item.0, dBF: w, iBF: item.2, alsoMLX: idx == 0, packed: true)
+                    else { break }
+                    packed.append(w)
+                }
+                if packed.count == raceItems.count {
+                    let p = try Qwen4ExpHCPrefillNax.minRace(pairs: 10, warmup: 2, cutoff: 0.988) { alt in
+                        var outs: [MLXArray] = []
+                        outs.reserveCapacity(raceItems.count * 2)
+                        for (idx, item) in raceItems.enumerated() {
+                            let pair: [MLXArray]
+                            if alt {
+                                pair = runDirect(x2, downBF16: packed[idx], injectBF16: item.2, packed: true)
+                            } else if r.won {
+                                pair = runDirect(x2, downBF16: item.1, injectBF16: item.2)
+                            } else {
+                                pair = runOld(item.0)
+                            }
+                            guard pair.count == 2 else { throw Qwen4ExpHCPrefillNax.ResidentRaceAbort() }
+                            outs.append(contentsOf: pair)
+                        }
+                        try fault.check()
+                        return outs
+                    }
+                    usePacked = p.won
+                    raceSummary += String(format: " packed=%.4f", p.ratio)
+                }
+            }
+            guard usePacked || r.won else { return false }
+            for (idx, item) in raceItems.enumerated() {
+                let (c, dBF, iBF) = item
                 installed[ObjectIdentifier(c.down)] = ResidentEntry(
-                    down: c.down, inject: c.inject, downBF16: dBF, injectBF16: iBF)
+                    down: c.down, inject: c.inject, downBF16: usePacked ? packed[idx] : dBF,
+                    injectBF16: iBF, packed: usePacked)
             }
             return !installed.isEmpty
         }) ?? false
@@ -483,6 +532,78 @@ enum Qwen4ExpHCPrefillDown {
     // Resident BF16 down + fused in-TG 4-partition sum+SiLU + BF16 inject tail.
     // Down branch: ~60 live 32-bit GPRs, 6 KiB TGP, 0 K-loop barriers, eliminates sum_silu.
     // Inject branch: ~28 live 32-bit GPRs, shares the same 6 KiB TGP (4 KiB used).
+    private static let packedJoint = MLXFast.metalKernel(
+        name: "qwen4_hc_down_inject_packed",
+        inputNames: ["x", "dw", "iw"],
+        outputNames: ["act", "raw"],
+        source: packedJointSource,
+        header: Qwen4ExpHCPrefillNax.header + "#include <metal_simdgroup_matrix>\n",
+        ensureRowContiguous: true)
+
+    private static let packedJointSource = #"""
+static_assert(P == 4 && IP == 32 && S == 4 && KI == 8192 && sizeof(T) == 2, "HC down direct");
+threadgroup float park[4096];
+const int M = int(x_shape[0]);
+const int N = int(dw_shape[0]);
+const int mt = M / 16;
+const int nt = N / 64;
+const int tiles = nt * mt;
+const int tg = int(threadgroup_position_in_grid.x);
+const uint sg = simdgroup_index_in_threadgroup;
+if (tg < tiles) {
+  constexpr int KP = KI / P;
+  const int y_row = (tg % mt) * 16;
+  const int y_col = (tg / mt) * 64;
+  const ushort lane = ushort(thread_index_in_simdgroup);
+  const short2 sc = hcn_frag_coord(lane);
+  const int k0 = int(sg) * KP;
+  hcn_acc D[4] = {hcn_acc(0), hcn_acc(0), hcn_acc(0), hcn_acc(0)};
+  static_assert(alignof(packed_ushort4) == 2, "packed_ushort4 needs only 2-byte alignment");
+  #pragma clang loop unroll_count(2)
+  for (int k = 0; k < KP; k += 16) {
+    const device T* xr = x + (y_row + int(sc.y)) * KI + k0 + k + int(sc.x);
+    const vec<T, 4> lo = as_type<vec<T, 4>>(ushort4(*(const device packed_ushort4*)xr));
+    const vec<T, 4> hi = as_type<vec<T, 4>>(ushort4(*(const device packed_ushort4*)(xr + 8 * KI)));
+    const vec<T, 8> a0(lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]);
+    const device vec<T, 8>* tile = ((const device vec<T, 8>*)dw) + y_col * (KI / 8) + (k0 + k) * 8 + lane;
+    const vec<T, 8> b0 = tile[0], b1 = tile[32], b2 = tile[64], b3 = tile[96];
+    hcn_mma<T>(D[0], D[1], a0, b0, b1);
+    hcn_mma<T>(D[2], D[3], a0, b2, b3);
+  }
+  // Transpose the four K partitions. Each group now owns one
+  // 16-column output fragment. Add the four pieces in K order.
+  threadgroup float4* parts = (threadgroup float4*)park;
+  _Pragma("clang loop unroll(full)")
+  for (uint j = 0; j < 4; ++j) {
+    const uint dst = (j * 4u + sg) * 64u + lane;
+    parts[dst] = float4(D[j][0], D[j][1], D[j][2], D[j][3]);
+    parts[dst+32u] = float4(D[j][4], D[j][5], D[j][6], D[j][7]);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  _Pragma("clang loop unroll(full)")
+  for (uint r = 0; r < 2; ++r) {
+    const uint idx = (sg * 8u + r) * 32u + lane;
+    float4 sum = 0.0f;
+    {
+      #pragma clang fp reassociate(off)
+      #pragma clang fp contract(off)
+      sum = sum + parts[idx];
+      sum = sum + parts[idx + 64u];
+      sum = sum + parts[idx + 128u];
+      sum = sum + parts[idx + 192u];
+    }
+    vec<T,4> out;
+    _Pragma("clang loop unroll(full)")
+    for (short c=0; c<4; ++c) {
+      const T v = static_cast<T>(sum[c]) / T(4.0f);
+      out[c] = v * hcn_sigmoid(v);
+    }
+    const int ry = y_row + int(r) * 8 + int(sc.y);
+    const int cx = y_col + int(sg) * 16 + int(sc.x);
+    *(device vec<T,4>*)(act + ry * N + cx) = out;
+  }
+"""# + "\n" + jointInjection
+
     private static let directJoint = MLXFast.metalKernel(
         name: "qwen4_hc_down_inject_direct",
         inputNames: ["x", "dw", "iw"],
@@ -590,6 +711,9 @@ if (tg < tiles) {
     }
     if (hh == 0) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
+"""# + "\n" + jointInjection
+
+    private static let jointInjection = #"""
 } else {
   typedef metal::simdgroup_matrix<float, 8, 8> mat_t;
   const int row0 = (tg - tiles) * 8;
