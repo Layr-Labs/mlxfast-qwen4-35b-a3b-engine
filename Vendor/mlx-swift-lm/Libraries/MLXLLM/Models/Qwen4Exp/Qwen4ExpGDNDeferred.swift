@@ -148,6 +148,9 @@ enum Qwen4ExpGDNDeferred {
         var pairBase: (base: MLXArray, tape8: MLXArray, tapeGB8: MLXArray)? = nil
 
         var replayConv: ConvReplay? = nil
+        /// Only the split wide step can offer a checked direct projection.
+        /// The ordinary norm stays available as a lazy output for other callers.
+        var packedProjection: MLXArray? = nil
         var outputs: [MLXArray] { [normed, convStack, stateFinal, tape, tapeGB] }
     }
 
@@ -1707,6 +1710,9 @@ extension Qwen35GatedDeltaNet {
         {
             return narrow
         }
+        if wideSums != nil, S >= 64, B == 1, Qwen4ExpWideWindow.rows == S,
+            let projected = fused.packedProjection
+        { return projected }
         // wideStep has already checked these groups of eight values against
         // referenceLaneSums when qualifying this width.
         if let wideSums, S >= 24, B == 1, Qwen4ExpWideWindow.rows >= 16,

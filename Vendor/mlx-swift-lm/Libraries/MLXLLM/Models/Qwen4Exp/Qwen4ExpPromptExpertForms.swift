@@ -73,15 +73,33 @@ enum Qwen4ExpPromptExpertForms {
     ) {
         guard let form = gateUp ? up : down, lock.withLock({ gateUp ? trial.up : trial.down })
         else { return }
-        let same =
-            (try? withError { fault -> Bool in
+        // Say why a form is dropped: an error and a differing word are not the same thing.
+        var reason = ""
+        var same = false
+        do {
+            same = try withError { fault -> Bool in
                 let got = run(
                     form, x: x, sorted: sorted, rowMap: rowMap, weight: bank.weight,
                     scales: bank.scales, biases: bank.biases, gateUp: gateUp)
                 try fault.check()
                 try checkedEval(want, got)
-                return want.shape == got.shape && Qwen4ExpPrefillMoE.sameBits(want, got)
-            }) ?? false
+                guard want.shape == got.shape else {
+                    reason = "shape \(got.shape), expected \(want.shape)"
+                    return false
+                }
+                if Qwen4ExpPrefillMoE.sameBits(want, got) { return true }
+                let differ = notEqual(want.view(dtype: .uint16), got.view(dtype: .uint16))
+                    .asType(.int32).sum()
+                try checkedEval(differ)
+                reason = "\(differ.item(Int.self)) of \(want.size) words differ"
+                return false
+            }
+        } catch {
+            reason = "error: " + String("\(error)".prefix(1_500))
+        }
+        if !same {
+            log("\(gateUp ? "up" : "down") \(form.name), \(sorted.ids.size) rows: \(reason)")
+        }
         if !same { lock.withLock { if gateUp { trial.up = false } else { trial.down = false } } }
     }
 

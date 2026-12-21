@@ -691,7 +691,8 @@ enum Qwen4ExpPrefillDense {
     private static func preparePhases(_ inputs: [(Qwen35GatedDeltaNet, Linear)], banks: [ObjectIdentifier: Bank]) {
         var verified = [ObjectIdentifier: (Qwen35GatedDeltaNet, SplitInput)]()
         defer { lock.withLock { preparedPhases = verified } }
-        guard Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_PHASES") else { return }
+        // Opt in (`=1`).
+        guard Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_PHASES"] == "1" else { return }
         for (i, pair) in inputs.enumerated() {
             let (layer, linear) = pair
             guard layer.keyDim == 2048, layer.valueDim == 4096, layer.numVHeads == 32, layer.headVDim == 128,

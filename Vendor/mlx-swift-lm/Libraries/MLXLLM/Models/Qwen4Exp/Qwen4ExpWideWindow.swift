@@ -504,7 +504,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
             let shared = (k == 2048 && n == 512) || (k == 512 && n == 2048)
             guard group == 64 || (group == 128 && shared),
                 shared || mixer || extra || (k == 2048 && (n == 12352 || n == 8192 || n == 512 || n == 128)) || (k == 4096 && n == 2048),
-                !all.isEmpty, all.count <= (mixer || group == 128 ? 80 : 64), Device.defaultDevice().deviceType == .gpu
+                !all.isEmpty, all.count <= (mixer || group == 128 ? 81 : 64), Device.defaultDevice().deviceType == .gpu
             else { return nil }
             let stream = StreamOrDevice.default
             let bytes = n * k + n * (k / 64) * 4
@@ -1032,6 +1032,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
         var tiled: (launch: MLXFast.MLXFastKernel.Launch, bank: AffineTable)?
 
         var matrix: MatrixBank.Plan?
+        var normPack: MLXFast.MLXFastKernel.Launch? = nil
         func project(_ a: [MLXArray], sums: MLXArray, packed: [MLXArray]? = nil) -> [MLXArray] {
             if let y = matrix?.apply(a, sums: sums, packed: packed) { return y }
             if let tiled, let table = tiled.bank.lookup(a[2], a[3]) {
@@ -1354,6 +1355,25 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
         return best
     }
 
+    // Use only the matrix that won for this width. Never reuse a plan
+    // after a stream or coefficient identity change.
+    static func normalizedProjection(
+        _ linear: Linear, width w: Int, inputs: [MLXArray]
+    ) -> MLXArray? {
+        guard w >= 64, rows == w, let (q, qb, k, n) = asQ8(linear),
+            k == 4096, n == 2048,
+            let pair = stateLock.withLock({ q8WithSums[q8Key(w, k, n)] }),
+            let pack = pair.normPack, let plan = pair.matrix, plan.w == w,
+            plan.bank.stream == .default,
+            let id = MatrixBank.key(q.weight, q.scales, qb),
+            let table = plan.bank.entries[id], table.count == 2
+        else { return nil }
+        let ready = pack(inputs)
+        guard ready.count == 2 else { return nil }
+        let y = plan.project([ready[0], table[0], table[1], ready[1]])
+        return y.count == 1 ? y[0] : nil
+    }
+
     /// `packed`: x in the fragment layout, already made for the KVI (`widePacked`).
     static func applyWideQ8(
         _ linear: Linear, _ x: MLXArray, plain: Bool, sums: MLXArray? = nil, packed: [MLXArray]? = nil
@@ -1361,6 +1381,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
         let w = x.dim(1)
         guard plain, w >= 24, w % 8 == 0, x.dtype == .bfloat16,
             let (q, qb, k, n) = asQ8(linear) else { return nil }
+        if k == 2048, n == 12_352, let y = Qwen4ExpAccelQ8.serve(q, qb, x, k: k, n: n) { return y }
         // A checked fragment plan serves first (`prepareDirectFragments`);
         // any miss falls through to the projection it was checked against.
         if kviFragments, let plan = stateLock.withLock({ q8Direct[q8Key(w, k, n)] }),
@@ -1400,6 +1421,12 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
     /// `DARKBLOOM_QWEN4_WIDE_QSA_KEY=0` keeps the index key projection in 16-row chunks.
     static let wideQSAKey = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_QSA_KEY")
     static let widePLEValue = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_PLE_VALUE")
+    /// The PLE key projection is in the checked set and has its own table. `0`: it
+    /// still runs the launches selected for its shape, but misses every table.
+    static let widePLEKey = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_PLE_KEY")
+    /// 32-row windows race the 8x8 matrix fragments too. `0`: their race runs
+    /// before the bank exists, so only the summed projections compete.
+    static let wideQ8Fragments32 = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_Q8_FRAGMENTS32")
 
     // Dense attention also needs the raw key used to update its index. Keep
     // three independent destinations and the normal eight-row dot products.
@@ -2146,6 +2173,7 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
     }
 
     static func prepareWideQ8(_ layers: [Qwen4ExpDecoderLayer]) {
+        Qwen4ExpAccelQ8.reset()
         stateLock.withLock {
             wideQ8Sets.removeAll(); q8WithSums.removeAll(); keySet.removeAll(); keyFragments.removeAll()
             q8Direct.removeAll(); qsaSet.removeAll()
@@ -2171,6 +2199,9 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
                 if wideQSAKey, Qwen4ExpDenseIndexKeyOnly.isEnabled { add(a.indexer.denseKeyOnlyLinear()) }
             }
         }
+        // The PLE key projection has the query projections' shape and runs on their
+        // launches. After them, so their own places in the races do not move.
+        if widePLEKey { for l in layers { add(l.ple?.keyProj) } }
         func base(_ q: QuantizedLinear, _ x: MLXArray) -> MLXArray {
             let w = x.dim(1)
             return $rows.withValue(0) {
@@ -2234,7 +2265,9 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
                 }
             }
             if wideQ8PairMode != "off", let reference = kept[q8Key(32, k, n)] {
-                summed[q8Key(32, k, n)] = sumCandidate(w: 32, k: k, n: n, all: all, reference: reference)
+                if !wideQ8Fragments32 {
+                    summed[q8Key(32, k, n)] = sumCandidate(w: 32, k: k, n: n, all: all, reference: reference)
+                }
                 func identicalRows(_ w: Int, _ cand: MLXFast.MLXFastKernel.Launch) -> Bool {
                     (try? withError { fault -> Bool in
                         for (i, bank) in all.enumerated() {
@@ -2452,6 +2485,12 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
                 if enableKVIFragments, let matrix, MatrixBank.extraShapes.contains(shape) {
                     fragmentBanks[shape] = matrix
                 }
+                // The 32-row race waits for the fragment bank, as every other width does.
+                if wideQ8Fragments32 {
+                    let key = q8Key(32, k, n)
+                    summed[key] = sumCandidate(
+                        w: 32, k: k, n: n, all: all, reference: reference, matrix: matrix)
+                }
                 for w in [24, 64, 96, 104, 128] where CBv2CopiedWide.widths.contains(w) {
                     let key = q8Key(w, k, n)
                     guard let incumbent = kept[key] else { continue }
@@ -2460,7 +2499,24 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
                 }
             }
         }
+        if Qwen4ExpGDNWideSplit.enabled && flagOn("DARKBLOOM_QWEN4_GDN_NORM_PACK"),
+            let banks = byShape[[4096, 2048]], !banks.isEmpty
+        {
+            for w in CBv2CopiedWide.widths where w >= 64 {
+                let key = q8Key(w, 4096, 2048)
+                guard let plan = summed[key]?.matrix, plan.w == w else { continue }
+                summed[key]?.normPack = Qwen4ExpGDNWideSplit.selectPackedNorm(plan, banks)
+            }
+        }
         stateLock.withLock { wideQ8Sets = kept; q8WithSums = summed }
+        for shape in Qwen4ExpAccelQ8.shapes {
+            guard let all = byShape[shape] else { continue }
+            Qwen4ExpAccelQ8.prepare(all, k: shape[0], n: shape[1], widths: CBv2CopiedWide.widths) { w in
+                let key = q8Key(w, shape[0], shape[1])
+                if let pair = summed[key] { return { pair($0) } }
+                return kept[key].map { launch in { launch($0) } }
+            }
+        }
         if enableKVIFragments {
             let direct = prepareDirectFragments(byShape, sumsRaced: sumsRaced, banks: &fragmentBanks)
             stateLock.withLock { q8Direct = direct }

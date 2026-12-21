@@ -1407,6 +1407,12 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
 
     private static let panelTournament = Qwen4ExpPrefillMoE.flag(
         "DARKBLOOM_QWEN4_PFMOE_PANEL_TOURNAMENT")
+    /// The routed down projection serves `bn64-gx384-a1-b0` without a race once its
+    /// bit check passes. The merged and two-ahead forms won that race by chance in
+    /// about one load of five, and every prompt pass was then slower.
+    /// `DARKBLOOM_QWEN4_PFMOE_PANEL_PIN_DOWN=0` races them again.
+    private static let pinDownPanel = Qwen4ExpPrefillMoE.flag(
+        "DARKBLOOM_QWEN4_PFMOE_PANEL_PIN_DOWN")
     /// Two 32-row tiles of one expert in one launch when that wins its load race.
     private static let mergeTiles = Qwen4ExpPrefillMoE.flag(
         "DARKBLOOM_QWEN4_PFMOE_PANEL_MERGE")
@@ -1541,6 +1547,12 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                     }
                     if panelsMode == "force" || panelsMode == "bn256" || panelsMode == "sb20" {
                         if panelsMode == "force", panelTournament, !candidate.bn256 {
+                            // Bit-exact on every probe just above. If it was not, a later
+                            // candidate is here and the races below decide as before.
+                            if pinDownPanel, !gateUp, candidate.label == "bn64-gx384-a1-b0" {
+                                log("panels \(candidate.label) gateUp=false bit-exact, pinned")
+                                return candidate
+                            }
                             var winner = candidate
                             func checkExact(_ p: Panel) throws -> Bool {
                                 for (pr, want) in zip(probes, reference) {
