@@ -758,11 +758,13 @@ final class Qwen4ExpGatedResidual: Module {
             useCombine, hyper.dtype == .bfloat16, branch.dtype == .bfloat16,
             injection.dtype == .bfloat16
         else { return false }
-        // A short, single-request row cannot fold or prefill. Match the
-        // same leading dimensions without building temporary shape arrays.
+        // A wide chunk probes the first four rows below. With the short
+        // host path those views are used only for their shape and dtype.
         if Qwen4ExpHCFused.shortHost, hyper.ndim == 3 {
             let (batch, tokens, _) = hyper.shape3
-            if batch == 1, (1 ... 4).contains(tokens) {
+            if batch == 1, (1 ... 4).contains(tokens)
+                || (Qwen4ExpHCFused.wideHostGeometry && wideChunks(hyper))
+            {
                 return branch.ndim == 3 && injection.ndim == 3
                     && branch.shape3 == (1, tokens, hiddenSize)
                     && injection.shape3 == (1, tokens, hcCount)
@@ -878,13 +880,14 @@ final class Qwen4ExpGatedResidual: Module {
     /// The three-launch mixer (`Qwen4ExpHCFused`) where it reproduces this
     /// mixer's compiled trace exactly.
     func fusedPlan(
-        _ hyper: MLXArray, foldedRows: Bool = false, injection: QuantizedLinear? = nil
+        _ hyper: MLXArray, foldedRows: Bool = false, injection: QuantizedLinear? = nil,
+        firstFourRows: Bool = false
     ) -> Qwen4ExpHCFused.Plan? {
         Qwen4ExpHCFused.plan(
             hyper: hyper, norm: hcNorm, down: inputMixWeightDown, injection: injection ?? blockInjectWeight,
             up: inputMixWeightUp, hcCount: hcCount, hiddenSize: hiddenSize,
             foldedRows: foldedRows, wideSplit: wideSplit, actOnce: hcActOnce, fold: hcFold,
-            foldRPT8: hcFoldRPT8)
+            foldRPT8: hcFoldRPT8, firstFourRows: firstFourRows)
     }
 
     /// `hcActOnce` only: the load-time self-checks of the act-once launches
@@ -1039,14 +1042,14 @@ final class Qwen4ExpGatedResidual: Module {
     func injectTwoThenProject(
         firstBranch: MLXArray, firstInjection: MLXArray,
         secondBranch: MLXArray, secondInjection: MLXArray,
-        hyper: MLXArray
+        hyper: MLXArray, outputHalves: Qwen4ExpGDNPrefill.OutputHalves? = nil
     ) -> (MLXArray, MLXArray, MLXArray)? {
         guard let plan = prefillPlan(hyper),
             let (hidden, normed) = Qwen4ExpHCFused.normalizeDoubleInject(
                 plan, hyper: hyper,
                 first: (firstBranch, firstInjection),
                 second: (secondBranch, secondInjection),
-                norm: hcNorm)
+                norm: hcNorm, outputHalves: outputHalves)
         else { return nil }
         let (mixed, inj) = prefillLowRankAndTail(
             plan: plan, normed: normed, tokens: hyper.dim(1))
@@ -1548,17 +1551,10 @@ final class Qwen4ExpAttention: Module {
             && positionIds == nil && cache is CBv2LayerCache && rope is RoPE
             && Qwen4ExpNativeSparseGQA.activationType(x.dtype) == x.dtype
             && Qwen4ExpPrimeQueryFree.covers(length: L, heads: attentionHeads + kvHeads)
-        // When qProj and the KVI both serve fragments at this width, they read
-        // one fragment-layout pack of x and the 8-column sums are not made
-        // (`DARKBLOOM_QWEN4_KVI_FRAGMENTS`; nil otherwise).
-        let wideQSAPacked: [MLXArray]? =
-            denseIndexKeyOnly && folded == nil && !queryFree && !trims.query
+        let wideQuery = denseIndexKeyOnly && folded == nil && !queryFree && !trims.query
             && Qwen4ExpWideWindow.rows == L
-            ? Qwen4ExpWideWindow.widePacked(x) : nil
-        let wideQSASums: MLXArray? =
-            wideQSAPacked == nil && denseIndexKeyOnly && folded == nil && !queryFree && !trims.query
-            && Qwen4ExpWideWindow.rows == L
-            ? Qwen4ExpWideWindow.wideSums(x) : nil
+        let wideOutputs = wideQuery ? Qwen4ExpWideWindow.attentionProjections(self, x) : nil
+        let wideQSASums = wideQuery && wideOutputs == nil ? Qwen4ExpWideWindow.wideSums(x) : nil
         let q: MLXArray =
             queryFree
             ? broadcast(MLXArray(0, dtype: x.dtype), to: [B, L, attentionHeads * headDim * 2])
@@ -1566,17 +1562,15 @@ final class Qwen4ExpAttention: Module {
             ? Qwen4ExpAttentionRows.tail(x, rows: Qwen4ExpAttentionRows.queryRows) {
                 qwen4Linear(qProj, $0)
             } : (folded?[0]
+                ?? wideOutputs?.query
                 ?? wideQSASums.flatMap {
                     Qwen4ExpWideWindow.applyWideQ8(qProj, x, plain: true, sums: $0)
-                }
-                ?? wideQSAPacked.flatMap { (p: [MLXArray]) -> MLXArray? in
-                    Qwen4ExpWideWindow.applyWideQ8(qProj, x, plain: true, packed: p)
                 }
                 ?? qwen4Linear(qProj, x))
         let qSplit = q.reshaped(B, L, attentionHeads, -1).split(parts: 2, axis: -1)
         let qsaType = Qwen4ExpNativeSparseGQA.activationType(x.dtype)
         let joinedKeys = denseIndexKeyOnly && folded == nil && Qwen4ExpWideWindow.rows == L
-            ? Qwen4ExpWideWindow.keyProjections(self, x, sums: wideQSASums, packed: wideQSAPacked) : nil
+            ? (wideOutputs?.keys ?? Qwen4ExpWideWindow.keyProjections(self, x, sums: wideQSASums)) : nil
         let keyProjection = (folded?[1] ?? joinedKeys?[0] ?? qwen4Linear(kProj, x)).reshaped(B, L, kvHeads, -1)
         // B1 text positions: the q/k norms and the rope in one launch
         // (`Qwen4ExpQSAQKKernel`, the same values); `attendProjected` then
@@ -3341,6 +3335,7 @@ final class Qwen4ExpDecoderLayer: Module {
                 ? attnFusedMixerUp : nil,
             weights: [isLinear ? linearAttn!.inProjQKV.weight : selfAttn!.qProj.weight],
             anchor: attnAnchor)
+        var gdnOutputHalves: Qwen4ExpGDNPrefill.OutputHalves?
         let attnBranch: MLXArray
         if let attentionBranch {
             attnBranch = attentionBranch
@@ -3350,13 +3345,23 @@ final class Qwen4ExpDecoderLayer: Module {
             // (`Qwen4ExpGDNVecState`, same bits; this layer's scope).
             attnBranch = Qwen4ExpGDNVecState.$scope.withValue(vecGDNState) {
                 P.stage("gdn") { () -> MLXArray in
+                    // The double-inject mixer can use both GDN outputs directly.
+                    // Keep the existing joined output for independent consumers.
+                    let keepHalves = !captureRecurrentWindow && deferredFirstInjection != nil
+                        && submitFirstMixer == nil && selectOutputRow == nil && moeTailRows == 0
+                        && !P.evaluatingHooksArmed && !P.coarseEnabled() && P.dumpDirectory == nil
+                        && Qwen4ExpStageRepeat.spec == nil
+                        && Qwen4ExpHCFused.acceptsSplitGDNOutput(
+                            tokens: attnInput.dim(1), weight: mlpHyperConnection.hcNorm.weight.dtype)
+                    let receive: ((Qwen4ExpGDNPrefill.OutputHalves) -> Void)? =
+                        keepHalves ? { gdnOutputHalves = $0 } : nil
                     if !captureRecurrentWindow, recurrentState.count == 1,
                         let prefill = Qwen4ExpGDNPrefill.recurrent(
                             linearAttn!, attnInput,
                             states: [
                                 recurrentState[0].inputState(modelLayerIndex: modelLayerIndex)
                             ],
-                            tieStates: tiesPrefillStates)
+                            tieStates: tiesPrefillStates, receiveHalves: receive)
                     {
                         // A one-request prompt window: Qwen4's own prefill chain.
                         do {
@@ -3473,7 +3478,7 @@ final class Qwen4ExpDecoderLayer: Module {
             let doubleOut = mlpHyperConnection.injectTwoThenProject(
                 firstBranch: first.branch, firstInjection: first.injection,
                 secondBranch: hcAttnBranch, secondInjection: hcAttnInject,
-                hyper: hcAttnHyper)
+                hyper: hcAttnHyper, outputHalves: gdnOutputHalves)
         {
             (mlpHyper, mlpMixed, mlpInject) = doubleOut
             hiddenStates = mlpHyper
@@ -5810,6 +5815,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         Qwen4ExpPrefillShared.prepareResident(model.layers)
         Qwen4ExpHCFused.preCheckSharedBranch(model.layers.first?.attnHyperConnection.hcNorm)
         Qwen4ExpHCFused.preCheckDoubleInject(model.layers.first?.attnHyperConnection.hcNorm)
+        Qwen4ExpHCFused.preCheckSplitGDNOutput(model.layers.first?.mlpHyperConnection.hcNorm)
         Qwen4ExpHCPrefillDown.preCheck(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCPrefillDown.prepareResident(model.layers)
         Qwen4ExpFinalHCFused.preCheck(model.hyperConnectionMixer)

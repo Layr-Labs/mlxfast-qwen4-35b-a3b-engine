@@ -594,9 +594,10 @@ enum Qwen4ExpPrefillMoERegFast {
             "pfmoe-regfast \(kind) bm32", rows: owned.ids.size, experts: experts,
             kernel: {
                 if let panel, panel.gateUp == swiGLU, panel.matches(bank),
-                    input.dtype == .bfloat16, (rowMap != nil) == swiGLU
+                    input.dtype == .bfloat16, (rowMap != nil) == swiGLU,
+                    let output = panel.project(input, owned, rowMap)
                 {
-                    return panel.project(input, owned, rowMap)
+                    return output
                 }
                 return launch(
                     x: input, sorted: owned, rowMap: rowMap, weight: bank.weight,
