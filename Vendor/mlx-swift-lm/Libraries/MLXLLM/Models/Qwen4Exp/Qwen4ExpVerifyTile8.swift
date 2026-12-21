@@ -1706,7 +1706,9 @@ inline void q8_sb20i_r8(const device T* x,const device T* x2,const device uint* 
                     if ok { ls[m] = l }
                 }
                 if !ls.isEmpty {
-                    let w = Self.pickWinner("\(tag) r\(rows)", count: race.count, interOK: ls[1] != nil, sb20OK: ls[2] != nil) { m, i in
+                    let allowOutSB20 = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_Q8_SB_OUT_SB20"] == "1"
+                    let sb20Allowed = ls[2] != nil && (tag != "out_proj" || allowOutSB20)
+                    let w = Self.pickWinner("\(tag) r\(rows)", count: race.count, interOK: ls[1] != nil, sb20OK: sb20Allowed) { m, i in
                         guard let (wt, sc, bi) = Self.packed(race[i], k: k, n: n) else { return nil }; let x = xs[i % 3]
                         return m == 0 ? inc([x, wt, sc, bi]) : ls[m].flatMap { l in Self.q8SB(forWeight: wt, scales: sc, biases: bi, mode: m).map { l([x, wt, $0.0, $0.1]) } }
                     }

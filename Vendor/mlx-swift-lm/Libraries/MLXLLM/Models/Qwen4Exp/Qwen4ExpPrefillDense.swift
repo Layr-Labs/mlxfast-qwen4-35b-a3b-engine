@@ -216,7 +216,9 @@ enum Qwen4ExpPrefillDense {
             }
         }
         lock.withLock { table = next }
-        preparePhases(inputs, banks: next)
+        if Qwen4ExpGDNPrefill.phasesEnabled {
+            preparePhases(inputs, banks: next)
+        }
         let cached = next.values.filter { $0.expanded != nil }.count
         FileHandle.standardError.write(Data("[qwen4-prefill-dense] resident BF16 \(cached)/\(next.count)\n".utf8))
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6

@@ -221,6 +221,13 @@ enum Qwen4ExpGDNPrefill {
 
     private enum Schedule: String { case standard, separate, combined }
     nonisolated(unsafe) private static var schedule = Schedule.standard
+    /// Opt-in (`DARKBLOOM_QWEN4_GDN_PHASES=1`): single-layer L2-warm schedule
+    /// racing regressed 30-layer cold prefill on M5 Max (57d89e5c, 1d15d6ec).
+    static let phasesEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_PHASES"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["1", "true", "yes", "on"].contains(raw ?? "")
+    }()
 
     private static func splitRecurrent(
         _ gdn: Qwen35GatedDeltaNet, _ inputs: MLXArray, states: [CBv2RecurrentLayerState?],
@@ -422,7 +429,7 @@ enum Qwen4ExpGDNPrefill {
                 + "; switches \(splitRows ? "on" : "off")/\(splitFull ? "on" : "off")\n").utf8))
         if ok {
             PromptDelta.prepare(gdn)
-            if splitFull && splitRows && Qwen4ExpGDNHalfOut.verified,
+            if phasesEnabled && splitFull && splitRows && Qwen4ExpGDNHalfOut.verified,
                 Qwen4ExpPrefillDense.splitInput(gdn) != nil
             {
                 selectSchedule(gdn)

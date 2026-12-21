@@ -43,7 +43,7 @@ enum Qwen4ExpWideGroupFront {
 
     struct SharedPair {
         let bank: Qwen4ExpWideWindow.MatrixBank
-        let prep: Launch, dot: Launch
+        let prep: Launch?, dot: Launch
         var bound: [MLXArray]?
 
         func lookup(_ a: [MLXArray]) -> [MLXArray]? {
@@ -59,38 +59,60 @@ enum Qwen4ExpWideGroupFront {
             guard bank.stream == .default, x.dtype == .bfloat16,
                 let weights = bound ?? lookup(Array(a[1 ... 6])), weights.count == 4
             else { return nil }
-            var args = prep([x])
-            guard args.count == 2 else { return nil }
-            args.append(contentsOf: weights)
-            args.append(x)
+            var args: [MLXArray]
+            if let prep {
+                args = prep([x])
+                guard args.count == 2 else { return nil }
+                args.append(contentsOf: weights)
+                args.append(x)
+            } else {
+                args = [x] + weights
+            }
             args.append(contentsOf: a[7 ..< 10])
             let y = dot(args)
             return y.count == 2 ? y : nil
         }
     }
 
-    static func makeSharedPair(_ bank: Qwen4ExpWideWindow.MatrixBank, rows: Int) -> SharedPair? {
+    static func makeSharedPair(
+        _ bank: Qwen4ExpWideWindow.MatrixBank, rows: Int,
+        p customP: Int? = nil, q customQ: Int? = nil, direct: Bool = false
+    ) -> SharedPair? {
         guard rows % 8 == 0, (24 ... 128).contains(rows), bank.k == 2048, bank.n == 512,
-            let base = Qwen4ExpExpertFront.wideGroupedHeader(),
-            let packed = bank.plan(rows, p: 1, q: 2) else { return nil }
-        let groups = rows == 104 ? 4 : 8
-        let p = rows % 16 == 0 ? 2 : 1
-        let q = rows == 24 ? 4 : 2
+            let base = Qwen4ExpExpertFront.wideGroupedHeader() else { return nil }
+        let groups = (customP == nil && !direct && !bank.expanded && rows == 104) ? 4 : 8
+        let p = customP ?? (rows % 16 == 0 ? 2 : 1)
+        let q = customQ ?? (rows == 24 ? 4 : 2)
+        guard q % 2 == 0, 1024 % (8 * q) == 0, p * q <= groups else { return nil }
+        let prep: Launch?
+        if direct {
+            prep = nil
+        } else {
+            guard let packed = bank.plan(rows, p: 1, q: 2), let packLaunch = packed.prep else { return nil }
+            prep = packLaunch
+        }
         let header = "#include <metal_simdgroup_matrix>\n#define Q8_GATE_UP 1\n"
+            + (direct ? "#define Q8_DIRECT 1\n" : "")
+            + (bank.expanded ? "#define Q8_EXPANDED 1\n" : "")
             + (groups == 4 ? "#define Q8_FOUR_GROUPS 1\n" : "") + base
+        let inputs = direct
+            ? ["x", "wg", "pg", "wu", "pu", "w_l", "s_l", "b_l"]
+            : ["x", "sums", "wg", "pg", "wu", "pu", "raw", "w_l", "s_l", "b_l"]
+        let suffix = (direct ? "_direct" : "") + (bank.expanded ? "_exp" : "") + "_\(groups)"
         let kernel = MLXFast.metalKernel(
-            name: "qwen4_shared_pair_fragments_\(groups)",
-            inputNames: ["x", "sums", "wg", "pg", "wu", "pu", "raw", "w_l", "s_l", "b_l"],
+            name: "qwen4_shared_pair_fragments" + suffix,
+            inputNames: inputs,
             outputNames: ["y", "yl"], source: Qwen4ExpWideWindow.MatrixBank.dotSource,
             header: header, ensureRowContiguous: true)
         let packs = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
-        let tiles = rows / groups + (rows / (8 * p)) * (1024 / (8 * q))
+        let rowTiles = (rows + 8 * p - 1) / (8 * p)
+        let tiles = rows / groups + rowTiles * (1024 / (8 * q))
         let dot = kernel.prepare(
             template: [("T", DType.bfloat16), ("PPT2", packs), ("K", 2048), ("N", 1024),
                 ("W", rows), ("P", p), ("Q", q)],
             grid: (32, groups, tiles), threadGroup: (32, groups, 1),
             outputShapes: [[1, rows, 512], [1, rows, 1]], outputDTypes: [.bfloat16, .bfloat16])
-        return SharedPair(bank: bank, prep: packed.prep, dot: dot)
+        return SharedPair(bank: bank, prep: prep, dot: dot)
     }
 
     struct Launches {
@@ -110,7 +132,7 @@ enum Qwen4ExpWideGroupFront {
         var boundCoefficients: MLXArray?
         var packedRows: (projection: Launch, bank: RowTiles)?
         var boundRows: MLXArray?
-        var rangeCheck: Launch?
+        var fusedRange: Bool = false
     }
 
     // A lane consumes two Q4 words in each of two gate rows and their
@@ -314,75 +336,99 @@ enum Qwen4ExpWideGroupFront {
             header: header, ensureRowContiguous: true)
     }()
 
-    // Interpret each unsigned nibble as a half subnormal, i.e. n * 2^-24,
-    // then put the missing power of two in the FP32 affine scale. For inputs
-    // with exponent -93...108 all nonzero partial dots are at least 2^-100
-    // before the shift, and 16 products with n <= 15 cannot overflow. Zero
-    // inputs need no special handling. This flag stays on the GPU.
-    private static let rangeKernel = MLXFast.metalKernel(
-        name: "qwen4_gf_fraction_range", inputNames: ["x"], outputNames: ["flag"],
-        source: """
-            const uint id = thread_position_in_grid.x;
-            ushort4 hi = ushort4(0);
-            for (uint i = id; i < uint(W) * 512u; i += 1024u) {
-              const ushort4 mag = ((const device ushort4*)x)[i] & ushort4(0x7fffu);
-              const ushort4 delta = ushort4(mag - ushort4(34u << 7));
-              hi = max(hi, select(delta, ushort4(0), mag == ushort4(0)));
-            }
-            const bool bad = simd_any(any(hi >= ushort4(202u << 7)));
-            threadgroup uint stat[32];
-            if ((id & 31u) == 0u) stat[id >> 5u] = uint(bad);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (id < 32u) {
-              const bool anyBad = simd_any(stat[id] != 0u);
-              if (id == 0u) flag[0] = uchar(anyBad);
-            }
-            """, header: "using namespace metal;\n", ensureRowContiguous: true)
-
-    private static let prepKernel = MLXFast.metalKernel(
-        name: "qwen4_wide_group_front_prep", inputNames: ["x"], outputNames: ["xs", "sums"],
-        source: """
+    // Fused prep + optional sum8 + optional per-row fractional exponent check.
+    // For inputs with exponent -93...108 all nonzero partial dots are at least
+    // 2^-100 before the shift, and 16 products with n <= 15 cannot overflow.
+    // Exact zeros need no special handling. Fusing into prep avoids a second x read.
+    private static let prepSource = """
             const size_t at = size_t(thread_position_in_grid.y) * 2048u
                 + thread_position_in_grid.x * 16u;
             float sum = 0.0f;
+            #if defined(GF_PREP_SUM8)
+            float s8_0 = 0.0f, s8_1 = 0.0f;
+            #endif
+            #if defined(GF_PREP_RANGE)
+            ushort4 hi = ushort4(0);
+            #endif
             for (uint h = 0; h < 4u; ++h) {
-              const float4 v = float4(as_type<vec<T, 4>>(
-                  ushort4(*(const device packed_ushort4*)(x + at + h * 4u))));
+              const ushort4 raw4 = ushort4(*(const device packed_ushort4*)(x + at + h * 4u));
+              #if defined(GF_PREP_RANGE)
+              const ushort4 mag = raw4 & ushort4(0x7fffu);
+              const ushort4 delta = ushort4(mag - ushort4(34u << 7));
+              hi = max(hi, select(delta, ushort4(0), mag == ushort4(0)));
+              #endif
+              const float4 v = float4(as_type<vec<T, 4>>(raw4));
               sum += v[0] + v[1] + v[2] + v[3];
-              *(device packed_ushort4*)(xs + at + h * 4u) = packed_ushort4(as_type<ushort4>(
-                  vec<T, 4>(float4(v[0], v[1] / 16.0f, v[2] / 256.0f, v[3] / 4096.0f))));
-            }
-            sums[thread_position_in_grid.y * 128u + thread_position_in_grid.x] = sum;
-            """, header: "using namespace metal;\n", ensureRowContiguous: true)
-
-    private static let prepSum8Kernel = MLXFast.metalKernel(
-        name: "qwen4_wide_group_front_prep_sum8", inputNames: ["x"], outputNames: ["xs", "sums", "sums8"],
-        source: """
-            const size_t at = size_t(thread_position_in_grid.y) * 2048u
-                + thread_position_in_grid.x * 16u;
-            float sum = 0.0f, s8_0 = 0.0f, s8_1 = 0.0f;
-            for (uint h = 0; h < 4u; ++h) {
-              const float4 v = float4(as_type<vec<T, 4>>(
-                  ushort4(*(const device packed_ushort4*)(x + at + h * 4u))));
-              sum += v[0] + v[1] + v[2] + v[3];
+              #if defined(GF_PREP_SUM8)
               if (h < 2u) {
                 s8_0 += v[0]; s8_0 += v[1]; s8_0 += v[2]; s8_0 += v[3];
               } else {
                 s8_1 += v[0]; s8_1 += v[1]; s8_1 += v[2]; s8_1 += v[3];
               }
+              #endif
               *(device packed_ushort4*)(xs + at + h * 4u) = packed_ushort4(as_type<ushort4>(
                   vec<T, 4>(float4(v[0], v[1] / 16.0f, v[2] / 256.0f, v[3] / 4096.0f))));
             }
             sums[thread_position_in_grid.y * 128u + thread_position_in_grid.x] = sum;
+            #if defined(GF_PREP_SUM8)
             const size_t s8i = size_t(thread_position_in_grid.y) * 256u
                 + size_t(thread_position_in_grid.x) * 2u;
             sums8[s8i] = s8_0;
             sums8[s8i + 1u] = s8_1;
-            """, header: "using namespace metal;\n", ensureRowContiguous: true)
+            #endif
+            #if defined(GF_PREP_RANGE)
+            const bool bad = simd_any(any(hi >= ushort4(202u << 7)));
+            threadgroup uint stat[4];
+            if ((thread_index_in_threadgroup & 31u) == 0u) {
+              stat[thread_index_in_threadgroup >> 5u] = uint(bad);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (thread_index_in_threadgroup == 0u) {
+              outside[thread_position_in_grid.y] = uchar((stat[0] | stat[1] | stat[2] | stat[3]) != 0u);
+            }
+            #endif
+            """
+
+    private static let prepKernel = MLXFast.metalKernel(
+        name: "qwen4_wide_group_front_prep", inputNames: ["x"], outputNames: ["xs", "sums"],
+        source: prepSource, header: "using namespace metal;\n", ensureRowContiguous: true)
+
+    private static let prepRangeKernel = MLXFast.metalKernel(
+        name: "qwen4_wide_group_front_prep_range", inputNames: ["x"],
+        outputNames: ["xs", "sums", "outside"], source: prepSource,
+        header: "using namespace metal;\n#define GF_PREP_RANGE 1\n", ensureRowContiguous: true)
+
+    private static let prepSum8Kernel = MLXFast.metalKernel(
+        name: "qwen4_wide_group_front_prep_sum8", inputNames: ["x"], outputNames: ["xs", "sums", "sums8"],
+        source: prepSource, header: "using namespace metal;\n#define GF_PREP_SUM8 1\n", ensureRowContiguous: true)
+
+    private static let prepSum8RangeKernel = MLXFast.metalKernel(
+        name: "qwen4_wide_group_front_prep_sum8_range", inputNames: ["x"],
+        outputNames: ["xs", "sums", "sums8", "outside"], source: prepSource,
+        header: "using namespace metal;\n#define GF_PREP_SUM8 1\n#define GF_PREP_RANGE 1\n",
+        ensureRowContiguous: true)
+
+    private static func makePrepLaunch(rows: Int, sum8: Bool, range: Bool) -> Launch {
+        let kernel: MLXFast.MLXFastKernel
+        var shapes = [[1, rows, 2048], [rows, 128]]
+        var dtypes: [DType] = [.bfloat16, .float32]
+        if sum8 {
+            shapes.append([rows, 256]); dtypes.append(.float32)
+            kernel = range ? prepSum8RangeKernel : prepSum8Kernel
+        } else {
+            kernel = range ? prepRangeKernel : prepKernel
+        }
+        if range { shapes.append([rows]); dtypes.append(.uint8) }
+        return kernel.prepare(
+            template: [("T", DType.bfloat16)],
+            grid: (128, rows, 1), threadGroup: (128, 1, 1),
+            outputShapes: shapes, outputDTypes: dtypes)
+    }
 
     static func launches(
         rows: Int, shared: Launch, packetBand: Int = 0, coefficients: Coefficients? = nil,
-        vectorPairs: Bool = false, tiledRows: Bool = false, fraction: Bool = false
+        vectorPairs: Bool = false, tiledRows: Bool = false, fraction: Bool = false,
+        maxGroups: Int = 16
     ) -> Launches? {
         guard enabled, rows % 4 == 0, (16 ... 128).contains(rows),
             let routerKernel, let base = Qwen4ExpExpertFront.wideGroupedHeader()
@@ -489,7 +535,8 @@ enum Qwen4ExpWideGroupFront {
             // The compact 24-row loop uses a single band of 64 packets.
             // Later passes advance by 64 until the route list is exhausted.
             // Long windows keep nine bands of 32 packets.
-            let groups = vectorPairs ? 16 : sg
+            let groups = vectorPairs ? min(16, maxGroups) : sg
+            guard groups > 0, 256 % groups == 0 else { return nil }
             let jobs = vectorPairs ? (rows == 24 ? 64 : 288) : stride
             let packetWidth = vectorPairs ? (rows == 24 ? 64 : 32) : band
             plan.paired = (grouped.prepare(
@@ -526,6 +573,7 @@ enum Qwen4ExpWideGroupFront {
         var shared = [MLXArray]()
         let scaled: [MLXArray]
         let packets: [MLXArray]
+        let expectedScaled = (fourSum8 != nil ? 3 : 2) + (l.fusedRange ? 1 : 0)
         if let matrix = l.matrix {
             if !sharedLate {
                 guard let output = matrix.apply(x, a) else { return nil }
@@ -534,7 +582,7 @@ enum Qwen4ExpWideGroupFront {
             packets = l.route([ids])
             guard packets.count == 3 else { return nil }
             scaled = l.prep([x])
-            guard scaled.count == 2 else { return nil }
+            guard scaled.count == expectedScaled else { return nil }
             if shared.isEmpty {
                 let late = depends(input: x, dependencies: [packets[0], scaled[0]])
                 guard let output = matrix.apply(late, a) else { return nil }
@@ -542,7 +590,7 @@ enum Qwen4ExpWideGroupFront {
             }
         } else if let fourSum8 {
             scaled = l.prep([x])
-            guard scaled.count == 3 else { return nil }
+            guard scaled.count == expectedScaled else { return nil }
             if !sharedLate {
                 shared = fourSum8([x, scaled[2]] + a[1 ..< 10])
                 guard shared.count == 2 else { return nil }
@@ -562,7 +610,7 @@ enum Qwen4ExpWideGroupFront {
             packets = l.route([ids])
             guard packets.count == 3 else { return nil }
             scaled = l.prep([x])
-            guard scaled.count == 2 else { return nil }
+            guard scaled.count == expectedScaled else { return nil }
             if shared.isEmpty, let four {
                 let late = depends(input: x, dependencies: [packets[0], scaled[0]])
                 shared = four([late] + a[1 ..< 10])
@@ -573,10 +621,9 @@ enum Qwen4ExpWideGroupFront {
         if let paired = l.paired, let table = l.boundCoefficients ?? paired.bank.lookup(s_r, b_r) {
             if let rows = l.packedRows, let w = l.boundRows ?? rows.bank.lookup(w_r) {
                 var inputs = [scaled[0], scaled[1], w, table, b_r, packets[0], packets[1], packets[2]]
-                if let check = l.rangeCheck {
-                    let outside = check([x])
-                    guard outside.count == 1 else { return nil }
-                    inputs += [x, outside[0]]
+                if l.fusedRange {
+                    guard let outside = scaled.last else { return nil }
+                    inputs += [x, outside]
                 }
                 p = rows.projection(inputs)
             } else {
@@ -598,6 +645,7 @@ enum Qwen4ExpWideGroupFront {
         _ blocks: [Qwen35SparseMoeBlock], rows: Int, resident: inout Coefficients?,
         rowTiles: inout RowTiles?,
         sharedBank: Qwen4ExpWideWindow.MatrixBank? = nil,
+        expandedSharedBank: Qwen4ExpWideWindow.MatrixBank? = nil,
         stock: ([MLXArray]) -> [MLXArray]
     ) {
         _ = drop(rows: rows)
@@ -677,32 +725,49 @@ enum Qwen4ExpWideGroupFront {
                 if faster { l = candidate }
             }
         }
-        if let sharedBank, let matrix = makeSharedPair(sharedBank, rows: rows) {
-            let prior = l
-            var trial = prior
-            trial.prep = routedPrep
-            trial.matrix = matrix
-            trial.sharedFourSum8 = nil
-            let faster = (try? withError { fault -> Bool in
-                guard try matches(trial, stock, banks, rows: rows) else { return false }
-                // The traced block reuses its graph and may change its routed
-                // projection below. Time only the two results computed here.
-                // The check above still covers the whole front on each bank.
-                let isolated = (rows == 24 || rows == 104 || rows == 128)
-                    && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_TIME_SHARED")
-                let count = isolated ? 2 : 5
-                let won = try Qwen4ExpKernelChoice.preferAlternative(
-                    "wide grouped gate/up fragments \(rows)", outputs: count,
-                    timeGraphConstruction: !isolated, trials: isolated ? 26 : 16,
-                    cutoff: isolated ? 0.97 : 0.993
-                ) { alt, i in
-                    guard let output = run(alt ? trial : prior, cases[i]) else { return [] }
-                    return Array(output.prefix(count))
+        if let sharedBank {
+            var sharedSpecs: [(bank: Qwen4ExpWideWindow.MatrixBank, p: Int?, q: Int?, direct: Bool, label: String)] = [
+                (sharedBank, nil, nil, false, "wide grouped gate/up fragments \(rows)"),
+            ]
+            if (rows == 24 || rows == 104 || rows == 128),
+                Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_Q8_WIDE_TILE")
+            {
+                let wp = rows == 24 ? 3 : 4
+                sharedSpecs.append((sharedBank, wp, 2, true, "wide grouped gate/up direct p\(wp)q2 \(rows)"))
+                if let expandedSharedBank, expandedSharedBank.expanded {
+                    sharedSpecs.append((expandedSharedBank, wp, 2, false, "wide grouped gate/up exp p\(wp)q2 \(rows)"))
+                    sharedSpecs.append((expandedSharedBank, wp, 2, true, "wide grouped gate/up exp direct p\(wp)q2 \(rows)"))
                 }
-                try fault.check()
-                return won
-            }) ?? false
-            if faster { l = trial }
+            }
+            for sp in sharedSpecs {
+                guard let matrix = makeSharedPair(sp.bank, rows: rows, p: sp.p, q: sp.q, direct: sp.direct)
+                else { continue }
+                let prior = l
+                var trial = prior
+                trial.prep = routedPrep
+                trial.matrix = matrix
+                trial.sharedFourSum8 = nil
+                let faster = (try? withError { fault -> Bool in
+                    guard try matches(trial, stock, banks, rows: rows) else { return false }
+                    // The traced block reuses its graph and may change its routed
+                    // projection below. Time only the two results computed here.
+                    // The check above still covers the whole front on each bank.
+                    let isolated = (rows == 24 || rows == 104 || rows == 128)
+                        && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_TIME_SHARED")
+                    let count = isolated ? 2 : 5
+                    let won = try Qwen4ExpKernelChoice.preferAlternative(
+                        sp.label, outputs: count,
+                        timeGraphConstruction: !isolated, trials: isolated ? 22 : 14,
+                        cutoff: isolated ? 0.98 : 0.993
+                    ) { alt, i in
+                        guard let output = run(alt ? trial : prior, cases[i]) else { return [] }
+                        return Array(output.prefix(count))
+                    }
+                    try fault.check()
+                    return won
+                }) ?? false
+                if faster { l = trial }
+            }
         }
         let wins = (try? withError { _ in
             try Qwen4ExpKernelChoice.preferAlternative(
@@ -791,43 +856,50 @@ enum Qwen4ExpWideGroupFront {
         }
         // A layout alone can miss its cutoff even when the combination
         // wins. Compare the full projection with whichever path is active.
-        if wins, rows == 104 || rows == 128, let pair = l.paired,
+        if wins, (opening || rows == 104 || rows == 128), let pair = l.paired,
             Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_FOUR_ROWS"),
-            Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_FRACTION"),
-            let alt = launches(rows: rows, shared: shared, packetBand: l.packetBand,
-                coefficients: pair.bank, vectorPairs: true, tiledRows: true, fraction: true)?.paired
+            Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_FRACTION")
         {
             let prior = l
-            let check = rangeKernel.prepare(
-                template: [("W", rows)], grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
-                outputShapes: [[1]], outputDTypes: [.uint8])
-            let result = try? withError { fault -> RowTiles? in
-                guard let sample = try rowTiles ?? RowTiles.pack(banks), sample.canShift,
-                    banks.allSatisfy({ sample.lookup($0[9]) != nil })
-                else { return nil }
-                var candidate = prior
-                candidate.packedRows = (alt.projection, sample)
-                candidate.rangeCheck = check
-                guard try matches(candidate, stock, banks, rows: rows),
-                    try Qwen4ExpKernelChoice.preferAlternative(
+            let fusedPrep = makePrepLaunch(rows: rows, sum8: prior.sharedFourSum8 != nil, range: true)
+            for cap in [16, 8] {
+                guard let alt = launches(rows: rows, shared: shared, packetBand: l.packetBand,
+                    coefficients: pair.bank, vectorPairs: true, tiledRows: true, fraction: true,
+                    maxGroups: cap)?.paired
+                else { continue }
+                let outcome = try? withError { fault -> (won: Bool, packed: RowTiles?) in
+                    guard let sample = try rowTiles ?? RowTiles.pack(banks), sample.canShift,
+                        banks.allSatisfy({ sample.lookup($0[9]) != nil })
+                    else { return (false, nil) }
+                    var candidate = prior
+                    candidate.packedRows = (alt.projection, sample)
+                    candidate.prep = fusedPrep
+                    candidate.fusedRange = true
+                    guard try matches(candidate, stock, banks, rows: rows) else { return (false, nil) }
+                    try fault.check()
+                    let faster = try Qwen4ExpKernelChoice.preferAlternative(
                         "routed gate/up fractional codes \(rows)", outputs: 5,
                         timeGraphConstruction: false, trials: 28, cutoff: 0.993,
                         run: { use, j in run(use ? candidate : prior, cases[j]) ?? [] })
-                else { return nil }
-                try fault.check()
-                if let rowTiles { return rowTiles }
-                let all = blocks.compactMap { bankInputs($0) }
-                guard all.count == blocks.count,
-                    let packed = try RowTiles.pack(all, reusing: sample), packed.canShift
-                else { return nil }
-                try fault.check()
-                return packed
-            }
-            if let result {
-                rowTiles = result
-                l.packedRows = (alt.projection, result)
-                l.rangeCheck = check
-                report(rows, "fractional gate/up codes selected")
+                    try fault.check()
+                    guard faster else { return (true, nil) }
+                    if let rowTiles { return (true, rowTiles) }
+                    let all = blocks.compactMap { bankInputs($0) }
+                    guard all.count == blocks.count,
+                        let packed = try RowTiles.pack(all, reusing: sample), packed.canShift
+                    else { return (true, nil) }
+                    try fault.check()
+                    return (true, packed)
+                }
+                guard let outcome else { continue }
+                if let packed = outcome.packed {
+                    rowTiles = packed
+                    l.packedRows = (alt.projection, packed)
+                    l.prep = fusedPrep
+                    l.fusedRange = true
+                    report(rows, "fractional gate/up codes selected (fused range, sg=\(cap))")
+                }
+                if outcome.won { break }
             }
         }
         if wins { lock.withLock { selected[rows] = l } }
@@ -902,10 +974,15 @@ enum Qwen4ExpWideGroupFront {
 
     /// Stock-order front inputs over one layer's banks: `[x] + banks + [logits]`.
     private static func frontInputs(
-        _ banks: [MLXArray], rows: Int, route: Route, seed: Int, scale: Float = 1
+        _ banks: [MLXArray], rows: Int, route: Route, seed: Int, scale: Float = 1,
+        injectZeros: Bool = false
     ) -> [MLXArray] {
         let k = MLXRandom.split(key: MLXRandom.key(UInt64(seed)), into: 2)
-        let x = (MLXRandom.normal([1, rows, 2048], key: k[0]) * scale).asType(.bfloat16)
+        var x = (MLXRandom.normal([1, rows, 2048], key: k[0]) * scale).asType(.bfloat16)
+        if injectZeros {
+            let u = MLXRandom.uniform(low: Float(0), high: Float(1), [1, rows, 2048], key: k[1])
+            x = which(u .< Float(0.25), MLXArray(Float(-0.0)).asType(.bfloat16), x)
+        }
         let ids = routeIDs(route, rows: rows, seed: seed)
         var values = [Float](repeating: 0, count: rows * 256)
         for i in 0 ..< rows * 8 {
@@ -926,7 +1003,8 @@ enum Qwen4ExpWideGroupFront {
                 for (m, scale) in [Float(1), 4, 0.05, 1e-36].enumerated() {
                     let a = frontInputs(
                         b, rows: rows, route: route,
-                        seed: 0x4746_4300 + 64 * i + 8 * j + m, scale: scale)
+                        seed: 0x4746_4300 + 64 * i + 8 * j + m, scale: scale,
+                        injectZeros: m == 2)
                     let want = stock(a)
                     guard let got = run(l, a),
                         try Qwen4ExpExpertFront.matches(want, got)
@@ -1290,9 +1368,14 @@ enum Qwen4ExpWideGroupFront {
         _Pragma("clang loop unroll(full)")
         for (uint j = 0; j < 4u; ++j) sl[j] = (packed_slots >> (8u * j)) & 255u;
         #if defined(GF_FRAC)
-        // The uncommon path keeps the original x scaling. Process one
-        // token at a time so the fallback needs only four accumulators.
-        if (__builtin_expect(outside[0] != 0u, 0)) {
+        // Per-row range check fused into prep: fall back only for packets
+        // touching an out-of-range row, avoiding redundant x scans.
+        uchar anyBad = 0u;
+        _Pragma("clang loop unroll(full)")
+        for (uint j = 0u; j < 4u; ++j) {
+          if (j < cnt) anyBad |= outside[sl[j] >> 3u];
+        }
+        if (__builtin_expect(anyBad != 0u, 0)) {
           _Pragma("clang loop unroll(disable)")
           for (uint j = 0u; j < cnt; ++j)
             gf_packet<T, 1>(xs, sums, w_r, s_r, b_r, sl + j, 1u, base, out_row, lane, yr);

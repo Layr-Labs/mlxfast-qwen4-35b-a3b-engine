@@ -1610,6 +1610,7 @@ final class Qwen4ExpAttention: Module {
             .asType(qsaType)
         var alreadyGated = false
         var tailAttendedRows = 0
+        var wideOutputSums: MLXArray? = nil
         let output: MLXArray
         if B == 1 {
             let fusedGate: MLXArray? =
@@ -1657,6 +1658,7 @@ final class Qwen4ExpAttention: Module {
                         keyNorm: kNorm.weight, eps: qNorm.eps, logBase: log2(ropeBase),
                         rotaryDim: ropeDims) : nil,
                 alreadyGated: &alreadyGated,
+                outputSums: &wideOutputSums,
                 tailQueryRows: tailQueryRows,
                 tailAttendedRows: &tailAttendedRows)
         } else {
@@ -1767,7 +1769,15 @@ final class Qwen4ExpAttention: Module {
                 gated, rows: Qwen4ExpAttentionRows.outputRows, project: outProjection)
         }
         let gatedInput = Qwen4ExpStageRepeat.chained("qsa.out", warmed) { outProjection($0) }
-        return Qwen4ExpDecodeProfile.substage("qsa.out") { outProjection(gatedInput) }
+        return Qwen4ExpDecodeProfile.substage("qsa.out") {
+            if let wideOutputSums, L >= 24, B == 1, Qwen4ExpWideWindow.rows == L,
+                let y = Qwen4ExpWideWindow.applyWideQ8(
+                    oProj, gatedInput, plain: true, sums: wideOutputSums)
+            {
+                return y
+            }
+            return outProjection(gatedInput)
+        }
     }
 
     /// Exact multirow rows that all attend densely (below the QSA budget, text
@@ -2013,11 +2023,13 @@ final class Qwen4ExpAttention: Module {
         batchedRow: Bool = false, roped: Bool = false
     ) -> MLXArray {
         var unusedGated = false
+        var unusedSums: MLXArray? = nil
         var unusedTail = 0
         return attendProjectedImpl(
             x, queries: inputQueries, keys: inputKeys, values: values,
             cache: cache, positionIds: positionIds, indexProjection: indexProjection,
             batchedRow: batchedRow, roped: roped, alreadyGated: &unusedGated,
+            outputSums: &unusedSums,
             tailAttendedRows: &unusedTail)
     }
 
@@ -2029,6 +2041,7 @@ final class Qwen4ExpAttention: Module {
         batchedRow: Bool = false, roped: Bool = false,
         fusedGate: MLXArray? = nil, prework: Qwen4QKPrework? = nil,
         alreadyGated: inout Bool,
+        outputSums: inout MLXArray?,
         tailQueryRows: Int = 0, tailAttendedRows: inout Int
     ) -> MLXArray {
         let B = x.dim(0)
@@ -2340,17 +2353,18 @@ final class Qwen4ExpAttention: Module {
         if let fusedGate, denseDecodeRead, let paged = cache as? PagedLayerCache {
             let result = Qwen4ExpDecodeProfile.substage(
                 "qsa.dense",
-                { () -> (output: MLXArray, gated: Bool) in
+                { () -> (output: MLXArray, gated: Bool, sums: MLXArray?) in
                     if let res = paged.qwen4AttendDenseGated(
                         queries: queries, keys: keys, values: values, gate: fusedGate, scale: scale,
                         prework: roped && positionIds == nil ? prework : nil)
                     {
                         if res.gated {
-                            return (res.output.asType(x.dtype), true)
+                            let sameDType = res.output.dtype == x.dtype
+                            return (res.output.asType(x.dtype), true, sameDType ? res.sums : nil)
                         }
                         return (
                             res.output.transposed(0, 2, 1, 3).reshaped(B, L, -1).asType(x.dtype),
-                            false
+                            false, nil
                         )
                     }
                     let attended =
@@ -2365,14 +2379,15 @@ final class Qwen4ExpAttention: Module {
                         let gatedOut = Qwen35DecodeFusions.sigmoidGate(
                             attended.transposed(0, 2, 1, 3), fusedGate
                         ).reshaped(B, L, -1)
-                        return (gatedOut, true)
+                        return (gatedOut, true, nil)
                     }
                     return (
-                        attended.transposed(0, 2, 1, 3).reshaped(B, L, -1).asType(x.dtype), false
+                        attended.transposed(0, 2, 1, 3).reshaped(B, L, -1).asType(x.dtype), false, nil
                     )
                 },
                 arrays: { [$0.output] })
             alreadyGated = result.gated
+            outputSums = result.sums
             return result.output
         }
         return Qwen4ExpDecodeProfile.substage("qsa.dense") {
@@ -5822,7 +5837,8 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         Qwen4ExpHCFused.preCheckQuadUpmix(model.layers.prefix(3).map(\.attnHyperConnection))
         Qwen4ExpHCFused.preCheckPairUpmix8(
             model.layers.prefix(3).flatMap { [$0.attnHyperConnection, $0.mlpHyperConnection] })
-        Qwen4ExpHCFused.prepareWideHC(model.layers, hcWindow: hcWindow)
+        Qwen4ExpHCFused.prepareWideHC(
+            model.layers, finalMixer: model.hyperConnectionMixer, hcWindow: hcWindow)
         Qwen4ExpWideWindow.prepareWideQ8(model.layers)
         Qwen4ExpHCPrefillNax.preCheckStaged(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCPrefillNax.preCheckLate(model.layers.first?.attnHyperConnection)

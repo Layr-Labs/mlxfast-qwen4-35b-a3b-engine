@@ -4265,6 +4265,13 @@ extension Qwen4ExpHCFused {
             header: "#include <metal_simdgroup_matrix>\n#define HC_DOWN_FRAGMENTS 1\n"
                 + sumsDefine + wideLaneHeader, ensureRowContiguous: true)
 
+        static let expandedKernel = MLXFast.metalKernel(
+            name: "qwen4_hc_down_bf16_codes",
+            inputNames: ["x", "w", "params", "inject_w", "inject_s", "inject_b", "sums"],
+            outputNames: ["combined", "act", "act_sums"], source: Bank.dotSource,
+            header: "#include <metal_simdgroup_matrix>\n#define HC_DOWN_FRAGMENTS 1\n#define Q8_EXPANDED 1\n"
+                + sumsDefine + wideLaneHeader, ensureRowContiguous: true)
+
         /// `small`: the 1x4 (24 rows) or 1x1 (104 and 128 rows) output tiles of the extra
         /// `small_fragments` candidate; otherwise the original tiles.
         static func make(_ w: Int, bank: Bank, small: Bool = false) -> WideDown? {
@@ -4272,8 +4279,8 @@ extension Qwen4ExpHCFused {
                 !small || smallFragmentWidths.contains(w) else { return nil }
             let p = small ? 1 : (w == 24 ? 3 : (w % 16 == 0 ? 2 : 1))
             let q = small ? (w == 24 ? 4 : 1) : (p == 3 ? 1 : (p == 2 ? 2 : 4))
-            let blocks = (w + 31) / 32 + (w / (8 * p)) * (256 / (8 * q))
-            let launch = kernel.prepare(
+            let blocks = (w + 31) / 32 + ((w + 8 * p - 1) / (8 * p)) * (256 / (8 * q))
+            let launch = (bank.expanded ? expandedKernel : kernel).prepare(
                 template: [("T", DType.bfloat16), ("W", w), ("K", 8192), ("N", 256), ("P", p), ("Q", q)],
                 grid: (32, blocks * 8, 1), threadGroup: (32, 8, 1),
                 outputShapes: [[1, w, 260], [1, w, 256], [w, 32]],
@@ -4920,22 +4927,37 @@ else {
         return WideSet(proj: proj, up: up, sums: true)
     }
 
-    static func prepareWideHC(_ layers: [Qwen4ExpDecoderLayer], hcWindow: Qwen4ExpHCWindow) {
+    static func prepareWideHC(
+        _ layers: [Qwen4ExpDecoderLayer], finalMixer: Qwen4ExpGatedResidual? = nil,
+        hcWindow: Qwen4ExpHCWindow
+    ) {
         launchCacheLock.withLock { wideHCSets = [:] }
         guard wideHCMode != "off", !CBv2CopiedWide.widths.isEmpty, Qwen4ExpWideWindow.raceMode != "off",
             Device.defaultDevice().deviceType == .gpu, let hc4 = hcWindow.window(rows: 4)
         else { return }
         let mixers = layers.flatMap { [$0.attnHyperConnection, $0.mlpHyperConnection] }
-        let matrix = WideDown.prepare(mixers)
-        let liftBank = WideDown.prepare(mixers, up: true)
+        let tableMixers = (finalMixer != nil && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FINAL_HC_FRAGMENTS"))
+            ? (mixers + [finalMixer!]) : mixers
+        let matrix = WideDown.prepare(tableMixers)
+        let liftBank = WideDown.prepare(tableMixers, up: true)
+        var expandedDown: Qwen4ExpWideWindow.MatrixBank?
         var expandedLift: Qwen4ExpWideWindow.MatrixBank?
-        if let liftBank, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_Q8_EXPANDED"),
-            CBv2CopiedWide.widths.contains(where: { $0 == 104 || $0 == 128 })
+        if Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_Q8_EXPANDED"),
+            CBv2CopiedWide.widths.contains(where: { $0 == 24 || $0 == 104 || $0 == 128 })
         {
-            expandedLift = try? withError { fault -> Qwen4ExpWideWindow.MatrixBank? in
-                let bank = try liftBank.expandingBytes()
-                try fault.check()
-                return bank
+            if let liftBank {
+                expandedLift = try? withError { fault -> Qwen4ExpWideWindow.MatrixBank? in
+                    let bank = try liftBank.expandingBytes()
+                    try fault.check()
+                    return bank
+                }
+            }
+            if let matrix {
+                expandedDown = try? withError { fault -> Qwen4ExpWideWindow.MatrixBank? in
+                    let bank = try matrix.expandingBytes()
+                    try fault.check()
+                    return bank
+                }
             }
         }
         let cold = mixers.count >= 24 ? (0 ..< 24).map { mixers[$0 * (mixers.count - 1) / 23] } : mixers
@@ -5041,6 +5063,13 @@ else {
                     {
                         candidate.lift = alt
                         cands.append((name: "expanded_fragments", set: candidate))
+                        if let expandedDown, let altDown = WideDown.make(w, bank: expandedDown),
+                            altDown.agrees(mixers, inputs: samples.map { $0.0 }, using: candidate.proj)
+                        {
+                            var bothExp = candidate
+                            bothExp.down = altDown
+                            cands.append((name: "expanded_both", set: bothExp))
+                        }
                     }
                 }
             }
@@ -5057,6 +5086,20 @@ else {
                 candidate.down = down
                 candidate.lift = lift
                 cands.append((name: "small_fragments", set: candidate))
+                if let expandedLift, let expLift = WideUp.make(w, bank: expandedLift, small: true),
+                    expLift.agrees(mixers, inputs: samples.map { $0.0 }, using: candidate.up)
+                {
+                    var expUp = candidate
+                    expUp.lift = expLift
+                    cands.append((name: "expanded_small_up", set: expUp))
+                    if let expandedDown, let expDown = WideDown.make(w, bank: expandedDown, small: true),
+                        expDown.agrees(mixers, inputs: samples.map { $0.0 }, using: candidate.proj)
+                    {
+                        var expBoth = expUp
+                        expBoth.down = expDown
+                        cands.append((name: "expanded_small_both", set: expBoth))
+                    }
+                }
             }
             func exact(_ set: WideSet) -> Int? {
                 var checks = 0
@@ -5120,7 +5163,29 @@ else {
                     ratios = race(); report.append("re-raced")
                 }
                 for (k, c) in passed.enumerated() { report.append(String(format: "%@ ratio=%.4f", c.name, ratios[k])) }
-                if let k = ratios.indices.min(by: { ratios[$0] < ratios[$1] }), ratios[k] < 0.985 { chosen = passed[k] }
+                let ranked = ratios.indices.sorted { ratios[$0] < ratios[$1] }
+                if let first = ranked.first, ratios[first] < 0.985 {
+                    var winnerIdx = first
+                    // Head-to-head alternating runoff between the top 2 passing candidates
+                    // when close, eliminating baseline jitter between fragment layouts.
+                    if ranked.count >= 2, ratios[ranked[1]] < ratios[first] * 1.05 {
+                        let aIdx = first, bIdx = ranked[1]
+                        _ = sweep(passed[aIdx].set); _ = sweep(passed[bIdx].set)
+                        var ta = 0.0, tb = 0.0
+                        for it in 0 ..< 8 {
+                            if it % 2 == 0 {
+                                ta += sweep(passed[aIdx].set); tb += sweep(passed[bIdx].set)
+                            } else {
+                                tb += sweep(passed[bIdx].set); ta += sweep(passed[aIdx].set)
+                            }
+                        }
+                        if tb < ta { winnerIdx = bIdx }
+                        report.append(String(
+                            format: "runoff(%@ vs %@=%.4f)",
+                            passed[bIdx].name, passed[aIdx].name, ta > 0 ? tb / ta : 1.0))
+                    }
+                    chosen = passed[winnerIdx]
+                }
             }
             launchCacheLock.withLock { wideHCSets[w] = chosen?.set }
             FileHandle.standardError.write(Data("[qwen4-wide-hc] W=\(w): \(report.joined(separator: ", ")) -> \(chosen.map { "\($0.name) ENABLED" } ?? "off")\n".utf8))

@@ -1330,10 +1330,12 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
         var pairedK = false
         var merged = false
         var fractional = false
+        var reuseRows = 0
 
         var sb20: Bool { meta != nil }
         var label: String {
-            let s = sb20 ? "-s20" : (pairedK ? "-k2" : "")
+            let s = (sb20 ? "-s20" : (pairedK ? "-k2" : ""))
+                + (reuseRows == 0 ? "" : "-shareX\(reuseRows)")
             return bn256
                 ? "bn256-gx\(gx)-b\(bytePairs ? 1 : 0)\(s)"
                 : "bn64-gx\(gx)-a\(ahead)-b\(bytePairs ? 1 : 0)\(s)\(merged ? "-m64" : "")\(fractional ? "-frac" : "")"
@@ -1347,6 +1349,12 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
             let inputs = meta.map {
                 [x.reshaped([-1, k]), data, $0, sorted.tiles, sorted.tileCount, rowMap ?? sorted.ids]
             } ?? [x.reshaped([-1, k]), data, sorted.tiles, sorted.tileCount, rowMap ?? sorted.ids]
+            if reuseRows != 0,
+                let y = sharedInput(
+                    inputs, rows: sorted.ids.size, bound: sorted.maxTiles, hasRowMap: rowMap != nil)
+            {
+                return y
+            }
             if bn256 {
                 let groups = (sorted.maxTiles + gx - 1) / gx * (n / 256)
                 return (sb20 ? panel256SB20Kernel : panel256Kernel)(
@@ -1373,6 +1381,24 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
 
         func matches(_ other: Bank) -> Bool {
             bank.weight === other.weight && bank.scales === other.scales && bank.biases === other.biases
+        }
+
+        func sharedInput(
+            _ inputs: [MLXArray], rows: Int, bound: Int, hasRowMap: Bool
+        ) -> MLXArray? {
+            let n = bank.weight.dim(1), k = bank.weight.dim(2) * 8
+            let groups = (bound + gx - 1) / gx * (n / (reuseRows == 32 ? 128 : 64))
+            let kernel = pairedK ? reusePairedKernel : reuseKernel
+            return kernel(
+                inputs,
+                template: [
+                    ("T", DType.bfloat16), ("ROW_MAP", hasRowMap), ("EPI", gateUp),
+                    ("N_C", n), ("K_C", k), ("AHEAD", ahead), ("GX", gx),
+                    ("BYTES", bytePairs), ("MERGE", merged), ("ALL_ROWS", reuseRows == 32),
+                    ("FRACTION", fractional),
+                ],
+                grid: (gx * 32, groups * 2, 1), threadGroup: (32, 2, 1),
+                outputShapes: [[rows, 1, gateUp ? n / 2 : n]], outputDTypes: [.bfloat16]).first
         }
     }
 
@@ -1649,6 +1675,9 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                                     if r.won { winner = trial }
                                 }
                             }
+                            if reuseXEnabled {
+                                winner = selectReuse(winner, probes: probes, reference: reference)
+                            }
                             log("panels \(winner.label) gx=\(winner.gx) gateUp=\(gateUp) forced")
                             return winner
                         }
@@ -1711,7 +1740,7 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                     panel = Panel(bank: bank, data: data, meta: meta, gateUp: gateUp, ahead: winner.ahead, bytePairs: winner.bytePairs, bn256: winner.bn256, gx: winner.gx)
                 } else {
                     guard let data = try? withError({ try pack(bank, gateUp: gateUp, bytePairs: winner.bytePairs) }) else { break }
-                    panel = Panel(bank: bank, data: data, meta: nil, gateUp: gateUp, ahead: winner.ahead, bytePairs: winner.bytePairs, bn256: winner.bn256, gx: winner.gx, pairedK: winner.pairedK, merged: winner.merged)
+                    panel = Panel(bank: bank, data: data, meta: nil, gateUp: gateUp, ahead: winner.ahead, bytePairs: winner.bytePairs, bn256: winner.bn256, gx: winner.gx, pairedK: winner.pairedK, merged: winner.merged, reuseRows: winner.reuseRows)
                     if winner.fractional {
                         panel.fractional = (try? withError { try supportsFractions(bank) }) == true
                     }
@@ -1721,5 +1750,234 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
             }
             log("panels \(winner.label) gateUp=\(gateUp) installed=\(installed)")
         }
+    }
+}
+
+// Share an activation fragment across two adjacent 32-column panels in one
+// SIMD group (from c3603d87, composed with FRACTION nibble subnormals).
+extension Qwen4ExpPrefillMoEAhead {
+    private static let reuseXEnabled = Qwen4ExpPrefillMoE.flag(
+        "DARKBLOOM_QWEN4_PFMOE_PANEL_REUSE_X")
+
+    private static let reuseHeader = #"""
+namespace qwen4_ahead {
+template <typename T, bool BYTES, bool FRACTION = false, typename CT>
+METAL_FUNC void unpack_panel(thread CT& rhs, uint4 raw, short sub, uint4 factors) {
+  constexpr float shift = FRACTION ? 0x1p24f : 1.0f;
+  constexpr uint bits = FRACTION ? 0u : 0x64006400u;
+  constexpr half base = FRACTION ? 0.0h : 1024.0h;
+  STEEL_PRAGMA_UNROLL for (short r = 0; r < 4; ++r) {
+    const ushort2 sb = as_type<ushort2>(factors[r]);
+    const float s = float(as_type<T>(sb.x)) * shift, b = float(as_type<T>(sb.y));
+    half2 ev, od;
+    if constexpr (BYTES) {
+      const uint code = (raw[r] >> (4 * sub)) & 0x0f0f0f0fu;
+      ev = as_type<half2>((code & 0x00ff00ffu) | bits) - half2(base);
+      od = as_type<half2>(((code >> 8) & 0x00ff00ffu) | bits) - half2(base);
+    } else {
+      const uint pack = raw[2 * sub + (r >> 1)] >> (16 * (r & 1));
+      const uint pair = (pack & 0xffu) | ((pack & 0xff00u) << 8);
+      ev = as_type<half2>((pair & 0x000f000fu) | bits) - half2(base);
+      od = as_type<half2>(((pair >> 4) & 0x000f000fu) | bits) - half2(base);
+    }
+    rhs[4*r    ] = T(s * float(ev.x) + b);
+    rhs[4*r + 1] = T(s * float(od.x) + b);
+    rhs[4*r + 2] = T(s * float(ev.y) + b);
+    rhs[4*r + 3] = T(s * float(od.y) + b);
+  }
+}
+
+template <typename T, bool ROW_MAP, bool EPI, int N, int K, bool BYTES, short F, bool FRACTION = false>
+METAL_FUNC void shared_panel(const device T* x, const device uint* w,
+    const device uint* row_map, device T* y, uint4 tile, int block, uint lane) {
+  const short2 sc = BaseNAXFrag::get_coord();
+  uint xoff[F][2];
+  STEEL_PRAGMA_UNROLL for (short f = 0; f < F; ++f) {
+    STEEL_PRAGMA_UNROLL for (short h = 0; h < 2; ++h) {
+      const uint sr = tile.x + min(uint(16*f + sc.y + 8*h), tile.z - 1u);
+      xoff[f][h] = (ROW_MAP ? row_map[sr] : sr) * uint(K) + uint(sc.x);
+    }
+  }
+  constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+      16, 32, 16, false, true, true,
+      mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+  auto a = op.template get_left_input_cooperative_tensor<T, T, float>();
+  auto b = op.template get_right_input_cooperative_tensor<T, T, float>();
+  using A = metal::remove_addrspace_t<decltype(a)>;
+  using B = metal::remove_addrspace_t<decltype(b)>;
+  auto c00 = op.template get_destination_cooperative_tensor<A, B, float>();
+  auto c01 = op.template get_destination_cooperative_tensor<A, B, float>();
+  auto c10 = op.template get_destination_cooperative_tensor<A, B, float>();
+  auto c11 = op.template get_destination_cooperative_tensor<A, B, float>();
+  STEEL_PRAGMA_UNROLL for (short i = 0; i < 16; ++i) {
+    c00[i] = 0.0f; c01[i] = 0.0f;
+    if constexpr (F == 2) { c10[i] = 0.0f; c11[i] = 0.0f; }
+  }
+  AheadLoader<T, EPI, N, K, 64, true> left(w, nullptr, nullptr, tile.y, block, 0, lane);
+  AheadLoader<T, EPI, N, K, 64, true> right(w, nullptr, nullptr, tile.y, block, 32, lane);
+  WeightSlot<T> l, r;
+  left.fetch(l, 0); right.fetch(r, 0);
+  STEEL_PRAGMA_NO_UNROLL for (int kb = 0; kb < K/64; ++kb) {
+    uint4 sl, sr;
+    STEEL_PRAGMA_UNROLL for (short j = 0; j < 4; ++j) {
+      const ushort from = ushort((lane & ~9u) | uint((j & 1) + (j >> 1) * 8));
+      sl[j] = simd_shuffle(l.sb, from);
+      sr[j] = simd_shuffle(r.sb, from);
+    }
+    STEEL_PRAGMA_UNROLL for (short part = 0; part < 2; ++part) {
+      const uint4 wl = part == 0 ? l.r0 : l.r1;
+      const uint4 wr = part == 0 ? r.r0 : r.r1;
+      if (kb + 1 < K/64) {
+        if (part == 0) { left.fetch_lo(l, kb+1); right.fetch_lo(r, kb+1); }
+        else { left.fetch_hi(l, kb+1); right.fetch_hi(r, kb+1); }
+      }
+      STEEL_PRAGMA_UNROLL for (short sub = 0; sub < 2; ++sub) {
+        const int k = kb*64 + part*32 + sub*16;
+        const vec<T, 4> a00 = *(const device vec<T, 4>*)(x + xoff[0][0] + k);
+        const vec<T, 4> a01 = *(const device vec<T, 4>*)(x + xoff[0][1] + k);
+        vec<T, 4> a10, a11;
+        if constexpr (F == 2) {
+          a10 = *(const device vec<T, 4>*)(x + xoff[1][0] + k);
+          a11 = *(const device vec<T, 4>*)(x + xoff[1][1] + k);
+        }
+        STEEL_PRAGMA_UNROLL for (short j = 0; j < 4; ++j) {
+          a[j] = a00[j]; a[j+4] = a01[j];
+        }
+        unpack_panel<T, BYTES, FRACTION>(b, wl, sub, sl);
+        op.run(a, b, c00);
+        if constexpr (F == 2) {
+          STEEL_PRAGMA_UNROLL for (short j = 0; j < 4; ++j) {
+            a[j] = a10[j]; a[j+4] = a11[j];
+          }
+          op.run(a, b, c10);
+        }
+        unpack_panel<T, BYTES, FRACTION>(b, wr, sub, sr);
+        if constexpr (F == 2) {
+          op.run(a, b, c11);
+          STEEL_PRAGMA_UNROLL for (short j = 0; j < 4; ++j) {
+            a[j] = a00[j]; a[j+4] = a01[j];
+          }
+        }
+        op.run(a, b, c01);
+      }
+    }
+  }
+  constexpr int stride = EPI ? N/2 : N;
+  device T* dst = y + tile.x * stride + block * (EPI ? 32 : 64);
+  if constexpr (EPI) {
+    st_epi16(c00, dst, stride, sc, 0, tile.z);
+    st_epi16(c01, dst + 16, stride, sc, 0, tile.z);
+    if constexpr (F == 2) {
+      st_epi16(c10, dst, stride, sc, 16, tile.z);
+      st_epi16(c11, dst + 16, stride, sc, 16, tile.z);
+    }
+  } else {
+    st_lin16(c00, dst, stride, sc, 0, tile.z);
+    st_lin16(c01, dst + 32, stride, sc, 0, tile.z);
+    if constexpr (F == 2) {
+      st_lin16(c10, dst, stride, sc, 16, tile.z);
+      st_lin16(c11, dst + 32, stride, sc, 16, tile.z);
+    }
+  }
+}
+}
+"""#
+
+    private static let reuseSource = """
+        const uint3 tg = threadgroup_position_in_grid;
+        const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        const uint tc = tile_count[0];
+        constexpr int blocks = N_C / (ALL_ROWS ? 128 : 64);
+        constexpr bool interleave = GX >= 64 && GX % 4 == 0;
+        const uint ix = interleave ? (tg.x & 3u) * uint(GX/4) + (tg.x >> 2) : tg.x;
+        const uint tile = (tg.y / uint(blocks)) * GX + ix;
+        if (tile >= tc) return;
+        const device uint4* descs = (const device uint4*)tiles;
+        const uint4 d = descs[tile];
+        if (d.z == 0u) return;
+        const int col = int(tg.y % uint(blocks));
+        if constexpr (!ALL_ROWS) {
+          // Let run_tile handle *both* members of every possible merged pair,
+          // including a trailing short tile in a run of three or more.
+          if (d.z > 16u || (MERGE && tile > 0u && descs[tile - 1].y == d.y)) {
+            qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTES, false, MERGE, FRACTION>(
+                x, panels, nullptr, nullptr, tiles, tc, row_map, y, tg, sg, lane);
+            return;
+          }
+          if ((col & 1) != 0) return;
+        }
+        const int block = (ALL_ROWS ? 2 * col : col) + int(sg);
+        if (d.z <= 16u) {
+          qwen4_ahead::shared_panel<T, ROW_MAP, EPI, N_C, K_C, BYTES, 1, FRACTION>(
+              x, panels, row_map, y, d, block, lane);
+        } else if constexpr (ALL_ROWS) {
+          qwen4_ahead::shared_panel<T, ROW_MAP, EPI, N_C, K_C, BYTES, 2, FRACTION>(
+              x, panels, row_map, y, d, block, lane);
+        }
+        """
+
+    private static let reuseKernel = MLXFast.metalKernel(
+        name: "qwen4_pfmoe_panel_shared_x",
+        inputNames: ["x", "panels", "tiles", "tile_count", "row_map"], outputNames: ["y"],
+        source: reuseSource, header: MiMoV26NAXMetalSources.mlxHeader + "\n"
+            + header + bn128Header + reuseHeader + "\n", ensureRowContiguous: true, mathMode: .safe)
+
+    private static let reusePairedKernel = MLXFast.metalKernel(
+        name: "qwen4_pfmoe_panel_shared_x_k2",
+        inputNames: ["x", "panels", "tiles", "tile_count", "row_map"], outputNames: ["y"],
+        source: reuseSource, header: MiMoV26NAXMetalSources.mlxHeader + "\n"
+            + pairedKHeader + bn128Header + reuseHeader + "\n", ensureRowContiguous: true, mathMode: .safe)
+
+    private static func selectReuse(_ initial: Panel, probes: [RaceProbe], reference: [MLXArray]) -> Panel {
+        guard !initial.sb20, !initial.bn256 else { return initial }
+        var best = initial
+        guard let longest = probes.map({ $0.sorted.ids.size }).max() else { return initial }
+        let timed = probes.filter { $0.sorted.ids.size == longest }
+        let concentrated = timed.filter(\.promptLike)
+        for rows in [16, 32] {
+            var alt = initial
+            alt.reuseRows = rows
+            if rows == 32 { alt.merged = false; alt.pairedK = false }
+            let result = try? withError { fault -> (won: Bool, ratio: Double)? in
+                for (p, want) in zip(probes, reference) {
+                    let inputs = [
+                        p.x.reshaped([-1, alt.bank.weight.dim(2) * 8]), alt.data,
+                        p.sorted.tiles, p.sorted.tileCount, p.rowMap ?? p.sorted.ids,
+                    ]
+                    guard let got = alt.sharedInput(
+                        inputs, rows: p.sorted.ids.size, bound: p.sorted.maxTiles,
+                        hasRowMap: p.rowMap != nil)
+                    else { return nil }
+                    try fault.check()
+                    try checkedEval(got)
+                    guard Qwen4ExpPrefillMoE.sameBits(want, got) else { return nil }
+                }
+                let r = try coldRace(pairs: 16, cutoff: 0.98) { useAlt in
+                    let panel = useAlt ? alt : best
+                    return timed.map { panel.project($0.x, $0.sorted, $0.rowMap) }
+                }
+                if r.won {
+                    let skew = try coldRace(pairs: 16, cutoff: 0.99) { useAlt in
+                        let panel = useAlt ? alt : best
+                        return concentrated.map { panel.project($0.x, $0.sorted, $0.rowMap) }
+                    }
+                    log(String(format: "panels %@ concentrated gateUp=%@ ratio=%.4f",
+                        alt.label, "\(alt.gateUp)", skew.ratio))
+                    try fault.check()
+                    return (skew.won, r.ratio)
+                }
+                try fault.check()
+                return r
+            }
+            guard let result else {
+                log("panels \(alt.label) gateUp=\(alt.gateUp) parity/launch failure")
+                continue
+            }
+            log(String(format: "panels %@ vs %@ gateUp=%@ ratio=%.4f",
+                alt.label, best.label, "\(alt.gateUp)", result.ratio))
+            if result.won { best = alt }
+        }
+        return best
     }
 }
