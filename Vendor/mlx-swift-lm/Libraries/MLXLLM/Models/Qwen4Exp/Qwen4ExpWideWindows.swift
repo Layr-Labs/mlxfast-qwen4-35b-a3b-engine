@@ -633,7 +633,11 @@ enum Qwen4ExpGDNWideSplit {
         let two = p.apart == nil ? nil : apart
         let rows = p([two?.qk ?? qkv, a, b, convState, gdn.conv1d.weight, gdn.aLog, gdn.dtBias, qScale.reshaped([1])], v: two?.v)
         let state = r([ssm, rows[1], rows[2]])
-        let out = n([state[0], z, gdn.norm.weight, ResidualRMSNorm.Constants.shared.epsilon(gdn.norm.eps)])
+        // z is read only by the norm: its recompute runs beside the recurrence
+        // (anchored to the producer's output), not before it.
+        let lateZ: MLXArray = two != nil && Qwen4ExpAccelQ8.partsLate
+            ? depends(input: z, dependencies: [rows[0]]) : z
+        let out = n([state[0], lateZ, gdn.norm.weight, ResidualRMSNorm.Constants.shared.epsilon(gdn.norm.eps)])
         let history = p.finalOnly
             ? Qwen4ExpGDNDeferred.ConvReplay(previous: convState, projected: two?.qk ?? qkv, rest: two?.v) : nil
         return (.init(normed: out[0], storedConv: rows[0], stateFinal: state[1], tape: rows[1],

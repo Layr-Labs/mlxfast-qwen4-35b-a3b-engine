@@ -81,7 +81,7 @@ enum Qwen4ExpLayerSubmission {
         // overlap the packets already in flight.
         private static let shortFirst =
             Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_FIRST_FOUR"] != "0"
-        private var submittedWide = false
+        private var submittedWide = 0
         private var failed = false
         private var verifyLayersLeft: Int
         private var recent: (MLXArray?, MLXArray?, MLXArray?, MLXArray?) = (nil, nil, nil, nil)
@@ -146,11 +146,11 @@ enum Qwen4ExpLayerSubmission {
                     {
                         // Both independent four-row MoEs enter the same command buffer.
                         asyncEval([hidden, paired])
-                    } else if !submittedWide, sequenceWidth >= 24,
+                    } else if submittedWide < 2, sequenceWidth >= 24,
                         Self.shortFirst, Device.defaultDevice().deviceType == .gpu,
                         sequenceWidth == 24 || sequenceWidth == 104 || sequenceWidth == 128
                     {
-                        submittedWide = true
+                        submittedWide += 1
                         GPU.withCommandBufferLimits(.init(operations: 4, megabytes: 1 << 20)) {
                             asyncEval([hidden])
                         }

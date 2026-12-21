@@ -445,7 +445,8 @@ enum Qwen4ExpWideGroupTail {
         // wait for routed output. Compare the whole tail on the selected shape.
         let allowFolded = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_FOLDED_FINISH")
         for folded in allowFolded ? [false, true] : [false] {
-            if let incumbent = best, incumbent.sharedProj != nil, rows >= 64, rows % 8 == 0,
+            if let incumbent = best, incumbent.sharedProj != nil,
+                (rows == 24 || rows >= 64), rows % 8 == 0,
                 Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_SHARED_REDUCE")
             {
                 let name = folded ? "folded finish" : "shared reduction"
@@ -548,9 +549,11 @@ enum Qwen4ExpWideGroupTail {
                 notes.append("paired routed rows selected")
             }
         }
-        if (rows == 104 || rows == 128), let current = best, let pair = current.pairs,
+        if (rows == 24 || rows == 104 || rows == 128),
+            let current = best, let pair = current.pairs,
             pair.bank.canShift, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_FRACTION"),
-            let alt = splitLaunches(rows: rows, form: 1, r: 2, s: 4, nr: 32,
+            let alt = splitLaunches(rows: rows, form: 1, r: 2, s: 4,
+                nr: rows == 24 ? 16 : 32,
                 packetBand: true, rowPairs: true, fraction: true)
         {
             var trial = current

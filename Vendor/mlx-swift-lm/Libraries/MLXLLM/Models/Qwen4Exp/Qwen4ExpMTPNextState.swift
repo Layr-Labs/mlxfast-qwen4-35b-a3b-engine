@@ -83,4 +83,18 @@ enum Qwen4ExpMTPNextState {
             return [(args[0].asType(.float32) + scale * change).asType(.bfloat16)]
         }
     }()
+
+    /// Load-time warm of the compiled expression on the shapes `estimate`
+    /// passes (target residual streams, head mixed, target mixed). The result
+    /// is dropped; only the compiled pipeline is kept. Called from
+    /// `Qwen4ExpFirstUse` (`DARKBLOOM_QWEN4_FIRST_USE_LATE=0` skips it).
+    static func warm(
+        streams: [Int] = [1, 4, 2048], hiddenSize: Int = 2048
+    ) -> [MLXArray] {
+        guard strength != nil else { return [] }
+        let last = MLXArray.zeros(streams, dtype: .bfloat16)
+        let headMixed = MLXArray.zeros([1, 1, hiddenSize], dtype: .bfloat16)
+        let targetMixed = MLXArray.zeros([1, 1, hiddenSize], dtype: .bfloat16)
+        return combine([last, headMixed, targetMixed])
+    }
 }

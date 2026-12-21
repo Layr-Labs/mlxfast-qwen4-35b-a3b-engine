@@ -1610,13 +1610,18 @@ final class Qwen4ExpAttention: Module {
         let values = valueProjection.reshaped(B, L, kvHeads, -1)
             .transposed(0, 2, 1, 3)
             .asType(qsaType)
+        // The output gate is read only after the attention product: anchor its
+        // recompute to the queries the scores read so it runs beside them.
+        let lateGate: MLXArray =
+            wideOutputs?.gate != nil && Qwen4ExpAccelQ8.partsLate
+            ? depends(input: qSplit[1], dependencies: [queries]) : qSplit[1]
         var alreadyGated = false
         var tailAttendedRows = 0
         let output: MLXArray
         if B == 1 {
             let fusedGate: MLXArray? =
                 Qwen4ExpFusions.isEnabled && denseDecodeRead && qsaType == x.dtype
-                && qSplit[1].dtype == x.dtype ? qSplit[1] : nil
+                && lateGate.dtype == x.dtype ? lateGate : nil
             let tailQueryRows =
                 trims.query && Qwen4ExpLastLayerTail.attnLastBlockEnabled
                 ? Qwen4ExpAttentionRows.queryRows : 0
@@ -1723,7 +1728,7 @@ final class Qwen4ExpAttention: Module {
         let gated: MLXArray
         let gateSlice =
             tailAttendedRows > 0
-            ? qSplit[1][0..., (L - tailAttendedRows)..., 0..., 0...] : qSplit[1]
+            ? lateGate[0..., (L - tailAttendedRows)..., 0..., 0...] : lateGate
         let gatedRows = tailAttendedRows > 0 ? tailAttendedRows : L
         if alreadyGated {
             gated = output
@@ -3935,7 +3940,8 @@ final class Qwen4ExpTextModelInner: Module {
             ? Qwen4ExpPrefillLayerSubmit.earlyLayers : 0
         var submitFirstMixer: ((MLXArray) -> Void)?
         if startLayer == 0, verifyLayers > 4, let plan = layerSubmission, plan.batchSize == 1,
-            (2 ... 4).contains(plan.sequenceWidth), plan.every == 1, recurrentState.count == 1,
+            (2 ... 4).contains(plan.sequenceWidth) || [24, 104, 128].contains(plan.sequenceWidth),
+            plan.every == 1, recurrentState.count == 1,
             CBv2CopiedVerify.matches(inputs), Self.earlyCopyMixer,
             let first = layers.first, first.isLinear, !first.hasPLE,
             CBv2DeferredHostFill.current == nil, Device.defaultDevice().deviceType == .gpu
@@ -5905,7 +5911,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
                 validLimit: Qwen4ExpReservedTokenMask.reservedIDs.lowerBound,
                 hcWindow: hcWindow, verifyTile8: verifyTile8)
             // After every selection: the first decode's own pipelines.
-            Qwen4ExpFirstUse.prepare(model.layers)
+            Qwen4ExpFirstUse.prepare(model.layers, head: lmHead)
         }
         // Layer 0's token rows, built and checked under the windows' own scopes.
         Qwen4ExpLayerZeroTable.prepare(model, vocabulary: vocabularySize) { tokens, body in

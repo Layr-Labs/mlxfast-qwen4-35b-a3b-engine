@@ -394,7 +394,7 @@ static __attribute__((always_inline)) inline void wq8_single_run(
     private static let wideQ8SingleKernel = MLXFast.metalKernel(
         name: "qwen4_wide_q8_single", inputNames: ["x", "w", "scales", "biases"], outputNames: ["y"],
         source: """
-static_assert((W == 64 || W == 96 || W == 104 || W == 128) && W % TPG == 0, "w");
+static_assert((W == 24 || W == 64 || W == 96 || W == 104 || W == 128) && W % TPG == 0, "w");
 wq8_single_run<T, K, N, R, TPG, F32X>(x, w, scales, biases, y, threadgroup_position_in_grid.y, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
 """, header: wideQ8SingleHeader, ensureRowContiguous: true)
 
@@ -1266,7 +1266,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
         // choices for groups sharing only weights or only activations.
         // Keep a mixed layout only after the normal exact device race.
         if flagOn("DARKBLOOM_QWEN4_WIDE_Q8_MIXED"), k == 2048,
-            (w == 104 && n >= 8192) || (w == 24 && n == 8192),
+            [24, 32, 64, 96, 104].contains(w),
             let p = makeSumPair(
                 w: w, k: k, n: n, r: 8, t: 4, sg: w == 24 ? 4 : 8, mixed: true),
             improves(p, over: best, label: label + " mixed stripe")
@@ -1275,7 +1275,8 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
         }
         // Preserve the original reference and the winning fallback. Only
         // the order of the scale and bias reads differs from the striped tile.
-        if let table, let prior = best, w == 24 || w == 104 || w == 128,
+        if let table, let prior = best,
+            w == 24 || w == 64 || w == 96 || w == 104 || w == 128,
             let tiled = makeSumPair(
                 w: w, k: k, n: n, r: 8, t: 4, sg: rowGroups, striped: true,
                 tiled: table, fallback: prior),
@@ -1310,11 +1311,12 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
         // Compare the narrower expanded fragment at the width with 13
         // eight-row blocks. Keep the existing packed and four-group entrants.
         let narrow = w == 104 && flagOn("DARKBLOOM_QWEN4_WIDE_NARROW_EXPANDED")
-        if w == 104 || w == 128, let expanded, expanded.expanded, expanded.k == k, expanded.n == n {
-            let cols = w == 104 ? (narrow ? [4, 2] : [4]) : [2]
+        if w == 24 || w == 104 || w == 128, let expanded, expanded.expanded, expanded.k == k, expanded.n == n {
+            // w=24 (the opening round) uses P=3, Q=1: 24 % 16 != 0, 24 % 24 == 0.
+            let cols = w == 24 ? [1] : (w == 104 ? (narrow ? [4, 2] : [4]) : [2])
             for q in cols {
                 guard var candidate = best,
-                    let plan = expanded.plan(w, p: w == 104 ? 1 : 2, q: q)
+                    let plan = expanded.plan(w, p: w == 24 ? 3 : (w == 104 ? 1 : 2), q: q)
                 else { continue }
                 candidate.matrix = plan
                 let name = w == 104 && q == 2 ? " narrow expanded bytes" : " expanded bytes"
@@ -2129,8 +2131,7 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
     private static func prepareAttention(_ all: [Qwen4ExpAttention], _ keys: [Int: KeyEntry]) {
         guard flagOn("DARKBLOOM_QWEN4_WIDE_QSA_FRAGMENTS") else { return }
         let (sums, fragments) = stateLock.withLock { (q8WithSums, keyFragments) }
-        let widths = Set(keys.keys).union(fragments.keys)
-            .filter { sums[q8Key($0, 2048, 8192)]?.matrix != nil }.sorted()
+        let widths = Set(keys.keys).union(fragments.keys).sorted()
         guard !widths.isEmpty, let other = try? withError({ fault -> QSABanks? in
             let result = try QSABanks.pack(all)
             try fault.check()
@@ -2153,8 +2154,7 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
             }
         }
         for w in widths {
-            guard let pair = sums[q8Key(w, 2048, 8192)],
-                let query = pair.matrix, query.w == w else { continue }
+            guard let pair = sums[q8Key(w, 2048, 8192)] else { continue }
             let current = keys[w]
             let fragment = fragments[w]
             let four = w == 104
@@ -2162,43 +2162,46 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
             let q = p == 3 ? 1 : 2
             let groups = four ? 4 : 8
             guard w % (8 * p) == 0 else { continue }
-            let launch = MatrixBank.allQSAKernel(four).prepare(
-                template: [("K", 2048), ("N", 9344), ("W", w), ("P", p), ("Q", q)],
-                grid: (32, groups, (w / (8 * p)) * (9344 / (8 * q))), threadGroup: (32, groups, 1),
-                outputShapes: [[1, w, 8192], [1, w, 512], [1, w, 512], [1, w, 128]],
-                outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .bfloat16])
             func incumbent(_ a: Qwen4ExpAttention, _ x: MLXArray) -> [MLXArray] {
                 separateQSA(a, x, pair, fragment, current)
             }
-            let test = QSAEntry(query: query, other: other, launch: launch)
-            let won = (try? withError { fault -> Bool in
-                let xs = (0 ..< 3).map { n in
-                    (MLXRandom.normal([1, w, 2048], key: MLXRandom.key(UInt64(0x5141 + w + n)))
-                        * (n == 1 ? 2 : 0.25)).asType(.bfloat16)
-                }
-                for j in all.indices {
-                    let a = all[j], x = xs[j % 3]
-                    let expected = incumbent(a, x)
-                    guard expected.count == 4, let y = test.apply(a, x) else { return false }
-                    let same = zip(y, expected).map { arrayEqual($0.view(dtype: .uint16), $1.view(dtype: .uint16)) }
-                    try checkedEval(same)
+            if let query = pair.matrix, query.w == w {
+                let launch = MatrixBank.allQSAKernel(four).prepare(
+                    template: [("K", 2048), ("N", 9344), ("W", w), ("P", p), ("Q", q)],
+                    grid: (32, groups, (w / (8 * p)) * (9344 / (8 * q))), threadGroup: (32, groups, 1),
+                    outputShapes: [[1, w, 8192], [1, w, 512], [1, w, 512], [1, w, 128]],
+                    outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .bfloat16])
+                let test = QSAEntry(query: query, other: other, launch: launch)
+                let won = (try? withError { fault -> Bool in
+                    let xs = (0 ..< 3).map { n in
+                        (MLXRandom.normal([1, w, 2048], key: MLXRandom.key(UInt64(0x5141 + w + n)))
+                            * (n == 1 ? 2 : 0.25)).asType(.bfloat16)
+                    }
+                    for j in all.indices {
+                        let a = all[j], x = xs[j % 3]
+                        let expected = incumbent(a, x)
+                        guard expected.count == 4, let y = test.apply(a, x) else { return false }
+                        let same = zip(y, expected).map { arrayEqual($0.view(dtype: .uint16), $1.view(dtype: .uint16)) }
+                        try checkedEval(same)
+                        try fault.check()
+                        guard same.allSatisfy({ $0.item(Bool.self) }) else { return false }
+                    }
+                    let selected = try Qwen4ExpKernelChoice.preferAlternative(
+                        "wide QSA fragments \(w)", outputs: 4, timeGraphConstruction: true, trials: 14,
+                        cutoff: 0.985
+                    ) { alt, i in
+                        let a = all[i % all.count], x = xs[i % 3]
+                        return alt ? (test.apply(a, x) ?? []) : incumbent(a, x)
+                    }
                     try fault.check()
-                    guard same.allSatisfy({ $0.item(Bool.self) }) else { return false }
-                }
-                let selected = try Qwen4ExpKernelChoice.preferAlternative(
-                    "wide QSA fragments \(w)", outputs: 4, timeGraphConstruction: true, trials: 14,
-                    cutoff: 0.985
-                ) { alt, i in
-                    let a = all[i % all.count], x = xs[i % 3]
-                    return alt ? (test.apply(a, x) ?? []) : incumbent(a, x)
-                }
-                try fault.check()
-                return selected
-            }) ?? false
-            if won { kept[w] = test }
-            guard w >= 96, let full else { continue }
+                    return selected
+                }) ?? false
+                if won { kept[w] = test }
+            }
+            // w=24 (the opening round) uses P=3, Q=1 (16 % Q == 0 holds).
+            guard w == 24 || w >= 96, let full else { continue }
             let narrow = w == 104 && flagOn("DARKBLOOM_QWEN4_WIDE_NARROW_EXPANDED")
-            let widthsToTry = w == 104 ? (narrow ? [4, 2] : [4]) : [2]
+            let widthsToTry = w == 24 ? [1] : (w == 104 ? (narrow ? [4, 2] : [4]) : [2])
             for cols in widthsToTry {
                 // Expanded weights can win even when the packed joint
                 // projection lost. Race the serving entry at each step.
@@ -2649,7 +2652,7 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
                 // The single-read launches below race the pick above at 64 and 96 rows and
                 // serve a shape only where they are exact and faster.
                 if wideQ8SingleMode != "off" {
-                    for rows in [64, 96, 104, 128] where CBv2CopiedWide.widths.contains(rows) {
+                    for rows in [24, 64, 96, 104, 128] where CBv2CopiedWide.widths.contains(rows) {
                         if let pick = prepareWideQ8Single(
                             w: rows, k: k, n: n, all: all, reference: reference,
                             incumbent: kept[q8Key(rows, k, n)])
@@ -2661,7 +2664,9 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
                 var table: AffineTable?
                 if flagOn("DARKBLOOM_QWEN4_WIDE_Q8_SUM8"), flagOn("DARKBLOOM_QWEN4_WIDE_Q8_STRIPE"),
                     flagOn("DARKBLOOM_QWEN4_WIDE_Q8_AFFINE_TILE"),
-                    CBv2CopiedWide.widths.contains(where: { $0 == 24 || $0 == 104 || $0 == 128 })
+                    CBv2CopiedWide.widths.contains(where: {
+                        $0 == 24 || $0 == 64 || $0 == 96 || $0 == 104 || $0 == 128
+                    })
                 {
                     table = try? withError { fault -> AffineTable? in
                         let bank = try AffineTable.packQ8(all, k: k, n: n)
@@ -2895,6 +2900,12 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
                 specs.append(("r8_t4_bf16", 8, 4, 0))
             } else {
                 specs.append(("r4_t4_f32", 4, 4, 1))
+            }
+        } else if w == 24 {
+            specs.append(("r4_t4_f32", 4, 4, 1))
+            specs.append(("r4_t4_bf16", 4, 4, 0))
+            if n >= 2048 && n % 8 == 0 {
+                specs.append(("r8_t4_bf16", 8, 4, 0))
             }
         } else if w == 104 || w == 128 {
             specs.append(("wf_r4_t8_f32", 4, 8, 1))

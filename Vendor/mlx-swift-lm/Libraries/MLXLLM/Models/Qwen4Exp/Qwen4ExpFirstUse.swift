@@ -24,9 +24,11 @@ import MLXNN
 /// this model or device returns nothing. `DARKBLOOM_QWEN4_FIRST_USE=0` skips it.
 enum Qwen4ExpFirstUse {
     static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FIRST_USE")
+    /// `DARKBLOOM_QWEN4_FIRST_USE_LATE=0`: skips the five late programs below.
+    static let lateEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FIRST_USE_LATE")
     private static var allWidths: [Int] { Array(1 ... 4) + CBv2CopiedWide.widths }
 
-    static func prepare(_ layers: [Qwen4ExpDecoderLayer]) {
+    static func prepare(_ layers: [Qwen4ExpDecoderLayer], head: Linear? = nil) {
         guard enabled, !layers.isEmpty, Device.defaultDevice().deviceType == .gpu else { return }
         let start = DispatchTime.now().uptimeNanoseconds
         var count = 0
@@ -55,6 +57,10 @@ enum Qwen4ExpFirstUse {
             run("draft projections") { draftProjections() }
             run("block products") { blockProducts() }
             run("draft four-bit rows") { draftFourBitRows() }
+        }
+        if lateEnabled {
+            run("late head") { lateHead(head) }
+            run("late programs") { latePrograms(layers) }
         }
         Memory.clearCache()
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
@@ -287,6 +293,67 @@ enum Qwen4ExpFirstUse {
 
     /// `DARKBLOOM_QWEN4_FIRST_USE_DECODE=0` skips the four groups below.
     private static let decodeTail = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FIRST_USE_DECODE")
+
+    /// The output head's unsplit 4-bit product at the wide opening's 24 and 32
+    /// rows. Above 8,192 outputs MLX takes its unsplit `affine_qmm_t_nax`
+    /// (`batch_0`); the load's few-row products use 512-wide banks (split form),
+    /// so this pipeline is otherwise built in the first timed decode.
+    private static func lateHead(_ head: Linear?) -> [MLXArray] {
+        guard let q = head as? QuantizedLinear,
+            ObjectIdentifier(type(of: q)) == ObjectIdentifier(QuantizedLinear.self),
+            q.mode == .affine, q.bias == nil, let biases = q.biases,
+            q.weight.dtype == .uint32, q.bits == 4, q.groupSize == 64,
+            q.weight.dim(0) > 8_192, q.weight.dim(1) * 32 == q.bits * 2048
+        else { return [] }
+        var out = [MLXArray]()
+        for tokens in [24, 32] {
+            let x = rows(tokens, 2048, 300 + tokens).reshaped([tokens, 2048])
+            out.append(
+                quantizedMM(
+                    x, q.weight, scales: q.scales, biases: biases, transpose: true,
+                    groupSize: q.groupSize, bits: q.bits, mode: q.mode))
+        }
+        return out
+    }
+
+    /// The remaining four pipelines the first decode round built:
+    /// - the draft head's next-state compiled expression (`Qwen4ExpMTPNextState`);
+    /// - the copied window's keys-only q/k norm and RoPE (q = k, two key heads,
+    ///   widths 2 ... 4, the call `Qwen4ExpCopyCache` and the prime-ahead make);
+    /// - the seed row's float32 pick (`qwen4_greedy_pick_partial`, 8,192 columns
+    ///   a group);
+    /// - the seed row's bf16 non-finite flags (the `x - x` elementwise Subtract
+    ///   at 248,320 elements, past MLX's 65,536-element program boundary).
+    private static func latePrograms(_ layers: [Qwen4ExpDecoderLayer]) -> [MLXArray] {
+        var out = [MLXArray]()
+        if Qwen4ExpMTPNextState.strength != nil {
+            out += Qwen4ExpMTPNextState.warm()
+        }
+        if let attention = layers.lazy.compactMap(\.selfAttn).first,
+            attention.kvHeads == 2, attention.headDim == 256, attention.ropeDims > 0
+        {
+            let offsets = MLXArray([Int32(0)])
+            for width in 2 ... 4 {
+                let k = MLXArray.zeros([1, width, 2, 256], dtype: .bfloat16)
+                if let y = Qwen4ExpQSAQKKernel.apply(
+                    q: k, k: k, qWeight: attention.kNorm.weight,
+                    kWeight: attention.kNorm.weight, eps: attention.qNorm.eps,
+                    offsets: offsets, rotaryDim: attention.ropeDims, base: attention.ropeBase)
+                {
+                    out += [y.queries, y.keys]
+                }
+            }
+        }
+        let vocab = 248_320
+        if let picked = CBv2ParallelArgMax.pick(
+            MLXArray.zeros([1, vocab], dtype: .float32))
+        {
+            out += [picked.tokens, picked.nonFinite]
+        }
+        let logits = MLXArray.zeros([1, vocab], dtype: .bfloat16)
+        out.append(isNaN(sum(logits - logits, axes: [1])).asType(.int32))
+        return out
+    }
 
     /// The mixer tail that ends the seed rows, evaluated with the first round.
     private static func seedMixerTail() -> [MLXArray] {

@@ -39,14 +39,17 @@ enum Qwen4ExpWideGroupFront {
         Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_SHARED_LATE"] == "1"
 
     /// Where the shared expert's two launches go in a front with tiles. MLX sets its barriers from the order of the launches, and the
-    /// graph alone puts the product beside the tail's short first launch, where it runs nearly by itself.
+    /// graph alone puts the product beside the tail's short first launch, where it runs nearly by itself. `router` made the whole
+    /// decode 15 ms slower (128 rows) while its dependency was made on the layer's input directly: `depends` takes its stream from
+    /// its first input's primitive, and the compiled layer's input has none, so every layer crossed to the default stream and back.
+    /// A reshape in front of `depends` carries the layer's stream; with that, `router`, `finish` and `tiles` are all faster than
+    /// the graph, and `tiles` is the lowest.
     /// router: packed beside the router's product, multiplied beside the router; tiles: packed beside the route, multiplied as the
-    /// last of the tiles and the packets; graph, the default: no order given. The other two are experiments: `router` makes the whole
-    /// decode 15 ms slower (128 rows), and we do not know why yet.
+    /// last of the tiles and the packets; graph: no order given.
     enum SharedPlace: String { case router, tiles, graph }
     /// `DARKBLOOM_QWEN4_WIDE_SHARED_PLACE=router|tiles|graph`
     static let sharedPlace = SharedPlace(
-        rawValue: (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_SHARED_PLACE"] ?? "").lowercased()) ?? .graph
+        rawValue: (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_SHARED_PLACE"] ?? "").lowercased()) ?? .tiles
     /// `DARKBLOOM_QWEN4_WIDE_SHARED_PLACE_ALL=1`: the same in the fronts without tiles.
     static let sharedPlaceAll = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_SHARED_PLACE_ALL"] == "1"
 
@@ -548,10 +551,16 @@ enum Qwen4ExpWideGroupFront {
         // With the matrix units the slots are cut twice: all into packets for the tail, and here those without a tile.
         let table = l.accel?.table(w_r, s_r, b_r)
         let place = l.matrix != nil && !sharedLate && (table != nil || sharedPlaceAll) ? sharedPlace : .graph
+        // `depends` takes its stream from its first input's primitive; the compiled layer's input `x` has none, so a bare
+        // `depends(input: x, ...)` lands on the thread's default stream and every layer crosses to it and back (about 0.45 ms a
+        // layer). A reshape in front carries the layer's stream; the kernels behind read `x` flat, so the shape is free.
+        let anchored = { (dependencies: [MLXArray]) in
+            depends(input: x.reshaped(1, l.rows * 2048), dependencies: dependencies)
+        }
         // The shared expert's activations, ready for its product.
         var ready = [MLXArray](), scoresInput = logits
         if place == .router, let matrix = l.matrix {
-            ready = matrix.prep([depends(input: x, dependencies: [logits])])
+            ready = matrix.prep([anchored([logits])])
             guard ready.count == 2 else { return nil }
             scoresInput = depends(input: logits, dependencies: [ready[0]])
         }
@@ -572,7 +581,7 @@ enum Qwen4ExpWideGroupFront {
         if let matrix = l.matrix {
             if place == .router {
                 // router, prep, the product; then the route.
-                scaled = l.prep([depends(input: x, dependencies: [ids])])
+                scaled = l.prep([anchored([ids])])
                 guard scaled.count == 2,
                     let output = matrix.apply(depends(inputs: ready, dependencies: [scaled[0]]), x, a)
                 else { return nil }
@@ -589,12 +598,12 @@ enum Qwen4ExpWideGroupFront {
                 scaled = l.prep([x])
                 guard scaled.count == 2 else { return nil }
                 if place == .tiles {
-                    ready = matrix.prep([depends(input: x, dependencies: [packets[0]])])
+                    ready = matrix.prep([anchored([packets[0]])])
                     guard ready.count == 2 else { return nil }
                 }
             }
             if shared.isEmpty, place == .graph, routed == nil {
-                let late = depends(input: x, dependencies: [packets[0], scaled[0]])
+                let late = anchored([packets[0], scaled[0]])
                 guard let output = matrix.apply(late, a) else { return nil }
                 shared = output
             }
@@ -608,7 +617,7 @@ enum Qwen4ExpWideGroupFront {
             packets = cut(ids)
             guard packets.count == 3 else { return nil }
             if shared.isEmpty, routed == nil {
-                let late = depends(input: x, dependencies: [packets[0], scaled[0]])
+                let late = anchored([packets[0], scaled[0]])
                 shared = fourSum8([late, scaled[2]] + a[1 ..< 10])
                 guard shared.count == 2 else { return nil }
             }
@@ -622,7 +631,7 @@ enum Qwen4ExpWideGroupFront {
             scaled = l.prep([x])
             guard scaled.count == 2 else { return nil }
             if shared.isEmpty, routed == nil, let four {
-                let late = depends(input: x, dependencies: [packets[0], scaled[0]])
+                let late = anchored([packets[0], scaled[0]])
                 shared = four([late] + a[1 ..< 10])
                 guard shared.count == 2 else { return nil }
             }
@@ -656,7 +665,7 @@ enum Qwen4ExpWideGroupFront {
         var yr = p[0]
         if shared.isEmpty {
             // Beside the tiles and the packets, as the last of them: `yr` lets `finish` start only after it.
-            let late = depends(input: x, dependencies: [yr])
+            let late = anchored([yr])
             if let matrix = l.matrix, place == .tiles {
                 shared = matrix.apply(depends(inputs: ready, dependencies: [yr]), x, a) ?? []
             } else if let matrix = l.matrix {
@@ -879,7 +888,7 @@ enum Qwen4ExpWideGroupFront {
         }
         // A layout alone can miss its cutoff even when the combination
         // wins. Compare the full projection with whichever path is active.
-        if wins, rows == 104 || rows == 128, let pair = l.paired,
+        if wins, rows == 24 || rows == 104 || rows == 128, let pair = l.paired,
             Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_FOUR_ROWS"),
             Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_FRACTION"),
             let alt = launches(rows: rows, shared: shared, packetBand: l.packetBand,

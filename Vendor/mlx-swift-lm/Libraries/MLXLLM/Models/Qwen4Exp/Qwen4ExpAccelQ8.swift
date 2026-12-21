@@ -112,6 +112,11 @@ enum Qwen4ExpAccelQ8 {
     /// `DARKBLOOM_QWEN4_WIDE_QSA_PARTS=0`: the attention query and its gate stay one product.
     static let queryPartsEnabled = brief && !["0", "false", "off", "no"].contains(
         (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_QSA_PARTS"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    /// `DARKBLOOM_QWEN4_WIDE_PARTS_LATE=0`: the last part's recompute waits for the earlier recomputes
+    /// (the previous order). On, the last recompute is not a dependency of the earlier ones; its consumer
+    /// anchors it beside the launch that reads the other parts.
+    static let partsLate = brief && !["0", "false", "off", "no"].contains(
+        (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_PARTS_LATE"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
 
     struct Plan {
         let w: Int, k: Int, n: Int
@@ -178,7 +183,10 @@ enum Qwen4ExpAccelQ8 {
             }
             guard close(parts[parts.count - 1], depends(inputs: open, dependencies: Array(done.suffix(1)))) else { return nil }
             let last = done[done.count - 1]
-            return (lastFirst ? done.dropLast().map { depends(input: $0, dependencies: [last]) } + [last] : done, second)
+            if lastFirst, !partsLate {
+                return (done.dropLast().map { depends(input: $0, dependencies: [last]) } + [last], second)
+            }
+            return (done, second)
         }
 
         /// Load only: whether every lane holds its results where the product reads them. If so, the checked form marks the same outputs.
