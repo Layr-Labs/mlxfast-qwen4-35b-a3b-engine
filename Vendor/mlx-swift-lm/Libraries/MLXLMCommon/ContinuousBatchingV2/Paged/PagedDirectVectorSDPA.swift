@@ -98,6 +98,19 @@ enum PagedDirectVectorSDPA {
         fastEnabled && cacheLock.withLock { fastVerdicts[dtype] == true }
     }
 
+    private static let sharedRowsEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_QSA_SHARED_ROWS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+    private struct SharedRowsKey: Hashable { let dtype: DType; let width: Int }
+    nonisolated(unsafe) private static var sharedRowsVerdicts: [SharedRowsKey: Bool] = [:]
+
+    private static func sharedRowsActive(_ dtype: DType, width: Int) -> Bool {
+        isEnabled && fastEnabled && sharedRowsEnabled && (2 ... 4).contains(width)
+            && cacheLock.withLock { sharedRowsVerdicts[SharedRowsKey(dtype: dtype, width: width)] == true }
+    }
+
     static let fastMaximumPages: Int32 = 1 << 18
 
     static let pair8EnvironmentKey = "DARKBLOOM_QWEN4_QSA_PAIR8_SDPA"
@@ -192,9 +205,12 @@ enum PagedDirectVectorSDPA {
     }
 
     private static let launchCacheLimit = 64
+    private static let sharedRowsLaunchCacheLimit = 8
     private static let scalarCacheLimit = 32
     private static let cacheLock = NSLock()
     nonisolated(unsafe) private static var launchCache:
+        [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+    nonisolated(unsafe) private static var sharedRowsLaunchCache:
         [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
     nonisolated(unsafe) private static var scaleCache: [UInt32: MLXArray] = [:]
     nonisolated(unsafe) private static var vbaseCache: [Int: MLXArray] = [:]
@@ -354,26 +370,51 @@ enum PagedDirectVectorSDPA {
         let positionsOrSlots = verifyPlan ? offsets : MLXArray(packedWriteSlots)
         let scaleArray = cachedScale(scale)
 
-        let launch = launch(
-            dtype: queries.dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: verifyPlan, fast: fast,
-            rotaryDim: fused?.rotaryDim ?? 0)
-        // This only builds a lazy node. Decline before publishing the fence
-        // if construction fails. Never retry a write after evaluation starts.
-        guard let outputs = try? withError({
-            launch(
-                fused.map {
-                    [
-                        $0.rawQueries, $0.rawKeys, values, gate, segment.storage,
-                        plan.table, positionsOrSlots, meta, vbase,
-                        group.writeFence, scaleArray, $0.queryNorm, $0.keyNorm,
-                        cachedScale($0.eps), cachedScale($0.logBase),
-                    ]
-                } ?? [
-                    queries, keys, values, gate, segment.storage,
-                    plan.table, positionsOrSlots, meta, vbase,
-                    group.writeFence, scaleArray,
-                ])
-        }), outputs.count == (verifyPlan ? 3 : 2) else { return nil }
+        // The served ceiling. writeAndAttendGated already rejects larger totals;
+        // the shared kernel's loop depends on this bound, so it is checked here too.
+        let useSharedRows = (verifyPlan && fast && fused == nil)
+            && (qH == 16 && kvH == 2) && totalKeys <= maximumKeys
+            && sharedRowsActive(queries.dtype, width: qL)
+        let inputs = fused.map {
+            [
+                $0.rawQueries, $0.rawKeys, values, gate, segment.storage,
+                plan.table, positionsOrSlots, meta, vbase,
+                group.writeFence, scaleArray, $0.queryNorm, $0.keyNorm,
+                cachedScale($0.eps), cachedScale($0.logBase),
+            ]
+        } ?? [
+            queries, keys, values, gate, segment.storage,
+            plan.table, positionsOrSlots, meta, vbase,
+            group.writeFence, scaleArray,
+        ]
+        let expectedOutputs = verifyPlan ? 3 : 2
+
+        // Construction only, and only before the fence is published. The shared
+        // node is tried first when this width is enabled. If it cannot be built,
+        // or any output has the wrong count, dtype or shape, the base node is
+        // built once instead. Evaluation is never retried after the fence below
+        // is published.
+        var built: [MLXArray]? = nil
+        if useSharedRows {
+            built = constructOutputs(
+                expected: expectedOutputs,
+                spec: sharedRowsOutputSpec(dtype: queries.dtype, width: qL)
+            ) {
+                guard let shared = sharedRowsLaunch(dtype: queries.dtype, width: qL) else {
+                    return []
+                }
+                return shared.callAsFunction(inputs)
+            }
+        }
+        if built == nil {
+            built = constructOutputs(expected: expectedOutputs) {
+                launch(
+                    dtype: queries.dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: verifyPlan,
+                    fast: fast, rotaryDim: fused?.rotaryDim ?? 0
+                ).callAsFunction(inputs)
+            }
+        }
+        guard let outputs = built else { return nil }
 
         group.writeFence = outputs[1]
         record(width: qL)
@@ -588,6 +629,70 @@ enum PagedDirectVectorSDPA {
                 outputShapes: verifyPlan ? [outputShape, [1], [1]] : [outputShape, [1]],
                 outputDTypes: verifyPlan ? [dtype, .int32, .int32] : [dtype, .int32])
         }
+    }
+
+    /// The shared-row launch for one verify width, or nil outside widths 2–4.
+    /// The width is the template integer `QL`, so each width is its own Metal
+    /// instantiation with its own pipeline and threadgroup limit. The launch
+    /// cache key carries the same width, and the output shape uses it too. The
+    /// cache is separate from `launchCache`, so the base launches are unaffected.
+    private static func sharedRowsLaunch(
+        dtype: DType, width: Int
+    ) -> MLXFast.MLXFastKernel.Launch? {
+        guard (2 ... 4).contains(width) else { return nil }
+        let key = LaunchKey(
+            dtype: dtype, kvH: 2, qH: 16, qL: width, verifyPlan: true, fast: true,
+            rotaryDim: 0, variant: 32)
+        return cacheLock.withLock { () -> MLXFast.MLXFastKernel.Launch in
+            if let cached = sharedRowsLaunchCache[key] { return cached }
+            let spec = sharedRowsOutputSpec(dtype: dtype, width: width)
+            let built: MLXFast.MLXFastKernel.Launch = sharedRowsKernel.prepare(
+                template: [
+                    ("T", dtype), ("KVH", 2), ("HQ", 16), ("GQA", 8), ("QL", width),
+                ],
+                grid: (1024 * 16, 1, 1),
+                threadGroup: (1024, 1, 1),
+                outputShapes: spec.shapes,
+                outputDTypes: spec.dtypes)
+            if sharedRowsLaunchCache.count < sharedRowsLaunchCacheLimit {
+                sharedRowsLaunchCache[key] = built
+            }
+            return built
+        }
+    }
+
+    /// The shape and dtype of each output of the shared-row launch at one width.
+    /// `sharedRowsLaunch` prepares the launch with these values, and the serving
+    /// path compares each built output with them before the fence is published.
+    /// The shape is `[1, width, 16 * headDim]` for the output, `[1]` for the
+    /// fence and `[1]` for the next-offsets output, the same as the base verify launch.
+    private static func sharedRowsOutputSpec(
+        dtype: DType, width: Int
+    ) -> (shapes: [[Int]], dtypes: [DType]) {
+        (shapes: [[1, width, 16 * headDim], [1], [1]], dtypes: [dtype, .int32, .int32])
+    }
+
+    /// Builds lazy outputs under MLX's scoped error handler. An error reported
+    /// during construction, a count other than `expected`, or (when `spec` is
+    /// given) an output whose dtype or shape differs from `spec` gives nil. Dtype
+    /// and shape are graph metadata, so the check does not evaluate anything.
+    /// Nothing here evaluates the graph; evaluation happens only after the fence publish.
+    private static func constructOutputs(
+        expected: Int, spec: (shapes: [[Int]], dtypes: [DType])? = nil,
+        _ build: () -> [MLXArray]
+    ) -> [MLXArray]? {
+        guard let outputs = try? withError({ build() }), outputs.count == expected else {
+            return nil
+        }
+        if let spec {
+            guard spec.shapes.count == expected, spec.dtypes.count == expected,
+                outputs.indices.allSatisfy({ index in
+                    outputs[index].dtype == spec.dtypes[index]
+                        && outputs[index].shape == spec.shapes[index]
+                })
+            else { return nil }
+        }
+        return outputs
     }
 
     private static let kernelHeader = """
@@ -1057,6 +1162,22 @@ enum PagedDirectVectorSDPA {
         outputNames: ["out", "fence", "next_offsets"],
         source: fastKernelSource16K,
         header: fastHeader)
+
+    /// One threadgroup handles every query row in a short verify window. The
+    /// historical page map and each K/V tile are read once for the query head;
+    /// each row still runs the same score, online-softmax and output reduction
+    /// in its own state. A load-time bit check and per-width timing race decide
+    /// whether this is used. `DARKBLOOM_QWEN4_QSA_SHARED_ROWS=0` disables it.
+    private static let sharedRowsKernel = pageKernel(
+        name: "cbv2_paged_verify_sdpa_vector_gated_shared_rows",
+        inputNames: [
+            "q", "k", "v", "gate", "segment",
+            "table", "offsets", "meta", "vbase",
+            "previous", "scale",
+        ],
+        outputNames: ["out", "fence", "next_offsets"],
+        source: sharedRowsKernelSource,
+        header: fastHeader + "\n#define CBV2_PAGED_VERIFY_PLAN 1\n")
 
     private static let preworkKernel16K = pageKernel(
         name: "cbv2_paged_verify_sdpa_vector_gated_qk_16k",
@@ -2709,6 +2830,203 @@ enum PagedDirectVectorSDPA {
             }
             """
 
+    /// Share historical paged K/V reads across the rows of one 2–4 token
+    /// verification window. One threadgroup per query head reads each history
+    /// row once and updates every row's own running state, in the same order the
+    /// base verify kernel uses. The window width `QL` is a template integer, so
+    /// each width compiles its own pipeline with its own threadgroup limit. The
+    /// threadgroup is 1024 threads (32 simdgroups): the strided key streams and
+    /// the 32-slot reductions depend on that count, so the size is not a tunable.
+    private static let sharedRowsKernelSource = """
+        constexpr int BN = 32, BD = 32, BDP = BD + 1, D = 256, S = 16, RB = 6;
+        threadgroup float outputs[RB][BN * BDP];
+        threadgroup float max_scores[QL][BN];
+        threadgroup float sum_exp_scores[QL][BN];
+
+        const int hg_idx = int(threadgroup_position_in_grid.x);
+        const uint lin = thread_index_in_threadgroup;
+        const uint simd_gid = simdgroup_index_in_threadgroup;
+        const uint simd_lid = thread_index_in_simdgroup;
+        // meta[2] repeats QL. The host builds meta from the same width that keys
+        // this launch, so the kernel uses the template value and never reads meta[2].
+        const int frontier = meta[1], bound0 = meta[3];
+        const size_t v_offset = size_t(vbase[0]);
+
+        // Writer: threadgroup 0 stores the QL new K/V rows. Every attention group
+        // reads those rows from the input tensors, never from these writes, so
+        // the history reads and the suffix writes never overlap.
+        if (hg_idx == 0) {
+          const int total_vecs = KVH * QL * 32;
+          const int64_t k_s1 = k_strides[1], k_s2 = k_strides[2], k_s3 = k_strides[3];
+          const int64_t v_s1 = v_strides[1], v_s2 = v_strides[2], v_s3 = v_strides[3];
+          for (int vidx = int(lin); vidx < total_vecs; vidx += 1024) {
+            const int vec_d = vidx & 31, row_t = vidx >> 5;
+            const int wh = row_t / QL, wt = row_t % QL;
+            const int pos = frontier + wt;
+            const int wpage = table[pos >> 4] - bound0, wslot = pos & 15;
+            const size_t dst =
+                (((size_t)wpage * KVH + size_t(wh)) * S + size_t(wslot)) * D
+                + size_t(vec_d) * 8;
+            const int64_t k_base =
+                int64_t(wh) * k_s1 + int64_t(wt) * k_s2 + int64_t(vec_d * 8) * k_s3;
+            const int64_t v_base =
+                int64_t(wh) * v_s1 + int64_t(wt) * v_s2 + int64_t(vec_d * 8) * v_s3;
+            paged_direct_copy8_to_seg<T>(segment + dst, k, k_base, k_s3);
+            paged_direct_copy8_to_seg<T>(segment + v_offset + dst, v, v_base, v_s3);
+          }
+          if (lin == 0u) {
+            fence[0] = previous[0] + 1;
+            next_offsets[0] = offsets[0] + QL;
+          }
+        }
+
+        const int qh = hg_idx, kv_head_idx = qh / GQA;
+        const int d0 = int(simd_lid) * 8;
+        const float q_scale = scale[0];
+        const int64_t q_s1 = q_strides[1], q_s2 = q_strides[2], q_s3 = q_strides[3];
+        // Per-row state has one slot per window row. Every loop over rows is
+        // bounded by the compile-time QL, so no slot exists for a missing row.
+        float qv[QL][8], o[QL][8], max_score[QL], sum_exp_score[QL];
+        _Pragma("clang loop unroll(full)")
+        for (int qi = 0; qi < QL; ++qi) {
+          const int64_t qb = int64_t(qh) * q_s1 + int64_t(qi) * q_s2 + int64_t(d0) * q_s3;
+          _Pragma("clang loop unroll(full)")
+          for (int j = 0; j < 8; ++j) {
+            qv[qi][j] = q_scale * static_cast<float>(q[qb + int64_t(j) * q_s3]);
+            o[qi][j] = 0.0f;
+          }
+          max_score[qi] = -metal::numeric_limits<float>::max();
+          sum_exp_score[qi] = 0.0f;
+        }
+
+        const device T* kbase = segment + size_t(kv_head_idx * S * D + d0);
+        const device T* vbase_p = kbase + v_offset;
+        float kv[8], vv[8];
+        // Simdgroup s owns keys s, s + BN, s + 2 BN, ..., as in the base verify kernel.
+        int i = int(simd_gid);
+        // Historical keys. Here i < frontier, so the page is table[i >> 4] - bound0.
+        // The host guarantees plan.table holds at least ceil((frontier + QL) / 16)
+        // pages (writeAndAttendGated checks plan.table.size * pageSize >= totalKeys).
+        // The loop has no size limit of its own. The served ceiling of 1023 total
+        // keys is enforced by the host (totalKeys <= maximumKeys) before this
+        // kernel can be selected.
+        for (; i < frontier; i += BN) {
+          const int lp = table[i >> 4] - bound0;
+          const size_t src =
+              size_t(uint(lp) * uint(KVH * S * D)) + size_t(uint(i & 15) * uint(D));
+          paged_direct_unpack8<T>(*((const device uint4*)(kbase + src)), kv);
+          paged_direct_unpack8<T>(*((const device uint4*)(vbase_p + src)), vv);
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < QL; ++qi) {
+            float score = 0.0f;
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < 8; ++j) score += qv[qi][j] * kv[j];
+            score = simd_sum(score);
+            const float new_max = max(max_score[qi], score);
+            const float factor = metal::fast::exp(max_score[qi] - new_max);
+            const float exp_score = metal::fast::exp(score - new_max);
+            max_score[qi] = new_max;
+            sum_exp_score[qi] = sum_exp_score[qi] * factor + exp_score;
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < 8; ++j)
+              o[qi][j] = o[qi][j] * factor + exp_score * vv[j];
+          }
+        }
+
+        // Causal tail: keys frontier ... frontier + QL - 1 are this window's own
+        // rows. Each tile is read once. Row qi takes it only when the key is at or
+        // before its causal limit, frontier + qi. The test depends on i only, so it
+        // is the same for every lane of a simdgroup and simd_sum stays convergent.
+        const int64_t k_s1 = k_strides[1], k_s2 = k_strides[2], k_s3 = k_strides[3];
+        const int64_t v_s1 = v_strides[1], v_s2 = v_strides[2], v_s3 = v_strides[3];
+        for (; i < frontier + QL; i += BN) {
+          const int local_t = i - frontier;
+          const int64_t kb =
+              int64_t(kv_head_idx) * k_s1 + int64_t(local_t) * k_s2 + int64_t(d0) * k_s3;
+          const int64_t vb =
+              int64_t(kv_head_idx) * v_s1 + int64_t(local_t) * v_s2 + int64_t(d0) * v_s3;
+          _Pragma("clang loop unroll(full)")
+          for (int j = 0; j < 8; ++j) {
+            kv[j] = static_cast<float>(k[kb + int64_t(j) * k_s3]);
+            vv[j] = static_cast<float>(v[vb + int64_t(j) * v_s3]);
+          }
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < QL; ++qi) {
+            if (i < frontier + qi + 1) {
+              float score = 0.0f;
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 8; ++j) score += qv[qi][j] * kv[j];
+              score = simd_sum(score);
+              const float new_max = max(max_score[qi], score);
+              const float factor = metal::fast::exp(max_score[qi] - new_max);
+              const float exp_score = metal::fast::exp(score - new_max);
+              max_score[qi] = new_max;
+              sum_exp_score[qi] = sum_exp_score[qi] * factor + exp_score;
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 8; ++j)
+                o[qi][j] = o[qi][j] * factor + exp_score * vv[j];
+            }
+          }
+        }
+
+        // Reduce over the 32 simdgroups, one window row at a time. Every barrier
+        // sits at the top level of a loop whose bound is compile-time or uniform,
+        // so all 1024 threads reach each barrier.
+        const int out_d0 = int(simd_gid) * 8, jl = int(simd_lid & 7u);
+        const int64_t g_s1 = gate_strides[1], g_s2 = gate_strides[2], g_s3 = gate_strides[3];
+        T g_pre[QL];
+        if (simd_lid < 8u) {
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < QL; ++qi)
+            g_pre[qi] = gate[int64_t(qi) * g_s1 + int64_t(qh) * g_s2
+                             + int64_t(out_d0 + jl) * g_s3];
+        }
+        float x[8];
+        for (int qi = 0; qi < QL; ++qi) {
+          // `outputs` and the score rows are reused by the next row, so every
+          // simdgroup finishes reading row qi - 1 before row qi writes begin.
+          if (qi > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+          if (simd_lid == 0u) {
+            max_scores[qi][simd_gid] = max_score[qi];
+            sum_exp_scores[qi][simd_gid] = sum_exp_score[qi];
+          }
+          float factor = 0.0f, total_sum = 0.0f;
+          for (int r = 0; r < 2; ++r) {
+            if (r > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+            _Pragma("clang loop unroll(full)")
+            for (int b = 0; b < RB; ++b) {
+              const int f = r * RB + b;
+              if (f < 8) outputs[b][simd_lid * BDP + simd_gid] = o[qi][f];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (r == 0) {
+              const float ms = max_scores[qi][simd_lid];
+              const float new_max = simd_max(ms);
+              factor = metal::fast::exp(ms - new_max);
+              total_sum = simd_sum(sum_exp_scores[qi][simd_lid] * factor);
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int b = 0; b < RB; ++b) {
+              const int f = r * RB + b;
+              if (f < 8) x[f] = outputs[b][simd_gid * BDP + simd_lid] * factor;
+            }
+          }
+          float acc = 0.0f;
+          _Pragma("clang loop unroll(full)")
+          for (int j = 0; j < 8; ++j) {
+            const float total = simd_sum(x[j]);
+            acc = jl == j ? total : acc;
+          }
+          const float val = total_sum == 0.0f ? acc : metal::precise::divide(acc, total_sum);
+          if (simd_lid < 8u) {
+            const size_t o_base = (size_t(qi) * size_t(HQ) + size_t(qh)) * D + size_t(out_d0);
+            PagedDirectSigmoid sig;
+            const T attn_val = static_cast<T>(val);
+            out[o_base + size_t(jl)] = attn_val * sig(g_pre[qi]);
+          }
+        }
+        """
+
     // Keep diagonal values in registers. Their slots hold the per-group softmax
     // statistics. Alternating the transpose direction lets each thread overwrite
     // only its own last read, with one publish barrier per four output channels.
@@ -3101,6 +3419,211 @@ enum PagedDirectVectorSDPA {
             && reference[1].asArray(Int32.self) == candidate[1].asArray(Int32.self)
             && reference[2].asArray(Int32.self) == candidate[2].asArray(Int32.self)
             && bits(segmentA) == bits(segmentB)
+    }
+
+    /// A shared-row probe that cannot run to completion. Any such throw makes
+    /// that width keep the stock path.
+    private enum SharedRowsProbeError: Error {
+        case launchUnavailable(width: Int)
+        case outputCount(Int)
+    }
+
+    /// Bit check of the shared-row launch against the base verify launch for one
+    /// width and one total key count. Construction errors are caught by
+    /// `withError` and checked before evaluation. Evaluation uses `checkedEval`,
+    /// which throws, so a pipeline or dispatch error reaches the caller.
+    private static func checkSharedRows(
+        dtype: DType, width qL: Int, keys n: Int, seed: UInt64, magnitude: Float
+    ) throws -> Bool {
+        let kvH = 2, qH = 16
+        let frontier = n - qL
+        let rowPages = (n + pageSize - 1) / pageSize
+        let segmentPages = rowPages + 3
+        let bound0 = 5
+        let pageElements = kvH * pageSize * headDim
+        let valueOffset = segmentPages * pageElements
+        // The page permutation is evaluated by asArray, so it runs under its own scope.
+        // An error there throws to preCheckSharedRows, which keeps the width on the stock path.
+        let order: [Int32] = try withError { error -> [Int32] in
+            let drawn = MLXRandom.randInt(
+                Int32(0) ..< Int32(1 << 30), [segmentPages - 1], key: MLXRandom.key(seed + 7)
+            ).asArray(Int32.self)
+            try error.check()
+            return drawn
+        }
+        let localPages = (1 ..< segmentPages).sorted { order[$0 - 1] < order[$1 - 1] }
+        let table = MLXArray(localPages.prefix(rowPages).map { Int32($0 + bound0) })
+        func segment() -> MLXArray {
+            MLXRandom.normal([2 * valueOffset], key: MLXRandom.key(seed + 1)).asType(dtype)
+        }
+        let segmentA = segment(), segmentB = segment()
+        let queries =
+            (MLXRandom.normal([1, qH, qL, headDim], key: MLXRandom.key(seed + 2)) * magnitude)
+            .asType(dtype)
+        let keys = MLXRandom.normal([1, kvH, qL, headDim], key: MLXRandom.key(seed + 3))
+            .asType(dtype)
+        let values = MLXRandom.normal([1, kvH, qL, headDim], key: MLXRandom.key(seed + 4))
+            .asType(dtype)
+        let gate =
+            (MLXRandom.normal([1, qL, qH, 2 * headDim], key: MLXRandom.key(seed + 5)) * 2)
+            .asType(dtype)[0..., 0..., 0..., ..<headDim]
+        let offsets = MLXArray([Int32(frontier)])
+        let meta = MLXArray([Int32(n), Int32(frontier), Int32(qL), Int32(bound0)])
+        let vbase = MLXArray([Int64(valueOffset), 0, 0, 0, 0, 0, 0, 0])
+        let previous = MLXArray([Int32(3)])
+        let scale = MLXArray([Float(1.0 / 16.0)])
+        return try withError { error -> Bool in
+            try checkedEval(segmentA, segmentB, table, queries, keys, values, gate)
+            let reference = launch(
+                dtype: dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: true, fast: true)([
+                    queries, keys, values, gate, segmentA, table, offsets, meta, vbase,
+                    previous, scale,
+                ])
+            guard let sharedLaunch = sharedRowsLaunch(dtype: dtype, width: qL) else {
+                throw SharedRowsProbeError.launchUnavailable(width: qL)
+            }
+            let candidate = sharedLaunch([
+                queries, keys, values, gate, segmentB, table, offsets, meta, vbase,
+                previous, scale,
+            ])
+            try error.check()
+            guard reference.count == 3, candidate.count == 3 else {
+                throw SharedRowsProbeError.outputCount(candidate.count)
+            }
+            try checkedEval(reference + candidate)
+            func bits(_ x: MLXArray) -> [UInt16] { x.view(dtype: .uint16).asArray(UInt16.self) }
+            return bits(reference[0]) == bits(candidate[0])
+                && reference[1].asArray(Int32.self) == candidate[1].asArray(Int32.self)
+                && reference[2].asArray(Int32.self) == candidate[2].asArray(Int32.self)
+                && bits(segmentA) == bits(segmentB)
+        }
+    }
+
+    /// Timing race of the shared-row launch against the base verify launch.
+    /// It runs at three representative total key counts (129, 642 and the served
+    /// ceiling 1023) rather than one frontier, so a single history cannot decide
+    /// the width. At each count, two untimed sweeps of each launch come first, so
+    /// startup and pipeline creation stay outside the timed trials. Then 10 paired
+    /// trials alternate which launch runs first. Each trial's ratio is shared time
+    /// over base time. A count wins when the median of its paired ratios is below
+    /// 0.985. The width wins only when every count wins. Any construction or
+    /// evaluation error throws, and the caller keeps the stock path.
+    private static func raceSharedRows(
+        dtype: DType, width: Int
+    ) throws -> (won: Bool, ratio: Double) {
+        // Construction errors are scoped here; evaluation errors throw from checkedEval.
+        return try withError { error -> (won: Bool, ratio: Double) in
+            let kvH = 2, qH = 16, segs = 4, bound0 = 5
+            let counts = [129, 642, maximumKeys].filter { $0 >= width && $0 <= maximumKeys }
+            guard let shared = sharedRowsLaunch(dtype: dtype, width: width) else {
+                throw SharedRowsProbeError.launchUnavailable(width: width)
+            }
+            let baseline = launch(
+                dtype: dtype, kvH: kvH, qH: qH, qL: width, verifyPlan: true, fast: true)
+            let scale = cachedScale(1.0 / 16.0), previous = MLXArray([Int32(3)])
+            var medians = [Double]()
+            for n in counts {
+                let frontier = n - width
+                let rowPages = (n + pageSize - 1) / pageSize
+                let vo = (rowPages + 3) * kvH * pageSize * headDim
+                let table = MLXArray((1 ... rowPages).map { Int32($0 + bound0) })
+                let meta = MLXArray([Int32(n), Int32(frontier), Int32(width), Int32(bound0)])
+                let offsets = MLXArray([Int32(frontier)])
+                let vbase = cachedVBase(vo)
+                var cases = [[MLXArray]]()
+                for i in 0 ..< segs {
+                    let seed = UInt64(0x5332_4000 + 64 * n + 8 * i + width)
+                    let query = MLXRandom.normal([1, qH, width, headDim], key: MLXRandom.key(seed)).asType(dtype)
+                    let key = MLXRandom.normal([1, kvH, width, headDim], key: MLXRandom.key(seed + 1)).asType(dtype)
+                    let value = MLXRandom.normal([1, kvH, width, headDim], key: MLXRandom.key(seed + 2)).asType(dtype)
+                    let gate = MLXRandom.normal([1, width, qH, headDim], key: MLXRandom.key(seed + 3)).asType(dtype)
+                    let segment = MLXRandom.normal([2 * vo], key: MLXRandom.key(seed + 4)).asType(dtype)
+                    cases.append([query, key, value, gate, segment, table, offsets, meta, vbase, previous, scale])
+                }
+                try checkedEval(cases.flatMap { $0 })
+                // Every sweep builds the same outputs for all cases, then evaluates
+                // them. Construction and evaluation both fall inside the timed span.
+                func sweep(_ useShared: Bool) throws -> Double {
+                    let start = DispatchTime.now().uptimeNanoseconds
+                    let outputs: [MLXArray] = cases.map { caseInputs in
+                        (useShared ? shared(caseInputs) : baseline(caseInputs))[0]
+                    }
+                    try error.check()
+                    try checkedEval(outputs)
+                    return Double(max(DispatchTime.now().uptimeNanoseconds - start, 1))
+                }
+                // Bounded startup: two untimed sweeps of each launch.
+                for _ in 0 ..< 2 {
+                    _ = try sweep(false)
+                    _ = try sweep(true)
+                }
+                var ratios = [Double]()
+                for trial in 0 ..< 10 {
+                    let sharedFirst = trial % 2 == 1
+                    let first = try sweep(sharedFirst)
+                    let second = try sweep(!sharedFirst)
+                    ratios.append(sharedFirst ? first / second : second / first)
+                }
+                medians.append(ratios.sorted()[ratios.count / 2])
+            }
+            try error.check()
+            let worst = medians.max() ?? 1.0
+            return (!medians.isEmpty && medians.allSatisfy { $0 < 0.985 }, worst)
+        }
+    }
+
+    /// Runs the shared-row probes for every bf16/f16 dtype with a passing fast
+    /// verdict. Fail closed: a width's verdict starts false and becomes true only
+    /// after every bit check and the timing race complete without an error.
+    /// Serving then uses `sharedRowsActive` for that width, and an unverified
+    /// width keeps the stock path.
+    private static func preCheckSharedRows(dtypes: [DType]) {
+        guard sharedRowsEnabled, isEnabled, fastEnabled,
+            Device.defaultDevice().deviceType == .gpu
+        else { return }
+        let cases: [(width: Int, keys: Int)] = [
+            (4, 600), (4, 642), (4, maximumKeys), (4, 37), (4, 5),
+            (3, 515), (3, 649), (3, 34), (3, maximumKeys),
+            (2, 640), (2, 529), (2, 3), (2, maximumKeys),
+        ]
+        for dtype in Set(dtypes) where (dtype == .bfloat16 || dtype == .float16) && fastActive(dtype) {
+            for width in 2 ... 4 {
+                let key = SharedRowsKey(dtype: dtype, width: width)
+                cacheLock.withLock { sharedRowsVerdicts[key] = false }
+                var verdict = false
+                var ratio = 1.0
+                var status = "probe incomplete"
+                do {
+                    var exact = true
+                    probes: for (index, probe) in cases.enumerated() where probe.width == width {
+                        for (seed, magnitude) in [(UInt64(51), Float(1)), (UInt64(53), Float(6))] {
+                            let same = try checkSharedRows(
+                                dtype: dtype, width: width, keys: probe.keys,
+                                seed: seed + UInt64(16 * index), magnitude: magnitude)
+                            if !same {
+                                exact = false
+                                break probes
+                            }
+                        }
+                    }
+                    if exact {
+                        let race = try raceSharedRows(dtype: dtype, width: width)
+                        ratio = race.ratio
+                        verdict = race.won
+                        status = race.won ? "bit-exact, timing on" : "bit-exact, timing kept fast"
+                    } else {
+                        status = "MISMATCH, kept fast"
+                    }
+                } catch {
+                    verdict = false
+                    status = "probe error, kept fast: \(error)"
+                }
+                cacheLock.withLock { sharedRowsVerdicts[key] = verdict }
+                FileHandle.standardError.write(Data(
+                    "[qwen4-sdpa-shared-rows] \(dtype) W=\(width): \(status), ratio=\(String(format: "%.4f", ratio))\n"
+                        .utf8))
+            }
+        }
     }
 
     /// One window of the fused q/k self-check: `prepare` (the q/k norm and
@@ -3545,6 +4068,7 @@ enum PagedDirectVectorSDPA {
         for dtype in Set(dtypes) where dtype == .bfloat16 || dtype == .float16 {
             preCheckWide(dtype: dtype)
         }
+        preCheckSharedRows(dtypes: dtypes)
         return (checked, failed)
     }
 
