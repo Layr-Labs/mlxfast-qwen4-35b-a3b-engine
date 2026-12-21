@@ -1006,7 +1006,6 @@ extension Qwen4ExpPairExperts {
             if let pair = plan.paired {
                 let routed = banks.routed.gateUp
                 plan.boundCoefficients = pair.bank.lookup(routed.scales, routed.biases)
-                plan.boundRows = plan.packedRows?.bank.lookup(routed.weight)
             }
             if var matrix = plan.matrix {
                 let g = banks.gate, u = banks.up
@@ -1082,8 +1081,6 @@ extension Qwen4ExpPairExperts {
         let layers = spread(model.layers), useSB = !tailSB20 && tailLabel != nil
         var report = [String](), anySB = false, anySB20i = false
         var gateUpCoefficients: Qwen4ExpWideGroupFront.Coefficients?
-        var rowTiles: Qwen4ExpWideGroupFront.RowTiles?
-        var packedDown: Qwen4ExpWideGroupTail.DownPairs?
         let experts = model.layers.map(\.mlp)
         let frontBank = Qwen4ExpWideWindow.MatrixBank.sharedBank(experts, down: false)
         let downBank = Qwen4ExpWideWindow.MatrixBank.sharedBank(experts, down: true)
@@ -1093,8 +1090,7 @@ extension Qwen4ExpPairExperts {
                 let tail = Qwen4ExpExpertTail.wideWindowsLaunch(rows: rows, interleavedSB: useSB, compactSB: tailSB20 || tailLabel == "sb_c", sb20i: tailSB20)
             else { report.append("\(rows) unavail"); continue }
             Qwen4ExpWideGroupTail.prepare(
-                model.layers.map(\.mlp), rows: rows, form: tailSB20 ? 2 : (useSB ? 1 : 0), stock: tail,
-                packedDown: &packedDown, sharedBank: downBank)
+                model.layers.map(\.mlp), rows: rows, form: tailSB20 ? 2 : (useSB ? 1 : 0), stock: tail, sharedBank: downBank)
             wideLock.withLock { wideSelected[n] = (baseFront, tail, useSB, tailSB20, nil, nil, nil) }
             var ok = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
             if !ok, Qwen4ExpWideGroupTail.drop(rows: rows) {
@@ -1189,8 +1185,7 @@ extension Qwen4ExpPairExperts {
                 if let sel = wideLock.withLock({ wideSelected[n] }) {
                     let sf = sel.front, sr = sel.route, ss = sel.sums, ssh4 = sel.sharedFour
                     Qwen4ExpWideGroupFront.prepare(
-                        model.layers.map(\.mlp), rows: rows, resident: &gateUpCoefficients,
-                        rowTiles: &rowTiles, sharedBank: frontBank,
+                        model.layers.map(\.mlp), rows: rows, resident: &gateUpCoefficients, sharedBank: frontBank,
                         stock: { a in
                             if let route = sr, let sh4 = ssh4 {
                                 let r = route([a[13]])

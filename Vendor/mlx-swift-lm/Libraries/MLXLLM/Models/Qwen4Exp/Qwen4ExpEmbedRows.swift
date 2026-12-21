@@ -41,7 +41,6 @@ final class Qwen4ExpEmbedRows: @unchecked Sendable {
     private var checked: (ObjectIdentifier, UnsafeMutableRawPointer?, Bound)?
 
     struct Bound {
-        var supportsStreams = false
         let scalesHandle: UnsafeMutableRawPointer?
         let biasesHandle: UnsafeMutableRawPointer?
         let weight: MLXArray
@@ -51,7 +50,7 @@ final class Qwen4ExpEmbedRows: @unchecked Sendable {
 
     /// `embed(ids)` for `[B, T]` int ids, or nil where the probe has not
     /// passed for this embedding or its layout is not 8-bit affine bf16.
-    func apply(_ embed: Embedding, _ ids: MLXArray, streams: Int = 1) -> MLXArray? {
+    func apply(_ embed: Embedding, _ ids: MLXArray) -> MLXArray? {
         guard ids.ndim == 2,
             ids.dim(1) <= 16 || (Self.longEnabled && ids.dim(0) == 1 && ids.dim(1) <= 512),
             Self.enabledByEnvironment, let quantized = embed as? QuantizedEmbedding,
@@ -64,8 +63,7 @@ final class Qwen4ExpEmbedRows: @unchecked Sendable {
                 return checked.2
             })
         else { return nil }
-        guard streams == 1 || (streams == 4 && bound.supportsStreams) else { return nil }
-        return Self.launch(quantized, bound: bound, ids, streams: streams)
+        return Self.launch(quantized, bound: bound, ids)
     }
 
     /// Load time: enable the launch only if it matches the module bit for bit
@@ -82,7 +80,7 @@ final class Qwen4ExpEmbedRows: @unchecked Sendable {
             let scales = Qwen4ExpPLEShardGather.boundRows(quantized.scales),
             let boundBiases = Qwen4ExpPLEShardGather.boundRows(biases)
         else { return false }
-        var bound = Bound(
+        let bound = Bound(
             scalesHandle: quantized.scales.ctx.ctx, biasesHandle: biases.ctx.ctx,
             weight: weight, scales: scales, biases: boundBiases)
         let vocab = quantized.weight.dim(0)
@@ -92,20 +90,9 @@ final class Qwen4ExpEmbedRows: @unchecked Sendable {
         guard reference.shape == candidate.shape, reference.dtype == candidate.dtype else {
             return false
         }
-        // The three-row probe exercises the vectorized draft. Retest the
-        // canonical one-row path independently before enabling either one.
-        let single = MLXArray([Int32(vocab / 2)]).reshaped(1, 1)
-        guard let row = Self.launch(quantized, bound: bound, single),
-            arrayEqual(quantized(single).view(dtype: .uint16), row.view(dtype: .uint16)).item(Bool.self)
-        else { return false }
         let same = all(reference.view(dtype: .uint16) .== candidate.view(dtype: .uint16))
             .item(Bool.self)
         if same {
-            if let streams = Self.launch(quantized, bound: bound, ids, streams: 4) {
-                let full = tiled(reference, repetitions: [1, 1, 4])
-                bound.supportsStreams = full.shape == streams.shape && full.dtype == streams.dtype
-                    && arrayEqual(full.view(dtype: .uint16), streams.view(dtype: .uint16)).item(Bool.self)
-            }
             lock.withLock {
                 checked = (ObjectIdentifier(quantized), quantized.weight.ctx.ctx, bound)
             }
@@ -119,7 +106,6 @@ final class Qwen4ExpEmbedRows: @unchecked Sendable {
         let groups: Int
         let groupSize: Int
         let tokens: Int
-        let streams: Int
     }
 
     private static let launchLock = NSLock()
@@ -127,7 +113,7 @@ final class Qwen4ExpEmbedRows: @unchecked Sendable {
         [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
 
     private static func launch(
-        _ embed: QuantizedEmbedding, bound: Bound, _ ids: MLXArray, streams: Int = 1
+        _ embed: QuantizedEmbedding, bound: Bound, _ ids: MLXArray
     ) -> MLXArray? {
         guard Device.defaultDevice().deviceType == .gpu, embed.mode == .affine,
             embed.bits == 8, embed.globalScale == nil, let biases = embed.biases,
@@ -143,35 +129,26 @@ final class Qwen4ExpEmbedRows: @unchecked Sendable {
             biases.shape == embed.scales.shape
         else { return nil }
         let tokens = ids.size
-        let canPack = width == 2048 && embed.groupSize.isMultiple(of: 8)
-        guard streams == 1 || (streams == 4 && canPack) else { return nil }
-        // One lane decodes four bytes and writes all streams. For just the
-        // draft embedding, use eight bytes per lane on multi-token queries.
-        let lanes = streams == 4 ? 4 : (canPack && tokens > 1 ? 8 : 1)
         let flat = ids.reshaped(tokens).asType(.int32)
         let key = LaunchKey(
-            vocab: vocab, width: width, groups: groups, groupSize: embed.groupSize, tokens: tokens, streams: streams)
+            vocab: vocab, width: width, groups: groups, groupSize: embed.groupSize, tokens: tokens)
         let prepared = launchLock.withLock { () -> MLXFast.MLXFastKernel.Launch in
             if let cached = launchCache[key] { return cached }
-            var template: [(String, any KernelTemplateArg)] = [
-                ("VOCAB", vocab), ("T", DType.bfloat16), ("WIDTH", width),
-                ("GROUPS", groups), ("GS", embed.groupSize),
-            ]
-            if lanes > 1 {
-                template.append(("V", lanes))
-                template.append(("COPIES", streams))
-            }
-            let built = (lanes > 1 ? chunk : kernel).prepare(
-                template: template,
-                grid: (width / lanes, tokens, 1),
-                threadGroup: (min(width / lanes, 256), 1, 1),
-                outputShapes: [[tokens, streams * width]],
+            let built = kernel.prepare(
+                template: [
+                    ("VOCAB", vocab), ("T", DType.bfloat16),
+                    ("WIDTH", width), ("GROUPS", groups),
+                    ("GS", embed.groupSize),
+                ],
+                grid: (width, tokens, 1),
+                threadGroup: (min(width, 256), 1, 1),
+                outputShapes: [[tokens, width]],
                 outputDTypes: [.bfloat16])
             if launchCache.count < 64 { launchCache[key] = built }
             return built
         }
         let out = prepared([flat, bound.weight, bound.scales, bound.biases])[0]
-        return out.reshaped(ids.dim(0), ids.dim(1), streams * width)
+        return out.reshaped(ids.dim(0), ids.dim(1), width)
     }
 
     /// One thread per output element. MLX's 8-bit `affine_dequantize`:
@@ -194,25 +171,6 @@ final class Qwen4ExpEmbedRows: @unchecked Sendable {
                 const T bias = biases[row * GROUPS + e / GS];
                 uint8_t d = wb[row * WIDTH + e];
                 out[int64_t(t) * WIDTH + e] = scale * d + bias;
-            """,
-        ensureRowContiguous: true)
-
-    private static let chunk = MLXFast.metalKernel(
-        name: "qwen4_embed_rows_streams",
-        inputNames: ["ids", "w", "scales", "biases"],
-        outputNames: ["out"],
-        source: """
-                const uint e=thread_position_in_grid.x*V, t=thread_position_in_grid.y;
-                int64_t r=int64_t(ids[t]);
-                if(r<0)r+=VOCAB;
-                device T* d=out+int64_t(t)*WIDTH*COPIES+e;
-                if(r<0||r>=VOCAB) { for(uint z=0;z<COPIES;++z)for(uint j=0;j<V;++j)d[z*WIDTH+j]=T(0);return; }
-                const T a=scales[r*GROUPS+e/GS], b=biases[r*GROUPS+e/GS];
-                const device uchar* p=(const device uchar*)w + r*WIDTH +e;
-                _Pragma("clang loop unroll(full)") for(uint j=0;j<V;++j){
-                  const T f=a*p[j]+b;
-                  _Pragma("clang loop unroll(full)") for(uint z=0;z<COPIES;++z)d[z*WIDTH+j]=f;
-                }
             """,
         ensureRowContiguous: true)
 }
