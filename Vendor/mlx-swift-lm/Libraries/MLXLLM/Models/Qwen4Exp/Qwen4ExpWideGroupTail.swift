@@ -240,6 +240,8 @@ enum Qwen4ExpWideGroupTail {
             var variants = packetShapes.map { (shape: $0, band: false) }
             if loopPackets, rows >= 24, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_PACKET_BAND") {
                 variants.append(((r: 4, s: 2, nr: 8), true))
+                variants.append(((r: 4, s: 4, nr: 8), true))
+                variants.append(((r: 2, s: 4, nr: 8), true))
             }
             for (shape, band) in variants {
                 let kind = band ? "band" : "pkt"
@@ -433,12 +435,10 @@ enum Qwen4ExpWideGroupTail {
           return scale * accum + sum * bias;
         }
         inline void gt_decode8(const thread uint2& packed, thread float* wd) {
-          const half4 lo = half4(as_type<uchar4>(packed.x));
-          const half4 hi = half4(as_type<uchar4>(packed.y));
-          _Pragma("clang loop unroll(full)")
-          for (int i = 0; i < 4; ++i) wd[i] = float(lo[i]);
-          _Pragma("clang loop unroll(full)")
-          for (int i = 0; i < 4; ++i) wd[4 + i] = float(hi[i]);
+          const half4 ev = as_type<half4>((packed & 0x00ff00ffu) | 0x64006400u) - half(1024);
+          const half4 od = as_type<half4>(((packed >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+          wd[0] = float(ev.x); wd[1] = float(od.x); wd[2] = float(ev.y); wd[3] = float(od.y);
+          wd[4] = float(ev.z); wd[5] = float(od.z); wd[6] = float(ev.w); wd[7] = float(od.w);
         }
         inline float gt_qdot8(
             const thread float* wd, const thread float* xt, float scale, float bias, float sum) {
@@ -769,16 +769,20 @@ enum Qwen4ExpWideGroupTail {
     static let splitPacketHeader = """
         template <typename T>
         __attribute__((always_inline)) inline float gt_load_bf16(
-            const device T* x, thread ushort4* xraw) {
+            const device T* x, thread float4* xfloat) {
           float sum = 0.0f;
-          const device packed_ushort4* xa = (const device packed_ushort4*)x;
+          const device uint4* xa = (const device uint4*)x;
           _Pragma("clang loop unroll(full)")
-          for (int j = 0; j < 4; ++j) {
-            const ushort4 raw = ushort4(xa[j]);
-            xraw[j] = raw;
-            const vec<T, 4> vx = as_type<vec<T, 4>>(raw);
-            const T s4 = ((vx[0] + vx[1]) + vx[2]) + vx[3];
-            sum += float(s4);
+          for (int h = 0; h < 2; ++h) {
+            const uint4 pk = xa[h];
+            const vec<T, 4> v0 = as_type<vec<T, 4>>(pk.xy);
+            const vec<T, 4> v1 = as_type<vec<T, 4>>(pk.zw);
+            const T s0 = ((v0[0] + v0[1]) + v0[2]) + v0[3];
+            sum += float(s0);
+            const T s1 = ((v1[0] + v1[1]) + v1[2]) + v1[3];
+            sum += float(s1);
+            xfloat[2 * h] = float4(v0);
+            xfloat[2 * h + 1] = float4(v1);
           }
           return sum;
         }
@@ -795,17 +799,11 @@ enum Qwen4ExpWideGroupTail {
         #endif
             const device T* scores, const thread uint* sl, uint cnt,
             uint ebase, uint nb, uint lane, device T* yp) {
-          ushort4 xraw[C][4];
           float4 xfloat[C][4];
           float xsum[C];
           _Pragma("clang loop unroll(full)")
           for (uint j = 0; j < uint(C); ++j) {
-            xsum[j] = gt_load_bf16<T>(xr + sl[j] * 512u + lane * 16u, xraw[j]);
-          }
-          _Pragma("clang loop unroll(full)")
-          for (uint j = 0; j < uint(C); ++j) {
-            _Pragma("clang loop unroll(full)")
-            for (int h = 0; h < 4; ++h) xfloat[j][h] = float4(as_type<vec<T,4>>(xraw[j][h]));
+            xsum[j] = gt_load_bf16<T>(xr + sl[j] * 512u + lane * 16u, xfloat[j]);
           }
         #if GT_FORM == 2
           const uint lut = mt_r[lane];
@@ -826,7 +824,7 @@ enum Qwen4ExpWideGroupTail {
             float acc[(C == 3 ? 4 : C) * R] = {};
             _Pragma("clang loop unroll(full)")
             for (uint r = 0; r < uint(R); ++r) {
-              const uint2 pw = uint2(*(const device packed_uint2*)(w_r + (first + r) * 64u + lane * 2u));
+              const uint2 pw = *(const device uint2*)(w_r + (first + r) * 64u + lane * 2u);
         #if GT_FORM == 0
               const uint g = (first + r) * 8u + (lane >> 2);
               const float sc = float(s_r[g]), bi = float(b_r[g]);
@@ -893,22 +891,23 @@ enum Qwen4ExpWideGroupTail {
         const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
         const uint t0 = (grp * uint(SG) + sg) * ST;
         const uint nb = tile * (R * NR);
-        ushort4 x0[ST][2], x1[ST][2];
+        float4 x0[ST][2], x1[ST][2];
         float sum0[ST], sum1[ST];
         _Pragma("clang loop unroll(full)")
         for (uint j = 0; j < ST; ++j) {
-          const device packed_ushort4* p0 = (const device packed_ushort4*)(xs + (t0 + j) * 512u + lane * 8u);
-          const device packed_ushort4* p1 = (const device packed_ushort4*)(xs + (t0 + j) * 512u + 256u + lane * 8u);
+          const uint4 pk0 = *(const device uint4*)(xs + (t0 + j) * 512u + lane * 8u);
+          const uint4 pk1 = *(const device uint4*)(xs + (t0 + j) * 512u + 256u + lane * 8u);
+          const float4 f00 = float4(as_type<vec<T, 4>>(pk0.xy));
+          const float4 f01 = float4(as_type<vec<T, 4>>(pk0.zw));
+          const float4 f10 = float4(as_type<vec<T, 4>>(pk1.xy));
+          const float4 f11 = float4(as_type<vec<T, 4>>(pk1.zw));
+          x0[j][0] = f00; x0[j][1] = f01;
+          x1[j][0] = f10; x1[j][1] = f11;
           float s0 = 0.0f, s1 = 0.0f;
-          _Pragma("clang loop unroll(full)")
-          for (int h = 0; h < 2; ++h) {
-            x0[j][h] = ushort4(p0[h]);
-            const float4 f0 = float4(as_type<vec<T, 4>>(x0[j][h]));
-            s0 += f0[0]; s0 += f0[1]; s0 += f0[2]; s0 += f0[3];
-            x1[j][h] = ushort4(p1[h]);
-            const float4 f1 = float4(as_type<vec<T, 4>>(x1[j][h]));
-            s1 += f1[0]; s1 += f1[1]; s1 += f1[2]; s1 += f1[3];
-          }
+          s0 += f00[0]; s0 += f00[1]; s0 += f00[2]; s0 += f00[3];
+          s0 += f01[0]; s0 += f01[1]; s0 += f01[2]; s0 += f01[3];
+          s1 += f10[0]; s1 += f10[1]; s1 += f10[2]; s1 += f10[3];
+          s1 += f11[0]; s1 += f11[1]; s1 += f11[2]; s1 += f11[3];
           sum0[j] = s0; sum1[j] = s1;
         }
         #ifdef QWEN4_GT_SHARED_REDUCE
@@ -923,18 +922,22 @@ enum Qwen4ExpWideGroupTail {
           for (uint r = 0; r < R; ++r) {
             const uint p0 = (n0 + r) * 128u + lane * 2u;
             const uint g0 = (n0 + r) * 4u + (lane >> 4);
-            const uint2 pw0 = uint2(*(const device packed_uint2*)(w_s + p0));
-            const uint2 pw1 = uint2(*(const device packed_uint2*)(w_s + p0 + 64u));
+            const uint2 pw0 = *(const device uint2*)(w_s + p0);
+            const uint2 pw1 = *(const device uint2*)(w_s + p0 + 64u);
             const float sc0 = float(s_s[g0]), bi0 = float(b_s[g0]);
             const float sc1 = float(s_s[g0 + 2u]), bi1 = float(b_s[g0 + 2u]);
-            const float4 lo0f = float4(half4(as_type<uchar4>(pw0.x))), hi0f = float4(half4(as_type<uchar4>(pw0.y)));
-            const float4 lo1f = float4(half4(as_type<uchar4>(pw1.x))), hi1f = float4(half4(as_type<uchar4>(pw1.y)));
+            const half4 ev0 = as_type<half4>((pw0 & 0x00ff00ffu) | 0x64006400u) - half(1024);
+            const half4 od0 = as_type<half4>(((pw0 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+            const float4 lo0f(float(ev0.x), float(od0.x), float(ev0.y), float(od0.y));
+            const float4 hi0f(float(ev0.z), float(od0.z), float(ev0.w), float(od0.w));
+            const half4 ev1 = as_type<half4>((pw1 & 0x00ff00ffu) | 0x64006400u) - half(1024);
+            const half4 od1 = as_type<half4>(((pw1 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+            const float4 lo1f(float(ev1.x), float(od1.x), float(ev1.y), float(od1.y));
+            const float4 hi1f(float(ev1.z), float(od1.z), float(ev1.w), float(od1.w));
             _Pragma("clang loop unroll(full)")
             for (uint j = 0; j < ST; ++j) {
-              const float4 a0 = float4(as_type<vec<T, 4>>(x0[j][0]));
-              const float4 b0 = float4(as_type<vec<T, 4>>(x0[j][1]));
-              const float4 a1 = float4(as_type<vec<T, 4>>(x1[j][0]));
-              const float4 b1 = float4(as_type<vec<T, 4>>(x1[j][1]));
+              const float4 a0 = x0[j][0], b0 = x0[j][1];
+              const float4 a1 = x1[j][0], b1 = x1[j][1];
               float q0 = 0.0f;
               _Pragma("clang loop unroll(full)") for (int k = 0; k < 4; ++k) q0 += a0[k] * lo0f[k];
               _Pragma("clang loop unroll(full)") for (int k = 0; k < 4; ++k) q0 += b0[k] * hi0f[k];
