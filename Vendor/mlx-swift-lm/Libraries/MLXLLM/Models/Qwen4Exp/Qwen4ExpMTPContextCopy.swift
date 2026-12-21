@@ -352,7 +352,19 @@ final class Qwen4ExpMTPContextCopy {
     /// stretch began.
     static let seamRealign = !off("DARKBLOOM_QWEN4_MTP_WIDE_SEAM_REALIGN")
 
+    // The same committed suffix can be probed at several wide widths.
+    // Cache only the source search (including a miss). Policy checks stay live.
+    private var seamCount = -1
+    private var savedSeam: (end: Int, left: Int)?
     private func seam() -> (end: Int, left: Int)? {
+        if seamCount != tokens.count {
+            savedSeam = findSeam()
+            seamCount = tokens.count
+        }
+        return savedSeam
+    }
+
+    private func findSeam() -> (end: Int, left: Int)? {
         let tail = tokens.count - 1
         guard tail >= Self.maximumMatch,
             let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])]
@@ -603,6 +615,7 @@ final class Qwen4ExpMTPContextCopy {
     }
 
     private func truncate(to length: Int) {
+        seamCount = -1
         tokens.removeSubrange(length...)
         resume = nil
         lastLongAnchor = nil
