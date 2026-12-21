@@ -4022,7 +4022,7 @@ extension PagedLayerCache {
         CBv2LayerSubmission.layerBoundary(
             layer: layerIndex,
             prework.flatMap {
-                PagedDirectVectorSDPA.preworkActive(queries.dtype)
+                PagedDirectVectorSDPA.preworkActive(queries.dtype, width: l)
                     ? [$0.rawQueries, $0.rawKeys, values] : nil
             } ?? [queries, keys, values])
         guard

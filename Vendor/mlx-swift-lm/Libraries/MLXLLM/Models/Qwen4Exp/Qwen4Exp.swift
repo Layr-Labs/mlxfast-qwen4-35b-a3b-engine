@@ -5837,7 +5837,21 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         Qwen4ExpCopyPrefix.warmPairFill()
         hcWindow.prepare(model.layers.prefix(3).map(\.mlpHyperConnection))
         Qwen4ExpHCFused.preCheckPairedUpmix(model.layers.prefix(3).map(\.attnHyperConnection))
-        Qwen4ExpHCFused.preCheckQuadUpmix(model.layers.prefix(3).map(\.attnHyperConnection))
+        let quadUpmixMixers: [Qwen4ExpGatedResidual] = {
+            let n = model.layers.count
+            guard n >= 3 else { return model.layers.prefix(3).map(\.attnHyperConnection) }
+            let layerCount = min(n, 30)
+            var list = [Qwen4ExpGatedResidual]()
+            list.reserveCapacity(layerCount * 2)
+            for i in 0 ..< layerCount {
+                let idx = layerCount > 1 ? i * (n - 1) / (layerCount - 1) : 0
+                let layer = model.layers[idx]
+                list.append(layer.attnHyperConnection)
+                list.append(layer.mlpHyperConnection)
+            }
+            return list
+        }()
+        Qwen4ExpHCFused.preCheckQuadUpmix(quadUpmixMixers)
         Qwen4ExpHCFused.preCheckPairUpmix8(
             model.layers.prefix(3).flatMap { [$0.attnHyperConnection, $0.mlpHyperConnection] })
         Qwen4ExpHCFused.prepareWideHC(

@@ -511,7 +511,7 @@ struct Qwen4ExpExpertFront {
 
     /// Realistic overlapping routes for single-window `W = 2, 3, 4` covering every
     /// multiplicity bucket `1 ... W`: `13/16` unique (`W=2`), `17/24` (`W=3`), `22/32` (`W=4`).
-    private static func singleOverlapLogits(rows: Int, layerOffset: Int) -> MLXArray {
+    static func singleOverlapLogits(rows: Int, layerOffset: Int) -> MLXArray {
         var scores = [Float](repeating: 0, count: rows * 256)
         func set(_ tok: Int, _ slot: Int, _ idx: Int) {
             let eid = (idx * 37 + layerOffset * 7) & 255
@@ -642,6 +642,232 @@ struct Qwen4ExpExpertFront {
         FileHandle.standardError.write(
             Data("[qwen4-single-dedup-front] rows=\(rows): bit-exact, \(faster ? "selected" : "kept \(incumbent.rawValue)")\n".utf8))
         return faster ? .singleDedup : nil
+    }
+
+    /// Realistic lower-overlap routing (~12–16% overlap: 14/16 on W=2, 21/24 on W=3,
+    /// 27/32 on W=4) so `SingleDedupFront + SB20i` cannot regress lower-overlap P1 prompts.
+    static func singleLowerOverlapLogits(rows: Int, layerOffset: Int) -> MLXArray {
+        var scores = [Float](repeating: -4.0, count: rows * 256)
+        func set(_ t: Int, _ slot: Int, _ e: Int) {
+            let eid = (e * 11 + layerOffset * 19 + 7) & 255
+            scores[t * 256 + eid] = 10.0 - Float(slot) * 0.5 + Float(t) * 0.01
+        }
+        if rows == 2 {
+            for t in 0 ..< 2 { set(t, 0, 0); set(t, 1, 1) }
+            var next = 2
+            for s in 2 ..< 8 { for t in 0 ..< 2 { set(t, s, next); next += 1 } }
+        } else if rows == 3 {
+            // 3 shared experts (cnt=2) + 18 unique (cnt=1) = 21/24 unique.
+            set(0, 0, 0); set(1, 0, 0)
+            set(1, 1, 1); set(2, 0, 1)
+            set(0, 1, 2); set(2, 1, 2)
+            var next = 3
+            for s in 2 ..< 8 { for t in 0 ..< 3 { set(t, s, next); next += 1 } }
+        } else {
+            // 1 triple (cnt=3) + 3 pairs (cnt=2) + 23 unique (cnt=1) = 27/32 unique.
+            set(0, 0, 0); set(1, 0, 0); set(2, 0, 0)
+            set(3, 0, 1); set(0, 1, 1)
+            set(1, 1, 2); set(2, 1, 2)
+            set(3, 1, 3); set(0, 2, 3)
+            var next = 4
+            set(1, 2, next); next += 1; set(2, 2, next); next += 1; set(3, 2, next); next += 1
+            for s in 3 ..< 8 { for t in 0 ..< 4 { set(t, s, next); next += 1 } }
+        }
+        return MLXArray(scores).reshaped(1, rows, 256).asType(.bfloat16)
+    }
+
+    /// Cold multi-layer 0-ULP bit-check and race for `SingleDedupFront + SB20i + QR=2`
+    /// (`W = 3, 4`, or `W = 2` if forced) against the active narrow incumbent
+    /// (including `oneGroupSB20` + `foldShared`). Runs inside `prepareSingleSB20`
+    /// once SB20i gate/up banks are packed across `coldBlocks` (8 distinct layers).
+    static func raceSingleDedupSB20(
+        _ coldBlocks: [Qwen35SparseMoeBlock], rows: Int
+    ) -> (promoted: Bool, previous: Method) {
+        typealias Folds = Qwen4ExpMoEDecodeFolds
+        let incumbent = lock.withLock { selected[rows] ?? .folded }
+        guard singleDedupSB20Mode.enabled,
+            rows >= 3 || singleDedupSB20Mode.force != nil,
+            Qwen4ExpSmallRows.frontShape(rows: rows) == nil,
+            Qwen4ExpLaneSums.on("front"),
+            incumbent != .singleDedup,
+            coldBlocks.count >= 3
+        else { return (false, incumbent) }
+
+        var realProbes = [(bankIdx: Int, probe: Probe)]()
+        var raceProbes = [Probe]()
+        for (i, blk) in coldBlocks.enumerated() {
+            let z = MLXArray.zeros([rows, 8], dtype: .uint32)
+            guard blk.numExperts == 256, blk.topK == 8, blk.normTopkProb,
+                let g = Folds.qmvPacking(blk.sharedExpert.gateProj, rows: rows),
+                let u = Folds.qmvPacking(blk.sharedExpert.upProj, rows: rows),
+                let l = Folds.qmvPacking(blk.sharedExpertGate, rows: rows),
+                let banks = blk.switchMLP.qwen4DecodeBanks(z),
+                g.bits == 8, g.groupSize == 128, g.weight.shape == [512, 512],
+                u.bits == 8, u.groupSize == 128, u.weight.shape == [512, 512],
+                l.bits == 8, l.groupSize == 64, l.weight.shape == [1, 512],
+                banks.gateUp.bits == 4, banks.gateUp.groupSize == 64,
+                banks.gateUp.weight.shape == [256, 1024, 256],
+                Qwen4ExpSB20Interleaved.bank(
+                    forWeight: banks.gateUp.weight, scales: banks.gateUp.scales,
+                    biases: banks.gateUp.biases) != nil
+            else { continue }
+            let x = MLXRandom.normal(
+                [1, rows, 2048], key: MLXRandom.key(UInt64(0x5344_8000 + rows * 32 + i))
+            ).asType(.bfloat16)
+            let overlapLogits = singleOverlapLogits(rows: rows, layerOffset: i)
+            let overlapProblem = Self(
+                gate: g, up: u, gateLogit: l, routed: banks.gateUp,
+                logits: overlapLogits, adjacent: true)
+            let overlapRef = overlapProblem.outputs(.folded, x)
+            guard overlapRef.count == 5, (try? checkedEval(overlapRef)) != nil else { continue }
+            let bankIdx = raceProbes.count
+            raceProbes.append((overlapProblem, x, overlapRef))
+            if realProbes.count < 3, let proj = Qwen4ExpRouterGEMV.apply(blk.gate, x) {
+                let realProblem = overlapProblem.withLogits(proj.reshaped(1, rows, 256))
+                let realRef = realProblem.outputs(.folded, x)
+                if realRef.count == 5, (try? checkedEval(realRef)) != nil {
+                    realProbes.append((bankIdx, (realProblem, x, realRef)))
+                }
+            }
+        }
+        guard raceProbes.count >= 3, realProbes.count >= 3 else { return (false, incumbent) }
+
+        let won: Bool = (try? withError { error -> Bool in
+            var checkProbes = [(bankIdx: Int, probe: Probe)]()
+            for entry in realProbes { checkProbes.append(entry) }
+            for i in 0 ..< 3 { checkProbes.append((i, raceProbes[i])) }
+            let r0 = realProbes[0]
+            checkProbes.append((r0.bankIdx, try overlapProbe(r0.probe, rows: rows)))
+            // Tied logits, all-same (cnt=W), all-distinct (cnt=1), and 3 input scales.
+            var ties = [Float](repeating: 0, count: rows * 256)
+            ties[0] = 0.001
+            let tieP = r0.probe.problem.withLogits(
+                MLXArray(ties).reshaped(1, rows, 256).asType(.bfloat16))
+            let tieRef = tieP.outputs(.folded, r0.probe.x)
+            guard tieRef.count == 5 else { return false }
+            try checkedEval(tieRef)
+            checkProbes.append((r0.bankIdx, (tieP, r0.probe.x, tieRef)))
+            for allSame in [true, false] {
+                var vals = [Float](repeating: 0, count: rows * 256)
+                for t in 0 ..< rows {
+                    for k in 0 ..< 8 {
+                        let eid = allSame ? ((k * 31 + 5) & 255) : ((t * 8 + k) * 7 + 3) & 255
+                        vals[t * 256 + eid] = 8.0 - Float(k) * 0.5 + Float(t) * 0.01
+                    }
+                }
+                let p = r0.probe.problem.withLogits(
+                    MLXArray(vals).reshaped(1, rows, 256).asType(.bfloat16))
+                let ref = p.outputs(.folded, r0.probe.x)
+                guard ref.count == 5 else { return false }
+                try checkedEval(ref)
+                checkProbes.append((r0.bankIdx, (p, r0.probe.x, ref)))
+            }
+            for (sIdx, scale) in [Float(0.5), 4.0, 0.01].enumerated() {
+                let sx = (MLXRandom.normal(
+                    [1, rows, 2048], key: MLXRandom.key(UInt64(0x5344_9000 + 8 * rows + sIdx))
+                ) * scale).asType(.bfloat16)
+                let p = raceProbes[0].problem
+                let ref = p.outputs(.folded, sx)
+                guard ref.count == 5 else { return false }
+                try checkedEval(ref)
+                checkProbes.append((0, (p, sx, ref)))
+            }
+
+            setSingleDedupSB20Width(rows, active: true)
+            var keepActive = false
+            defer { if !keepActive { setSingleDedupSB20Width(rows, active: false) } }
+
+            var candRunners = [Run]()
+            var incRunners = [Run]()
+            candRunners.reserveCapacity(raceProbes.count)
+            incRunners.reserveCapacity(raceProbes.count)
+            for p in raceProbes {
+                candRunners.append(p.problem.runner(.singleDedup))
+                incRunners.append(p.problem.runner(incumbent))
+            }
+            for entry in checkProbes {
+                let p = entry.probe
+                for _ in 0 ..< 2 {
+                    let got = candRunners[entry.bankIdx]([p.x, p.problem.logits])
+                    try error.check()
+                    guard try matches(p.reference, got) else {
+                        FileHandle.standardError.write(Data(
+                            "[qwen4-single-dedup-sb20] rows=\(rows): MISMATCH, kept \(incumbent.rawValue)\n".utf8))
+                        return false
+                    }
+                }
+            }
+            guard try lanesContractionMatches(
+                rows: rows, routeOnce: false, singleDedup: true, singleDedupSB20: true)
+            else {
+                FileHandle.standardError.write(Data(
+                    "[qwen4-single-dedup-sb20] rows=\(rows): contraction MISMATCH, kept \(incumbent.rawValue)\n".utf8))
+                return false
+            }
+            if singleDedupSB20Mode.force != nil {
+                keepActive = true
+                FileHandle.standardError.write(Data(
+                    "[qwen4-single-dedup-sb20] rows=\(rows): bit-exact, forced\n".utf8))
+                return true
+            }
+            for i in 0 ..< raceProbes.count {
+                let p = raceProbes[i]
+                let out = incRunners[i]([p.x, p.problem.logits])
+                try error.check()
+                guard try matches(p.reference, out) else { return false }
+            }
+            let nCold = raceProbes.count
+            let perStep = min(4, nCold)
+            let fasterHigh = try Qwen4ExpKernelChoice.preferAlternative(
+                "expert front single-dedup-sb20-qr2 high-overlap vs \(incumbent.rawValue) rows=\(rows)",
+                outputs: perStep * 5, timeGraphConstruction: false, trials: 12, cutoff: 0.985
+            ) { useCandidate, i in
+                var outs = [MLXArray]()
+                outs.reserveCapacity(perStep * 5)
+                for step in 0 ..< perStep {
+                    let idx = (i * perStep + step) % nCold
+                    let p = raceProbes[idx]
+                    outs += (useCandidate ? candRunners[idx] : incRunners[idx])([p.x, p.problem.logits])
+                }
+                return outs
+            }
+            try error.check()
+            var faster = fasterHigh
+            if faster {
+                let lowLogits: [MLXArray] = (0 ..< nCold).map {
+                    singleLowerOverlapLogits(rows: rows, layerOffset: $0)
+                }
+                try checkedEval(lowLogits)
+                faster = try Qwen4ExpKernelChoice.preferAlternative(
+                    "expert front single-dedup-sb20-qr2 low-overlap vs \(incumbent.rawValue) rows=\(rows)",
+                    outputs: perStep * 5, timeGraphConstruction: false, trials: 12, cutoff: 0.985
+                ) { useCandidate, i in
+                    var outs = [MLXArray]()
+                    outs.reserveCapacity(perStep * 5)
+                    for step in 0 ..< perStep {
+                        let idx = (i * perStep + step) % nCold
+                        let p = raceProbes[idx]
+                        outs += (useCandidate ? candRunners[idx] : incRunners[idx])([p.x, lowLogits[idx]])
+                    }
+                    return outs
+                }
+                try error.check()
+            }
+            keepActive = faster
+            FileHandle.standardError.write(Data(
+                "[qwen4-single-dedup-sb20] rows=\(rows): bit-exact, \(faster ? "selected (high+low overlap)" : "kept \(incumbent.rawValue)")\n".utf8))
+            return faster
+        }) ?? false
+
+        if won {
+            lock.withLock { selected.methods[rows] = .singleDedup }
+        }
+        return (won, incumbent)
+    }
+
+    static func revertSingleDedupSB20(rows: Int, to previous: Method) {
+        setSingleDedupSB20Width(rows, active: false)
+        lock.withLock { selected.methods[rows] = previous }
     }
 
     // Evaluate the bit differences together. A failed MLX operation can

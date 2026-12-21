@@ -14,15 +14,28 @@ enum Qwen4ExpDraftDepthList {
         ProcessInfo.processInfo.environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// `DARKBLOOM_QWEN4_DRAFT_TAPER=0` keeps 49,152 leading rows at every depth
+    /// instead of tapering drafts 2 and 3 to `[49_152, 32_768, 24_576]`.
+    static let draftTaperEnabled: Bool = {
+        let raw = env("DARKBLOOM_QWEN4_DRAFT_TAPER")?.lowercased() ?? ""
+        return !["0", "false", "no", "off"].contains(raw)
+    }()
+
     /// `DARKBLOOM_QWEN4_MTP_LIST_ROWS=a,b,c`: leading 4-bit rows a draft list
-    /// scores at drafts 1, 2 and 3 (multiples of 1,024). Default
-    /// 49152 at every depth; a longer first list gained on our texts and lost on
-    /// the judge.
+    /// scores at drafts 1, 2 and 3 (multiples of 1,024). Default tapers drafts
+    /// 2 and 3 (`[49_152, 32_768, 24_576]`) while leaving draft 1 untouched so
+    /// the first-draft confidence gate stays calibrated.
     nonisolated(unsafe) static var rows: [Int] = {
-        guard let raw = env("DARKBLOOM_QWEN4_MTP_LIST_ROWS") else { return [49_152, 49_152, 49_152] }
+        guard let raw = env("DARKBLOOM_QWEN4_MTP_LIST_ROWS") else {
+            return draftTaperEnabled ? [49_152, 32_768, 24_576] : [49_152, 49_152, 49_152]
+        }
         let values = raw.split(separator: ",").compactMap { Int($0) }
         return values.count == 3 && values.allSatisfy({ $0 >= 1024 && $0 % 1024 == 0 }) ? values : []
     }()
+
+    static var minimumLeading: Int {
+        rows.min() ?? 49_152
+    }
 
     /// `DARKBLOOM_QWEN4_MTP_RESCORE_K=<k>`: the draft is the pinned head's
     /// exact argmax over the k best 4-bit candidates (default 0: off, the 4-bit
@@ -59,12 +72,32 @@ enum Qwen4ExpDraftDepthList {
         rescoreDepths.contains(depth) ? resolvedRescoreK(modelType: modelType) : 0
     }
 
-    /// `DARKBLOOM_QWEN4_MTP_LIST_IDS=<n>`: committed ids a list may carry
-    /// past its leading rows (a multiple of 64; default 64).
-    static let maximumIDs: Int =
-        env("DARKBLOOM_QWEN4_MTP_LIST_IDS").flatMap(Int.init).flatMap {
-            $0 >= 64 && $0 % 64 == 0 ? $0 : nil
-        } ?? 64
+    /// `DARKBLOOM_QWEN4_DRAFT_LIST_MAX_IDS=<n>` (or `DARKBLOOM_QWEN4_MTP_LIST_IDS`):
+    /// committed ids a list may carry past its leading rows (a multiple of 64;
+    /// default 128 with LRU eviction instead of dropping the whole draft list).
+    /// Setting `DARKBLOOM_QWEN4_DRAFT_LIST_MAX_IDS=0` restores the legacy 64-id hard cliff.
+    static let draftListLRUEnabled: Bool = {
+        if let raw = env("DARKBLOOM_QWEN4_DRAFT_LIST_MAX_IDS")?.lowercased(),
+            ["0", "false", "no", "off"].contains(raw)
+        {
+            return false
+        }
+        let raw = env("DARKBLOOM_QWEN4_DRAFT_LIST_LRU")?.lowercased() ?? ""
+        return !["0", "false", "no", "off"].contains(raw)
+    }()
+
+    static let maximumIDs: Int = {
+        if let raw = env("DARKBLOOM_QWEN4_DRAFT_LIST_MAX_IDS") {
+            if ["0", "false", "no", "off"].contains(raw.lowercased()) { return 64 }
+            if let value = Int(raw), value >= 64, value % 64 == 0 { return value }
+        }
+        if let legacy = env("DARKBLOOM_QWEN4_MTP_LIST_IDS").flatMap(Int.init),
+            legacy >= 64, legacy % 64 == 0
+        {
+            return legacy
+        }
+        return 128
+    }()
 
     static func leading(depth: Int, default fallback: Int) -> Int {
         guard rows.count == 3, (1 ... 3).contains(depth) else { return fallback }
@@ -94,6 +127,8 @@ final class Qwen4ExpDraftListCache {
     var rows: (weight: MLXArray, scales: MLXArray, biases: MLXArray, entries: MLXArray)?
     var columns: MLXArray?
     var distinctColumns = 0
+    var activeIDs: [Int] = []
+    var activeSet: Set<Int> = []
     var exceededCap = false
 }
 

@@ -382,8 +382,8 @@ s += 8
 return (concatenated(toks, axis: 0), concatenated(flags, axis: 0), state)
 }
 guard let wide = bank.wide[width] else { return nil }
-if let w32 = bank.split?.runWide32(mixed, bank.sources, seedTokens: Route.normalizedSeeds(seedTokens, rows: width)) {
-return (w32[0], w32[1], nil)
+if let w = bank.split?.runWide(mixed, bank.sources, seedTokens: Route.normalizedSeeds(seedTokens, rows: width)) {
+return (w[0], w[1], nil)
 }
 guard let screen = wide.screen(mixed, launch: wide.runScan) else { return nil }
 let out = wide.run(screen, bank.sources, seedTokens: seedTokens)
@@ -641,8 +641,10 @@ pair8 = Self.preparePair8(
 sources: sources, planes: planes, route4: route4, limit: limit, full: full)
 }
 var splitHead: Qwen4ExpSplitHead? = nil
+var cachedSplitBasis: MLXArray? = nil
 if let pair8, Qwen4ExpSplitHead.enabled {
 if let basis = splitBasis() {
+cachedSplitBasis = basis
 splitHead = Qwen4ExpSplitHead.prepare(
 sources: sources, basis: basis, limit: limit,
 probes: Self.probes(rows: 8, limit: limit, sources: sources), full: full
@@ -660,14 +662,30 @@ if let pair8, !CBv2CopiedWide.widths.isEmpty {
 made.wide = Self.prepareWide(pair8, sources: sources, limit: limit)
 }
 if let s = made.split {
-let extraWidths = CBv2CopiedWide.widths.contains(32) ? [32] : []
+let smallAllowed = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PLANE_HEAD_SPLIT_SMALL")
+let extraWidths = smallAllowed ? Array(routes.keys) : []
+let wideRoutes = made.wide
+let wideWidths = Array(wideRoutes.keys).sorted()
 made.split = s.withExtra(
-widths: extraWidths, wide32: made.wide[32] != nil, limit: limit,
+widths: extraWidths, wideWidths: wideWidths, limit: limit,
 sources: sources, probes8: Self.probes(rows: 8, limit: limit, sources: sources),
-full: full)
+basis: cachedSplitBasis,
+full: full,
+raceSmall: { tc, x, seedTokens in
+guard let route = routes[tc] else { return [] }
+return Array(route.run(x, planes, sources, seedTokens: seedTokens).prefix(2))
+},
+raceWide: { tc, x, seedTokens in
+guard let wide = wideRoutes[tc],
+let screen = wide.screen(x, launch: wide.runScan)
+else { return [] }
+return Array(wide.run(screen, sources, seedTokens: seedTokens).prefix(2))
+})
 }
 if Self.wideExtEnabled, made.wide.keys.contains(where: { $0 > 32 }) {
-made.wide = Self.raceWideDirect(made, probes8: Self.probes(rows: 8, limit: limit, sources: sources))
+made.wide = Self.raceWideDirect(
+made, probes8: Self.probes(rows: 8, limit: limit, sources: sources),
+basis: cachedSplitBasis)
 }
 return made
 }
@@ -2709,19 +2727,30 @@ rows: rows)
 /// otherwise (split head where it serves 32 rows, else the plane head; 104 rows: the widest
 /// kept chunk, then 8-row pairs). Both are exact. Widths race in increasing order, so the
 /// 104-row slices use the 64/96-row decisions already made.
-private static func raceWideDirect(_ bank: Bank, probes8: [MLXArray]) -> [Int: Wide] {
+private static func raceWideDirect(
+_ bank: Bank, probes8: [MLXArray], basis: MLXArray? = nil
+) -> [Int: Wide] {
 var wide = bank.wide
 for rows in wide.keys.sorted() where rows > 32 {
 let planes = rows / 8, groups = min(2, probes8.count / planes)
-let inputs = (0 ..< groups).map { g in
-concatenated(probes8[(g * planes) ..< ((g + 1) * planes)], axis: 1)
+let eigen = (bank.split != nil && Qwen4ExpSplitHead.v2Enabled ? basis : nil).map {
+Qwen4ExpSplitHead.eigenProbes(rows: rows, count: Swift.max(groups, 2), basis: $0, limit: bank.limit, sources: bank.sources)
+} ?? []
+let inputs: [(x: MLXArray, seed: MLXArray?)] = !eigen.isEmpty
+? eigen.map { ($0.x, $0.seed) }
+: (0 ..< groups).map { g in
+(concatenated(probes8[(g * planes) ..< ((g + 1) * planes)], axis: 1), nil)
 }
+eval(inputs.flatMap { [$0.x] + ($0.seed.map { [$0] } ?? []) })
 let current: Bank = { var b = bank; b.wide = wide; return b }()
-let faster = groups > 0 && ((try? withError { error -> Bool in
+let splitV2Label = bank.split != nil && Qwen4ExpSplitHead.v2Enabled
+let label = "plane head \(splitV2Label ? "split v2 " : "")wide \(rows) direct vs \(rows % 32 == 0 ? "32-row slices" : "chunks")"
+let faster = !inputs.isEmpty && ((try? withError { error -> Bool in
 let r = try Qwen4ExpKernelChoice.preferAlternative(
-"plane head wide \(rows) direct vs \(rows % 32 == 0 ? "32-row slices" : "chunks")", outputs: 2, trials: 12, cutoff: 0.985
+label, outputs: 2, trials: 12, cutoff: 0.985
 ) { alt, i in
-guard let r = serveWide(current, inputs[i % groups], seedTokens: nil, direct: alt) else { return [] }
+let c = inputs[i % inputs.count]
+guard let r = serveWide(current, c.x, seedTokens: c.seed, direct: alt) else { return [] }
 return [r.tokens, r.nonFinite]
 }
 try error.check()

@@ -23,16 +23,24 @@ import MLXLMCommon
 enum Qwen4ExpMTPNextState {
     static let envFlag = "DARKBLOOM_QWEN4_MTP_NEXT_STATE"
     static let defaultStrength: Float = 0.5
+    static let step2EnvFlag = "DARKBLOOM_QWEN4_MTP_NEXT_STATE_STEP2"
+    static let defaultStep2Strength: Float = 0.4
 
-    static func strength(_ raw: String?) -> Float? {
+    private static func parseStrength(_ raw: String?, default fallback: Float) -> Float? {
         guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
             !raw.isEmpty
-        else { return defaultStrength }
+        else { return fallback }
         if ["0", "false", "no", "off"].contains(raw) { return nil }
-        guard let value = Float(raw), value.isFinite, value > 0 else { return defaultStrength }
+        guard let value = Float(raw), value.isFinite, value > 0 else { return fallback }
         return value
     }
+
+    static func strength(_ raw: String?) -> Float? {
+        parseStrength(raw, default: defaultStrength)
+    }
     static let strength = strength(Qwen4ExpEnvironment.snapshot[envFlag])
+    static let step2Strength = parseStrength(
+        Qwen4ExpEnvironment.snapshot[step2EnvFlag], default: defaultStep2Strength)
 
     private static let statsLock = NSLock()
     nonisolated(unsafe) private static var reuseHits = 0
@@ -76,8 +84,35 @@ enum Qwen4ExpMTPNextState {
             .reshaped(last.shape)
     }
 
+    /// Chained residual estimate from draft step 2 to draft step 3:
+    /// `next = previousResidual + step2Strength * (currentMixed - previousMixed)`.
+    /// Keeps step 3 in the target's residual subspace using only tensors already live.
+    static func estimateStep2(
+        previousResidual: MLXArray, previousMixed: MLXArray, currentMixed: MLXArray,
+        hcCount: Int, hiddenSize: Int
+    ) -> MLXArray? {
+        guard strength != nil, step2Strength != nil,
+            previousResidual.dtype == .bfloat16, previousMixed.dtype == .bfloat16,
+            currentMixed.dtype == .bfloat16,
+            previousResidual.shape == [1, 1, hcCount * hiddenSize],
+            previousMixed.shape == [1, 1, hiddenSize],
+            currentMixed.shape == [1, 1, hiddenSize]
+        else { return nil }
+        let streams = [1, hcCount, hiddenSize]
+        return combineStep2([previousResidual.reshaped(streams), currentMixed, previousMixed])[0]
+            .reshaped(previousResidual.shape)
+    }
+
     private static let combine: @Sendable ([MLXArray]) -> [MLXArray] = {
         let scale = strength ?? 0
+        return compile { args in
+            let change = args[1].asType(.float32) - args[2].asType(.float32)
+            return [(args[0].asType(.float32) + scale * change).asType(.bfloat16)]
+        }
+    }()
+
+    private static let combineStep2: @Sendable ([MLXArray]) -> [MLXArray] = {
+        let scale = step2Strength ?? 0
         return compile { args in
             let change = args[1].asType(.float32) - args[2].asType(.float32)
             return [(args[0].asType(.float32) + scale * change).asType(.bfloat16)]

@@ -140,15 +140,36 @@ enum PagedDirectVectorSDPA {
             && prework.queryNorm.dtype == dtype && prework.keyNorm.dtype == dtype
     }
 
-    static let preworkEnabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_QSA_QK_PREWORK"]?
+    /// `DARKBLOOM_QWEN4_SDPA_QK_PREWORK_NARROW=0|race|force` (default `race`):
+    /// cold-races the 1-launch fused Q/K norm+RoPE+SDPA kernel against the
+    /// 2-launch path per width (`W = 2, 3, 4`) after 0-ULP load verification.
+    /// Legacy `DARKBLOOM_QWEN4_QSA_QK_PREWORK=0|1` overrides when explicitly set.
+    private static let preworkMode: String = {
+        let legacy = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_QSA_QK_PREWORK"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return ["1", "true", "on", "yes"].contains(raw ?? "")
+        if let legacy, !legacy.isEmpty {
+            if ["0", "false", "off", "no"].contains(legacy) { return "off" }
+            return "force"
+        }
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_SDPA_QK_PREWORK_NARROW"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "race"
+        if ["0", "false", "off", "no"].contains(raw) { return "off" }
+        return raw == "force" ? "force" : "race"
     }()
+    static var preworkEnabled: Bool { preworkMode != "off" }
+    private struct PreworkKey: Hashable { let dtype: DType; let width: Int }
     nonisolated(unsafe) private static var preworkVerdicts: [DType: Bool] = [:]
+    nonisolated(unsafe) private static var preworkWidthVerdicts: [PreworkKey: Bool] = [:]
 
     static func preworkActive(_ dtype: DType) -> Bool {
         preworkEnabled && cacheLock.withLock { preworkVerdicts[dtype] == true }
+    }
+
+    static func preworkActive(_ dtype: DType, width: Int) -> Bool {
+        preworkEnabled && cacheLock.withLock {
+            preworkVerdicts[dtype] == true
+                && preworkWidthVerdicts[PreworkKey(dtype: dtype, width: width)] == true
+        }
     }
 
     /// Whether `prework` describes this window's q/k projections in the
@@ -344,7 +365,8 @@ enum PagedDirectVectorSDPA {
         // The fast launch addresses a page's rows with 32-bit offsets.
         let fast = verifyPlan && fastActive(queries.dtype) && segPageCount <= fastMaximumPages
         let fused = fast ? prework.flatMap {
-            preworkActive(queries.dtype) && preworkFits($0, queries: queries, keys: keys) ? $0 : nil
+            preworkActive(queries.dtype, width: qL) && preworkFits($0, queries: queries, keys: keys)
+                ? $0 : nil
         } : nil
 
         let meta = verifyPlan
@@ -3195,7 +3217,10 @@ enum PagedDirectVectorSDPA {
                     rotaryDim: rotaryDim, prepare: prepare)
             }
         }
-        cacheLock.withLock { preworkVerdicts[dtype] = same }
+        cacheLock.withLock {
+            preworkVerdicts[dtype] = same
+            for w in 2 ... 4 { preworkWidthVerdicts[PreworkKey(dtype: dtype, width: w)] = false }
+        }
         if same && sdpa16KMode != "off" {
             var same16 = true
             for (index, c) in cases.enumerated() where same16 {
@@ -3210,7 +3235,93 @@ enum PagedDirectVectorSDPA {
             let use16 = same16 && (sdpa16KMode == "force" || fast16KActive(dtype))
             cacheLock.withLock { prework16KVerdicts[dtype] = use16 }
         }
+        if same {
+            var wonWidths = [Int]()
+            var notes = [String]()
+            for w in 2 ... 4 {
+                if preworkMode == "force" {
+                    cacheLock.withLock { preworkWidthVerdicts[PreworkKey(dtype: dtype, width: w)] = true }
+                    wonWidths.append(w)
+                    notes.append("W\(w)=force")
+                } else {
+                    let (won, ratio) = raceNarrowPrework(
+                        dtype: dtype, width: w, queryNorm: queryNorm, keyNorm: keyNorm,
+                        eps: eps, logBase: logBase, rotaryDim: rotaryDim, prepare: prepare)
+                    cacheLock.withLock { preworkWidthVerdicts[PreworkKey(dtype: dtype, width: w)] = won }
+                    if won { wonWidths.append(w) }
+                    notes.append(String(format: "W%d=%.4f(%@)", w, ratio, won ? "on" : "off"))
+                }
+            }
+            FileHandle.standardError.write(Data(
+                "[qwen4-verify-sdpa] narrow prework \(dtype): \(notes.joined(separator: " ")) -> active=\(wonWidths)\n".utf8))
+        }
         return same
+    }
+
+    /// Cold multi-segment race (64 distinct KV segments, `n = 642`, ~82 MiB active KV
+    /// read > 48 MB SLC) comparing 1-launch fused Q/K norm+RoPE+SDPA against the
+    /// 2-launch path per width. Builds the full lazy graph before starting the timer
+    /// so Swift graph-construction time is excluded from both arms.
+    private static func raceNarrowPrework(
+        dtype: DType, width qL: Int, queryNorm: MLXArray, keyNorm: MLXArray,
+        eps: Float, logBase: Float, rotaryDim: Int,
+        prepare: (MLXArray, MLXArray, MLXArray) -> (queries: MLXArray, keys: MLXArray)?
+    ) -> (won: Bool, ratio: Double) {
+        let kvH = 2, qH = 16, n = 642, frontier = n - qL, segs = 64
+        let rowPages = (n + pageSize - 1) / pageSize, segPages = rowPages + 3, bound0 = 5
+        let vo = segPages * kvH * pageSize * headDim
+        let tab = MLXArray((1 ... rowPages).map { Int32($0 + bound0) })
+        let meta = MLXArray([Int32(n), Int32(frontier), Int32(qL), Int32(bound0)])
+        let off = MLXArray([Int32(frontier)]), vbase = cachedVBase(vo), prev = MLXArray([Int32(3)])
+        let sc = cachedScale(1.0 / 16.0), epsA = cachedScale(eps), logA = cachedScale(logBase)
+        var rawCases = [(rawQ: MLXArray, rawK: MLXArray, v: MLXArray, g: MLXArray, seg: MLXArray)]()
+        rawCases.reserveCapacity(segs)
+        for i in 0 ..< segs {
+            let s = UInt64(0x5350_0000 + qL * 1024 + 8 * i)
+            let rawQ = MLXRandom.normal([1, qL, qH, 2 * headDim], key: MLXRandom.key(s))
+                .asType(dtype)[0..., 0..., 0..., ..<headDim]
+            let rawK = MLXRandom.normal([1, qL, kvH, headDim], key: MLXRandom.key(s + 1)).asType(dtype)
+            let v = MLXRandom.normal([1, kvH, qL, headDim], key: MLXRandom.key(s + 2)).asType(dtype)
+            let g = MLXRandom.normal([1, qL, qH, 2 * headDim], key: MLXRandom.key(s + 3))
+                .asType(dtype)[0..., 0..., 0..., ..<headDim]
+            let seg = MLXRandom.normal([2 * vo], key: MLXRandom.key(s + 4)).asType(dtype)
+            rawCases.append((rawQ, rawK, v, g, seg))
+        }
+        eval(rawCases.flatMap { [$0.rawQ, $0.rawK, $0.v, $0.g, $0.seg] } + [tab, meta, off, vbase, prev, sc, epsA, logA])
+        let lBase = launch(dtype: dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: true, fast: true)
+        let lPre = launch(
+            dtype: dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: true, fast: true,
+            rotaryDim: rotaryDim)
+        func sweep(_ alt: Bool) -> Double {
+            var outs = [MLXArray]()
+            outs.reserveCapacity(segs)
+            for c in rawCases {
+                if alt {
+                    outs.append(lPre([
+                        c.rawQ, c.rawK, c.v, c.g, c.seg, tab, off, meta, vbase, prev, sc,
+                        queryNorm, keyNorm, epsA, logA,
+                    ])[0])
+                } else {
+                    guard let p = prepare(c.rawQ, c.rawK, off) else { return 0 }
+                    outs.append(lBase([
+                        p.queries, p.keys, c.v, c.g, c.seg, tab, off, meta, vbase, prev, sc,
+                    ])[0])
+                }
+            }
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            eval(outs)
+            return Double(DispatchTime.now().uptimeNanoseconds - t0)
+        }
+        _ = sweep(false); _ = sweep(true)
+        var ratios = [Double]()
+        for t in 0 ..< 12 {
+            let af = t % 2 == 1
+            let a = sweep(af), b = sweep(!af)
+            if a > 0 && b > 0 { ratios.append(af ? a / b : b / a) }
+        }
+        guard !ratios.isEmpty else { return (false, 1.0) }
+        let med = ratios.sorted()[ratios.count / 2]
+        return (med < 0.985, med)
     }
 
     private static func raceFast16K(dtype: DType) -> (won: Bool, ratio: Double) {

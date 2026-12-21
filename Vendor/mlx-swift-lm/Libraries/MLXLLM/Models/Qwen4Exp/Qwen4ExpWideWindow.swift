@@ -571,7 +571,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
             func apply(_ a: [MLXArray], sums: MLXArray? = nil, packed shared: [MLXArray]? = nil) -> [MLXArray]? {
                 guard a.count == 4, bank.stream == .default,
                     a[0].dtype == .bfloat16, a[0].shape == [1, w, bank.k],
-                    let id = MatrixBank.key(a[1], a[2], a[3]), let table = bank.entries[id]
+                    let table = bank.table(a[1], a[2], a[3], inTrace: true)
                 else {
                     Qwen4ExpLaunchLog.eager("fragments", w) { "\(bank.k)x\(bank.n) missed" }
                     return nil
@@ -1039,7 +1039,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
 
         func project(_ a: [MLXArray], sums: MLXArray, packed: [MLXArray]? = nil) -> [MLXArray] {
             if let y = matrix?.apply(a, sums: sums, packed: packed) { note("fragments", a); return y }
-            if let tiled, let table = tiled.bank.lookup(a[2], a[3]) {
+            if let tiled, let table = tiled.bank.lookup(a[2], a[3], inTrace: true) {
                 let y = tiled.launch([a[0], a[1], table, sums])
                 if y.count == 1 { note("tiled sums", a); return y }
             }
@@ -1523,9 +1523,9 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
         func callAsFunction(_ a: [MLXArray], packed: [MLXArray]? = nil) -> [MLXArray]? {
             guard a.count == 10, kv.stream == .default, index.stream == .default,
                 a[0].dtype == .bfloat16, a[0].shape == [1, w, 2048],
-                let ki = MatrixBank.key(a[1], a[2], a[3]), let kt = kv.entries[ki],
-                let vi = MatrixBank.key(a[4], a[5], a[6]), let vt = kv.entries[vi],
-                let ii = MatrixBank.key(a[7], a[8], a[9]), let it = index.entries[ii],
+                let kt = kv.table(a[1], a[2], a[3], inTrace: true),
+                let vt = kv.table(a[4], a[5], a[6], inTrace: true),
+                let it = index.table(a[7], a[8], a[9], inTrace: true),
                 kt.count == 2, vt.count == 2, it.count == 2
             else {
                 Qwen4ExpLaunchLog.eager("kvi-fragments", w) { "missed" }
@@ -1876,10 +1876,10 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
                 x.shape == [1, query.w, 2048], x.dtype == .bfloat16,
                 let (q, qb, k, n) = asQ8(a.qProj), k == 2048, n == 8192,
                 let input = keyInputs(a, x),
-                let qid = MatrixBank.key(q.weight, q.scales, qb), let qp = query.bank.entries[qid],
-                let kid = MatrixBank.key(input[1], input[2], input[3]), let kp = other.kv.entries[kid],
-                let vid = MatrixBank.key(input[4], input[5], input[6]), let vp = other.kv.entries[vid],
-                let iid = MatrixBank.key(input[7], input[8], input[9]), let ip = other.index.entries[iid]
+                let qp = query.bank.table(q.weight, q.scales, qb, inTrace: true),
+                let kp = other.kv.table(input[1], input[2], input[3], inTrace: true),
+                let vp = other.kv.table(input[4], input[5], input[6], inTrace: true),
+                let ip = other.index.table(input[7], input[8], input[9], inTrace: true)
             else { return nil }
             var args = query.prep([x])
             guard args.count == 2 else { return nil }

@@ -298,9 +298,18 @@ enum Qwen4ExpHCFused {
 
     /// `DARKBLOOM_QWEN4_HC_UPMIX_READS_FIRST=0` keeps the quad's interleaved reads.
     private static let readsFirstUpmix = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UPMIX_READS_FIRST")
+    /// `DARKBLOOM_QWEN4_HC_QUAD_UPMIX_W2=0|race|force`: cold-race `quadUpmix`
+    /// (`qwen4_lane_sum<8>`, 1x weight read) against `HCUpmixLanes` (2x read) on `W=2`.
+    private static let quadUpmixW2Mode: String = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_QUAD_UPMIX_W2"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "race"
+        if ["0", "false", "off", "no"].contains(raw) { return "off" }
+        return raw == "force" ? "force" : "race"
+    }()
     /// `DARKBLOOM_QWEN4_HC_UPMIX_WIDTHS=234`: the widths offered the quad launch.
     private static let quadUpmixWidths: [Int] = {
-        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_UPMIX_WIDTHS"] ?? "34"
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_UPMIX_WIDTHS"]
+            ?? (quadUpmixW2Mode == "off" ? "34" : "234")
         return (2 ... 4).filter { raw.contains(String($0)) }
     }()
 
@@ -325,7 +334,7 @@ enum Qwen4ExpHCFused {
             #"T mine = T\(0\);\s*_Pragma\("clang loop unroll\(full\)"\)\s*"#
                 + #"for \(int i = 0; i < TOKENS \* 4; \+\+i\) \{ const T up = T\(simd_sum\(v\[i\]\)\); mine = lane == uint\(i\) \? up : mine; \}\s*"#
                 + #"v\[0\] = float\(mine\);"#,
-            "v[0] = float(T(qwen4_lane_sum<16>(v, lane)));", count: 1)
+            "v[0] = float(T(qwen4_lane_sum<TOKENS <= 2 ? 8 : 16>(v, lane)));", count: 1)
         Qwen4ExpLaneSums.report("qwen4_hc_upmix_act_quad_rf", applied: summed != nil)
         return summed
     }()
@@ -339,22 +348,32 @@ enum Qwen4ExpHCFused {
 
     static func preCheckQuadUpmix(_ mixers: [Qwen4ExpGatedResidual]) {
         launchCacheLock.withLock { quadUpmixLaunches = [:] }
-        guard quadUpmixEnabled, Device.defaultDevice().deviceType == .gpu, mixers.count == 3,
+        guard quadUpmixEnabled, Device.defaultDevice().deviceType == .gpu, mixers.count >= 3,
             Qwen4ExpHyperConnectionCompile.isEnabled(), isEnabled(), twoLaunch,
             Qwen4ExpHCHybrid.isEnabled(), Qwen4ExpHCHybrid.tokenGrouped,
             let original = groupedUpmixActKernel
         else { return }
         for width in quadUpmixWidths {
-            let key = UpmixLaunchKey(
+            let stockKey = UpmixLaunchKey(
                 kernel: ObjectIdentifier(original), tokens: width, hidden: 2048, hcCount: 4,
                 rows: 256, dtype: .bfloat16, bits: 8, groupSize: 64, packsPerThread: 2,
                 grouped: true)
+            let servingKernel =
+                Qwen4ExpHCUpmixLanes.verified
+                ? (Qwen4ExpHCUpmixLanes.kernel(act: true, grouped: true) ?? original) : original
+            let servingKey = UpmixLaunchKey(
+                kernel: ObjectIdentifier(servingKernel), tokens: width, hidden: 2048, hcCount: 4,
+                rows: 256, dtype: .bfloat16, bits: 8, groupSize: 64, packsPerThread: 2,
+                grouped: true)
+            let activeMixers = width == 2 ? Array(mixers.prefix(60)) : Array(mixers.prefix(3))
+            let minSamples = width == 2 ? min(48, activeMixers.count) : 3
             let selected = try? withError { error -> MLXFast.MLXFastKernel.Launch? in
                 var samples = [[MLXArray]]()
-                for (i, mixer) in mixers.enumerated() {
-                    let seed = UInt64(9100 + width * 16 + 4 * i)
-                    func sample(_ n: Int, _ offset: UInt64) -> MLXArray {
-                        MLXRandom.normal([1, width, n], key: MLXRandom.key(seed + offset))
+                samples.reserveCapacity(activeMixers.count)
+                for (i, mixer) in activeMixers.enumerated() {
+                    let seed = UInt64(9100 + width * 256 + 4 * i)
+                    func sample(_ n: Int, _ offset: UInt64, _ scale: Float = 1) -> MLXArray {
+                        (MLXRandom.normal([1, width, n], key: MLXRandom.key(seed + offset)) * scale)
                             .asType(.bfloat16)
                     }
                     let normed = sample(8192, 0)
@@ -366,12 +385,17 @@ enum Qwen4ExpHCFused {
                         actOnceWanted(
                             plan, tokens: width, tokenGrouped: nil, down: mixer.inputMixWeightDown,
                             injection: injection)
-                    else { return nil }
+                    else {
+                        if width == 2 { continue }
+                        return nil
+                    }
                     samples.append([
                         sample(260, 1), plan.up.weight, plan.up.scales, biases, normed, sample(256, 2),
                     ])
                 }
-                let reference = upmixLaunch(key, kernel: original, allowPair: false)
+                guard samples.count >= max(3, minSamples) else { return nil }
+                let stockReference = upmixLaunch(stockKey, kernel: original, allowPair: false)
+                let incumbent = upmixLaunch(servingKey, kernel: servingKernel, allowPair: true)
                 let candidate = quadUpmixKernel.prepare(
                     template: [("T", DType.bfloat16), ("TOKENS", width)],
                     grid: (32, 4 * 513, 1), threadGroup: (32, 4, 1),
@@ -379,15 +403,35 @@ enum Qwen4ExpHCFused {
                     outputDTypes: [.bfloat16, .bfloat16])
                 try error.check()
                 CBv2DeferredHostFill.resolveBeforeEvaluation()
-                for inputs in samples {
-                    let ref = reference(inputs)
+                var checkCases = Array(samples.prefix(3))
+                if width == 2 {
+                    let base = samples[0]
+                    for (si, scale) in [Float(0.05), 4.0].enumerated() {
+                        let s = UInt64(9190 + si * 4)
+                        let c = (MLXRandom.normal([1, 2, 260], key: MLXRandom.key(s)) * scale).asType(.bfloat16)
+                        let n = (MLXRandom.normal([1, 2, 8192], key: MLXRandom.key(s + 1)) * scale).asType(.bfloat16)
+                        let a = (MLXRandom.normal([1, 2, 256], key: MLXRandom.key(s + 2)) * scale).asType(.bfloat16)
+                        checkCases.append([c, base[1], base[2], base[3], n, a])
+                    }
+                }
+                for inputs in checkCases {
+                    let ref = stockReference(inputs)
+                    let inc = incumbent(inputs)
                     let got = candidate(inputs)
                     try error.check()
-                    guard ref.count == 2, got.count == 2, ref[0].shape == [1, width, 2048],
-                        ref[1].shape == [1, width, 4]
+                    guard ref.count == 2, inc.count == 2, got.count == 2,
+                        ref[0].shape == [1, width, 2048], ref[1].shape == [1, width, 4]
                     else { return nil }
-                    try checkedEval(ref, got)
+                    try checkedEval(ref + inc + got)
                     for (a, b) in zip(ref, got) {
+                        guard a.shape == b.shape, a.dtype == .bfloat16, b.dtype == .bfloat16
+                        else { return nil }
+                        let same = arrayEqual(a.view(dtype: .uint16), b.view(dtype: .uint16))
+                        try error.check()
+                        try checkedEval(same)
+                        guard same.item(Bool.self) else { return nil }
+                    }
+                    for (a, b) in zip(inc, got) {
                         guard a.shape == b.shape, a.dtype == .bfloat16, b.dtype == .bfloat16
                         else { return nil }
                         let same = arrayEqual(a.view(dtype: .uint16), b.view(dtype: .uint16))
@@ -397,6 +441,28 @@ enum Qwen4ExpHCFused {
                     }
                 }
                 try error.check()
+                if width == 2 && quadUpmixW2Mode != "force" {
+                    // Cold multi-layer race across >= 48 distinct mixers (> 107 MB, > 2x 48 MB SLC)
+                    // against the true serving incumbent (paired / HCUpmixLanes / stock).
+                    let nCold = samples.count
+                    let perStep = min(24, nCold)
+                    let faster = try Qwen4ExpKernelChoice.preferAlternative(
+                        "HC quad upmix cold rows=2 vs serving incumbent", outputs: perStep * 2,
+                        timeGraphConstruction: false, trials: 12, cutoff: 0.985
+                    ) { useQuad, i in
+                        var outs = [MLXArray]()
+                        outs.reserveCapacity(perStep * 2)
+                        for s in 0 ..< perStep {
+                            let idx = (i * perStep + s) % nCold
+                            let out = (useQuad ? candidate : incumbent)(samples[idx])
+                            try error.check()
+                            outs.append(contentsOf: out)
+                        }
+                        return outs
+                    }
+                    try error.check()
+                    return faster ? candidate : nil
+                }
                 return candidate
             }
             let chosen = selected ?? nil
@@ -2820,7 +2886,7 @@ private let readsFirstUpmixSource = """
     T stream_v = T(0);
     if (lt < uint(TOKENS)) stream_v = normed[lt * 8192 + column + ls * 2048];
     // v[4t + s]: this lane's term of token t, stream s.
-    float v[16] = {};
+    float v[TOKENS <= 2 ? 8 : 16] = {};
     _Pragma("clang loop unroll(full)")
     for (int t = 0; t < TOKENS; ++t) {
         const device packed_ushort4* a = (const device packed_ushort4*)(act + t * 256 + lane * 8);
@@ -4194,7 +4260,7 @@ extension Qwen4ExpHCFused {
             guard bank.stream == .default, a.count == 8,
                 a[0].shape == [1, width, 8192], a[0].dtype == .bfloat16,
                 a[7].shape == [width, 1024], a[7].dtype == .float32,
-                let key = Bank.key(a[1], a[2], a[3]), let table = bank.entries[key]
+                let table = bank.table(a[1], a[2], a[3], inTrace: true), table.count == 2
             else { return nil }
             return launch([a[0], table[0], table[1], a[4], a[5], a[6], a[7]])
         }
@@ -4296,7 +4362,7 @@ extension Qwen4ExpHCFused {
                 a[4].shape == [1, width, 8192], a[4].dtype == .bfloat16,
                 a[5].shape == [1, width, 256], a[5].dtype == .bfloat16,
                 a[6].shape == [width, 32], a[6].dtype == .float32,
-                let key = Bank.key(a[1], a[2], a[3]), let table = bank.entries[key]
+                let table = bank.table(a[1], a[2], a[3], inTrace: true), table.count == 2
             else { return nil }
             return launch([a[0], table[0], table[1], a[4], a[5], a[6]])
         }

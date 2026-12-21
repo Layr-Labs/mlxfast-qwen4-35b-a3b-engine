@@ -71,8 +71,17 @@ struct Qwen4ExpDraftListQMV {
     }()
 
     private struct Mode: Hashable {
-        let tail: Bool
+        let prefix: Int
+        let tailRows: Int
         let confidence: Bool
+    }
+
+    private static func tailRowCount(_ entries: MLXArray?) -> Int? {
+        guard let entries else { return 0 }
+        guard entries.dtype == .int32, entries.ndim == 1,
+            entries.dim(0) == 65 || entries.dim(0) == 129
+        else { return nil }
+        return entries.dim(0) - 1
     }
 
     private struct HeadBank {
@@ -88,6 +97,7 @@ struct Qwen4ExpDraftListQMV {
         let partial, finish: MLXFast.MLXFastKernel.Launch
         var rescore: MLXFast.MLXFastKernel.Launch?
         var fastRescore = false
+        var packedRescore = false
         let confidence, panel, sb20: Bool
         let tiles: Int
         var selfCand: Bool { tiles < 8 }
@@ -147,21 +157,23 @@ struct Qwen4ExpDraftListQMV {
     private var fusedPlans = [Mode: FusedPlan]()
     private var rescorePlans = [Mode: FusedPlan]()
 
-    func apply(_ x: MLXArray, entries: MLXArray?, confidence: Bool)
+    func apply(_ x: MLXArray, entries: MLXArray?, confidence: Bool, leading: Int = 49_152)
         -> (token: MLXArray, confidence: MLXArray?)?
     {
-        let mode = Mode(tail: entries != nil, confidence: confidence)
+        guard let tailRows = Self.tailRowCount(entries) else { return nil }
+        let mode = Mode(prefix: leading, tailRows: tailRows, confidence: confidence)
         guard stream == .default,
             Device.defaultDevice().deviceType == .gpu,
-            x.dtype == .bfloat16, x.ndim == 3, x.shape3 == (1, 1, 2048),
-            entries == nil || (entries?.dtype == .int32 && entries?.shape == [65])
+            x.dtype == .bfloat16, x.ndim == 3, x.shape3 == (1, 1, 2048)
         else { return nil }
         if let fused = fusedPlans[mode] {
             return fused.run(
                 x, bank: bank, prefixWeight: prefixWeight, factors: factors,
                 panelArr: panel, sb20Arr: sb20Panel, entries: entries)
         }
-        guard let launch = launches[mode], let p = project(launch, x, entries) else { return nil }
+        guard leading == 49_152, tailRows == 0 || tailRows == 64,
+            let launch = launches[mode], let p = project(launch, x, entries)
+        else { return nil }
         return Qwen4ExpDraftListPick.apply(
             p.prefix, tail: p.tail, entries: entries, confidence: confidence)
     }
@@ -171,14 +183,16 @@ struct Qwen4ExpDraftListQMV {
     /// `0x80000000 | column` for a finite winner, the column for a NaN, and
     /// `0xffffffff` for none). Nil when the fused plan did not win at load;
     /// callers then keep the existing unfused path.
-    func applyWithCandidates(_ x: MLXArray, entries: MLXArray?, confidence: Bool)
+    func applyWithCandidates(
+        _ x: MLXArray, entries: MLXArray?, confidence: Bool, leading: Int = 49_152
+    )
         -> (token: MLXArray, confidence: MLXArray?, candidatePeak: MLXArray, candidateBest: MLXArray)?
     {
-        let mode = Mode(tail: entries != nil, confidence: confidence)
+        guard let tailRows = Self.tailRowCount(entries) else { return nil }
+        let mode = Mode(prefix: leading, tailRows: tailRows, confidence: confidence)
         guard stream == .default,
             Device.defaultDevice().deviceType == .gpu,
             x.dtype == .bfloat16, x.ndim == 3, x.shape3 == (1, 1, 2048),
-            entries == nil || (entries?.dtype == .int32 && entries?.shape == [65]),
             let fused = fusedPlans[mode],
             let result = fused.runWithCandidates(
                 x, bank: bank, prefixWeight: prefixWeight, factors: factors,
@@ -192,13 +206,13 @@ struct Qwen4ExpDraftListQMV {
 
     /// Single-TG fused finish + Top-K + exact 6-bit pinned-head rescore.
     func applyRescored(
-        _ x: MLXArray, entries: MLXArray?, confidence: Bool, k: Int
+        _ x: MLXArray, entries: MLXArray?, confidence: Bool, k: Int, leading: Int = 49_152
     ) -> (token: MLXArray, confidence: MLXArray?)? {
         guard k > 0, k == rescoreK, let rescoreHead, stream == .default,
             Device.defaultDevice().deviceType == .gpu,
             x.dtype == .bfloat16, x.ndim == 3, x.shape3 == (1, 1, 2048),
-            entries == nil || (entries?.dtype == .int32 && entries?.shape == [65]),
-            let plan = rescorePlans[Mode(tail: entries != nil, confidence: confidence)]
+            let tailRows = Self.tailRowCount(entries),
+            let plan = rescorePlans[Mode(prefix: leading, tailRows: tailRows, confidence: confidence)]
         else { return nil }
         return plan.runRescored(
             x, bank: bank, prefixWeight: prefixWeight, factors: factors,
@@ -334,8 +348,9 @@ struct Qwen4ExpDraftListQMV {
 
                 // Both paths start with ready views and tail gathers. Include graph
                 // construction, both projections, selection and the optional gate.
+                let canonicalTail = listed ? 64 : 0
                 for confidence in [false, true] where !confidence || confidenceGate {
-                    let mode = Mode(tail: listed, confidence: confidence)
+                    let mode = Mode(prefix: 49_152, tailRows: canonicalTail, confidence: confidence)
                     plan.launches[mode] = launch
                     let faster = try Qwen4ExpKernelChoice.preferAlternative(
                         "draft Q4 tail=\(listed) confidence=\(confidence)",
@@ -378,7 +393,7 @@ struct Qwen4ExpDraftListQMV {
                     })
                 {
                     for confidence in [false, true] where !confidence || confidenceGate {
-                        let mode = Mode(tail: listed, confidence: confidence)
+                        let mode = Mode(prefix: 49_152, tailRows: canonicalTail, confidence: confidence)
                         let incumbent = plan.launches[mode]
                         var trialPlan = plan
                         trialPlan.launches[mode] = staged
@@ -450,7 +465,7 @@ struct Qwen4ExpDraftListQMV {
                                         .utf8))
                             continue
                         }
-                        let mode = Mode(tail: listed, confidence: confidence)
+                        let mode = Mode(prefix: 49_152, tailRows: canonicalTail, confidence: confidence)
                         let incumbent = plan.launches[mode]
                         var trialPlan = plan
                         trialPlan.fusedPlans[mode] = cand
@@ -546,6 +561,147 @@ struct Qwen4ExpDraftListQMV {
                     }
                 }
             }
+            // Reuse the exact same SB20/panel/factors buffers (zero extra weight RAM)
+            // for depth-tapered prefixes (e.g. 32,768 / 24,576) and 128-ID LRU tails,
+            // bit-checking every cloned mode before exposing it.
+            let extraPrefixes = Array(
+                Set(Qwen4ExpDraftDepthList.rows).filter {
+                    $0 != 49_152 && $0 > 0 && $0 < 49_152 && $0 % 256 == 0
+                }
+            ).sorted()
+            let allPrefixes = [49_152] + extraPrefixes
+            let tailSizes = Qwen4ExpDraftDepthList.maximumIDs >= 128 ? [0, 64, 128] : [0, 64]
+            if fusedEnabled && (!extraPrefixes.isEmpty || tailSizes.contains(128)) {
+                let scaleXs: [MLXArray] = [Float(0.05), 0.5, 4.0].enumerated().map { idx, sc in
+                    (MLXRandom.normal([1, 1, 2048], key: MLXRandom.key(UInt64(0x5144_7001 + idx)))
+                        * sc).asType(.bfloat16)
+                }
+                let zeroX = MLXArray.zeros([1, 1, 2048], dtype: .bfloat16)
+                let nanX = MLXArray([Float.nan] + [Float](repeating: 0.25, count: 2047))
+                    .reshaped(1, 1, 2048).asType(.bfloat16)
+                try checkedEval(scaleXs + [zeroX, nanX])
+                for p in allPrefixes {
+                    let pBank = p == 49_152
+                        ? prefix
+                        : Bank(
+                            weight: low.weight[0 ..< p], scales: low.scales[0 ..< p],
+                            biases: biases[0 ..< p])
+                    for t in tailSizes where !(p == 49_152 && t <= 64) {
+                        let counts: [Int] = t == 0 ? [0] : (t == 64 ? [1, 11, 64] : [1, 65, 128])
+                        var verifyProbes = [Probe]()
+                        for (ci, cnt) in counts.enumerated() {
+                            verifyProbes.append(Probe(
+                                x: scaleXs[ci % scaleXs.count], bank: bank, count: cnt,
+                                prefixRows: p, tailCapacity: t))
+                        }
+                        if t == 0 {
+                            verifyProbes.append(Probe(
+                                x: scaleXs[1], bank: bank, count: 0, prefixRows: p, tailCapacity: 0))
+                            verifyProbes.append(Probe(
+                                x: scaleXs[2], bank: bank, count: 0, prefixRows: p, tailCapacity: 0))
+                        }
+                        let edgeCount = counts.last ?? 0
+                        verifyProbes.append(Probe(
+                            x: zeroX, bank: bank, count: edgeCount, prefixRows: p, tailCapacity: t))
+                        verifyProbes.append(Probe(
+                            x: nanX, bank: bank, count: edgeCount, prefixRows: p, tailCapacity: t))
+                        try error.check()
+                        var verifyStocks = [Projection]()
+                        verifyStocks.reserveCapacity(verifyProbes.count)
+                        for vp in verifyProbes {
+                            verifyStocks.append(vp.stock(pBank))
+                            try error.check()
+                        }
+                        for confidence in [false, true] where !confidence || confidenceGate {
+                            let baseMode = Mode(
+                                prefix: 49_152, tailRows: t > 0 ? 64 : 0, confidence: confidence)
+                            let newMode = Mode(prefix: p, tailRows: t, confidence: confidence)
+                            if let winFused = plan.fusedPlans[baseMode] {
+                                let cloned = makeFusedPlan(
+                                    listed: t > 0, confidence: confidence, maxRow: low.rows - 1,
+                                    tiles: winFused.tiles, panel: winFused.panel, sb20: winFused.sb20,
+                                    prefix: p, tailRows: t)
+                                var allOk = true
+                                for (vp, vs) in zip(verifyProbes, verifyStocks) where allOk {
+                                    guard let alt = cloned.run(
+                                        vp.x, bank: bank, prefixWeight: prefix.weight, factors: pairs,
+                                        panelArr: panelArr, sb20Arr: sb20Arr, entries: vp.entries),
+                                        (try? vp.checkFused(vs, alt: alt, confidence: confidence)) == true
+                                    else { allOk = false; break }
+                                }
+                                if allOk { plan.fusedPlans[newMode] = cloned }
+                            }
+                            if let headBank = verifiedHead, rescoreK > 0,
+                                let winRescore = plan.rescorePlans[baseMode]
+                            {
+                                let confMode = confidence ? rescoreConfMode : .stock
+                                let baseBuilt = makeFusedPlan(
+                                    listed: t > 0, confidence: confidence, maxRow: low.rows - 1,
+                                    tiles: winRescore.tiles, panel: winRescore.panel, sb20: winRescore.sb20,
+                                    prefix: p, tailRows: t)
+                                // Bit-check baseBuilt against stock on every probe BEFORE referenceRescore.
+                                var baseOk = true
+                                for (vp, vs) in zip(verifyProbes, verifyStocks) where baseOk {
+                                    guard let alt = baseBuilt.run(
+                                        vp.x, bank: bank, prefixWeight: prefix.weight, factors: pairs,
+                                        panelArr: panelArr, sb20Arr: sb20Arr, entries: vp.entries),
+                                        (try? vp.checkFused(vs, alt: alt, confidence: confidence)) == true
+                                    else { baseOk = false; break }
+                                }
+                                guard baseOk else { continue }
+                                var trial = baseBuilt
+                                trial.fastRescore = winRescore.fastRescore
+                                trial.packedRescore = winRescore.packedRescore
+                                trial.rescore = makeRescoreLaunch(
+                                    listed: t > 0, confidence: confidence, vocab: headBank.vocab,
+                                    k: rescoreK, tiles: winRescore.tiles, confMode: confMode,
+                                    fast: winRescore.fastRescore, packed: winRescore.packedRescore,
+                                    prefix: p, tailRows: t)
+                                var rescoreOk = true
+                                for vp in verifyProbes where rescoreOk {
+                                    guard let ref = referenceRescore(
+                                        x: vp.x, fused: baseBuilt, bank: bank, prefixWeight: prefix.weight,
+                                        factors: pairs, panelArr: panelArr, sb20Arr: sb20Arr,
+                                        entries: vp.entries, head: headBank, k: rescoreK, prefix: p),
+                                        let alt = trial.runRescored(
+                                            vp.x, bank: bank, prefixWeight: prefix.weight, factors: pairs,
+                                            panelArr: panelArr, sb20Arr: sb20Arr, entries: vp.entries,
+                                            head: headBank)
+                                    else { rescoreOk = false; break }
+                                    try checkedEval(
+                                        [ref.token, ref.fusedToken, alt.token]
+                                            + [ref.confidence, alt.confidence].compactMap { $0 })
+                                    let refTok = ref.token.item(Int32.self)
+                                    var match = refTok == alt.token.item(Int32.self)
+                                    if match && confidence {
+                                        if let rp = ref.confidence?.item(Float.self),
+                                            let ap = alt.confidence?.item(Float.self)
+                                        {
+                                            let flipped = refTok != ref.fusedToken.item(Int32.self)
+                                            let close = (rp.isNaN && ap.isNaN) || (!rp.isNaN && !ap.isNaN && (
+                                                !baseBuilt.selfCand ? rp.bitPattern == ap.bitPattern
+                                                : (rp.isFinite && ap.isFinite && abs(rp - ap) <= max(Float(1e-8), 1e-5 * max(abs(rp), abs(ap))))))
+                                            switch confMode {
+                                            case .stock: match = close
+                                            case .flipP4: match = (!flipped || rp.isNaN) ? close : (ap.isFinite && ap >= 0 && ap <= 0.5 + 1e-5 && ap <= rp + 1e-5)
+                                            case .minP6: match = rp.isNaN ? ap.isNaN : (ap.isFinite && ap >= 0 && ap <= rp + 1e-5)
+                                            case .minP4P6: match = rp.isNaN ? ap.isNaN : (ap.isFinite && ap >= 0 && ap <= rp + 1e-5 && (!flipped || ap <= 0.5 + 1e-5))
+                                            case .nan: match = flipped ? ap.isNaN : close
+                                            }
+                                        } else {
+                                            match = false
+                                        }
+                                    }
+                                    if !match { rescoreOk = false }
+                                }
+                                if rescoreOk { plan.rescorePlans[newMode] = trial }
+                            }
+                        }
+                    }
+                }
+                FileHandle.standardError.write(Data(
+                    "[qwen4-draft-taper] prepared prefixes=\(allPrefixes) tails=\(tailSizes) fused=\(plan.fusedPlans.count) rescore=\(plan.rescorePlans.count)\n".utf8))
+            }
             let usesPanel = plan.fusedPlans.values.contains(where: { $0.panel && !$0.sb20 }) || plan.rescorePlans.values.contains(where: { $0.panel && !$0.sb20 })
             let usesSB20 = plan.fusedPlans.values.contains(where: \.sb20) || plan.rescorePlans.values.contains(where: \.sb20)
             let usesFactors = !plan.launches.isEmpty || plan.fusedPlans.values.contains(where: { !$0.panel }) || plan.rescorePlans.values.contains(where: { !$0.panel })
@@ -568,19 +724,22 @@ struct Qwen4ExpDraftListQMV {
         let entries: MLXArray?
         let tail: Bank?
 
-        init(x: MLXArray, bank: Bank, count: Int) {
+        init(
+            x: MLXArray, bank: Bank, count: Int, prefixRows: Int = 49_152, tailCapacity: Int = 64
+        ) {
             self.x = x
             guard count > 0 else {
                 entries = nil
                 tail = nil
                 return
             }
+            let cap = max(64, ((max(count, tailCapacity) + 63) / 64) * 64)
             var ids = [Int32]()
-            ids.reserveCapacity(64)
-            let span = bank.weight.dim(0) - 49_153
+            ids.reserveCapacity(cap)
+            let span = bank.weight.dim(0) - prefixRows - 1
             let denom = max(1, count - 1)
-            for i in 0 ..< 64 {
-                ids.append(Int32(49_152 + min(i, count - 1) * span / denom))
+            for i in 0 ..< cap {
+                ids.append(Int32(prefixRows + min(i, count - 1) * span / denom))
             }
             let values = MLXArray([Int32(count)] + ids)
             let index = values[1...]
@@ -648,25 +807,29 @@ struct Qwen4ExpDraftListQMV {
         }
     }
 
-    private static func fusedParts(listed: Bool, tiles: Int) -> Int {
-        49_152 / (tiles * 32) + (listed ? (tiles == 1 ? 2 : 1) : 0)
+    private static func fusedParts(prefix: Int = 49_152, tailRows: Int, tiles: Int) -> Int {
+        prefix / (tiles * 32) + (tailRows > 0 ? (tailRows + tiles * 32 - 1) / (tiles * 32) : 0)
     }
 
     private static func makeFusedPlan(
-        listed: Bool, confidence: Bool, maxRow: Int, tiles: Int = 8, panel: Bool = false, sb20: Bool = false
+        listed: Bool, confidence: Bool, maxRow: Int, tiles: Int = 8, panel: Bool = false,
+        sb20: Bool = false, prefix: Int = 49_152, tailRows: Int? = nil
     ) -> FusedPlan {
-        let parts = fusedParts(listed: listed, tiles: tiles), selfCand = tiles < 8
+        let effectiveTail = tailRows ?? (listed ? 64 : 0)
+        let hasTail = effectiveTail > 0
+        let parts = fusedParts(prefix: prefix, tailRows: effectiveTail, tiles: tiles)
+        let selfCand = tiles < 8
         let magic = Qwen4ExpMagicDecodeExt.draftList
         let body = Qwen4ExpMagicDecodeExt.draftListText(
-            fusedPartialSource(listed: listed, confidence: confidence, tiles: tiles, panel: panel, sb20: sb20),
+            fusedPartialSource(listed: hasTail, confidence: confidence, tiles: tiles, panel: panel, sb20: sb20),
             on: magic)
         let sfx = (sb20 ? "_sb20" : (panel ? "_panel" : "")) + (tiles == 8 ? "" : "_t\(tiles)")
-            + (listed ? "_tail" : "") + (confidence ? "_gate" : "")
+            + (hasTail ? "_tail" : "") + (confidence ? "_gate" : "")
         let inNames = sb20
-            ? (["x", "panel", "sb_pkts", "sb_meta"] + (listed ? ["w", "scales", "biases", "entries"] : []))
+            ? (["x", "panel", "sb_pkts", "sb_meta"] + (hasTail ? ["w", "scales", "biases", "entries"] : []))
             : (panel
-                ? (["x", "panel"] + (listed ? ["w", "scales", "biases", "entries"] : []))
-                : (["x", "w", "pairs"] + (listed ? ["scales", "biases", "entries"] : [])))
+                ? (["x", "panel"] + (hasTail ? ["w", "scales", "biases", "entries"] : []))
+                : (["x", "w", "pairs"] + (hasTail ? ["scales", "biases", "entries"] : [])))
         let hdr = (magic ? Qwen4ExpMagicDecodeExt.function + "\n" : "")
             + (sb20 ? Qwen4ExpSB20Interleaved.decodeHeader : "")
         let outNames = (confidence ? ["out_peak", "out_best", "out_sum"] : ["out_peak", "out_best"])
@@ -681,17 +844,22 @@ struct Qwen4ExpDraftListQMV {
             outputNames: outNames, source: body,
             header: hdr, ensureRowContiguous: true
         ).prepare(
-            template: [("T", DType.bfloat16), ("MAX_ROW", maxRow), ("PREFIX", 49_152), ("TILES_PER_TG", tiles)],
+            template: [
+                ("T", DType.bfloat16), ("MAX_ROW", maxRow), ("PREFIX", prefix),
+                ("TILES_PER_TG", tiles), ("TAIL_ROWS", max(effectiveTail, 64)),
+            ],
             grid: (32, 8, parts), threadGroup: (32, 8, 1),
             outputShapes: outShapes, outputDTypes: outDTypes)
-        let finishSfx = (tiles == 8 ? "" : "_t\(tiles)") + (listed ? "_tail" : "") + (confidence ? "_gate" : "")
+        let finishSfx = (tiles == 8 ? "" : "_t\(tiles)") + (hasTail ? "_tail" : "") + (confidence ? "_gate" : "")
         let finish = MLXFast.metalKernel(
             name: "qwen4_draft_list_fused_finish\(finishSfx)",
-            inputNames: ["out_peak", "out_best"] + (confidence ? ["out_sum"] : []) + (listed ? ["entries"] : []),
+            inputNames: ["out_peak", "out_best"] + (confidence ? ["out_sum"] : []) + (hasTail ? ["entries"] : []),
             outputNames: confidence ? ["token", "probability"] : ["token"],
-            source: fusedFinishSource(listed: listed, confidence: confidence)
+            source: fusedFinishSource(listed: hasTail, confidence: confidence)
         ).prepare(
-            template: listed ? [("PARTS", parts), ("PREFIX", 49_152)] : [("PARTS", parts)],
+            template: hasTail
+                ? [("PARTS", parts), ("PREFIX", prefix), ("TAIL_LIMIT", 1 + effectiveTail)]
+                : [("PARTS", parts)],
             grid: (32, 1, 1), threadGroup: (32, 1, 1),
             outputShapes: confidence ? [[1], [1]] : [[1]],
             outputDTypes: confidence ? [.int32, .float32] : [.int32])
@@ -801,6 +969,7 @@ struct Qwen4ExpDraftListQMV {
                     listed: listed, confidence: confidence, vocab: head.vocab,
                     k: k, tiles: cur.tiles, confMode: confMode, fast: true, packed: packed)
                 fastTrial.fastRescore = true
+                fastTrial.packedRescore = packed
                 if try checkRescore(fastTrial, base: cur) {
                     let fTag = cur.sb20 ? "sb20_t" : (cur.panel ? "panel_t" : "t")
                     let fLabel = "draft Q4 rescore \(packed ? "packed" : "v2") \(fTag)\(cur.tiles) tail=\(listed) confidence=\(confidence) k=\(k)"
@@ -828,7 +997,8 @@ struct Qwen4ExpDraftListQMV {
 
     private static func referenceRescore(
         x: MLXArray, fused: FusedPlan, bank: Bank, prefixWeight: MLXArray, factors: MLXArray,
-        panelArr: MLXArray?, sb20Arr: SB20Panel?, entries: MLXArray?, head: HeadBank, k: Int
+        panelArr: MLXArray?, sb20Arr: SB20Panel?, entries: MLXArray?, head: HeadBank, k: Int,
+        prefix: Int = 49_152
     ) -> (token: MLXArray, confidence: MLXArray?, fusedToken: MLXArray)? {
         guard
             let r = fused.runWithCandidates(
@@ -842,8 +1012,8 @@ struct Qwen4ExpDraftListQMV {
         let cols = take(r.candidateBest, argPartition(-peaks, kth: tk - 1)[0 ..< tk]) & MLXArray(UInt32(0x7fff_ffff))
         let topIDs: MLXArray
         if let entries {
-            let isP = cols .< MLXArray(UInt32(49_152))
-            let ti = MLX.where(isP, MLXArray(UInt32(0)), cols - UInt32(49_152) + UInt32(1))
+            let isP = cols .< MLXArray(UInt32(prefix))
+            let ti = MLX.where(isP, MLXArray(UInt32(0)), cols - UInt32(prefix) + UInt32(1))
             let st = MLX.where(ti .< MLXArray(UInt32(entries.size)), ti, MLXArray(UInt32(0)))
             topIDs = MLX.where(isP, cols, take(entries, st.asType(.int32))).asType(.int32)
         } else {
@@ -862,24 +1032,29 @@ struct Qwen4ExpDraftListQMV {
 
     private static func makeRescoreLaunch(
         listed: Bool, confidence: Bool, vocab: Int, k: Int, tiles: Int,
-        confMode: RescoreConfMode, fast: Bool = false, packed: Bool = false
+        confMode: RescoreConfMode, fast: Bool = false, packed: Bool = false,
+        prefix: Int = 49_152, tailRows: Int? = nil
     ) -> MLXFast.MLXFastKernel.Launch {
-        let parts = fusedParts(listed: listed, tiles: tiles), selfCand = tiles < 8
+        let effectiveTail = tailRows ?? (listed ? 64 : 0)
+        let hasTail = effectiveTail > 0
+        let parts = fusedParts(prefix: prefix, tailRows: effectiveTail, tiles: tiles), selfCand = tiles < 8
         let sfx = (packed ? "_rank16" : (fast ? "_v2" : "")) + (tiles == 8 ? "" : "_t\(tiles)")
-            + (listed ? "_tail" : "") + (confidence ? "_gate" + confMode.suffix : "")
+            + (hasTail ? "_tail" : "") + (confidence ? "_gate" + confMode.suffix : "")
         let ins = ["x", "out_peak", "out_best"] + (confidence ? ["out_sum"] : [])
-            + ["cand_peak", "cand_best", "head_w", "head_s", "head_b"] + (listed ? ["entries"] : [])
+            + ["cand_peak", "cand_best", "head_w", "head_s", "head_b"] + (hasTail ? ["entries"] : [])
         return MLXFast.metalKernel(
             name: "qwen4_draft_rescore_fused\(sfx)", inputNames: ins,
             outputNames: confidence ? ["token", "probability"] : ["token"],
             source: fast
-                ? rescoreFusedFastSource(listed: listed, confidence: confidence, confMode: confMode, selfCand: selfCand, packed: packed)
-                : rescoreFusedSource(listed: listed, confidence: confidence, confMode: confMode, selfCand: selfCand),
+                ? rescoreFusedFastSource(listed: hasTail, confidence: confidence, confMode: confMode, selfCand: selfCand, packed: packed)
+                : rescoreFusedSource(listed: hasTail, confidence: confidence, confMode: confMode, selfCand: selfCand),
             header: fast ? Qwen4ExpMagicDecodeExt.function : "",
             ensureRowContiguous: true
         ).prepare(
-            template: [("T", DType.bfloat16), ("PARTS", parts), ("N_CAND", selfCand ? parts : parts * 8),
-                       ("PREFIX", 49_152), ("VOCAB", vocab), ("K", k)],
+            template: [
+                ("T", DType.bfloat16), ("PARTS", parts), ("N_CAND", selfCand ? parts : parts * 8),
+                ("PREFIX", prefix), ("TAIL_LIMIT", 1 + effectiveTail), ("VOCAB", vocab), ("K", k),
+            ],
             grid: (32, 8, 1), threadGroup: (32, 8, 1),
             outputShapes: confidence ? [[1], [1]] : [[1]],
             outputDTypes: confidence ? [.int32, .float32] : [.int32])
@@ -887,7 +1062,7 @@ struct Qwen4ExpDraftListQMV {
 
     private static func mapColExpr(_ col: String, dest: String, listed: Bool) -> String {
         listed
-            ? "const uint ti = 1u + \(col) - uint(PREFIX); \(dest) = \(col) < uint(PREFIX) ? int(\(col)) : (ti < 65u ? entries[ti] : entries[0]);"
+            ? "const uint ti = 1u + \(col) - uint(PREFIX); \(dest) = \(col) < uint(PREFIX) ? int(\(col)) : (ti < uint(TAIL_LIMIT) ? entries[ti] : entries[0]);"
             : "\(dest) = int(\(col));"
     }
 
@@ -1410,7 +1585,7 @@ if (sg == 0u && lane == 0u) {
     ) -> String {
         let tailLoopHead = tiles == 1
             ? "const uint off = (tgBase - uint(PREFIX)) + simd * 4u;\n          if (off < cnt) {"
-            : "for (uint tile = 0; tile < 2u; ++tile) {\n            const uint off = tile * 32u + simd * 4u;\n            if (off >= cnt) break;"
+            : "const uint tailBase = tgBase - uint(PREFIX);\n          for (uint tile = 0u; tile < uint(TILES_PER_TG) && tailBase + tile * 32u < uint(TAIL_ROWS); ++tile) {\n            const uint off = tailBase + tile * 32u + simd * 4u;\n            if (off >= cnt) break;"
         let tail = listed ? """
         } else {
           const uint cnt = uint(entries[0]);

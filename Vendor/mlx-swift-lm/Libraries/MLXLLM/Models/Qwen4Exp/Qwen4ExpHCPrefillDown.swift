@@ -71,7 +71,12 @@ enum Qwen4ExpHCPrefillDown {
         let downBF16: MLXArray
         let injectBF16: MLXArray
         let packed: Bool
+        let w8Panel: Bool
     }
+    /// 0-TGP 128B-aligned W8 NAX panels for single-launch `hc_down + silu + inject`
+    /// (`170 MB` vs `335 MB` BF16; eliminates 80 `sumSiluVec4` launches + 336 MB FP32 `part`).
+    /// Kill: `DARKBLOOM_QWEN4_HC_PREFILL_W8_PANEL=0`.
+    private static let w8PanelEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_PREFILL_W8_PANEL")
     nonisolated(unsafe) private static var residentTable: [ObjectIdentifier: ResidentEntry] = [:]
 
     private static func residentEntry(down: Linear, inject: Linear) -> ResidentEntry? {
@@ -114,7 +119,7 @@ enum Qwen4ExpHCPrefillDown {
     /// rows `[1, T, 4]`, or nil when the launch does not serve this window.
     static func project(_ normed: MLXArray, down: Linear, inject: Linear) -> (MLXArray, MLXArray)? {
         guard enabled else { return nil }
-        if Qwen4ExpHCPrefillNax.residentEnabled,
+        if (Qwen4ExpHCPrefillNax.residentEnabled || w8PanelEnabled),
             normed.ndim == 3, normed.dim(0) == 1, normed.dim(1) == 512, normed.dim(2) == 8192,
             normed.dtype == .bfloat16, Qwen4ExpHCPrefillNax.available,
             let entry = residentEntry(down: down, inject: inject)
@@ -125,7 +130,8 @@ enum Qwen4ExpHCPrefillDown {
             {
                 let out = runDirect(
                     normed.reshaped([512, 8192]),
-                    downBF16: entry.downBF16, injectBF16: entry.injectBF16, packed: entry.packed)
+                    downBF16: entry.downBF16, injectBF16: entry.injectBF16,
+                    packed: entry.packed, w8Panel: entry.w8Panel)
                 if out.count == 2 {
                     return (out[0].reshaped([1, 512, 256]), out[1].reshaped([1, 512, 4]))
                 }
@@ -146,7 +152,8 @@ enum Qwen4ExpHCPrefillDown {
     }
 
     private static func runDirect(
-        _ x2d: MLXArray, downBF16: MLXArray, injectBF16: MLXArray, packed: Bool = false
+        _ x2d: MLXArray, downBF16: MLXArray, injectBF16: MLXArray,
+        packed: Bool = false, w8Panel: Bool = false
     ) -> [MLXArray] {
         let rows: Int = x2d.dim(0)
         let tiles: Int = (256 / 64) * (rows / 16)
@@ -154,7 +161,7 @@ enum Qwen4ExpHCPrefillDown {
         let tpl: [(String, any KernelTemplateArg)] = [
             ("T", DType.bfloat16), ("P", 4), ("IP", 32), ("S", 4), ("KI", 8192),
         ]
-        let kernel = packed ? packedJoint : directJoint
+        let kernel = w8Panel ? packedJointW8 : (packed ? packedJoint : directJoint)
         return kernel(
             [x2d, downBF16, injectBF16],
             template: tpl,
@@ -323,7 +330,9 @@ enum Qwen4ExpHCPrefillDown {
     static func prepareResident(_ layers: [Qwen4ExpDecoderLayer]) {
         lock.withLock { residentTable = [:] }
         let state = lock.withLock { (verified, jointMode, useVecSilu) }
-        guard enabled, Qwen4ExpHCPrefillNax.residentEnabled, state.0,
+        let wantBF16 = Qwen4ExpHCPrefillNax.residentEnabled
+        let wantW8 = !wantBF16 && w8PanelEnabled
+        guard enabled, (wantBF16 || wantW8), state.0,
             Qwen4ExpHCPrefillNax.available, Device.defaultDevice().deviceType == .gpu
         else { return }
         if Qwen4ExpAffineQMM.isEnabled(),
@@ -356,7 +365,7 @@ enum Qwen4ExpHCPrefillDown {
         }
         guard !candidates.isEmpty else { return }
 
-        let bankBytes: Int = (256 + 4) * 8192 * 2
+        let bankBytes: Int = wantW8 ? (8 * 128 * 544 * 4 + 4 * 8192 * 2) : (256 + 4) * 8192 * 2
         // Every bank, so that the weights come from memory as in the prompt pass.
         let raceCount: Int = candidates.count
         let curMode: Int = state.1
@@ -372,16 +381,20 @@ enum Qwen4ExpHCPrefillDown {
 
             func expandCandidate(_ c: Candidate) throws -> (MLXArray, MLXArray)? {
                 guard Qwen4ExpHCPrefillNax.residentMemoryFits(bytes: bankBytes),
-                    let dBF = Qwen4ExpHCPrefillNax.expandBytesG64(
-                        weight: c.downBank.weight, scales: c.downBank.scales,
-                        biases: c.downBank.biases, rows: 256, cols: 8192),
+                    let dW = wantW8
+                        ? Qwen4ExpPrefillDense.packW8Raw(
+                            weight: c.downBank.weight, scales: c.downBank.scales,
+                            biases: c.downBank.biases, n: 256, k: 8192)
+                        : Qwen4ExpHCPrefillNax.expandBytesG64(
+                            weight: c.downBank.weight, scales: c.downBank.scales,
+                            biases: c.downBank.biases, rows: 256, cols: 8192),
                     let iBF = Qwen4ExpHCPrefillNax.expandBytesG64(
                         weight: c.injectBank.weight, scales: c.injectBank.scales,
                         biases: c.injectBank.biases, rows: 4, cols: 8192)
                 else { return nil }
-                try checkedEval(dBF, iBF)
+                try checkedEval(dW, iBF)
                 try fault.check()
-                return (dBF, iBF)
+                return (dW, iBF)
             }
 
             func runOld(_ c: Candidate) -> [MLXArray] {
@@ -393,9 +406,10 @@ enum Qwen4ExpHCPrefillDown {
             }
 
             func verifyCandidate(
-                _ c: Candidate, dBF: MLXArray, iBF: MLXArray, alsoMLX: Bool, packed: Bool = false
+                _ c: Candidate, dBF: MLXArray, iBF: MLXArray, alsoMLX: Bool,
+                packed: Bool = false, w8Panel: Bool = false
             ) throws -> Bool {
-                let got = runDirect(x2, downBF16: dBF, injectBF16: iBF, packed: packed)
+                let got = runDirect(x2, downBF16: dBF, injectBF16: iBF, packed: packed, w8Panel: w8Panel)
                 let ref = runOld(c)
                 try fault.check()
                 guard got.count == 2, ref.count == 2 else { return false }
@@ -428,7 +442,7 @@ enum Qwen4ExpHCPrefillDown {
                 let c = candidates[idx]
                 guard let (dBF, iBF) = try expandCandidate(c) else { break }
                 // One mismatch means the kernel is not exact: install nothing.
-                guard try verifyCandidate(c, dBF: dBF, iBF: iBF, alsoMLX: idx == 0) else {
+                guard try verifyCandidate(c, dBF: dBF, iBF: iBF, alsoMLX: idx == 0, w8Panel: wantW8) else {
                     raceSummary = "bit-mismatch on bank \(idx)"
                     return false
                 }
@@ -444,7 +458,7 @@ enum Qwen4ExpHCPrefillDown {
                 outs.reserveCapacity(raceItems.count * 2)
                 for (c, dBF, iBF) in raceItems {
                     let pair: [MLXArray] = alt
-                        ? runDirect(x2, downBF16: dBF, injectBF16: iBF)
+                        ? runDirect(x2, downBF16: dBF, injectBF16: iBF, w8Panel: wantW8)
                         : runOld(c)
                     guard pair.count == 2 else { throw Qwen4ExpHCPrefillNax.ResidentRaceAbort() }
                     outs.append(contentsOf: pair)
@@ -461,7 +475,7 @@ enum Qwen4ExpHCPrefillDown {
             // path won. Keep only the winner's weights after this race.
             var packed: [MLXArray] = []
             var usePacked = false
-            if Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_DOWN_PACKED") {
+            if !wantW8, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_DOWN_PACKED") {
                 for (idx, item) in raceItems.enumerated() {
                     guard Qwen4ExpHCPrefillNax.residentMemoryFits(bytes: bankBytes) else { break }
                     let w = packDown(item.1)
@@ -499,7 +513,7 @@ enum Qwen4ExpHCPrefillDown {
                 let (c, dBF, iBF) = item
                 installed[ObjectIdentifier(c.down)] = ResidentEntry(
                     down: c.down, inject: c.inject, downBF16: usePacked ? packed[idx] : dBF,
-                    injectBF16: iBF, packed: usePacked)
+                    injectBF16: iBF, packed: usePacked, w8Panel: wantW8)
             }
             return !installed.isEmpty
         }) ?? false
@@ -509,7 +523,7 @@ enum Qwen4ExpHCPrefillDown {
         }
         let count: Int = ok ? installed.count : 0
         FileHandle.standardError.write(
-            Data("[qwen4-hc-down-inject] resident BF16 \(count)/\(candidates.count) (\(raceSummary))\n".utf8))
+            Data("[qwen4-hc-down-inject] \(wantW8 ? "W8 panel" : "resident BF16") \(count)/\(candidates.count) (\(raceSummary))\n".utf8))
     }
 
     // MLX quantized_nax.h, QuantizedBlockLoaderStaged for 8-bit 64 x 64 tiles
@@ -558,6 +572,140 @@ enum Qwen4ExpHCPrefillDown {
         source: packedJointSource,
         header: Qwen4ExpHCPrefillNax.header + "#include <metal_simdgroup_matrix>\n",
         ensureRowContiguous: true)
+
+    /// 0-TGP 128B-aligned W8 NAX panel variant of `packedJoint` (170 MB vs 335 MB BF16).
+    private static let packedJointW8 = MLXFast.metalKernel(
+        name: "qwen4_hc_down_inject_packed_w8",
+        inputNames: ["x", "dw", "iw"],
+        outputNames: ["act", "raw"],
+        source: packedJointW8Source,
+        header: Qwen4ExpHCPrefillNax.header + "#include <metal_simdgroup_matrix>\n",
+        ensureRowContiguous: true)
+
+    private static let packedJointW8Source = #"""
+static_assert(P == 4 && IP == 32 && S == 4 && KI == 8192 && sizeof(T) == 2, "HC down W8");
+threadgroup float park[4096];
+const int M = int(x_shape[0]);
+const int N = 256;
+const int mt = M / 16;
+const int nt = N / 64;
+const int tiles = nt * mt;
+const int tg = int(threadgroup_position_in_grid.x);
+const uint sg = simdgroup_index_in_threadgroup;
+if (tg < tiles) {
+  constexpr uint KG = uint(KI) / 64u;
+  constexpr uint KPG = KG / uint(P);
+  const int y_row = (tg % mt) * 16;
+  const int y_col = (tg / mt) * 64;
+  const uint lane_u = thread_index_in_simdgroup;
+  const ushort lane = ushort(lane_u);
+  const short2 sc = hcn_frag_coord(lane);
+  const ushort l_r0 = ushort(sc.y), l_r1 = ushort(sc.y + 8);
+  const ushort l_r2 = ushort(sc.y + 16), l_r3 = ushort(sc.y + 24);
+  const uint kg0 = sg * KPG;
+  const uint n32_0 = uint(y_col >> 5);
+  const uint n32_1 = n32_0 + 1u;
+  auto unpack8 = [](uint2 pk, float s0, float b0, float s1, float b1) -> vec<T, 8> {
+    const uchar4 q0 = as_type<uchar4>(pk.x);
+    const uchar4 q1 = as_type<uchar4>(pk.y);
+    return vec<T, 8>(
+        static_cast<T>(s0 * float(q0.x) + b0), static_cast<T>(s0 * float(q0.y) + b0),
+        static_cast<T>(s0 * float(q0.z) + b0), static_cast<T>(s0 * float(q0.w) + b0),
+        static_cast<T>(s1 * float(q1.x) + b1), static_cast<T>(s1 * float(q1.y) + b1),
+        static_cast<T>(s1 * float(q1.z) + b1), static_cast<T>(s1 * float(q1.w) + b1));
+  };
+  hcn_acc D[4] = {hcn_acc(0), hcn_acc(0), hcn_acc(0), hcn_acc(0)};
+  static_assert(alignof(packed_ushort4) == 2, "packed_ushort4 needs only 2-byte alignment");
+  #pragma clang loop unroll(disable)
+  for (uint dk = 0u; dk < KPG; ++dk) {
+    const uint kg = kg0 + dk;
+    const device uint32_t* gp0 = dw + (size_t(n32_0) * size_t(KG) + size_t(kg)) * 544u;
+    const device uint32_t* gp1 = dw + (size_t(n32_1) * size_t(KG) + size_t(kg)) * 544u;
+    const uint sb_a = gp0[lane_u], sb_b = gp1[lane_u];
+    const ushort2 u0 = as_type<ushort2>(simd_shuffle(sb_a, l_r0));
+    const ushort2 u1 = as_type<ushort2>(simd_shuffle(sb_a, l_r1));
+    const ushort2 u2 = as_type<ushort2>(simd_shuffle(sb_a, l_r2));
+    const ushort2 u3 = as_type<ushort2>(simd_shuffle(sb_a, l_r3));
+    const ushort2 u4 = as_type<ushort2>(simd_shuffle(sb_b, l_r0));
+    const ushort2 u5 = as_type<ushort2>(simd_shuffle(sb_b, l_r1));
+    const ushort2 u6 = as_type<ushort2>(simd_shuffle(sb_b, l_r2));
+    const ushort2 u7 = as_type<ushort2>(simd_shuffle(sb_b, l_r3));
+    const float s0 = float(as_type<T>(u0.x)), b0 = float(as_type<T>(u0.y));
+    const float s1 = float(as_type<T>(u1.x)), b1 = float(as_type<T>(u1.y));
+    const float s2 = float(as_type<T>(u2.x)), b2 = float(as_type<T>(u2.y));
+    const float s3 = float(as_type<T>(u3.x)), b3 = float(as_type<T>(u3.y));
+    const float s4 = float(as_type<T>(u4.x)), b4 = float(as_type<T>(u4.y));
+    const float s5 = float(as_type<T>(u5.x)), b5 = float(as_type<T>(u5.y));
+    const float s6 = float(as_type<T>(u6.x)), b6 = float(as_type<T>(u6.y));
+    const float s7 = float(as_type<T>(u7.x)), b7 = float(as_type<T>(u7.y));
+    const uint4 p0 = *(const device uint4*)(gp0 + 32u + lane_u * 4u);
+    const uint4 p1 = *(const device uint4*)(gp0 + 160u + lane_u * 4u);
+    const uint4 p2 = *(const device uint4*)(gp1 + 32u + lane_u * 4u);
+    const uint4 p3 = *(const device uint4*)(gp1 + 160u + lane_u * 4u);
+    _Pragma("clang loop unroll(full)")
+    for (int s = 0; s < 2; ++s) {
+      const size_t k = size_t(kg) * 64u + size_t(s) * 16u;
+      const device T* xr = x + size_t(y_row + int(sc.y)) * size_t(KI) + k + int(sc.x);
+      const vec<T, 4> lo = as_type<vec<T, 4>>(ushort4(*(const device packed_ushort4*)xr));
+      const vec<T, 4> hi = as_type<vec<T, 4>>(ushort4(*(const device packed_ushort4*)(xr + 8 * KI)));
+      const vec<T, 8> a0(lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]);
+      hcn_mma<T>(D[0], D[1], a0,
+          unpack8(s == 0 ? p0.xy : p0.zw, s0, b0, s1, b1),
+          unpack8(s == 0 ? p1.xy : p1.zw, s2, b2, s3, b3));
+      hcn_mma<T>(D[2], D[3], a0,
+          unpack8(s == 0 ? p2.xy : p2.zw, s4, b4, s5, b5),
+          unpack8(s == 0 ? p3.xy : p3.zw, s6, b6, s7, b7));
+    }
+    const uint4 q0 = *(const device uint4*)(gp0 + 288u + lane_u * 4u);
+    const uint4 q1 = *(const device uint4*)(gp0 + 416u + lane_u * 4u);
+    const uint4 q2 = *(const device uint4*)(gp1 + 288u + lane_u * 4u);
+    const uint4 q3 = *(const device uint4*)(gp1 + 416u + lane_u * 4u);
+    _Pragma("clang loop unroll(full)")
+    for (int s = 0; s < 2; ++s) {
+      const size_t k = size_t(kg) * 64u + 32u + size_t(s) * 16u;
+      const device T* xr = x + size_t(y_row + int(sc.y)) * size_t(KI) + k + int(sc.x);
+      const vec<T, 4> lo = as_type<vec<T, 4>>(ushort4(*(const device packed_ushort4*)xr));
+      const vec<T, 4> hi = as_type<vec<T, 4>>(ushort4(*(const device packed_ushort4*)(xr + 8 * KI)));
+      const vec<T, 8> a0(lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]);
+      hcn_mma<T>(D[0], D[1], a0,
+          unpack8(s == 0 ? q0.xy : q0.zw, s0, b0, s1, b1),
+          unpack8(s == 0 ? q1.xy : q1.zw, s2, b2, s3, b3));
+      hcn_mma<T>(D[2], D[3], a0,
+          unpack8(s == 0 ? q2.xy : q2.zw, s4, b4, s5, b5),
+          unpack8(s == 0 ? q3.xy : q3.zw, s6, b6, s7, b7));
+    }
+  }
+  threadgroup float4* parts = (threadgroup float4*)park;
+  _Pragma("clang loop unroll(full)")
+  for (uint j = 0; j < 4; ++j) {
+    const uint dst = (j * 4u + sg) * 64u + lane;
+    parts[dst] = float4(D[j][0], D[j][1], D[j][2], D[j][3]);
+    parts[dst+32u] = float4(D[j][4], D[j][5], D[j][6], D[j][7]);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  _Pragma("clang loop unroll(full)")
+  for (uint r = 0; r < 2; ++r) {
+    const uint idx = (sg * 8u + r) * 32u + lane;
+    float4 sum = 0.0f;
+    {
+      #pragma clang fp reassociate(off)
+      #pragma clang fp contract(off)
+      sum = sum + parts[idx];
+      sum = sum + parts[idx + 64u];
+      sum = sum + parts[idx + 128u];
+      sum = sum + parts[idx + 192u];
+    }
+    vec<T,4> out;
+    _Pragma("clang loop unroll(full)")
+    for (short c=0; c<4; ++c) {
+      const T v = static_cast<T>(sum[c]) / T(4.0f);
+      out[c] = v * hcn_sigmoid(v);
+    }
+    const int ry = y_row + int(r) * 8 + int(sc.y);
+    const int cx = y_col + int(sg) * 16 + int(sc.x);
+    *(device vec<T,4>*)(act + ry * N + cx) = out;
+  }
+"""# + "\n" + jointInjection
 
     private static let packedJointSource = #"""
 static_assert(P == 4 && IP == 32 && S == 4 && KI == 8192 && sizeof(T) == 2, "HC down direct");
