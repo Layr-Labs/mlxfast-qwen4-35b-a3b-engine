@@ -5150,6 +5150,37 @@ else {
                 }
                 for (k, c) in passed.enumerated() { report.append(String(format: "%@ ratio=%.4f", c.name, ratios[k])) }
                 if let k = ratios.indices.min(by: { ratios[$0] < ratios[$1] }), ratios[k] < 0.985 { chosen = passed[k] }
+                // The sweep above fences after each mixer. The compiled path has
+                // many mixers in flight. Compare the complete fragment sets again,
+                // submitting twelve independent mixers together with one fence.
+                let finalists = ["both_fragments", "small_fragments", "expanded_fragments"]
+                if w >= 24, !cold.isEmpty, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_BATCH_RACE") {
+                    let first = chosen?.name
+                    for other in passed where finalists.contains(other.name) && other.name != first {
+                        guard let current = chosen, current.name != other.name else { continue }
+                        let faster = (try? withError { fault -> Bool in
+                            let ok = try Qwen4ExpKernelChoice.preferAlternative(
+                                "wide HC batch \(w) \(other.name) vs \(current.name)",
+                                outputs: 12, timeGraphConstruction: false, trials: w >= 104 ? 24 : 16,
+                                cutoff: finalists.contains(current.name) ? 0.99 : 0.998
+                            ) { alt, i in
+                                let set = alt ? other.set : current.set
+                                var out = [MLXArray]()
+                                for j in 0 ..< 4 {
+                                    let u = 4 * i + j
+                                    let m = cold[(2 * u + i % 2) % cold.count], s = xs[u & 1]
+                                    guard let g = applyWide(m, hyper: s.0, pending: (s.1, s.2), using: set)
+                                    else { return [] }
+                                    out.append(contentsOf: [g.0, g.1, g.2])
+                                }
+                                return out
+                            }
+                            try fault.check()
+                            return ok
+                        }) ?? false
+                        if faster { chosen = other }
+                    }
+                }
             }
             launchCacheLock.withLock { wideHCSets[w] = chosen?.set }
             FileHandle.standardError.write(Data("[qwen4-wide-hc] W=\(w): \(report.joined(separator: ", ")) -> \(chosen.map { "\($0.name) ENABLED" } ?? "off")\n".utf8))

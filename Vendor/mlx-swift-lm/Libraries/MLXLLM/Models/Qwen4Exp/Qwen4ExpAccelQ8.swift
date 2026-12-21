@@ -208,9 +208,13 @@ enum Qwen4ExpAccelQ8 {
         return [plain, normal(1) * peaks, normal(2) * spread, (normal(3) + Float(1.5)) * filled].map { contiguous($0.asType(.bfloat16)) }
     }
 
-    /// Tile rows, tile columns and SIMD groups of one product.
-    static func tile(_ w: Int) -> (Int, Int, Int) {
+    /// Tile rows, columns and SIMD groups. The large mixed products
+    /// have 16 elements per lane, including the running error bound.
+    static func tile(_ w: Int, n: Int) -> (Int, Int, Int) {
         switch w {
+        case 96 where n == 12_352 && !three: (32, 64, 4)
+        case 112: (16, 32, 1)
+        case 128 where !three: (32, 64, 4)
         case 24: (24, 16, 1)
         case 32: (32, 16, 1)
         case 64, 96: (32, 32, 1)
@@ -218,12 +222,13 @@ enum Qwen4ExpAccelQ8 {
         }
     }
 
-    /// Rows of the product. 104 rows have no tile of a good size; 24 unused rows more cost less than small tiles do.
-    /// Nothing writes or reads those rows outside the product, and no row of a product depends on another.
-    static func rowsLaunched(_ w: Int) -> Int { w == 104 ? 128 : w }
+    /// Seven 16-row tiles cover 104 rows with eight unused rows. Only
+    /// the product sees the padding. Every row is independent and the
+    /// repair pass writes exactly the requested number of rows.
+    static func rowsLaunched(_ w: Int) -> Int { w == 104 ? (three ? 128 : 112) : w }
 
     static func makePlan(w: Int, k: Int, n: Int) -> Plan? {
-        let p = rowsLaunched(w), (mt, nt, sg) = tile(p), span = 1
+        let p = rowsLaunched(w), (mt, nt, sg) = tile(p, n: n), span = 1
         guard p >= w, p % mt == 0, n % nt == 0, n % 32 == 0, k % 2048 == 0 else { return nil }
         func product(_ check: Int) -> Launch {
             (three ? productThree : productMixed).prepare(
