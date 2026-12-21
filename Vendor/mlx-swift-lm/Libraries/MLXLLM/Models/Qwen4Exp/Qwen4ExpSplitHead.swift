@@ -28,6 +28,7 @@ import MLXNN
 struct Qwen4ExpSplitHead {
 private typealias Launch = MLXFast.MLXFastKernel.Launch
 private let rotation: MLXArray
+private var rotT: MLXArray?
 private let mean: MLXArray
 private let bank: [MLXArray]  // w4, w2, r2, sc, bounds, rs
 private let rotate: Launch
@@ -39,9 +40,14 @@ private let refine: Launch
 private let merge: Launch
 private var small: [Int: Extra] = [:]
 private var wide32: Extra? = nil
+private var wideTiles: [Int: WideTile] = [:]
 private struct Extra {
 let rows: Int
 let rotate, terms, scan, seeds, list, refine, merge: Launch
+}
+private struct WideTile {
+let rows: Int
+let terms, scan, seeds, list, refine, merge: Launch
 }
 private func runExtra(_ ex: Extra, _ x: MLXArray, _ sources: [MLXArray], seedTokens: MLXArray) -> [MLXArray] {
 guard sources.count == 3, let y = ex.rotate([x, rotation]).first,
@@ -63,6 +69,207 @@ func runWide32(_ x: MLXArray, _ sources: [MLXArray], seedTokens: MLXArray) -> [M
 guard let ex = wide32, x.dim(1) == ex.rows else { return nil }
 let out = runExtra(ex, x, sources, seedTokens: seedTokens)
 return out.count == 3 ? out : nil
+}
+private func runWideTile(_ wt: WideTile, _ x: MLXArray, _ sources: [MLXArray], seedTokens: MLXArray) -> [MLXArray] {
+guard sources.count == 3, let rotT else { return [] }
+let y = matmul(x.reshaped([wt.rows, 2048]).asType(.float32), rotT)
+guard case let tm = wt.terms([x, y, mean]), tm.count == 3,
+case let sc = wt.scan([tm[1], tm[2], bank[0], bank[1], bank[3], bank[4]]), sc.count == 2,
+let bar = wt.seeds([tm[0], sc[1], seedTokens] + sources).first,
+let ls = wt.list([sc[0], bar]).first,
+let state = wt.refine([tm[0], tm[1], tm[2], sc[0], bar, ls, bank[2], bank[5]] + sources).first
+else { return [] }
+let out = wt.merge([state])
+return out.count == 2 ? out + [state] : []
+}
+func runWideTile(_ x: MLXArray, _ sources: [MLXArray], seedTokens: MLXArray) -> [MLXArray]? {
+let w = x.dim(1)
+guard let wt = wideTiles[w] else { return nil }
+let out = runWideTile(wt, x, sources, seedTokens: seedTokens)
+return out.count == 3 ? out : nil
+}
+/// Extends the resident 195.7 MB rotated FP4+2b bank to wide widths (24/64/96/104/128)
+/// using per-4-row-tile limits (4x smaller than per-row), coalesced uint4 tile listing,
+/// and 2-bit r2 bound tightening before exact 6-bit rescue. Kill: DARKBLOOM_QWEN4_SPLIT_HEAD_WIDE=0.
+func withWideTiles(
+widths: [Int], limit: Int, sources: [MLXArray], probes8: [MLXArray],
+full: @escaping (MLXArray) -> MLXArray,
+baseline: (Int, MLXArray, MLXArray?) -> [MLXArray]
+) -> Qwen4ExpSplitHead {
+guard Self.wideSplitEnabled, Self.mode != "pair8", Self.enabled, rotT != nil,
+!probes8.isEmpty, sources.count == 3
+else { return self }
+var copy = self
+let cmpTiles = (limit + 3) / 4
+var logs = [String]()
+func makeTilePlan(_ tc: Int, tn: Int, sg: Int) -> WideTile? {
+guard tc >= 16, tc <= 128, tc % 8 == 0, Self.n % tn == 0 else { return nil }
+let planes = tc / 8, pc = (limit + tn - 1) / tn
+let limTiles = max(Qwen4ExpPlaneHead.tiles, pc * (tn / 4))
+let k4 = Self.fp4Columns, k2 = 2048 - k4
+return WideTile(
+rows: tc,
+terms: Self.termsGenKernel.prepare(
+template: [("T", DType.bfloat16), ("TC", tc), ("K4", k4)],
+grid: (256, tc, 1), threadGroup: (256, 1, 1),
+outputShapes: [[tc, 8, 288], [tc, 2048], [tc, 24]],
+outputDTypes: [.float32, .float16, .float32]),
+scan: (tn == 32 ? Self.scanWide32NoAtomKernel : Self.scanWideTileKernel).prepare(
+template: [
+("T", DType.bfloat16), ("WD", tc), ("TN", tn), ("SG", sg),
+("LIMIT", limit), ("N_ROWS", Self.n), ("K4", k4), ("K2", k2),
+("LT", limTiles), ("PC", pc),
+],
+grid: (sg * 32, 1, pc), threadGroup: (sg * 32, 1, 1),
+outputShapes: [[planes, limTiles, 8], [planes, pc, 8]],
+outputDTypes: [.uint16, .uint32]),
+seeds: Qwen4ExpPlaneHead.wideSeedsLaunch(rows: tc, limit: limit, pc: pc),
+list: Self.listTileKernel.prepare(
+template: [("LIMIT", limit), ("LT", limTiles)],
+grid: (32 * ((cmpTiles + 31) / 32), planes, 1), threadGroup: (32, 1, 1),
+outputShapes: [[planes * limTiles + 1]], outputDTypes: [.uint32], initValue: 0),
+refine: Self.refineTileKernel.prepare(
+template: [
+("T", DType.bfloat16), ("TC", tc), ("LIMIT", limit), ("LT", limTiles),
+("K4", k4), ("K2", k2), ("WORKERS", Self.workers),
+],
+grid: (Self.workers * 32, 1, 1), threadGroup: (32, 1, 1),
+outputShapes: [[5 * tc + 1]], outputDTypes: [.uint32], initValue: 0),
+merge: Self.mergeTileKernel.prepare(
+template: [("TC", tc)], grid: (tc, 1, 1), threadGroup: (tc, 1, 1),
+outputShapes: [[tc], [tc]], outputDTypes: [.int32, .int32]))
+}
+for tc in widths.sorted() {
+let planes = tc / 8
+guard tc >= 16, tc <= 128, tc % 8 == 0, probes8.count >= planes else { continue }
+// Representative probe slices covering clear winners, near ties, noise, zero, NaN/Inf/1e30.
+var sliceStarts = [0]
+if 2 * planes <= 48 { sliceStarts.append(planes) }
+if 48 + planes <= probes8.count { sliceStarts.append(48) }
+if 48 + 2 * planes <= probes8.count { sliceStarts.append(48 + planes) }
+if probes8.count >= 2 * planes { sliceStarts.append(probes8.count - 2 * planes) }
+sliceStarts.append(probes8.count - planes)
+var seen = Set<Int>()
+let starts = sliceStarts.filter { seen.insert($0).inserted }
+var windows = [(x: MLXArray, wantTok: MLXArray, wantNF: MLXArray)]()
+let builtRefs: Bool = (try? withError { error -> Bool in
+for s in starts {
+let x = concatenated(probes8[s ..< (s + planes)], axis: 1)
+guard let want = CBv2ParallelArgMax.pick(full(x).reshaped([tc, Self.n]), validVocab: limit) else {
+return false
+}
+try error.check()
+try checkedEval(x, want.tokens, want.nonFinite)
+windows.append((x, want.tokens.asType(.int32), want.nonFinite))
+}
+return !windows.isEmpty
+}) ?? false
+guard builtRefs else { logs.append("w\(tc)=refFail"); continue }
+let none = MLXArray([Int32](repeating: -1, count: tc))
+let specs: [(String, Int, Int)] =
+tc == 24 ? [("n32_s2", 32, 2), ("n32_s4", 32, 4), ("n64_s4", 64, 4)] :
+tc == 128 ? [("n32_s4", 32, 4), ("n32_s8", 32, 8), ("n64_s4", 64, 4), ("n64_s8", 64, 8)] :
+[("n32_s4", 32, 4), ("n64_s4", 64, 4), ("n64_s8", 64, 8)]
+var verified = [(label: String, plan: WideTile)]()
+for (label, tn, sg) in specs {
+guard let plan = makeTilePlan(tc, tn: tn, sg: sg) else { continue }
+let ok: Bool = (try? withError { error -> Bool in
+for (idx, w) in windows.enumerated() {
+let wrong = MLXArray((0 ..< tc).map { Int32($0 == tc - 1 ? Self.n - 1 : ($0 == 0 ? -1 : (idx * 131 + $0 * 997) % limit)) })
+let exactLast = concatenated([w.wantTok[0 ..< (tc - 1)], MLXArray([Int32(-1)])], axis: 0)
+let halfBreak = concatenated([w.wantTok[0 ..< (tc / 2)], wrong[(tc / 2) ..< tc]], axis: 0)
+var checks = [MLXArray]()
+for hint in [none, exactLast, halfBreak] {
+let got = self.runWideTile(plan, w.x, sources, seedTokens: hint)
+guard got.count == 3 else { return false }
+checks += [all(got[1] .== w.wantNF), all((got[0] .== w.wantTok) .|| (w.wantNF .!= 0))]
+}
+try error.check()
+try checkedEval(checks)
+if !checks.allSatisfy({ $0.item(Bool.self) }) { return false }
+}
+return true
+}) ?? false
+if ok { verified.append((label, plan)) }
+}
+guard !verified.isEmpty else { logs.append("w\(tc)=MISMATCH"); continue }
+// Three distinct probe windows (>196MB cold past SLC per call) across 3 independent hint regimes:
+// (1) exact-except-last, (2) early-break (wrong after first <=4 rows), (3) unseeded (nil).
+let winCount = min(3, windows.count)
+let earlyK = min(4, tc / 4)
+let exactCases: [(x: MLXArray, seed: MLXArray)] = (0 ..< 3).map { r in
+let w = windows[r % winCount]
+let s = concatenated([w.wantTok[0 ..< (tc - 1)], MLXArray([Int32(-1)])], axis: 0)
+return (w.x, s)
+}
+let earlyCases: [(x: MLXArray, seed: MLXArray)] = (0 ..< 3).map { r in
+let w = windows[r % winCount]
+let wrong = MLXArray((0 ..< tc).map { Int32($0 == tc - 1 ? -1 : (r * 503 + $0 * 997) % limit) })
+let s = concatenated([w.wantTok[0 ..< earlyK], wrong[earlyK ..< tc]], axis: 0)
+return (w.x, s)
+}
+let unseededCases: [MLXArray] = (0 ..< 3).map { r in windows[r % winCount].x }
+let seedsReady: Bool = (try? withError { error -> Bool in
+try error.check()
+try checkedEval(exactCases.map(\.seed) + earlyCases.map(\.seed) + [none])
+return true
+}) ?? false
+guard seedsReady else { logs.append("w\(tc)=seedEvalFail"); continue }
+var best = verified[0]
+for cand in verified.dropFirst() {
+let faster: Bool = (try? withError { error -> Bool in
+let won = try Qwen4ExpKernelChoice.preferAlternative(
+"split wide \(tc) \(cand.label) vs \(best.label)", outputs: 2,
+timeGraphConstruction: false, trials: 8, cutoff: 0.985
+) { alt, i in
+let rw = earlyCases[i % 3]
+let out = self.runWideTile(alt ? cand.plan : best.plan, rw.x, sources, seedTokens: rw.seed)
+return out.count == 3 ? [out[0], out[1]] : []
+}
+try error.check()
+return won
+}) ?? false
+if faster { best = cand }
+}
+func raceRegime(_ tag: String, _ cases: [(x: MLXArray, altSeed: MLXArray, baseSeed: MLXArray?)]) -> Bool {
+(try? withError { error -> Bool in
+let won = try Qwen4ExpKernelChoice.preferAlternative(
+"split wide \(tc) \(best.label) \(tag) vs served", outputs: 2,
+timeGraphConstruction: false, trials: 10, cutoff: 0.985
+) { alt, i in
+let c = cases[i % 3]
+if alt {
+let out = self.runWideTile(best.plan, c.x, sources, seedTokens: c.altSeed)
+return out.count == 3 ? [out[0], out[1]] : []
+}
+return baseline(tc, c.x, c.baseSeed)
+}
+try error.check()
+return won
+}) ?? false
+}
+let winExact: Bool
+let winEarly: Bool
+let winNone: Bool
+if Self.wideSplitForced {
+winExact = true; winEarly = true; winNone = true
+} else {
+winExact = raceRegime("exact", exactCases.map { ($0.x, $0.seed, $0.seed) })
+winEarly = winExact && raceRegime("early", earlyCases.map { ($0.x, $0.seed, $0.seed) })
+winNone = winEarly && raceRegime("nil", unseededCases.map { ($0, none, nil) })
+}
+if winExact && winEarly && winNone {
+copy.wideTiles[tc] = best.plan
+logs.append("w\(tc)=\(best.label)\(Self.wideSplitForced ? "(forced)" : "(ON)")")
+} else {
+let why = !winExact ? "ex" : (!winEarly ? "eb" : "nil")
+logs.append("w\(tc)=kept(\(best.label),\(why))")
+}
+}
+if copy.wideTiles.isEmpty { copy.rotT = nil }
+FileHandle.standardError.write(
+Data("[qwen4-split-head-wide] [\(logs.joined(separator: " "))]\n".utf8))
+return copy
 }
 /// Reuses this `197 MB` bank (`0` extra weight bytes) for `W=1..4` and `Wide32`.
 func withExtra(
@@ -162,6 +369,11 @@ private static let mode: String =
 (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PLANE_HEAD_SPLIT"] ?? "")
 .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 static let enabled = !["0", "false", "off", "no"].contains(mode)
+private static let wideSplitMode: String =
+(Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SPLIT_HEAD_WIDE"] ?? "")
+.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+private static let wideSplitEnabled = !["0", "false", "off", "no"].contains(wideSplitMode)
+private static let wideSplitForced = wideSplitMode == "force"
 private static let n = Qwen4ExpPlaneHead.n
 private static let fp4Columns = 1_024
 private static let workers = 2_048
@@ -307,8 +519,10 @@ parts.append(packed)
 }
 self.bank = (0 ..< 6).map { i in contiguous(concatenated(parts.map { $0[i] })) }
 self.rotation = rotation
+let rt: MLXArray? = Self.wideSplitEnabled ? contiguous(rot.transposed()) : nil
+self.rotT = rt
 self.mean = contiguous(mean)
-eval(bank + [self.mean])
+eval(bank + [self.mean] + (rt.map { [$0] } ?? []))
 let blocks = (limit + 31) / 32
 let shape: [(String, any KernelTemplateArg)] = [
 ("T", DType.bfloat16), ("LIMIT", limit), ("N_ROWS", Self.n), ("K4", k4), ("K2", k2),
@@ -552,6 +766,217 @@ name: "qwen4_split_head_refine_wide",
 inputNames: ["terms", "scan_x", "meta", "limits", "seeds", "list", "open_mask", "r2", "rs", "w", "scales", "biases"],
 outputNames: ["state"],
 source: refineGenSource.replacingOccurrences(of: "OPEN_EXPR", with: "open_mask[row]"),
+header: Qwen4ExpPlaneHead.headerV3, ensureRowContiguous: true, atomicOutputs: true)
+private static let scanWideMatmulPrelude = """
+const uint tg = threadgroup_position_in_grid.z, tid = thread_position_in_threadgroup.x;
+const uint row0 = tg * uint(TN);
+tensor<device half, dextents<int32_t, 2>, tensor_inline> X(
+const_cast<device half*>(scan_x), dextents<int32_t, 2>(2048, WD));
+typedef extents<int32_t, K4, dynamic_extent> Upper;
+typedef extents<int32_t, K2, dynamic_extent> Lower;
+tensor<device metal_fp4_e2m1_format, Upper, tensor_inline> W4(const_cast<device uchar*>(w4), Upper(N_ROWS));
+tensor<device uint2b_format, Lower, tensor_inline> W2(const_cast<device uchar*>(w2), Lower(N_ROWS));
+constexpr auto upper = matmul2d_descriptor(WD, TN, K4, false, true, false, matmul2d_descriptor::mode::multiply);
+constexpr auto lower = matmul2d_descriptor(WD, TN, K2, false, true, false, matmul2d_descriptor::mode::multiply);
+matmul2d<upper, execution_simdgroups<SG>> op4;
+matmul2d<lower, execution_simdgroups<SG>> op2;
+auto r4 = W4.slice(0, int(row0));
+auto acc4 = op4.template get_destination_cooperative_tensor<decltype(X), decltype(r4), float>();
+op4.run(X, r4, acc4);
+auto x2 = X.slice(K4, 0);
+auto r2 = W2.slice(0, int(row0));
+auto acc2 = op2.template get_destination_cooperative_tensor<decltype(x2), decltype(r2), float>();
+op2.run(x2, r2, acc2);
+"""
+private static let scanWideElemKeys = """
+const device float* mt = meta + m * 24u;
+const device float4* mt4 = (const device float4*)mt;
+const device half4* bd = (const device half4*)(bounds + row * 8u);
+const float norm = mt[8];
+bool paired = uint(i) < uint(acc2.get_capacity()) && acc2.is_valid_element(i);
+if (paired) { const auto at2 = acc2.get_multidimensional_index(i); paired = at2[0] == at[0] && at2[1] == at[1]; }
+const float low = paired ? float(acc2[i]) : 0.0f;
+const float v = acc4[i] * float(sc[row * 2u]) + (low - mt[16]) * float(sc[row * 2u + 1u]) + mt[9];
+const float err = 0x1p-19f + dot(float4(bd[0]), mt4[0]) + dot(float4(bd[1]), mt4[1]);
+const bool ok = paired && isfinite(norm) && isfinite(v) && isfinite(err);
+const uint kr = ok ? plane_key(bfloat((v + err) * norm)) : 0xffffu;
+const uint sr = ok ? plane_key(bfloat(v * norm)) : 0u;
+"""
+private static let scanWide32NoAtomKernel = MLXFast.metalKernel(
+name: "qwen4_split_head_scan_wide32_noatom",
+inputNames: ["scan_x", "meta", "w4", "w2", "sc", "bounds"],
+outputNames: ["limits", "part_best"],
+source: scanWideMatmulPrelude + """
+threadgroup ushort2 keys[WD][32];
+_Pragma("clang loop unroll(full)")
+for (uint16_t i = 0; i < acc4.get_capacity(); ++i) {
+if (!acc4.is_valid_element(i)) continue;
+const auto at = acc4.get_multidimensional_index(i);
+const uint n = uint(at[0]), m = uint(at[1]), row = row0 + n;
+if (m < uint(WD) && row < uint(LIMIT)) {
+""" + scanWideElemKeys + """
+keys[m][n] = ushort2(ushort(kr), ushort(sr));
+} else if (m < uint(WD) && n < 32u) {
+keys[m][n] = ushort2(0);
+}
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+for (uint t = tid >> 3u; t < uint(WD); t += uint(SG) * 4u) {
+const uint lt = tid & 7u, tile = (row0 >> 2u) + lt;
+device ushort* lim = limits + ((t >> 3u) * uint(LT) + tile) * 8u + (t & 7u);
+uint best_w = 0u;
+if (tile * 4u < uint(LIMIT)) {
+const uint bn = lt * 4u;
+const ushort2 ka = metal::max(keys[t][bn], keys[t][bn + 1u]);
+const ushort2 kb = metal::max(keys[t][bn + 2u], keys[t][bn + 3u]);
+const ushort2 win = metal::max(ka, kb);
+*lim = win.x;
+best_w = (uint(win.y) << 16) | (65535u - tile);
+} else { *lim = 0; }
+best_w = metal::max(best_w, simd_shuffle_xor(best_w, 4));
+best_w = metal::max(best_w, simd_shuffle_xor(best_w, 2));
+best_w = metal::max(best_w, simd_shuffle_xor(best_w, 1));
+if (lt == 0u) part_best[((t >> 3u) * uint(PC) + tg) * 8u + (t & 7u)] = best_w;
+}
+""",
+header: Qwen4ExpPlaneHead.headerPair8NAX, ensureRowContiguous: true)
+private static let scanWideTileKernel = MLXFast.metalKernel(
+name: "qwen4_split_head_scan_wide_tile",
+inputNames: ["scan_x", "meta", "w4", "w2", "sc", "bounds"],
+outputNames: ["limits", "part_best"],
+source: scanWideMatmulPrelude + """
+const uint thr = uint(SG) * 32u;
+constexpr uint TILES_N = uint(TN) / 4u;
+threadgroup atomic_uint tg_kt[WD][TILES_N];
+threadgroup atomic_uint tg_best[WD];
+for (uint z = tid; z < uint(WD) * TILES_N; z += thr) {
+atomic_store_explicit(&tg_kt[z / TILES_N][z % TILES_N], 0u, memory_order_relaxed);
+}
+for (uint m = tid; m < uint(WD); m += thr) {
+atomic_store_explicit(&tg_best[m], 0u, memory_order_relaxed);
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+_Pragma("clang loop unroll(full)")
+for (uint16_t i = 0; i < acc4.get_capacity(); ++i) {
+if (!acc4.is_valid_element(i)) continue;
+const auto at = acc4.get_multidimensional_index(i);
+const uint n = uint(at[0]), m = uint(at[1]), row = row0 + n;
+if (m >= uint(WD) || row >= uint(LIMIT)) continue;
+""" + scanWideElemKeys + """
+atomic_fetch_max_explicit(&tg_kt[m][n >> 2u], kr & 0xffffu, memory_order_relaxed);
+atomic_fetch_max_explicit(&tg_best[m], (sr << 16) | (65535u - (row >> 2u)), memory_order_relaxed);
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+for (uint z = tid; z < uint(WD) * TILES_N; z += thr) {
+const uint m = z / TILES_N, lt = z % TILES_N, tile = (row0 >> 2u) + lt;
+device ushort* lim = limits + ((m >> 3u) * uint(LT) + tile) * 8u + (m & 7u);
+*lim = (tile * 4u < uint(LIMIT)) ? ushort(atomic_load_explicit(&tg_kt[m][lt], memory_order_relaxed)) : ushort(0);
+}
+for (uint m = tid; m < uint(WD); m += thr) {
+part_best[((m >> 3u) * uint(PC) + tg) * 8u + (m & 7u)] = atomic_load_explicit(&tg_best[m], memory_order_relaxed);
+}
+""",
+header: Qwen4ExpPlaneHead.headerPair8NAX, ensureRowContiguous: true)
+private static let mergeTileKernel = MLXFast.metalKernel(
+name: "qwen4_split_head_merge_tile", inputNames: ["state"], outputNames: ["tokens", "flags"],
+source: """
+const uint t = thread_position_in_grid.x;
+if (t >= uint(TC)) return;
+uint best = 0u, bp = 0u;
+for (uint p = 0; p < 4u; ++p) {
+const uint c = state[t * 4u + p];
+if (c != 0u && (best == 0u || (c >> 16) > (best >> 16))) { best = c; bp = p; }
+}
+tokens[t] = best == 0u ? 0 : int(bp * 65536u + (65535u - (best & 65535u)));
+flags[t] = state[uint(TC) * 4u + t] != 0u ? 1 : 0;
+""",
+ensureRowContiguous: true)
+private static let listTileKernel = MLXFast.metalKernel(
+name: "qwen4_split_head_list_tile",
+inputNames: ["limits", "seeds"], outputNames: ["list"],
+source: """
+const uint lane = thread_index_in_simdgroup;
+const uint tile = threadgroup_position_in_grid.x * 32u + lane;
+const uint plane = threadgroup_position_in_grid.y;
+uint open = 0u;
+if (tile * 4u < uint(LIMIT)) {
+const device ushort* lim = limits + (plane * uint(LT) + tile) * 8u;
+const device uint* bar = seeds + plane * 8u;
+const ushort4 lo = *(const device ushort4*)(lim);
+const ushort4 hi = *(const device ushort4*)(lim + 4u);
+if (uint(lo[0]) >= bar[0]) open |= 1u;
+if (uint(lo[1]) >= bar[1]) open |= 2u;
+if (uint(lo[2]) >= bar[2]) open |= 4u;
+if (uint(lo[3]) >= bar[3]) open |= 8u;
+if (uint(hi[0]) >= bar[4]) open |= 16u;
+if (uint(hi[1]) >= bar[5]) open |= 32u;
+if (uint(hi[2]) >= bar[6]) open |= 64u;
+if (uint(hi[3]) >= bar[7]) open |= 128u;
+}
+const uint hit = open != 0u ? 1u : 0u, count = simd_sum(hit);
+if (count == 0u) return;
+uint at = 0u;
+if (lane == 0u) at = atomic_fetch_add_explicit(&list[0], count, memory_order_relaxed);
+at = simd_broadcast_first(at) + simd_prefix_exclusive_sum(hit);
+if (hit != 0u) atomic_store_explicit(&list[1u + at], tile | (plane << 16u) | (open << 20u), memory_order_relaxed);
+""",
+ensureRowContiguous: true, atomicOutputs: true)
+private static let refineTileKernel = MLXFast.metalKernel(
+name: "qwen4_split_head_refine_tile",
+inputNames: ["terms", "scan_x", "meta", "limits", "seeds", "list", "r2", "rs", "w", "scales", "biases"],
+outputNames: ["state"],
+source: """
+const uint lane = thread_index_in_simdgroup, total = list[0];
+constexpr int B4 = K4 / 256, B2 = K2 / 256;
+uint scored = 0u;
+_Pragma("clang loop unroll(disable)")
+for (uint i = threadgroup_position_in_grid.x; i < total; i += uint(WORKERS)) {
+const uint item = list[1u + i], tile = item & 0xffffu, plane = (item >> 16u) & 0xfu, open = item >> 20u;
+const uint rowBase = tile * 4u, limOff = (plane * uint(LT) + tile) * 8u;
+for (uint r = 0u; r < 4u; ++r) {
+const uint row = rowBase + r;
+if (row >= uint(LIMIT)) break;
+const device ushort* codes = (const device ushort*)(r2 + row * uint(K2 / 4));
+const device half2* fine = (const device half2*)rs + row * uint(B2);
+float4 q[B2][2];
+_Pragma("clang loop unroll(full)") for (int b = 0; b < B2; ++b) {
+const uint4 c = uint4(uint(codes[b * 32 + int(lane)]));
+const float s = float(fine[b].x);
+q[b][0] = (float4((c >> uint4(0, 2, 4, 6)) & 3u) - 1.5f) * s;
+q[b][1] = (float4((c >> uint4(8, 10, 12, 14)) & 3u) - 1.5f) * s;
+}
+for (uint mask = open; mask != 0u; mask &= mask - 1u) {
+const uint lt = ctz(mask), t = plane * 8u + lt;
+const uint nf = simd_broadcast_first(
+lane == 0u ? atomic_load_explicit(&state[uint(TC) * 4u + t], memory_order_relaxed) : 0u);
+if (nf != 0u) continue;
+const uint bar = seeds[t];
+const device float* mt = meta + t * 24u;
+if (isfinite(mt[8])) {
+float more = 0.0f, less = 0.0f;
+_Pragma("clang loop unroll(full)") for (int b = 0; b < B2; ++b) {
+const device half4* x = (const device half4*)(scan_x + t * 2048u + uint(K4 + b * 256) + lane * 8u);
+more += dot(q[b][0], float4(x[0])) + dot(q[b][1], float4(x[1]));
+less += float(fine[b].y) * mt[B4 + b];
+}
+more = simd_sum(more);
+const uint key = uint(limits[limOff + lt]);
+const float was = float(as_type<bfloat>(ushort(key >= 0x8000u ? key ^ 0x8000u : ~key)));
+const float now = was + metal::abs(was) * 0x1p-8f + (more - less * (1.0f - 0x1p-10f) + 0x1p-18f) * mt[8];
+if (isfinite(now) && plane_key(T(now)) < bar) continue;
+}
+++scored;
+const T value = T(plane_exact_row_raw<T>(w, scales, biases, terms, row, t, lane));
+if (lane != 0u) continue;
+if (!plane_finite(value)) { atomic_store_explicit(&state[uint(TC) * 4u + t], 1u, memory_order_relaxed); continue; }
+const uint key = plane_key(value);
+if (key < bar) continue;
+atomic_fetch_max_explicit(&state[t * 4u + (row >> 16u)], (key << 16) | (65535u - (row & 65535u)), memory_order_relaxed);
+}
+}
+}
+if (lane == 0u && scored != 0u) atomic_fetch_add_explicit(&state[uint(TC) * 5u], (scored + 3u) / 4u, memory_order_relaxed);
+""",
 header: Qwen4ExpPlaneHead.headerV3, ensureRowContiguous: true, atomicOutputs: true)
 private static let mergeGenKernel = MLXFast.metalKernel(
 name: "qwen4_split_head_merge_gen", inputNames: ["state"], outputNames: ["tokens", "flags"],
@@ -953,4 +1378,36 @@ rs[at] = half(a2);
 rs[at + 1u] = split_half_down(float(first) - second);
 }
 """
+mutating func setSmallPlan(
+_ rows: Int,
+rotate: MLXFast.MLXFastKernel.Launch, terms: MLXFast.MLXFastKernel.Launch,
+scan: MLXFast.MLXFastKernel.Launch, seeds: MLXFast.MLXFastKernel.Launch,
+list: MLXFast.MLXFastKernel.Launch, refine: MLXFast.MLXFastKernel.Launch,
+merge: MLXFast.MLXFastKernel.Launch
+) {
+small[rows] = Extra(
+rows: rows, rotate: rotate, terms: terms, scan: scan,
+seeds: seeds, list: list, refine: refine, merge: merge)
+}
+func runSmallCandidate(
+rotate: MLXFast.MLXFastKernel.Launch, terms: MLXFast.MLXFastKernel.Launch,
+scan: MLXFast.MLXFastKernel.Launch, seeds: MLXFast.MLXFastKernel.Launch,
+list: MLXFast.MLXFastKernel.Launch, refine: MLXFast.MLXFastKernel.Launch,
+merge: MLXFast.MLXFastKernel.Launch,
+_ x: MLXArray, _ sources: [MLXArray], seedTokens: MLXArray
+) -> [MLXArray] {
+runExtra(
+Extra(
+rows: x.dim(1), rotate: rotate, terms: terms, scan: scan,
+seeds: seeds, list: list, refine: refine, merge: merge),
+x, sources, seedTokens: seedTokens)
+}
+static var smallRotateKernel: MLXFast.MLXFastKernel { rotateGenKernel }
+static var smallTermsKernel: MLXFast.MLXFastKernel { termsGenKernel }
+static var smallListKernel: MLXFast.MLXFastKernel { listGenKernel }
+static var smallSeedKernel: MLXFast.MLXFastKernel { seedKernel }
+static var smallVocab: Int { n }
+static var smallFP4Cols: Int { fp4Columns }
+static var smallWorkers: Int { workers }
+static var smallModeString: String { mode }
 }

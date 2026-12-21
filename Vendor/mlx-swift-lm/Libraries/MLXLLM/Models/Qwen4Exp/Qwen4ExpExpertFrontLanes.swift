@@ -110,6 +110,22 @@ extension Qwen4ExpExpertFront {
     private static func sb20Key(rows: Int, prep: ActivationPrep) -> Int {
         rows * 4 + (prep == .none ? 0 : (prep == .sums ? 1 : 2))
     }
+    static func isSingleSB20Selected(rows: Int, prep: ActivationPrep) -> Bool {
+        oneGroupR4Lock.withLock { singleSB20Keys.contains(sb20Key(rows: rows, prep: prep)) }
+    }
+    static func runOneGroupLanes(
+        _ x: MLXArray, _ gate: Packed, _ up: Packed, _ gateLogit: Packed, _ routed: Packed,
+        logits: MLXArray, prep: ActivationPrep
+    ) -> [MLXArray] {
+        lanes(x, gate, up, gateLogit, routed, select: logits, routes: true, activationPrep: prep)
+    }
+    static func narrowSharedFrontSpecs() -> (
+        denseHeader: String, sb20Header: String, route: String,
+        stockRouted: String, sumsRouted: String, prepXRouted: String
+    ) {
+        (oneGroupKernelSpec.header, sb20iPairHeader, scalarLaneRoute,
+         stockRoutedPairSource, sumsRoutedPairSource, prepXRoutedPairSource)
+    }
     nonisolated(unsafe) private static var oneGroupR4Widths = Set<Int>()
 
     /// Deduplicated 8-row paired front: one 256-thread route+compact launch
@@ -265,6 +281,7 @@ extension Qwen4ExpExpertFront {
             small = (found, shape.rows, shape.groups)
         }
         var useR4 = false
+        var useNarrowShared = false
         if let packedKernel {
             kernel = packedKernel
         } else if let small {
@@ -272,9 +289,16 @@ extension Qwen4ExpExpertFront {
         } else if joined,
             oneGroupR4Lock.withLock({ singleSB20Keys.contains(sb20Key(rows: rows, prep: activationPrep)) }),
             let sbBank = Qwen4ExpSB20Interleaved.bank(forWeight: routed.weight, scales: routed.scales, biases: routed.biases),
-            let sbK = activationPrep == .none ? oneGroupSB20Kernel
-                : (activationPrep == .sums ? oneGroupSumsSB20Kernel : oneGroupPrepXSB20Kernel)
+            let sbK = (isNarrowSharedSelected(rows: rows, prep: activationPrep, sb20: true)
+                ? narrowSharedKernel(prep: activationPrep, sb20: true) : nil)
+                ?? (activationPrep == .none ? oneGroupSB20Kernel
+                    : (activationPrep == .sums ? oneGroupSumsSB20Kernel : oneGroupPrepXSB20Kernel))
         {
+            if isNarrowSharedSelected(rows: rows, prep: activationPrep, sb20: true),
+                narrowSharedKernel(prep: activationPrep, sb20: true) != nil
+            {
+                useNarrowShared = true
+            }
             inputs = [
                 x, gate.weight, gate.scales, gate.biases, up.weight, up.scales, up.biases,
                 gateLogit.weight, gateLogit.scales, gateLogit.biases,
@@ -294,6 +318,24 @@ extension Qwen4ExpExpertFront {
                 inputs.append(prepped[0]); inputs.append(prepped[1])
             }
             kernel = sbK
+        } else if joined, isNarrowSharedSelected(rows: rows, prep: activationPrep, sb20: false),
+            let nsK = narrowSharedKernel(prep: activationPrep, sb20: false)
+        {
+            useNarrowShared = true
+            if activationPrep == .sums {
+                inputs.append(laneSumsKernel(
+                    [x], template: [("T", DType.bfloat16)],
+                    grid: (32, 4, rows), threadGroup: (32, 4, 1),
+                    outputShapes: [[rows, 4, 32]], outputDTypes: [.float32])[0])
+            } else if activationPrep == .prepared {
+                let prepped = lanePrepXKernel(
+                    [x], template: [("T", DType.bfloat16)],
+                    grid: (32, 4, rows), threadGroup: (32, 4, 1),
+                    outputShapes: [[rows, 4, 32], [rows, 4, 32, 16]],
+                    outputDTypes: [.float32, .float32])
+                inputs.append(prepped[0]); inputs.append(prepped[1])
+            }
+            kernel = nsK
         } else if joined, activationPrep == .sums {
             let sums = laneSumsKernel(
                 [x], template: [("T", DType.bfloat16)],
@@ -354,6 +396,16 @@ extension Qwen4ExpExpertFront {
             shapes.append([rows, 8])
             types.append(.uint32)
             types.append(.bfloat16)
+        }
+        if useNarrowShared {
+            return kernel(
+                inputs,
+                template: [
+                    ("T", DType.bfloat16), ("BAND", band), ("PPT", packs), ("PPT2", logitPacks),
+                    ("ROWS", rows),
+                ],
+                grid: (32, 1, tiles + 1 + rows * 8 * tiles), threadGroup: (32, 1, 1),
+                outputShapes: shapes, outputDTypes: types)
         }
         return kernel(
             inputs,

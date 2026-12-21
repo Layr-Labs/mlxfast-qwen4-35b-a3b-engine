@@ -118,6 +118,12 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
     private var plan: (stream: StreamOrDevice, windows: [Int: Window])?
 
     // The caller has already checked exact QuantizedLinear type, affine, no bias.
+    static func packedBank(_ q: QuantizedLinear, k: Int, n: Int)
+        -> (MLXArray, MLXArray, MLXArray)?
+    {
+        packed(q, k: k, n: n)
+    }
+
     private static func packed(_ q: QuantizedLinear, k: Int, n: Int)
         -> (MLXArray, MLXArray, MLXArray)?
     {
@@ -1751,6 +1757,7 @@ inline void q8_sb20i_r8(const device T* x,const device T* x2,const device uint* 
             Self.dropFmt(race.map(\.weight), !keepI, !keepS)
             if keepI || keepS { var ki = keepI, ks = keepS; packAll(allB.compactMap { Self.packed($0, k: k, n: n) }, &ki, &ks) }
         }
+        prepareNarrowQ8Fast(inBanks: inB, outBanks: outB, curPlan: &curPlan)
         lock.withLock { plan = curPlan }
     }
 }

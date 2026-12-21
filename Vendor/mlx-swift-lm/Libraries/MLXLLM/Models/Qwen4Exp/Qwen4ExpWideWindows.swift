@@ -218,6 +218,7 @@ extension Qwen4ExpGDNDeferred {
                             Qwen4ExpGDNWideSplit.preparePairs(rows, state: st, inputs: [
                                 qkv, a, b, cv, gdn.conv1d.weight, gdn.aLog, gdn.dtBias, qS.reshaped([1]),
                             ])
+                            Qwen4ExpWideGDNRecFast.prepareWideRecNorm(rows, gdn: gdn, qScale: qS)
                         }
                     }
                     guard let wide = wideStep(gdn, qkv: qkv, z: z, a: a, b: b, convState: cv, ssm: st, checking: true, split: split) else { return false }
@@ -300,6 +301,7 @@ enum Qwen4ExpGDNWideSplit {
 
     private static let header = Qwen4ExpGDNPackedWindow.header
         + (Qwen4ExpLaneSums.on("gdn") ? "" : Qwen4ExpLaneSums.header)
+    static var splitHeader: String { header }
     private static let producer = MLXFast.metalKernel(
         name: "qwen4_gdn_wide_split_rows",
         inputNames: ["qkv", "ga", "gb", "st", "cw", "alog", "dtb", "qs"],
@@ -484,6 +486,22 @@ enum Qwen4ExpGDNWideSplit {
             launches[w] = c
             return c
         }
+    }
+
+    static func currentLaunches(_ w: Int) -> (
+        produce: ([MLXArray]) -> [MLXArray],
+        rec: MLXFast.MLXFastKernel.Launch,
+        norm: MLXFast.MLXFastKernel.Launch
+    ) {
+        let (p, r, n) = launch(w)
+        return ({ p($0) }, r, n)
+    }
+
+    static func installRecNorm(
+        _ w: Int, rec: MLXFast.MLXFastKernel.Launch, norm: MLXFast.MLXFastKernel.Launch
+    ) {
+        let (p, _, _) = launch(w)
+        lock.withLock { launches[w] = (p, rec, norm) }
     }
 
     /// The caller has checked shapes and dtypes (`wideStep`).
