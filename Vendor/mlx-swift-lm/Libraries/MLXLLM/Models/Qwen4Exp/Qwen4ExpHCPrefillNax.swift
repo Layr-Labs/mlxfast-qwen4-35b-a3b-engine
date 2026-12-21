@@ -125,7 +125,9 @@ enum Qwen4ExpHCPrefillNax {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_PREFILL_NAX_RACE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if raw == "force8k" { return .force8k }
-        if raw == "force" || raw == "force16k" { return .force16k }
+        // Prefer the checked 64-row staged store for full prompt sweeps.
+        // An explicit "race" restores the comparison of both tile sizes.
+        if raw == nil || raw == "force" || raw == "force16k" { return .force16k }
         if ["0", "false", "off", "no"].contains(raw ?? "") { return .off }
         return .race
     }()
@@ -145,11 +147,13 @@ enum Qwen4ExpHCPrefillNax {
 
     /// Pre-decode immutable 8-bit prefill HC weights (`down`, `inject`, `up`)
     /// into resident BF16 at model load (0-ULP bit-checked + load-raced).
-    /// Off (`0`/`false`/`off`/`no`) allocates nothing and restores today's path.
+    /// Opt in with DARKBLOOM_QWEN4_HC_PREFILL_RESIDENT=1.
+    /// A warm activation race can favor the larger expanded banks while
+    /// a complete prompt sweep has to stream them from memory.
     static let residentEnabled: Bool = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_PREFILL_RESIDENT"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "off", "no"].contains(raw ?? "")
+        return ["1", "true", "on", "yes"].contains(raw ?? "")
     }()
 
     static func residentMemoryFits(bytes: Int) -> Bool {
@@ -621,8 +625,57 @@ enum Qwen4ExpHCPrefillNax {
             note = "selected \(lbl) (cold16 warm-normed: \(parts.joined(separator: ", ")))" + fmaNote
             return best
         }) ?? 0
-        launchLock.withLock { stagedSelected = picked }
+        var confirmed = picked
+        if picked == 3, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_STAGE_PAIRS"),
+            let race = compareStagedPairs(up)
+        {
+            note += String(format: " paired16k=%.4f", race.ratio)
+            if race.won { confirmed = 5 }
+        }
+        launchLock.withLock { stagedSelected = confirmed }
         FileHandle.standardError.write(Data("[qwen4-hc-staged] load-time cold-check: \(note)\n".utf8))
+    }
+
+    /// Only try the alternate schedule after the fused, double-buffered
+    /// store passed its usual checks. Its own probes and cost include
+    /// distinct norm tensors and cold banks. Keep mode 3 on any failure.
+    private static func compareStagedPairs(_ up: QuantizedLinear) -> (won: Bool, ratio: Double)? {
+        guard pairedFMAKernel != nil, let biases = up.biases else { return nil }
+        return try? withError { error -> (won: Bool, ratio: Double)? in
+            typealias Triple = (MLXArray, MLXArray, MLXArray)
+            let zeroU = MLXArray(UInt32(0)), zeroB = MLXArray(Float(0)).asType(.bfloat16)
+            var probes: [(Triple, Triple)] = []
+            for i in 0 ..< 8 {
+                let seed = UInt64(9280 + 3 * i)
+                let scale: Float = i.isMultiple(of: 2) ? 1 : 4
+                let a = residentProbe([1, 512, 256], seed: seed, scale: scale)
+                let x = residentProbe([1, 512, 8192], seed: seed + 1, scale: scale)
+                let r = residentProbe([1, 512, 4], seed: seed + 2, scale: scale)
+                try checkedEval(a, x, r)
+                let bank = try cloneBank(up.weight, up.scales, biases, zeroU: zeroU, zeroB: zeroB)
+                probes.append(((a, x, r), bank))
+            }
+            func run(_ usePairs: Bool) -> [MLXArray] {
+                var result: [MLXArray] = []
+                for (p, bank) in probes {
+                    result.append(contentsOf: upTailOutputs(
+                        p.0, up: up, normed: p.1, injectRaw: p.2, hidden: 2048,
+                        stagedMode: usePairs ? 5 : 3, bankOverride: bank))
+                }
+                return result
+            }
+            let ref = run(false), alt = run(true)
+            guard ref.count == 2 * probes.count, alt.count == ref.count else { return nil }
+            try error.check()
+            try checkedEval(ref + alt)
+            for (a, b) in zip(ref, alt) {
+                guard arrayEqual(a.view(dtype: .uint16), b.view(dtype: .uint16)).item(Bool.self)
+                else { return nil }
+            }
+            let result = try minRace(pairs: 10, warmup: 2, cutoff: 0.985, run: run)
+            try error.check()
+            return (result.won, result.ratio)
+        }
     }
 
     /// `(mixed, injection)` for `act` = silu(down / hc) `[1, T, rows]`, the
@@ -661,7 +714,8 @@ enum Qwen4ExpHCPrefillNax {
             && act.dtype == .bfloat16 && normed.dtype == .bfloat16 && injectRaw?.dtype == .bfloat16
             && up.biases?.shape == up.scales.shape
         let launch: MLXFast.MLXFastKernel.Launch = launchLock.withLock {
-            let sm = probe ?? (eligible ? stagedSelected : 0)
+            let selected = probe ?? (eligible ? stagedSelected : 0)
+            let sm = selected == 5 && tokens != 512 ? 3 : selected
             let late = sm == 0 && lateKernel != nil
                 && (lateProbe ?? (lateEnabled && lateVerified))
             let key = LaunchKey(
@@ -671,9 +725,10 @@ enum Qwen4ExpHCPrefillNax {
             let baseTpl: [(String, any KernelTemplateArg)] = [
                 ("T", act.dtype), ("BITS", up.bits), ("R", rows), ("H", hidden), ("INJECT", hasInject),
             ]
-            let stagedFor = sm >= 3 ? (stagedFMAKernel ?? stagedKernel) : stagedKernel
+            let ordinary = sm >= 3 ? (stagedFMAKernel ?? stagedKernel) : stagedKernel
+            let stagedFor = sm == 5 ? (pairedFMAKernel ?? ordinary) : ordinary
             let built = (sm != 0 ? stagedFor : (late ? lateKernel! : kernel)).prepare(
-                template: sm != 0 ? baseTpl + [("DB", sm == 1 || sm == 3)] : baseTpl,
+                template: sm != 0 ? baseTpl + [("DB", sm == 1 || sm == 3 || sm == 5)] : baseTpl,
                 grid: ((hidden / 16) * 128, (tokens + 63) / 64, 1), threadGroup: (128, 1, 1),
                 outputShapes: [[1, tokens, hidden], [1, tokens, 4]], outputDTypes: [act.dtype, act.dtype])
             if launchCache.count < 64 {
@@ -839,7 +894,10 @@ if (tg_x == 0) {
         source: stagedSource, header: header + stagedHeader, ensureRowContiguous: true)
 
     // `stagedKernel` with the HcnStage8BCF store as fused multiply-adds; nil if the text moved.
-    private static let stagedFMAKernel: MLXFast.MLXFastKernel? = {
+    private static let stagedFMAKernel = makeStagedFMA(paired: false)
+    private static let pairedFMAKernel = makeStagedFMA(paired: true)
+
+    private static func makeStagedFMA(paired: Bool) -> MLXFast.MLXFastKernel? {
         let plain = """
                   v[0] = static_cast<T>(s * float(ev.x) + b); v[1] = static_cast<T>(s * float(od.x) + b);
                   v[2] = static_cast<T>(s * float(ev.y) + b); v[3] = static_cast<T>(s * float(od.y) + b);
@@ -853,14 +911,27 @@ if (tg_x == 0) {
                   v[6] = static_cast<T>(metal::fma(s, float(ev.w), b)); v[7] = static_cast<T>(metal::fma(s, float(od.w), b));
             """
         guard stagedHeader.components(separatedBy: plain).count == 2 else { return nil }
+        var source = stagedSource
+        if paired {
+            // Keep the four K=16 operations in order. Expose two of the
+            // four staging rounds at a time, bounding code growth.
+            let disabled = #"_Pragma("clang loop unroll(disable)")"#
+            let inner = disabled + "\n  for (short s"
+            guard source.components(separatedBy: disabled).count == 3,
+                source.components(separatedBy: inner).count == 2
+            else { return nil }
+            source = source.replacingOccurrences(
+                of: inner, with: #"_Pragma("clang loop unroll(full)")"# + "\n  for (short s"
+            ).replacingOccurrences(of: disabled, with: #"_Pragma("clang loop unroll_count(2)")"#)
+        }
         return MLXFast.metalKernel(
-            name: "qwen4_hc_up_tail_nax_staged_fma",
+            name: paired ? "qwen4_hc_up_tail_nax_pairs" : "qwen4_hc_up_tail_nax_staged_fma",
             inputNames: ["act", "w", "scales", "biases", "xn", "raw"],
             outputNames: ["mixed", "inj"],
-            source: stagedSource,
+            source: source,
             header: header + stagedHeader.replacingOccurrences(of: plain, with: fused),
             ensureRowContiguous: true)
-    }()
+    }
 
     // Bank-conflict-free 4-panel `r4_xor` staging helpers (shared by HC / QSAIndexer).
     static let stagedHeader = #"""

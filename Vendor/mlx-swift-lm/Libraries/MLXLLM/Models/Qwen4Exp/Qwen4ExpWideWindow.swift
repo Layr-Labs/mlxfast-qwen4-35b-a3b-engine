@@ -151,7 +151,7 @@ _Pragma("clang loop unroll(full)") for(int t=0;t<TPG;++t)_Pragma("clang loop unr
     // hoisted scales/biases via simd_shuffle, and pre-converted float4 activations (0 allocas).
     private static let wideQ8PairHeader = """
 using namespace metal;
-template <int M, int STRIDE>
+template <int M, int STRIDE, bool DUAL = false>
 struct WQ8LaneHalve {
   static __attribute__((always_inline)) inline float run(const thread float* v, uint lane) {
     const bool upper = (lane & uint(STRIDE)) != 0u;
@@ -159,13 +159,21 @@ struct WQ8LaneHalve {
     _Pragma("clang loop unroll(full)")
     for (int i = 0; i < M / 2; ++i) {
       const float va = v[2 * i], vb = v[2 * i + 1];
-      next[i] = select(va, vb, upper) + simd_shuffle_xor(select(vb, va, upper), ushort(STRIDE));
+      if (DUAL && STRIDE <= 2) {
+        // Exchange each column with its own partner before choosing.
+        // This keeps the same lane tree and operand order on both paths.
+        const float lo = va + simd_shuffle_xor(va, ushort(STRIDE));
+        const float hi = vb + simd_shuffle_xor(vb, ushort(STRIDE));
+        next[i] = select(lo, hi, upper);
+      } else {
+        next[i] = select(va, vb, upper) + simd_shuffle_xor(select(vb, va, upper), ushort(STRIDE));
+      }
     }
-    return WQ8LaneHalve<M / 2, 2 * STRIDE>::run(next, lane);
+    return WQ8LaneHalve<M / 2, 2 * STRIDE, DUAL>::run(next, lane);
   }
 };
-template <int STRIDE>
-struct WQ8LaneHalve<1, STRIDE> {
+template <int STRIDE, bool DUAL>
+struct WQ8LaneHalve<1, STRIDE, DUAL> {
   static __attribute__((always_inline)) inline float run(const thread float* v, uint) {
     float x = v[0];
     _Pragma("clang loop unroll(full)")
@@ -480,7 +488,8 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
               }
             }
             // The unused suffix of the butterfly contains only zeros.
-            const float val = WQ8LaneHalve<PAD, 1>::run(acc, lane);
+            constexpr bool dual = K == 2048 && N >= 8192 && ROWS == 8 && TOKENS == 4;
+            const float val = WQ8LaneHalve<PAD, 1, dual>::run(acc, lane);
             const uint rr = read0 + lane % R;
             if (lane < uint(TOKENS) * R && rr >= r0) y[(t0 + lane / R) * uint(N) + rr] = T(val);
             """, header: wideQ8PairHeader, ensureRowContiguous: true)
@@ -1090,6 +1099,14 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
                             }
                         }
                     }
+                    // A small output bank leaves few threadgroups when
+                    // each one owns the entire window. Let one SIMD group
+                    // handle eight outputs on four rows, also for the key,
+                    // value and index projections. Keep the same check
+                    // against 32-row slices and the same device race.
+                    if stripedQ8, k == 2048, n >= 128, n < 2048, n % 8 == 0 {
+                        cands.append(("narrow8", makeWideQ8(w, r: 8, f32x: 1, parts: w / 4)))
+                    }
                     let exact = cands.filter { identicalRows(w, $0.1) }
                     if var best = exact.first {
                         let xs = (0 ..< 3).map { i in
@@ -1324,6 +1341,9 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
                 specs.append(("pair8_h1", 8, 4, 1, 0))
                 specs.append(("pair8_t2_h1", 8, 2, 1, 1))
             }
+        }
+        if w == 32, k == 2048, n >= 128, n < 2048, n % 8 == 0 {
+            specs.append(("narrow8", 8, 4, 0, 1))
         }
         for sp in specs {
             let sgs = w / sp.tpg
