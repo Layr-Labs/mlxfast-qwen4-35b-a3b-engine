@@ -494,6 +494,31 @@ enum Qwen4ExpRouterGEMV {
     // used by simd_sum, this router starts at offset 16 and finishes at one.
     // Discard half the partials after each exchange. The original order
     // determines the bit-reversed mapping from lane to destination.
+    private static let foldRouterHeader = """
+            template <int M, int STEP>
+            struct RouterFold {
+              __attribute__((always_inline)) static inline float run(const thread float* v, uint lane) {
+                const bool high = (lane & uint(STEP)) != 0;
+                float halfRows[M / 2];
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < M / 2; ++j) {
+                  const float a = v[2 * j], b = v[2 * j + 1];
+                  halfRows[j] = select(a, b, high) + simd_shuffle_xor(select(b, a, high), ushort(STEP));
+                }
+                return RouterFold<M / 2, STEP / 2>::run(halfRows, lane);
+              }
+            };
+            template <int STEP>
+            struct RouterFold<1, STEP> {
+              __attribute__((always_inline)) static inline float run(const thread float* v, uint lane) {
+                float x = v[0];
+                _Pragma("clang loop unroll(full)")
+                for (int step = STEP; step > 0; step >>= 1) x += simd_shuffle_xor(x, ushort(step));
+                return x;
+              }
+            };
+            """
+
     private static let foldRouter = MLXFast.metalKernel(
         name: "qwen4_router_fold",
         inputNames: ["x", "w"], outputNames: ["y"],
@@ -524,30 +549,64 @@ enum Qwen4ExpRouterGEMV {
             const uint p = reverse_bits(lane) >> 27u;
             y[(row + p / KN) * N + n + p % KN] = T(dot);
             """,
-        header: """
-            template <int M, int STEP>
-            struct RouterFold {
-              __attribute__((always_inline)) static inline float run(const thread float* v, uint lane) {
-                const bool high = (lane & uint(STEP)) != 0;
-                float halfRows[M / 2];
-                _Pragma("clang loop unroll(full)")
-                for (int j = 0; j < M / 2; ++j) {
-                  const float a = v[2 * j], b = v[2 * j + 1];
-                  halfRows[j] = select(a, b, high) + simd_shuffle_xor(select(b, a, high), ushort(STEP));
+        header: foldRouterHeader, ensureRowContiguous: true)
+
+    // 64-output folded router: MODE=0 => R=16, KN=4 (-50% weight & x reads on W%16==0);
+    // MODE=1 => R=8, KN=8 (-50% x reads & TGs on all W%8==0). 0-ULP identical to foldRouter.
+    private static let foldRouter64 = MLXFast.metalKernel(
+        name: "qwen4_router_fold64",
+        inputNames: ["x", "w"], outputNames: ["y"],
+        source: """
+            const uint lane = thread_index_in_simdgroup;
+            constexpr uint KN = MODE == 0 ? 4u : 8u;
+            constexpr uint R = MODE == 0 ? 16u : 8u;
+            const uint n = (threadgroup_position_in_grid.y * 4u + simdgroup_index_in_threadgroup) * KN;
+            const uint row = threadgroup_position_in_grid.z * R;
+            float res[2][32] = {};
+            #pragma clang loop unroll(disable)
+            for (uint i = 0u; i < K; i += 128u) {
+              const uint bn = i + lane * 4u;
+              if (MODE == 0) {
+                float4 mat[4];
+                _Pragma("clang loop unroll(full)") for (uint c = 0u; c < 4u; ++c)
+                  mat[c] = float4(*(const device vec<T, 4>*)(w + (n + c) * K + bn));
+                _Pragma("clang loop unroll(full)") for (uint ph = 0u; ph < 2u; ++ph) {
+                  _Pragma("clang loop unroll(full)") for (uint t = 0u; t < 8u; ++t) {
+                    const float4 val = float4(*(const device vec<T, 4>*)(x + (row + ph * 8u + t) * K + bn));
+                    _Pragma("clang loop unroll(full)") for (uint c = 0u; c < 4u; ++c)
+                      _Pragma("clang loop unroll(full)") for (uint j = 0u; j < 4u; ++j)
+                        res[ph][t * 4u + c] += mat[c][j] * val[j];
+                  }
                 }
-                return RouterFold<M / 2, STEP / 2>::run(halfRows, lane);
+              } else {
+                vec<T, 4> xpk[8];
+                _Pragma("clang loop unroll(full)") for (uint t = 0u; t < 8u; ++t)
+                  xpk[t] = *(const device vec<T, 4>*)(x + (row + t) * K + bn);
+                _Pragma("clang loop unroll(full)") for (uint ph = 0u; ph < 2u; ++ph) {
+                  float4 mat[4];
+                  _Pragma("clang loop unroll(full)") for (uint c = 0u; c < 4u; ++c)
+                    mat[c] = float4(*(const device vec<T, 4>*)(w + (n + ph * 4u + c) * K + bn));
+                  _Pragma("clang loop unroll(full)") for (uint t = 0u; t < 8u; ++t) {
+                    const float4 val = float4(xpk[t]);
+                    _Pragma("clang loop unroll(full)") for (uint c = 0u; c < 4u; ++c)
+                      _Pragma("clang loop unroll(full)") for (uint j = 0u; j < 4u; ++j)
+                        res[ph][t * 4u + c] += mat[c][j] * val[j];
+                  }
+                }
               }
-            };
-            template <int STEP>
-            struct RouterFold<1, STEP> {
-              __attribute__((always_inline)) static inline float run(const thread float* v, uint lane) {
-                float x = v[0];
-                _Pragma("clang loop unroll(full)")
-                for (int step = STEP; step > 0; step >>= 1) x += simd_shuffle_xor(x, ushort(step));
-                return x;
-              }
-            };
-            """, ensureRowContiguous: true)
+            }
+            const uint p = reverse_bits(lane) >> 27u;
+            const uint pt = p >> 2u, pc = p & 3u;
+            _Pragma("clang loop unroll(full)") for (uint ph = 0u; ph < 2u; ++ph) {
+              const float dot = RouterFold<32, 16>::run(res[ph], lane);
+              const uint dstR = row + (MODE == 0 ? ph * 8u : 0u) + pt;
+              const uint dstN = n + (MODE == 0 ? 0u : ph * 4u) + pc;
+              y[dstR * N + dstN] = T(dot);
+            }
+            """,
+        header: foldRouterHeader, ensureRowContiguous: true)
+
+    private static let foldRouterExtEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_ROUTER_FOLD_EXT")
 
     nonisolated(unsafe) private static var wideScores = [Int: MLXFast.MLXFastKernel.Launch]()
 
@@ -605,7 +664,81 @@ enum Qwen4ExpRouterGEMV {
                     (alt ? next : old)(cases[i])
                 }
             }) ?? false
-            multiTokenLock.withLock { wideScores[rows] = won ? next : old }
+            var best = won ? next : old
+            if foldRouterExtEnabled {
+                let coldGates = gates.filter {
+                    ObjectIdentifier(type(of: $0)) == ObjectIdentifier(Linear.self)
+                        && $0.bias == nil && $0.weight.dtype == .bfloat16 && $0.weight.shape == [256, 2048]
+                }
+                if coldGates.count >= 3 {
+                    let raceXs: [MLXArray] = (0 ..< 3).map { k in
+                        (MLXRandom.normal([1, rows, 2048], key: MLXRandom.key(UInt64(0x52A2_0000 + rows * 8 + k)))
+                            * Float(k == 1 ? 2.0 : 0.25)).asType(.bfloat16)
+                    }
+                    let evalOK = (try? withError { fault -> Bool in
+                        try checkedEval(raceXs); try fault.check(); return true
+                    }) ?? false
+                    if evalOK {
+                        var extCands: [(name: String, launch: MLXFast.MLXFastKernel.Launch)] = [
+                            ("r8_kn8", foldRouter64.prepare(
+                                template: [("T", DType.bfloat16), ("K", 2048), ("N", 256), ("MODE", 1)],
+                                grid: (32, 32, rows / 8), threadGroup: (32, 4, 1),
+                                outputShapes: [[rows, 256]], outputDTypes: [.bfloat16])),
+                        ]
+                        if rows % 16 == 0 {
+                            extCands.append(("r16_kn2", foldRouter.prepare(
+                                template: [("T", DType.bfloat16), ("K", 2048), ("N", 256), ("R", 16), ("KN", 2)],
+                                grid: (32, 128, rows / 16), threadGroup: (32, 4, 1),
+                                outputShapes: [[rows, 256]], outputDTypes: [.bfloat16])))
+                            extCands.append(("r16_kn4", foldRouter64.prepare(
+                                template: [("T", DType.bfloat16), ("K", 2048), ("N", 256), ("MODE", 0)],
+                                grid: (32, 64, rows / 16), threadGroup: (32, 4, 1),
+                                outputShapes: [[rows, 256]], outputDTypes: [.bfloat16])))
+                        }
+                        var extNotes = [String]()
+                        let sweepPerI = min(13, max(1, coldGates.count / 3))
+                        for cand in extCands {
+                            let cur = best
+                            let beat = (try? withError { fault -> Bool in
+                                for (ix, layer) in sample.enumerated() {
+                                    for (j, scale) in [Float(0.5), 0, 0.02, 4].enumerated() {
+                                        let key = MLXRandom.key(UInt64(0x52A1_0000 + rows * 32 + ix * 4 + j))
+                                        let x = (MLXRandom.normal([1, rows, 2048], key: key) * scale).asType(.bfloat16)
+                                        let inp = [x, layer.weight]
+                                        guard let a = old(inp).first, let b = cand.launch(inp).first,
+                                            a.shape == b.shape, a.dtype == b.dtype
+                                        else { return false }
+                                        try checkedEval([a, b])
+                                        try fault.check()
+                                        guard Qwen4ExpPrefillMoE.sameBits(a.view(dtype: .uint16), b.view(dtype: .uint16))
+                                        else { extNotes.append("\(cand.name)=MISMATCH"); return false }
+                                    }
+                                }
+                                let faster = try Qwen4ExpKernelChoice.preferAlternative(
+                                    "folded router ext \(cand.name) rows \(rows)", outputs: sweepPerI,
+                                    timeGraphConstruction: false, trials: 12, cutoff: 0.985
+                                ) { alt, i in
+                                    var outs = [MLXArray]()
+                                    for s in 0 ..< sweepPerI {
+                                        let g = coldGates[(i * sweepPerI + s) % coldGates.count]
+                                        outs += (alt ? cand.launch : cur)([raceXs[(i + s) % raceXs.count], g.weight])
+                                    }
+                                    return outs
+                                }
+                                try fault.check()
+                                extNotes.append("\(cand.name)=\(faster ? "WIN" : "slow")")
+                                return faster
+                            }) ?? false
+                            if beat { best = cand.launch }
+                        }
+                        if !extNotes.isEmpty {
+                            FileHandle.standardError.write(
+                                Data("[qwen4-router-fold-ext] \(rows) rows: \(extNotes.joined(separator: ", "))\n".utf8))
+                        }
+                    }
+                }
+            }
+            multiTokenLock.withLock { wideScores[rows] = best }
         }
     }
 

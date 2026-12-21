@@ -227,6 +227,7 @@ enum Qwen4ExpPairExperts {
         let layers = spread(model.layers)
         Qwen4ExpExpertFront.prepareOneGroupR4(layers)
         Qwen4ExpExpertFront.prepareSingleSB20(model.layers)
+        Qwen4ExpExpertFront.prepareNarrowSharedFront(model.layers)
         guard Qwen4ExpCopyPrefix.adjacentLayers > 0, enabled,
             Device.defaultDevice().deviceType == .gpu, Qwen4ExpAffineQMV.isEnabled()
         else {
@@ -1032,8 +1033,9 @@ extension Qwen4ExpPairExperts {
         tailInputs += [f[4], f[1]]
         let out = Qwen4ExpWideGroupTail.served(rows: rows)
             .flatMap {
-                Qwen4ExpWideGroupTail.run(
-                    $0, tailInputs, packets: packets,
+                let share = Qwen4ExpWideGroupFront.served(rows: rows)?.isPkt8 == $0.isPkt8
+                return Qwen4ExpWideGroupTail.run(
+                    $0, tailInputs, packets: share ? packets : nil,
                     original: sel.sb20i ? (banks.routed.down.scales, banks.routed.down.biases) : nil)
             }.map { [$0] } ?? sel.tail(tailInputs)
         guard out.count == 1 else { return nil }
@@ -1047,13 +1049,16 @@ extension Qwen4ExpPairExperts {
         let layers = spread(model.layers), useSB = !tailSB20 && tailLabel != nil
         var report = [String](), anySB = false, anySB20i = false
         var gateUpCoefficients: Qwen4ExpWideGroupFront.Coefficients?
+        let experts = model.layers.map(\.mlp)
+        let frontBank = Qwen4ExpWideWindow.MatrixBank.sharedBank(experts, down: false)
+        let downBank = Qwen4ExpWideWindow.MatrixBank.sharedBank(experts, down: true)
         for n in [6, 8, 16, 24, 26, 32] where n <= wideWindows && CBv2CopiedWide.widths.contains(4 * n) {
             let rows = 4 * n
             guard let baseFront = Qwen4ExpExpertFront.wideWindowsLaunch(rows: rows),
                 let tail = Qwen4ExpExpertTail.wideWindowsLaunch(rows: rows, interleavedSB: useSB, compactSB: tailSB20 || tailLabel == "sb_c", sb20i: tailSB20)
             else { report.append("\(rows) unavail"); continue }
             Qwen4ExpWideGroupTail.prepare(
-                model.layers.map(\.mlp), rows: rows, form: tailSB20 ? 2 : (useSB ? 1 : 0), stock: tail)
+                model.layers.map(\.mlp), rows: rows, form: tailSB20 ? 2 : (useSB ? 1 : 0), stock: tail, sharedBank: downBank)
             wideLock.withLock { wideSelected[n] = (baseFront, tail, useSB, tailSB20, nil, nil, nil) }
             var ok = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
             if !ok, Qwen4ExpWideGroupTail.drop(rows: rows) {
@@ -1148,7 +1153,7 @@ extension Qwen4ExpPairExperts {
                 if let sel = wideLock.withLock({ wideSelected[n] }) {
                     let sf = sel.front, sr = sel.route, ss = sel.sums, ssh4 = sel.sharedFour
                     Qwen4ExpWideGroupFront.prepare(
-                        model.layers.map(\.mlp), rows: rows, resident: &gateUpCoefficients,
+                        model.layers.map(\.mlp), rows: rows, resident: &gateUpCoefficients, sharedBank: frontBank,
                         stock: { a in
                             if let route = sr, let sh4 = ssh4 {
                                 let r = route([a[13]])

@@ -349,6 +349,9 @@ private static func serveWide(
 _ bank: Bank, _ mixed: MLXArray, seedTokens: MLXArray?, direct: Bool = true
 ) -> (tokens: MLXArray, nonFinite: MLXArray, state: MLXArray?)? {
 let width = mixed.dim(1)
+if direct, let ws = bank.split?.runWideTile(mixed, bank.sources, seedTokens: Route.normalizedSeeds(seedTokens, rows: width)) {
+return (ws[0], ws[1], nil)
+}
 if width > 32, width % 32 == 0, !(direct && bank.wide[width] != nil) {
 var toks = [MLXArray](), flags = [MLXArray](), state: MLXArray?
 for s in stride(from: 0, to: width, by: 32) {
@@ -652,6 +655,17 @@ FileHandle.standardError.write(
 Data("[qwen4-plane-head-split] unavailable: no basis\n".utf8))
 }
 }
+if let s = splitHead, !routes.isEmpty {
+let routeMap = routes
+splitHead = s.withSmallTiles(
+widths: routeMap.keys.sorted(), limit: limit, sources: sources,
+probes8: Self.probes(rows: 8, limit: limit, sources: sources), full: full
+) { rows, x, seeds in
+guard let r = routeMap[rows] else { return [] }
+let out = r.run(x, planes, sources, seedTokens: seeds)
+return out.count >= 2 ? [out[0], out[1]] : []
+}
+}
 var made = Bank(
 sources: sources, identities: ids, stream: .default,
 planes: planes, limit: limit, routes: routes, pair8: pair8,
@@ -659,15 +673,30 @@ split: splitHead, f16Factors: useF16Bank)
 if let pair8, !CBv2CopiedWide.widths.isEmpty {
 made.wide = Self.prepareWide(pair8, sources: sources, limit: limit)
 }
+let wideTargets = made.wide.keys.filter { $0 != 32 && $0 >= 16 && $0 <= 128 && $0 % 8 == 0 }.sorted()
+var p8Cache: [MLXArray]?
 if let s = made.split {
 let extraWidths = CBv2CopiedWide.widths.contains(32) ? [32] : []
+let p8 = Self.probes(rows: 8, limit: limit, sources: sources)
+p8Cache = p8
 made.split = s.withExtra(
 widths: extraWidths, wide32: made.wide[32] != nil, limit: limit,
-sources: sources, probes8: Self.probes(rows: 8, limit: limit, sources: sources),
-full: full)
+sources: sources, probes8: p8, full: full)
 }
 if Self.wideExtEnabled, made.wide.keys.contains(where: { $0 > 32 }) {
-made.wide = Self.raceWideDirect(made, probes8: Self.probes(rows: 8, limit: limit, sources: sources))
+let p8 = p8Cache ?? Self.probes(rows: 8, limit: limit, sources: sources)
+p8Cache = p8
+made.wide = Self.raceWideDirect(made, probes8: p8)
+}
+if let s = made.split, !wideTargets.isEmpty {
+let p8 = p8Cache ?? Self.probes(rows: 8, limit: limit, sources: sources)
+let baseBank = made
+made.split = s.withWideTiles(
+widths: wideTargets, limit: limit, sources: sources, probes8: p8, full: full
+) { _, x, seeds in
+guard let out = Self.serveWide(baseBank, x, seedTokens: seeds) else { return [] }
+return [out.tokens, out.nonFinite]
+}
 }
 return made
 }
@@ -2640,6 +2669,15 @@ outputNames: ["states"],
                 """ + body,
 header: prelude, ensureRowContiguous: true, atomicOutputs: true)
 }()
+static func wideSeedsLaunch(rows: Int, limit: Int, pc: Int) -> MLXFast.MLXFastKernel.Launch {
+let planes = rows / 8
+let four = k2SeedWide ? fourSeedsKernel : nil
+let nx = four != nil ? 256 : (k2SeedWide ? 1024 : 256)
+return (four ?? wideSeeds32Kernel).prepare(
+template: [("T", DType.bfloat16), ("TC", 8), ("LIMIT", limit), ("PART_COUNT", pc)],
+grid: (nx, planes, four != nil ? 2 : 8), threadGroup: (nx, 1, 1),
+outputShapes: [[rows]], outputDTypes: [.uint32])
+}
 private static func wideSeedsRescueLaunches(rows: Int, limit: Int, pc: Int, limTiles: Int, grouped: Bool = false)
 -> (seeds: MLXFast.MLXFastKernel.Launch, rescue: MLXFast.MLXFastKernel.Launch)
 {
@@ -3296,6 +3334,29 @@ let tShift = tileN == 64 ? 4 : 5, ltMask = tileN / 4 - 1
           if (lt == 0u) part_best[((t >> 3u) * uint(PC) + tg) * 8u + (t & 7u)] = best_w;
         }
         """
+// Sixteen vocabulary rows mean four adjacent quartets, hence four
+// cooperating lanes per token. The last two exchanges still select
+// the same first maximum. Keep the scan and its seed launch together
+// since the smaller tile increases the number of partial winners.
+private static func smallColumnScan(_ groups: Int) -> MLXFast.MLXFastKernel? {
+guard groups == 1 || groups == 2,
+    let source = Qwen4ExpWideWindows.edited(scanWide32Columns, [
+        ("tg * 32u", "tg * 16u"),
+        ("WD, 32,", "WD, 16,"),
+        ("simdgroups<4>", "simdgroups<\(groups)>"),
+        ("keys[WD][32]", "keys[WD][16]"),
+        ("n < 32u", "n < 16u"),
+        ("tid >> 3u", "tid >> 2u"),
+        ("tid & 7u", "tid & 3u"),
+        ("t += 16u", "t += \(groups * 8)u"),
+        ("best_w = metal::max(best_w, simd_shuffle_xor(best_w, 4));", "")
+    ]) else { return nil }
+return MLXFast.metalKernel(
+name: "qwen4_plane_head_scan_wide_n16_s\(groups)",
+inputNames: ["scan_x", "meta", "w_nax", "row_scale", "bounds"],
+outputNames: ["limits", "part_best"],
+source: source, header: headerPair8NAX, ensureRowContiguous: true)
+}
 private static func columnScan(_ groups: Int) -> MLXFast.MLXFastKernel {
 // The epilogue consumes eight adjacent lanes per row. Each extra
 // SIMD group therefore covers four more rows before the next pass.
@@ -3366,6 +3427,13 @@ options = [
 ]
 if wide.rows == 128 && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PLANE_HEAD_COLUMNS_8") {
     options.append(("n32_s8_four", 32, 8, columnScan(8)))
+}
+if (wide.rows == 104 || wide.rows == 128),
+    Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PLANE_HEAD_COLUMNS_16") {
+    let smallGroups = wide.rows == 128 ? 2 : 1
+    if let scan = smallColumnScan(smallGroups) {
+        options.append(("n16_s\(smallGroups)_four", 16, smallGroups, scan))
+    }
 }
 }
 for entry in options where Self.n % entry.n == 0 {

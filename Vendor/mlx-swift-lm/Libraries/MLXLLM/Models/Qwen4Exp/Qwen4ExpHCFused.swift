@@ -337,6 +337,22 @@ enum Qwen4ExpHCFused {
         launchCacheLock.withLock { quadUpmixLaunches[tokens] }
     }
 
+    static func activeNarrowUpmixLaunch(tokens: Int) -> MLXFast.MLXFastKernel.Launch? {
+        if let q = quadUpmixLaunch(tokens: tokens) { return q }
+        guard let stock = groupedUpmixActKernel else { return nil }
+        let original =
+            Qwen4ExpHCUpmixLanes.verified
+            ? (Qwen4ExpHCUpmixLanes.kernel(act: true, grouped: true) ?? stock) : stock
+        let key = UpmixLaunchKey(
+            kernel: ObjectIdentifier(original), tokens: tokens, hidden: 2048, hcCount: 4,
+            rows: 256, dtype: .bfloat16, bits: 8, groupSize: 64, packsPerThread: 2, grouped: true)
+        return upmixLaunch(key, kernel: original, allowPair: true)
+    }
+
+    static func setNarrowUpmixLaunch(tokens: Int, _ launch: MLXFast.MLXFastKernel.Launch) {
+        launchCacheLock.withLock { quadUpmixLaunches[tokens] = launch }
+    }
+
     static func preCheckQuadUpmix(_ mixers: [Qwen4ExpGatedResidual]) {
         launchCacheLock.withLock { quadUpmixLaunches = [:] }
         guard quadUpmixEnabled, Device.defaultDevice().deviceType == .gpu, mixers.count == 3,
@@ -3224,7 +3240,7 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
         let tokens: Int
         let weightType: DType
         let norm: MLXFast.MLXFastKernel.Launch
-        let project: MLXFast.MLXFastKernel.Launch
+        var project: MLXFast.MLXFastKernel.Launch
         /// Both windows of a copied pair in one launch each (`choosePair`).
         var pair: Pair? = nil
 
@@ -3251,11 +3267,24 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
             || Qwen4ExpHCFold.enabledOverride != nil || Qwen4ExpHCFoldRPT8.enabledOverride != nil
     }
 
+    static var isOverridden: Bool { overridden }
+
     func window(rows: Int) -> Window? {
         guard let ready = lock.withLock({ prepared }), ready.device == Device.defaultDevice(),
             !Self.overridden
         else { return nil }
         return ready.windows[rows]
+    }
+
+    func replaceProject(rows: Int, weightType: DType, with launch: MLXFast.MLXFastKernel.Launch) {
+        lock.withLock {
+            guard var ready = prepared, var win = ready.windows[rows],
+                win.weightType == weightType
+            else { return }
+            win.project = launch
+            ready.windows[rows] = win
+            prepared = ready
+        }
     }
 
     func withWindow<R>(_ tokens: MLXArray, _ body: () -> R) -> R {
@@ -4748,8 +4777,10 @@ else {
         else { return nil }
         let res = pending != nil
         let (inv, eps) = decodeConstants(hidden: 2048, eps: mixer.hcNorm.eps, short: false)
-        let norm = wideNormLaunch(
+        let norm = Qwen4ExpWideHCNormFast.normLaunch(
             tokens: w, weight: mixer.hcNorm.weight.dtype, residual: res, sums: set.sums)
+            ?? wideNormLaunch(
+                tokens: w, weight: mixer.hcNorm.weight.dtype, residual: res, sums: set.sums)
         let n = norm([
             hyper, pending?.branch ?? hyper, pending?.inject ?? hyper, mixer.hcNorm.weight, eps, inv,
         ])
@@ -4799,6 +4830,7 @@ else {
 
     static func prepareWideHC(_ layers: [Qwen4ExpDecoderLayer], hcWindow: Qwen4ExpHCWindow) {
         launchCacheLock.withLock { wideHCSets = [:] }
+        Qwen4ExpWideHCNormFast.clearNorms()
         guard wideHCMode != "off", !CBv2CopiedWide.widths.isEmpty, Qwen4ExpWideWindow.raceMode != "off",
             Device.defaultDevice().deviceType == .gpu, let hc4 = hcWindow.window(rows: 4)
         else { return }
@@ -4967,6 +4999,11 @@ else {
                 }
                 for (k, c) in passed.enumerated() { report.append(String(format: "%@ ratio=%.4f", c.name, ratios[k])) }
                 if let k = ratios.indices.min(by: { ratios[$0] < ratios[$1] }), ratios[k] < 0.985 { chosen = passed[k] }
+            }
+            if let base = chosen, base.set.sums, Qwen4ExpWideHCNormFast.enabled, !cold.isEmpty {
+                let incNorm = wideNormLaunch(
+                    tokens: w, weight: cold[0].hcNorm.weight.dtype, residual: true, sums: true)
+                Qwen4ExpWideHCNormFast.prepareNorm(norm: cold[0].hcNorm, width: w, incumbent: incNorm)
             }
             launchCacheLock.withLock { wideHCSets[w] = chosen?.set }
             FileHandle.standardError.write(Data("[qwen4-wide-hc] W=\(w): \(report.joined(separator: ", ")) -> \(chosen.map { "\($0.name) ENABLED" } ?? "off")\n".utf8))

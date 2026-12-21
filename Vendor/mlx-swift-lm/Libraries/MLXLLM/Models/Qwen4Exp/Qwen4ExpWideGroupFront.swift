@@ -41,19 +41,65 @@ enum Qwen4ExpWideGroupFront {
     /// `DARKBLOOM_QWEN4_WIDE_SHARED_SUM8=0`: disable piggybacked `sums8` + multi-SG shared front.
     static let sharedSum8Enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_SHARED_SUM8")
 
+    struct SharedPair {
+        let bank: Qwen4ExpWideWindow.MatrixBank
+        let prep: Launch, dot: Launch
+        func apply(_ x: MLXArray, _ a: [MLXArray]) -> [MLXArray]? {
+            guard bank.stream == .default, x.dtype == .bfloat16,
+                let g = Qwen4ExpWideWindow.MatrixBank.key(a[1], a[2], a[3]),
+                let u = Qwen4ExpWideWindow.MatrixBank.key(a[4], a[5], a[6]),
+                let gate = bank.entries[g], let up = bank.entries[u]
+            else { return nil }
+            var args = prep([x])
+            guard args.count == 2 else { return nil }
+            args.append(contentsOf: gate)
+            args.append(contentsOf: up)
+            args.append(x)
+            args.append(contentsOf: a[7 ..< 10])
+            let y = dot(args)
+            return y.count == 2 ? y : nil
+        }
+    }
+
+    static func makeSharedPair(_ bank: Qwen4ExpWideWindow.MatrixBank, rows: Int) -> SharedPair? {
+        guard rows % 8 == 0, (24 ... 128).contains(rows), bank.k == 2048, bank.n == 512,
+            let base = Qwen4ExpExpertFront.wideGroupedHeader(),
+            let packed = bank.plan(rows, p: 1, q: 2) else { return nil }
+        let groups = rows == 104 ? 4 : 8
+        let p = rows % 16 == 0 ? 2 : 1
+        let q = rows == 24 ? 4 : 2
+        let header = "#include <metal_simdgroup_matrix>\n#define Q8_GATE_UP 1\n"
+            + (groups == 4 ? "#define Q8_FOUR_GROUPS 1\n" : "") + base
+        let kernel = MLXFast.metalKernel(
+            name: "qwen4_shared_pair_fragments_\(groups)",
+            inputNames: ["x", "sums", "wg", "pg", "wu", "pu", "raw", "w_l", "s_l", "b_l"],
+            outputNames: ["y", "yl"], source: Qwen4ExpWideWindow.MatrixBank.dotSource,
+            header: header, ensureRowContiguous: true)
+        let packs = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
+        let tiles = rows / groups + (rows / (8 * p)) * (1024 / (8 * q))
+        let dot = kernel.prepare(
+            template: [("T", DType.bfloat16), ("PPT2", packs), ("K", 2048), ("N", 1024),
+                ("W", rows), ("P", p), ("Q", q)],
+            grid: (32, groups, tiles), threadGroup: (32, groups, 1),
+            outputShapes: [[1, rows, 512], [1, rows, 1]], outputDTypes: [.bfloat16, .bfloat16])
+        return SharedPair(bank: bank, prep: packed.prep, dot: dot)
+    }
+
     struct Launches {
+        var matrix: SharedPair?
         let router: Launch
-        let route: Launch
+        var route: Launch
         let shared: Launch
         /// `[y, yl]` with four tokens per weight read; nil: `shared`.
         var sharedFour: Launch?
         /// `[y, yl]` consuming `prep`'s 8-column `sums8` with multi-SG row striping.
         var sharedFourSum8: Launch?
         var prep: Launch
-        let proj: Launch
+        var proj: Launch
         let rows: Int
         let packetBand: Int
         var paired: (projection: Launch, bank: Coefficients)?
+        var isPkt8: Bool = false
     }
 
     /// The four scale/bias pairs consumed at one position of a packet tile,
@@ -363,7 +409,21 @@ enum Qwen4ExpWideGroupFront {
         var shared = [MLXArray]()
         let scaled: [MLXArray]
         let packets: [MLXArray]
-        if let fourSum8 {
+        if let matrix = l.matrix {
+            if !sharedLate {
+                guard let output = matrix.apply(x, a) else { return nil }
+                shared = output
+            }
+            packets = l.route([ids])
+            guard packets.count == 3 else { return nil }
+            scaled = l.prep([x])
+            guard scaled.count == 2 else { return nil }
+            if shared.isEmpty {
+                let late = depends(input: x, dependencies: [packets[0], scaled[0]])
+                guard let output = matrix.apply(late, a) else { return nil }
+                shared = output
+            }
+        } else if let fourSum8 {
             scaled = l.prep([x])
             guard scaled.count == 3 else { return nil }
             if !sharedLate {
@@ -409,6 +469,7 @@ enum Qwen4ExpWideGroupFront {
     /// exact shapes on cold banks. Selects the fastest, if it beats the stock.
     static func prepare(
         _ blocks: [Qwen35SparseMoeBlock], rows: Int, resident: inout Coefficients?,
+        sharedBank: Qwen4ExpWideWindow.MatrixBank? = nil,
         stock: ([MLXArray]) -> [MLXArray]
     ) {
         _ = drop(rows: rows)
@@ -471,6 +532,7 @@ enum Qwen4ExpWideGroupFront {
             }) ?? false
             if faster { l = candidate }
         }
+        let routedPrep = l.prep
         if sharedSum8Enabled, l.sharedFour != nil {
             for sg in [4, 8] {
                 guard let candidate = sum8Variant(l, sg: sg) else { continue }
@@ -486,6 +548,25 @@ enum Qwen4ExpWideGroupFront {
                 }) ?? false
                 if faster { l = candidate }
             }
+        }
+        if let sharedBank, let matrix = makeSharedPair(sharedBank, rows: rows) {
+            let prior = l
+            var trial = prior
+            trial.prep = routedPrep
+            trial.matrix = matrix
+            trial.sharedFourSum8 = nil
+            let faster = (try? withError { fault -> Bool in
+                guard try matches(trial, stock, banks, rows: rows) else { return false }
+                let won = try Qwen4ExpKernelChoice.preferAlternative(
+                    "wide grouped gate/up fragments \(rows)", outputs: 5,
+                    timeGraphConstruction: true, trials: 16, cutoff: 0.993
+                ) { alt, i in
+                    run(alt ? trial : prior, cases[i]) ?? []
+                }
+                try fault.check()
+                return won
+            }) ?? false
+            if faster { l = trial }
         }
         let wins = (try? withError { _ in
             try Qwen4ExpKernelChoice.preferAlternative(
@@ -538,6 +619,9 @@ enum Qwen4ExpWideGroupFront {
                 }
             }
         }
+        if wins, let p8 = Qwen4ExpWideRoutedPkt8.upgradeFront(l, blocks: blocks, rows: rows, banks: banks, stock: stock) {
+            l = p8
+        }
         if wins { lock.withLock { selected[rows] = l } }
         report(rows, "bit-exact \(wins ? "selected" : "slower")")
     }
@@ -548,7 +632,7 @@ enum Qwen4ExpWideGroupFront {
 
     /// The stock front's weight inputs `w_g, s_g, b_g, w_u, s_u, b_u, w_l, s_l,
     /// b_l, w_r, s_r, b_r`.
-    private static func bankInputs(_ block: Qwen35SparseMoeBlock) -> [MLXArray]? {
+    static func bankInputs(_ block: Qwen35SparseMoeBlock) -> [MLXArray]? {
         guard let gate = Qwen4ExpMoEDecodeFolds.qmvPacking(block.sharedExpert.gateProj, rows: 4),
             let up = Qwen4ExpMoEDecodeFolds.qmvPacking(block.sharedExpert.upProj, rows: 4),
             let gateLogit = Qwen4ExpMoEDecodeFolds.qmvPacking(block.sharedExpertGate, rows: 4),
@@ -609,7 +693,7 @@ enum Qwen4ExpWideGroupFront {
     }
 
     /// Stock-order front inputs over one layer's banks: `[x] + banks + [logits]`.
-    private static func frontInputs(
+    static func frontInputs(
         _ banks: [MLXArray], rows: Int, route: Route, seed: Int, scale: Float = 1
     ) -> [MLXArray] {
         let k = MLXRandom.split(key: MLXRandom.key(UInt64(seed)), into: 2)
@@ -625,7 +709,7 @@ enum Qwen4ExpWideGroupFront {
         return [x] + banks + [logits]
     }
 
-    private static func matches(
+    static func matches(
         _ l: Launches, _ stock: ([MLXArray]) -> [MLXArray], _ banks: [[MLXArray]], rows: Int
     ) throws -> Bool {
         let routes: [Route] = [.copy, .random, .same, .singles, .mixed]

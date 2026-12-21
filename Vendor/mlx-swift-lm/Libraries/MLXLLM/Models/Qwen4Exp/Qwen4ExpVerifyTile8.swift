@@ -118,6 +118,12 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
     private var plan: (stream: StreamOrDevice, windows: [Int: Window])?
 
     // The caller has already checked exact QuantizedLinear type, affine, no bias.
+    static func packedBank(_ q: QuantizedLinear, k: Int, n: Int)
+        -> (MLXArray, MLXArray, MLXArray)?
+    {
+        packed(q, k: k, n: n)
+    }
+
     private static func packed(_ q: QuantizedLinear, k: Int, n: Int)
         -> (MLXArray, MLXArray, MLXArray)?
     {
@@ -483,7 +489,9 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
             let wantOutVec =
                 outW23VecMode.enabled && k == 4096 && n == 2048 && (rows == 2 || rows == 3)
             var vecR2 = (wantGDNVec || wantOutVec) ? makeGDNW23Vec(k: k, n: n, rows: rows) : nil
-            var shuffle = shuffleEnabled ? makeShuffle(k: k, n: n, rows: rows) : nil
+            var shuffle = shuffleEnabled ? makeShuffle(k: k, n: n, rows: rows, outputs: k == 2048 ? 3 : 2) : nil
+            var wide = shuffleEnabled && k == 2048 && n == 12_352
+                ? makeShuffle(k: k, n: n, rows: rows, outputs: 4) : nil
             func stock(_ q: QuantizedLinear, _ x: MLXArray, tile: Bool) -> MLXArray? {
                 guard let biases = q.biases else { return nil }
                 let y = Qwen4ExpAffineQMV.tryMatmul(
@@ -518,7 +526,8 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
                     try error.check()
                     try checkedEval([sameTile, sameRows])
                     guard sameTile.item(Bool.self), sameRows.item(Bool.self) else { return nil }
-                    if let candidate = vecR2 {
+                    func qualified(_ candidate: Window?) -> Window? {
+                        guard let candidate else { return nil }
                         let passed = try? withError { probe -> Bool in
                             guard let y = candidate.apply(q, x) else { return false }
                             try probe.check()
@@ -528,21 +537,11 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
                             try checkedEval(matches)
                             return matches.allSatisfy { $0.item(Bool.self) }
                         }
-                        if passed != true { vecR2 = nil }
+                        return passed == true ? candidate : nil
                     }
-                    if let candidate = shuffle {
-                        // Keep any failure local to this contender and width.
-                        let passed = try? withError { probe -> Bool in
-                            guard let y = candidate.apply(q, x) else { return false }
-                            try probe.check()
-                            let got = y.view(dtype: .uint16)
-                            let matches = [bits, tileBits, rowBits].map { all(got .== $0) }
-                            try probe.check()
-                            try checkedEval(matches)
-                            return matches.allSatisfy { $0.item(Bool.self) }
-                        }
-                        if passed != true { shuffle = nil }
-                    }
+                    vecR2 = qualified(vecR2)
+                    shuffle = qualified(shuffle)
+                    wide = qualified(wide)
                 }
                 inputs.append(x)
             }
@@ -570,7 +569,12 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
             // on every probe.
             func finish(_ chosen: MLXFast.MLXFastKernel.Launch?) -> MLXFast.MLXFastKernel.Launch? {
                 guard let shape = Qwen4ExpSmallRows.projectionShape(k: k, rows: rows) else {
-                    return chosen
+                    guard let wide else { return chosen }
+                    let base = chosen.map { Window(rows: rows, launches: [k: $0]) }
+                    let won = try? withError { probe in
+                        try wins(wide, over: base, label + " shuffle_r4 vs incumbent", probe)
+                    }
+                    return won == true ? wide.launches[k] : chosen
                 }
                 let option = Window(
                     rows: rows,
@@ -752,11 +756,8 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
         }
         """
 
-    private static func makeShuffle(k: Int, n: Int, rows: Int) -> Window? {
+    private static func makeShuffle(k: Int, n: Int, rows: Int, outputs: Int) -> Window? {
         try? withError { probe in
-            // Reuse activations across three rows of the wide GDN bank.
-            // Keep the smaller output bank at its original SIMD group count.
-            let outputs = k == 2048 ? 3 : 2
             let span = 2 * outputs
             let launch = shuffleKernel.prepare(
                 template: [
@@ -1751,6 +1752,7 @@ inline void q8_sb20i_r8(const device T* x,const device T* x2,const device uint* 
             Self.dropFmt(race.map(\.weight), !keepI, !keepS)
             if keepI || keepS { var ki = keepI, ks = keepS; packAll(allB.compactMap { Self.packed($0, k: k, n: n) }, &ki, &ks) }
         }
+        prepareNarrowQ8Fast(inBanks: inB, outBanks: outB, curPlan: &curPlan)
         lock.withLock { plan = curPlan }
     }
 }
