@@ -3274,7 +3274,8 @@ final class Qwen4ExpDecoderLayer: Module {
 		attentionBranch: MLXArray? = nil,
 		expertsInput: Qwen4ExpPairExperts.Held? = nil,
 		mixerHold: Qwen4ExpHCWindow.MixerHold? = nil,
-		pleHidden: MLXArray? = nil
+        pleHidden: MLXArray? = nil,
+        soleConsumer: Qwen4ExpGatedResidual? = nil
 	) -> Residual {
 		// Layer 0 of a verify window: its token rows (`Qwen4ExpLayerZeroTable`).
 		let promptInput = !captureRecurrentWindow && modelLayerIndex == 0
@@ -3441,14 +3442,12 @@ final class Qwen4ExpDecoderLayer: Module {
 			guard let attentionCache else {
 				preconditionFailure("Qwen4 QSA layer is missing its CBv2 cache")
 			}
-			// `cbv2Forward` reads the gate half of its query through the output
-			// gate's sigmoid alone, so any gate with the same sigmoid will do.
-			attnBranch = Qwen4ExpSettledQ8.$gateOnly.withValue(true) { Qwen4ExpSettledQ8.$sink.withValue(sink) { P.stage("qsa") {
+            attnBranch = Qwen4ExpSettledQ8.$sink.withValue(sink) { P.stage("qsa") {
 				selfAttn!.cbv2Forward(
 					attnInput, cache: attentionCache, positionIds: positionIds,
 					promptTail: promptTail && moeTailRows == Qwen4ExpAttentionRows.queryRows,
 					assistantRow: selectOutputRow, deferCopyQuery: deferCopyQuery)
-			} } }
+            } }
 		}
 		P.dumpStage("attn_branch", layer: modelLayerIndex, attnBranch)
 		submitFirstMixer?(attnBranch)
@@ -3585,14 +3584,14 @@ final class Qwen4ExpDecoderLayer: Module {
 				expertsInput.rows = mlpInput
 				return mlpInput
 			}
-			if Qwen4ExpWideWindow.rows > 8, P.dumpDirectory == nil, Qwen4ExpStageRepeat.spec == nil,
-				// The next injection reads this branch and nothing else does: its bits may differ where that injection's do not.
-				let wide = Qwen4ExpWideWindow.experts(
-					self, mlpInput,
-					sink: captureRecurrentWindow && selectOutputRow == nil && !promptTail && !P.evaluatingHooksArmed
-						&& Qwen4ExpWideGroupTail.absorbs(mlpInput.dim(1)) ? .init(hyper: mlpHyper, injection: mlpInject) : nil)
-			{
-				return wide
+            if Qwen4ExpWideWindow.rows > 8, P.dumpDirectory == nil, Qwen4ExpStageRepeat.spec == nil {
+                // The input has the branch's shape and dtype. Check the same mixer predicate the next layer uses.
+                var down: Qwen4ExpSettledQ8.Sink?
+                if let soleConsumer, selectOutputRow == nil, !promptTail,
+                    soleConsumer.canInjectThenProject(branch: mlpInput, hyper: mlpHyper, injection: mlpInject) {
+                    down = .init(hyper: mlpHyper, injection: mlpInject)
+                }
+                if let wide = Qwen4ExpWideWindow.experts(self, mlpInput, sink: down) { return wide }
 			}
 			if Qwen4ExpWideWindow.rows > 16, mlpInput.ndim == 3, mlpInput.dim(1) > 16 {
 				let n = mlpInput.dim(1)
@@ -4025,6 +4024,14 @@ final class Qwen4ExpTextModelInner: Module {
 				CBv2LayerSubmission.modelBoundary([branch])
 			}
 		}
+        // Recurrent-window verification captures GDN state. Only the main deferred loop can
+        // promise that no prefix, paired window, output or observer gets the pending MoE branch.
+        let downOnly = Qwen4ExpSlotSum.absorbEnabled && captureRecurrentWindow && deferInjection
+            && Qwen4ExpSlotSum.widths.contains(Qwen4ExpWideWindow.rows)
+            && lastLayerTailRows == 0 && !decodePLE && adjacent == nil && prefixCheck == nil && checkLead == nil
+            && !Qwen4ExpDecodeProfile.evaluatingHooksArmed && !Qwen4ExpDecodeProfile.coarseEnabled()
+            && Qwen4ExpDecodeProfile.dumpStagesPosition == nil && !CBv2ForwardShapeObservation.isActive
+            && Qwen4ExpWideGroupTail.absorbs(Qwen4ExpWideWindow.rows)
 		for modelLayerIndex in startLayer ..< layers.count {
 			defer { if woven != nil { weave(after: modelLayerIndex) } }
 			let layer = layers[modelLayerIndex]
@@ -4087,7 +4094,9 @@ final class Qwen4ExpTextModelInner: Module {
 						decodePLE: decodePLE,
 						submitFirstMixer: modelLayerIndex == 0 ? submitFirstMixer : nil,
 						preparedInput: prepared?.0, attentionBranch: branches?.0,
-						expertsInput: held?.first, mixerHold: holds?.first)
+                        expertsInput: held?.first, mixerHold: holds?.first,
+                        soleConsumer: downOnly && modelLayerIndex + 1 < layers.count && !layers[modelLayerIndex + 1].hasPLE
+                            ? layers[modelLayerIndex + 1].attnHyperConnection : nil)
 				}
 				if let active {
 					Qwen4ExpWeightWarm.$pairTouch.withValue(touch) {
@@ -5921,6 +5930,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
 		Qwen4ExpWideWindow.prepareWideQ8(model.layers)
 		Qwen4ExpGDNWideSplit.prepareParts(model.layers.compactMap(\.linearAttn))
 		Qwen4ExpSettledQ8.prepare(model.layers)
+        Qwen4ExpGDNWideSplit.prepareOutRows(model.layers.compactMap(\.linearAttn))
 		Qwen4ExpHCPrefillNax.preCheckStaged(model.layers.first?.attnHyperConnection)
 		Qwen4ExpHCPrefillNax.preCheckLate(model.layers.first?.attnHyperConnection)
 		Qwen4ExpHCPrefillNax.prepareResident(model.layers)
@@ -5940,6 +5950,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
 		prepareRouterGEMVSelfChecks()
 		Qwen4ExpRouterGEMV.prepareFoldedRouter(
 			model.layers.map { $0.mlp.gate }, widths: Array(CBv2CopiedWide.widths))
+        Qwen4ExpSettledRouter.prepare(model.layers.map { $0.mlp.gate })
 		if configuration.modelType.hasPrefix("qwen4_moe") {
 			CBv2ParallelArgMax.prepareGreedyWindows()
 		}

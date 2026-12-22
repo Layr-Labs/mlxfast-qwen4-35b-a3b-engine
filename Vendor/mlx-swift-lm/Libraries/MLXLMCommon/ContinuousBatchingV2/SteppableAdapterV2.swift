@@ -134,8 +134,12 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
         }
         let kvCaches = asKVCaches(caches)
         guard let pool = standalonePromptSubmissionPool(tokens: tokens, caches: caches) else {
+            Self.fillPendingStepperSegments(caches)
             return recurrent.cbv2Forward(tokens, caches: kvCaches, recurrentState: recurrentState)
         }
+        let fill: (after: Int, run: () -> Void)? =
+            PagedKVPool.stepperFillAfter > 0 && pool.lazyStepperPrefillPending
+            ? (after: PagedKVPool.stepperFillAfter, run: { pool.flushLazyStepperPrefill() }) : nil
         // A whole-prompt forward outside any engine step (the teacher-forced
         // stepper's timed prompt): submit at every attention layer boundary,
         // as the engine does for its own prompt steps
@@ -145,7 +149,8 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
         if Self.standalonePromptUnlimitedCBMegabytes {
             return GPU.withCommandBufferLimits(.init(operations: 50, megabytes: 1 << 20)) {
                 CBv2LayerSubmission.withScope(
-                    stride: 1,
+                    stride: 1, shortLaunches: CBv2LayerSubmission.promptShortLaunches,
+                    followUp: fill,
                     mayEvaluate: { !pool.writeValidation.isFaulted },
                     ahead: Self.standalonePromptWritesAhead ? { pool.groups.values.map(\.writeFence) } : nil,
                     afterFailedSubmission: { Stream.gpu.synchronize() }
@@ -161,12 +166,19 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
             }
         }
         return CBv2LayerSubmission.withScope(
-            stride: 1,
+            stride: 1, shortLaunches: CBv2LayerSubmission.promptShortLaunches, followUp: fill,
             mayEvaluate: { !pool.writeValidation.isFaulted },
             afterFailedSubmission: { Stream.gpu.synchronize() }
         ) {
             recurrent.cbv2Forward(tokens, caches: kvCaches, recurrentState: recurrentState)
         }
+    }
+
+    /// With `PagedKVPool.stepperFillAfter`, a forward that submits nothing early
+    /// encodes a deferred segment fill ahead of its graph.
+    private static func fillPendingStepperSegments(_ caches: [CBv2AttendingLayerCache]) {
+        guard PagedKVPool.stepperFillAfter > 0 else { return }
+        for case let cache as PagedLayerCache in caches { cache.pool.flushLazyStepperPrefill() }
     }
 
     /// Prompt-width (more than `standalonePromptSubmissionMinimumTokens`
@@ -201,9 +213,12 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
         return !["0", "false", "no", "off"].contains(raw ?? "")
     }()
 
-    /// `DARKBLOOM_QWEN4_PREFILL_TAIL_INSIDE`: such a prompt also submits the layers behind its last attention boundary, the
-    /// head and the cache writes here. The caller's evaluation has the default byte limit and cut them into 16 buffers, four
-    /// times between launches that run side by side. Evaluation order only. Default on, `0`: as before. Read once.
+    /// From `a389043d` (Meganpark980320). `DARKBLOOM_QWEN4_PREFILL_TAIL_INSIDE`:
+    /// such a prompt also submits the layers behind its last attention boundary,
+    /// the head and the cache writes here. The caller's evaluation has the
+    /// default byte limit and cut them into 16 buffers, four times between
+    /// launches that run side by side. Evaluation order only. Default on, `0`:
+    /// as before. Read once.
     static let standalonePromptTailInside: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PREFILL_TAIL_INSIDE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -219,7 +234,6 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return !["0", "false", "no", "off"].contains(raw ?? "")
     }()
-
     /// `DARKBLOOM_QWEN4_PREFILL_UNLIMITED_CB_MB`: remove the 50 MB input-byte
     /// command-buffer cut during qualifying standalone Qwen4 prompt forwards
     /// while keeping the 50-operation limit and per-layer submission stride 1.

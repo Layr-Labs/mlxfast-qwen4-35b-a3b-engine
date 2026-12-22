@@ -91,7 +91,6 @@ enum Qwen4ExpVerifyFold8 {
 	static func projectPair(
 		_ x: MLXArray, _ first: Linear, _ second: Linear
 	) -> (MLXArray, MLXArray)? {
-		if let wide = Qwen4ExpSettledQ8.pair(x, first, second) { return wide }
 		guard isEnabled,
 			Qwen4ExpDecodeProfile.dumpDirectory == nil,
 			Device.defaultDevice().deviceType == .gpu,

@@ -1401,15 +1401,15 @@ if (lane < uint(TOKENS) * R && rr >= r0) y[(t0 + lane / R) * uint(N) + rr] = T(v
 		return Qwen4ExpAccelQ8.apart(q, qb, x, k: k, n: n, checking: checking)
 	}
 
-	/// `packed`: x in the fragment layout, already made for the KVI (`widePacked`).
+    /// `packed`: x in the fragment layout, already made for the KVI (`widePacked`). `made`: as in `Qwen4ExpSettledQ8.serve`.
 	static func applyWideQ8(
-		_ linear: Linear, _ x: MLXArray, plain: Bool, sums: MLXArray? = nil, packed: [MLXArray]? = nil
+        _ linear: Linear, _ x: MLXArray, plain: Bool, sums: MLXArray? = nil, packed: [MLXArray]? = nil, made: [MLXArray] = []
 	) -> MLXArray? {
 		let w = x.dim(1)
 		guard plain, w >= 24, w % 8 == 0, x.dtype == .bfloat16,
 			let (q, qb, k, n) = asQ8(linear) else { return nil }
 		// Chosen last, against whatever the rest of this function serves.
-		if let y = Qwen4ExpSettledQ8.serve(q, qb, x, k: k, n: n) { return y }
+        if let y = Qwen4ExpSettledQ8.serve(q, qb, x, k: k, n: n, made: made) { return y }
 		if let y = Qwen4ExpAccelQ8.serve(q, qb, x, k: k, n: n) { return y }
 		// A checked fragment plan serves first (`prepareDirectFragments`);
 		// any miss falls through to the projection it was checked against.
@@ -3521,7 +3521,7 @@ if (sid < Out) {
 			if ok { passed.insert(w) }
 			FileHandle.standardError.write(Data(String(format: "[qwen4-wide-race] W=%d: %.3f vs w8 %.3f ms/tok (ratio=%.3f, cut=%.2f) -> %@\n", w, wPerTok, w8PerTok, ratio, raceCutoff, ok ? "ENABLED" : "REJECTED").utf8))
 		}
-		// The short opening serves unless its fastest pass is slower than the 32-row one's.
+        // The short opening must save most of its eight rows, else the 32-row one is better.
 		if let short = CBv2CopiedWide.opening, passed.contains(short), passed.contains(32) {
 			// From `f205f1dc` (bellum19). The two broad sweeps tested these widths in the same order.
 			// Alternate them directly and amortize the per-layer device waits.
@@ -3616,9 +3616,8 @@ enum Qwen4ExpWidePrewarm {
 		(49152, 0, 1), (32768, 0, 1), (24704, 0, 1), (24576, 0, 1), (16384, 9, 1), (16384, 0, 7),
 		(8192, 0, 1), (4096, 0, 4), (1024, 0, 3),
 	]
-	/// What the first 5 ms of a round of 128 rows allocated all the same, in the order of need: 1.5 ms of the host's time. The sizes follow from
-	/// the row count. They come before the others and have room of their own. (At 104 rows, behind an opening, the same cost more than it saved.)
-	/// `DARKBLOOM_QWEN4_WIDE_PREWARM_FIRST=0`: without them.
+    /// From `a389043d` (Meganpark980320). What the first 5 ms of a round of 128 rows allocated all the same, in the order of need. The sizes
+    /// follow from the row count. They come before the others and have room of their own. `DARKBLOOM_QWEN4_WIDE_PREWARM_FIRST=0`: without them.
 	private static let firstNeeded = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_PREWARM_FIRST")
 	static let first: [Int: [(bytes: Int, count: Int)]] = [
 		128: [

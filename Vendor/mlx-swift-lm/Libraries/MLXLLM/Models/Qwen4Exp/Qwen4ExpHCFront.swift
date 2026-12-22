@@ -80,15 +80,11 @@ enum Qwen4ExpHCFront {
 			? [TileGroup(tm: 1, tn: 1), TileGroup(tm: 2, tn: 1), TileGroup(tm: 4, tn: 1), TileGroup(tm: 2, tn: 2), TileGroup(tm: 4, tn: 2)]
 			: [TileGroup(tm: 1, tn: 1)]
 	}
-	/// The groups of form `runs`: four tiles below each other, and 2D shared-weight/activation groups
+    /// The groups of form `runs`: four tiles below each other, and from `82ec2509` (Mahmoud) 2 x 2 tiles
 	/// (`DARKBLOOM_QWEN4_HC_FRONT_2D=0`: the first alone).
 	private static let runsGroup = TileGroup(tm: 4, tn: 1)
 	static let runsGroups: [TileGroup] =
-		[runsGroup] + (Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_2D")
-			? [TileGroup(tm: 2, tn: 2), TileGroup(tm: 4, tn: 2), TileGroup(tm: 2, tn: 4)] : [])
-	/// Four SIMD groups per token (1 SG per injection column) sharing the normed row in L1.
-	/// `DARKBLOOM_QWEN4_HC_FRONT_SPLIT_INJECT=0`: 1 SG per token across all 4 injection columns.
-	private static let splitInject = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_SPLIT_INJECT")
+        [runsGroup] + (Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_2D") ? [TileGroup(tm: 2, tn: 2)] : [])
 	/// Four factors a group: the norm of w, a zero (the product takes whole sixteens), |b| and |b + 128 s|.
 	private static let factors = 4 * groups
 	/// From `fe3935ed` (akki-rock05): form `pieces` loads two groups at a time at 104 rows (`DARKBLOOM_QWEN4_HC_FRONT_PAIR_STEPS=0`: one), and
@@ -96,11 +92,13 @@ enum Qwen4ExpHCFront {
 	/// 1.3 us a mixer faster. At 104 rows both forms take six with `halfLists`, else eight.
 	private static let pairSteps = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_PAIR_STEPS")
 	private static let closeFour = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_CLOSE_FOUR")
+    /// Also from `133958f7` (akki-rock05): the paired norm reads and writes four values at once, and at 128 rows its lanes exchange both halves
+    /// before they choose. `DARKBLOOM_QWEN4_HC_NORM_VECTORS=0`: no.
+    private static let normVectors = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_NORM_VECTORS")
 	/// From `aae7e4d9` (spariev): the norm of form `runs` with one owner for every octet of the bound. 256 threads do two of the old norm's groups
 	/// each; with 512, both lanes of a pair build the same octet. It races with every tile group of the form.
 	/// `DARKBLOOM_QWEN4_HC_RUNS_PAIRED_NORM=0` leaves it out.
 	static let pairedNorm = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_RUNS_PAIRED_NORM")
-	private static let injectColumns = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_INJECT_COLUMNS")
 	/// Form `runs`: runs of a node's steps, factors a group.
 	private static let runs = 2, sets = 3
 
@@ -159,30 +157,13 @@ enum Qwen4ExpHCFront {
 		let width: Int
 		let group: TileGroup
 		fileprivate let norm: Launch, plain: Launch  // with and without a pending branch
-		fileprivate let product: Launch, probe: Launch?, close: Launch
-		fileprivate var inject: Launch
+        fileprivate let product: Launch, probe: Launch?, inject: Launch, close: Launch
 		fileprivate let tables: Tables
 		fileprivate let pairedNorm: Bool
 		var form: Form { tables.form }
 		var label: String {
 			form == .pieces ? "\(group.label) in \(form.name)"
 				: form.name + (group == runsGroup ? "" : " in \(group.label)") + (pairedNorm ? ", paired norm" : "")
-		}
-
-		/// From `15b2940f` (akki-rock05): a SIMD group for each of the injection's four columns, its loop unrolled by eight.
-		/// `DARKBLOOM_QWEN4_HC_FRONT_INJECT_COLUMNS=0`: no.
-		func injectingByColumn() -> Plan? {
-			guard injectColumns else { return nil }
-			var plan = self
-			plan.inject = MLXFast.metalKernel(
-				name: "qwen4_hc_front_inject_columns", inputNames: ["x", "inject_w", "inject_s", "inject_b"], outputNames: ["combined"],
-				source: "const uint job = thread_position_in_grid.y; hc_lane_project<T, 4, 256, 1, 1>(x, inject_w, inject_s, inject_b, combined, combined, job & 3u, job >> 2u, thread_index_in_simdgroup);",
-				header: "#include <metal_simdgroup_matrix>\n" + Qwen4ExpHCFused.frontLaneHeader.replacingOccurrences(of: "unroll_count(4)", with: "unroll_count(8)"),
-				ensureRowContiguous: true
-			).prepare(
-				template: [("T", DType.bfloat16)], grid: (32, 4 * width, 1), threadGroup: (32, width == 128 ? 4 : 2, 1), outputShapes: [[1, width, 260]],
-				outputDTypes: [.bfloat16])
-			return plan
 		}
 
 		/// `a`: hyper, branch, inject, gains, eps, inv, as the mixers' norm launch takes them. `down`, `injection`: weight, scales, biases.
@@ -271,9 +252,9 @@ enum Qwen4ExpHCFront {
 		let paired = pairSteps && w == 104, strips = split && closeFour && w == 128 ? 4 : (halfLists && w == 104 ? 6 : 8)
 		let one = pairedNorm && !split, threads = one ? 256 : 512
 		let normKernel = MLXFast.metalKernel(
-			name: "qwen4_hc_front_norm" + suffix + (one ? "_pair" : ""), inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv"],
+            name: "qwen4_hc_front_norm" + suffix + (one ? (normVectors ? "_pair_vectors" : "_pair") : ""), inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv"],
 			outputNames: ["hidden", "normed", "grp", "lim", "octets"], source: (one ? pairedNormSource : text) + (split ? rowsSource : runsRowsSource),
-			header: "using namespace metal;\n#define HC_WIDE_SUMS 1\n" + (one ? "#define HC_PAIR_RUNS 1\n" : "") + layout, ensureRowContiguous: true)
+            header: "using namespace metal;\n#define HC_WIDE_SUMS 1\n" + (one ? "#define HC_PAIR_RUNS 1\n" + (normVectors ? "#define HC_NORM_VECTORS 1\n" + (w == 128 ? "#define HC_BOTH_PEERS 1\n" : "") : "") : "") + layout, ensureRowContiguous: true)
 		func norm(_ residual: Bool) -> Launch {
 			normKernel.prepare(
 				template: [("T", DType.bfloat16), ("WT", tables.gains), ("H", 2048), ("RESIDUAL", residual), ("K", k)]
@@ -305,16 +286,11 @@ enum Qwen4ExpHCFront {
 				outputShapes: [[w, pieces, 2, n]], outputDTypes: [.float32])
 		}
 		let inject = MLXFast.metalKernel(
-			name: splitInject ? "qwen4_hc_front_inject_split" : "qwen4_hc_front_inject",
-			inputNames: ["x", "inject_w", "inject_s", "inject_b"], outputNames: ["combined"],
-			source: splitInject
-				? "hc_lane_project<T, 4, 256, 1, 1>(x, inject_w, inject_s, inject_b, combined, combined, simdgroup_index_in_threadgroup, threadgroup_position_in_grid.y, thread_index_in_simdgroup);"
-				: "hc_lane_project<T, 4, 256, 4, 1>(x, inject_w, inject_s, inject_b, combined, combined, 0u, threadgroup_position_in_grid.y, thread_index_in_simdgroup);",
+            name: "qwen4_hc_front_inject", inputNames: ["x", "inject_w", "inject_s", "inject_b"], outputNames: ["combined"],
+            source: "hc_lane_project<T, 4, 256, 4, 1>(x, inject_w, inject_s, inject_b, combined, combined, 0u, threadgroup_position_in_grid.y, thread_index_in_simdgroup);",
 			header: "#include <metal_simdgroup_matrix>\n" + Qwen4ExpHCFused.frontLaneHeader, ensureRowContiguous: true
 		).prepare(
-			template: [("T", DType.bfloat16)],
-			grid: (splitInject ? 128 : 32, w, 1), threadGroup: (splitInject ? 128 : 32, 1, 1),
-			outputShapes: [[1, w, 260]], outputDTypes: [.bfloat16])
+            template: [("T", DType.bfloat16)], grid: (32, w, 1), threadGroup: (32, 1, 1), outputShapes: [[1, w, 260]], outputDTypes: [.bfloat16])
 		let runsLine: String = split ? "" : "#define HC_FRONT_RUNS \(runs)\n"
 		let listsLine: String = halfLists ? "#define HALF_LISTS 1\n" : ""
 		let closeHeader: String = "using namespace metal;\n" + Qwen4ExpAccelQ8.upLoss + runsLine + listsLine + layout + qwen4HCActHeader
@@ -327,7 +303,7 @@ enum Qwen4ExpHCFront {
 			outputShapes: [[1, w, n], [w, 4, 2], [w, 16], [w, 36]], outputDTypes: [.bfloat16, .float32, .bfloat16, .float32])
 		return Plan(
 			width: w, group: group, norm: norm(true), plain: norm(false), product: product(probe: false), probe: split ? product(probe: true) : nil,
-			close: close, inject: inject, tables: tables, pairedNorm: one)
+            inject: inject, close: close, tables: tables, pairedNorm: one)
 	}
 
 	// MARK: Inputs for the checks and the race, at load
@@ -562,10 +538,24 @@ for (uint q = 0u; q < 2u; ++q) {
   const uint lid = (sg0 + q) * 32u + lane;
   const size_t base = (size_t(tok) * 4 + stream) * H + lid * 4;
   const size_t branch_base = size_t(tok) * H + lid * 4;
+          #ifdef HC_NORM_VECTORS
+          const vec<WT, 4> ws = *(const device vec<WT, 4>*)(weight + stream * H + lid * 4u);
+          vec<T, 4> val = *(const device vec<T, 4>*)(hyper + base);
+          if (RESIDUAL) {
+            const vec<T, 4> mod = *(const device vec<T, 4>*)(branch + branch_base) * inject[tok * 4 + stream];
+            val = val + mod;
+            *(device vec<T, 4>*)(hidden + base) = val;
+          }
+          for (int i = 0; i < 4; ++i) gamma[q][i] = ws[i];
+          #else
   for (int i = 0; i < 4; ++i) gamma[q][i] = weight[stream * H + lid * 4 + i];
+          #endif
   float total = 0.0f;
   for (int i = 0; i < 4; ++i) {
     T h;
+            #ifdef HC_NORM_VECTORS
+            h = val[i];
+            #else
     if (RESIDUAL) {
       T b = branch[branch_base + i];
       T g = inject[tok * 4 + stream];
@@ -575,6 +565,7 @@ for (uint q = 0u; q < 2u; ++q) {
     } else {
       h = hyper[base + i];
     }
+            #endif
     float y = static_cast<float>(h);
     xs[q][i] = y;
     float sq = y * y;
@@ -598,9 +589,14 @@ for (uint q = 0u; q < 2u; ++q) {
     float scaled = xs[q][i] * r;
     float factor = 1.0f + static_cast<float>(gamma[q][i]);
     float out = scaled * factor;
+            #ifndef HC_NORM_VECTORS
     normed[base + i] = static_cast<T>(out);
+            #endif
     rounded[q][i] = T(out);
   }
+          #ifdef HC_NORM_VECTORS
+          *(device vec<T, 4>*)(normed + base) = rounded[q];
+          #endif
 }
 
 """
@@ -613,8 +609,13 @@ for (uint q = 0u; q < 2u; ++q) {
   // XOR distances 2, 4 and 8 below stay inside the corresponding parity.
   const bool second = (lane & 1u) != 0u;
   const uint2 first4 = as_type<uint2>(rounded[0]), last4 = as_type<uint2>(rounded[1]);
+          #ifdef HC_BOTH_PEERS
+          const uint2 peer_a = simd_shuffle_xor(first4, ushort(1)), peer_b = simd_shuffle_xor(last4, ushort(1));
+          const uint4 raw = second ? uint4(peer_b, last4) : uint4(first4, peer_a);
+          #else
   const uint2 peer = simd_shuffle_xor(second ? first4 : last4, ushort(1));
   const uint4 raw = second ? uint4(peer, last4) : uint4(first4, peer);
+          #endif
   const uint m = tok, j = stream * uint(H / 8) + (sg0 + (lane & 1u)) * 16u + (lane >> 1u);
   const uint step = j >> 5u, g = j >> 3u, o = j & 7u;
   const bool writer = true;

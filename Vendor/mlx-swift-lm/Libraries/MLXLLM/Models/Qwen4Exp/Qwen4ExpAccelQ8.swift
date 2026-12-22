@@ -795,7 +795,7 @@ for (uint16_t j = 0; j < 32; ++j) {
     private static let singleTileChecked: [TileSpec: Bool] = Dictionary(singleTiles.map { ($0, checkSingle($0.mt, $0.nt, $0.sg)) }) { a, _ in a }
 
     static func checkSingle(_ mt: Int, _ nt: Int = 32, _ groups: Int? = nil) -> Bool {
-        guard [16, 32, 64].contains(mt), [32, 64, 128, 256].contains(nt), !["0", "false", "off", "no"].contains(
+        guard [16, 32, 64].contains(mt), [32, 64].contains(nt), !["0", "false", "off", "no"].contains(
             (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SINGLE_DOT"] ?? "").lowercased()) else { return false }
         let sg = groups ?? (mt == 16 ? 1 : 2)
         return (try? withError { fault -> Bool in
@@ -852,7 +852,7 @@ for (uint16_t j = 0; j < C; ++j) {
                 let j = i / 64
                 code[i] = j % 7 == 0 ? -128 : (j % 7 == 1 ? 127 : Int8((i * 97 + j * 51) % 256 - 128))
             }
-            let ones = MLXArray.ones([max(mt, nt), 128], dtype: .bfloat16)
+            let ones = MLXArray.ones([64, 128], dtype: .bfloat16)
             let out = test([MLXArray(x, [tiles * mt, 64]).asType(.bfloat16), MLXArray(code, [tiles * nt, 64]), ones, ones],
                            template: [("MT", mt), ("NT", nt), ("SG", sg)], grid: (32 * sg * tiles, 1, 1), threadGroup: (32 * sg, 1, 1),
                            outputShapes: [[size], [size]], outputDTypes: [.uint32, .float32])
@@ -881,6 +881,8 @@ for (uint16_t j = 0; j < C; ++j) {
     /// Proved: if every addition rounds to nearest, no order of them loses more than the half count. Measured, by this check: that they do.
     static let nearest64 = checkNearest(16, 32, 64)
     static let nearest32 = checkNearest(16, 32, 32) && checkNearest(24, 16, 32)
+    /// The same for bf16 with bf16.
+    static let nearestHalves = checkNearest(16, 32, 32, halves: true)
     /// What the rows pass of the mixers' up projection charges for each loss: half a spacing, or a whole one where the units fail the check
     /// or with `DARKBLOOM_QWEN4_HC_UP_HALF_LOSS=0`. `upLoss`: the same for Metal.
     static let halfUpLoss = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_HALF_LOSS") && nearest64
@@ -889,13 +891,14 @@ for (uint16_t j = 0; j < C; ++j) {
     /// Half of the tiles have rows of two inputs other than 0. Those leave one rounding in any order, so the result must be the exact sum
     /// rounded to nearest; cutting off would give another number in half of the cases. The others have one large input and many at or beside half
     /// a spacing of the sum, all pulling one way: they must stay within the half count.
-    static func checkNearest(_ mt: Int, _ nt: Int, _ columns: Int, _ groups: Int = 1) -> Bool {
+    /// `halves`: the codes as bf16, which holds them, in place of int8.
+    static func checkNearest(_ mt: Int, _ nt: Int, _ columns: Int, _ groups: Int = 1, halves: Bool = false) -> Bool {
         (try? withError { fault -> Bool in
             let test = MLXFast.metalKernel(
-                name: "qwen4_accel_nearest_check", inputNames: ["x", "w"], outputNames: ["values"], source: """
+                name: "qwen4_accel_nearest_check" + (halves ? "_halves" : ""), inputNames: ["x", "w"], outputNames: ["values"], source: """
 const uint r = threadgroup_position_in_grid.x, m = r * uint(MT), n = r * uint(NT);
 tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> L(const_cast<device bfloat*>(x) + m * uint(D), dextents<int32_t, 2>(D, MT));
-tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> Y(const_cast<device int8_t*>(w) + n * uint(D), dextents<int32_t, 2>(D, NT));
+                tensor<device CODE, dextents<int32_t, 2>, tensor_inline> Y(const_cast<device CODE*>(w) + n * uint(D), dextents<int32_t, 2>(D, NT));
 constexpr auto d = matmul2d_descriptor(MT, NT, D, false, true, false, matmul2d_descriptor::mode::multiply);
 matmul2d<d, execution_simdgroups<SG>> op;
 auto a = L.template slice<D, MT>(0, 0); auto b = Y.template slice<D, NT>(0, 0);
@@ -905,7 +908,7 @@ for (uint16_t j = 0; j < y.get_capacity(); ++j) if (y.is_valid_element(j)) {
   const auto at = y.get_multidimensional_index(j);
   values[(m + uint(at[1])) * uint(NT) + uint(at[0])] = y[j];
 }
-""", header: header(false), ensureRowContiguous: true)
+""", header: header(false) + "\n#define CODE \(halves ? "bfloat" : "int8_t")\n", ensureRowContiguous: true)
             let tiles = 64, rows = tiles * mt
             var seed: UInt32 = 79
             func next(_ n: Int) -> Int { seed = seed &* 1_664_525 &+ 1_013_904_223; return Int(seed >> 8) % n }
@@ -932,7 +935,7 @@ for (uint16_t j = 0; j < y.get_capacity(); ++j) if (y.is_valid_element(j)) {
                 }
             }
             let out = test(
-                [MLXArray(x.map { Float($0) }, [rows, columns]).asType(.bfloat16), MLXArray(code, [tiles * nt, columns])],
+                [MLXArray(x.map { Float($0) }, [rows, columns]).asType(.bfloat16), MLXArray(code, [tiles * nt, columns]).asType(halves ? .bfloat16 : .int8)],
                 template: [("MT", mt), ("NT", nt), ("D", columns), ("SG", groups)], grid: (32 * groups * tiles, 1, 1), threadGroup: (32 * groups, 1, 1),
                 outputShapes: [[rows * nt]], outputDTypes: [.float32])
             guard out.count == 1 else { return false }

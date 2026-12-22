@@ -17,7 +17,7 @@ import MLXLMCommon
 /// - `DARKBLOOM_QWEN4_SHARED_LAST=1`: the shared expert's launches are encoded
 ///   behind the routed ones of the same stage, not before them. Order only.
 /// - `DARKBLOOM_QWEN4_SHARED_DOWN_FIRST=1`: but its down projection before the
-///   routed one. Order only.
+///   routed one (from `a389043d`, Meganpark980320). Order only.
 ///
 /// Every output element keeps its chain: the same 16-row fragments, the same
 /// 16-deep steps in ascending order, the same roundings. At load each form is

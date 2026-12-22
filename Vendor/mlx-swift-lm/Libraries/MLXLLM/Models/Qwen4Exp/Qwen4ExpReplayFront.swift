@@ -11,26 +11,30 @@
 // takes, its sum is the packets' `q`. All that follows is the packets' own sequence on the same numbers: scale and bias, four steps, the tree over
 // 32 lanes, one rounding to bf16, the activation.
 //
-// `prep` tests that for each token and 16 columns. Sums that fail are marked, and formed in the shader by the packets' own expression from the same
-// numbers. A token with a nonzero |x| outside 2^-60 ... 2^60 is marked whole: with every other token all intermediate values are 0 or at least 2^-106
-// (scales and biases are 0 or 2^-40 ... 2^8, `Qwen4ExpAccelFront.Tables`), so nothing underflows, no lane's sum is ever -0, and the sign of a zero sum
-// cannot matter.
+// `prep` tests that for each token and 16 columns. Sums that fail are marked. The unit's sum stays there too: with no partial sum above M, fifteen
+// additions on either side put it less than 2^-19 M from the packets'. For a row with marks `tiles` carries that through the later operations
+// (`replay_error`); an output of gate or up for which both ends round to one bf16 number has the packets' value, the others are formed in the
+// shader by the packets' own expression (`replay_open`). A token with a nonzero |x| outside 2^-60 ... 2^60 is marked whole: with every other token
+// all intermediate values are 0 or at least 2^-106 (scales and biases are 0 or 2^-40 ... 2^8, `Qwen4ExpAccelFront.Tables`), so nothing underflows,
+// no lane's sum is ever -0, and the sign of a zero sum cannot matter.
 //
 // The numbers are the packets' own: x, x / 16, x / 256, x / 4096, made once by `prep`, times c, 16 c, 256 c, 4096 c, the nibbles as they lie in the weight
 // words. Each product is x c before anything is added. As FP16 the codes are 0 or 1 ... 61440, and where nothing is marked the others are 0 or at least
 // 2^-71 as bf16: no subnormal number goes into the matrix units there.
 //
-// Left to the machine, and measured at load: that a sum which fits is exact, and where the sixteen columns and rows lie in the registers, by the served
-// launch itself with accumulators that count wrong sums (`machineFault`); that both texts join the scaled sum to the bias alike, on `tellingInputs`; then
-// whole fronts, every output, bit for bit on every layer. A NaN has to stand where the packets have one; its payload is not compared. The weights are the
-// prompt's gate/up panels: no new memory, and no replay without them.
+// Left to the machine, and measured at load: that a sum which fits is exact, that one which does not is that near the packets', and
+// where the sixteen columns and rows lie in the registers, by the served launch itself with accumulators that count wrong sums (`machineFault`);
+// that both texts join the scaled sum to the bias alike, on `tellingInputs`; then whole fronts, every output, bit for bit on every layer. A NaN has
+// to stand where the packets have one; its payload is not compared. The weights are the prompt's gate/up panels: no new memory, and no replay
+// without them.
 //
 // Checked and raced at load for each width, on top of the front as it serves otherwise. `DARKBLOOM_QWEN4_WIDE_FRONT_REPLAY=0`: off.
 //
 // S = 8 W slots, slot = 8 token + rank.
 //   route:  ids u32 [W, 8] -> frags u32 [F, 3]: expert, first place, rows 1 ... 16; list u32 [S]: slot by place; frag_count u32 [1]
-//   prep:   x bf16 [1, W, 2048] -> xs, sums: as the packets' prep writes them; marks u32 [W, 4]: a bit for each step and lane
-//   tiles:  xs, sums, marks, panel, coef, frags, list, frag_count -> y bf16 [S, 512]
+//   prep:   x bf16 [1, W, 2048] -> xs, sums: as the packets' prep writes them; marks u32 [W, 4]: a bit for each step and lane;
+//           loss f32 [W, 128]: M for each step and lane
+//   tiles:  xs, sums, marks, panel, coef, frags, list, frag_count, loss -> y bf16 [S, 512]
 import Foundation
 import MLX
 import MLXLMCommon
@@ -40,6 +44,10 @@ enum Qwen4ExpReplayFront {
 
     static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_FRONT_REPLAY")
     static let widths = [104, 128]
+    /// From `5679e77a` (Meganpark980320). Layers that keep the front beside it. Layer 0's activations span many powers of two, so many of its sums of
+    /// sixteen may not fit. `DARKBLOOM_QWEN4_REPLAY_SKIPS`: their numbers, separated by commas; none by default.
+    static let skips = Set((Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_REPLAY_SKIPS"] ?? "").split(separator: ",")
+        .compactMap { Int($0.trimmingCharacters(in: .whitespaces)) })
 
     // MARK: Banks
 
@@ -93,6 +101,10 @@ enum Qwen4ExpReplayFront {
         let banks: Banks
         /// Resolved before a trace, where arrays have no identity.
         var bound: Bank?
+        /// The shared expert's last launch makes the rows of its down projection too (`Qwen4ExpSettledShared.closeWithRows`).
+        var joined = false
+        /// The blocks of `skips`.
+        var without = Set<ObjectIdentifier>()
 
         func bank(_ w: MLXArray, _ s: MLXArray, _ b: MLXArray) -> Bank? { bound ?? banks.lookup(w, s, b) }
     }
@@ -109,7 +121,8 @@ enum Qwen4ExpReplayFront {
                 outputShapes: [[frags, 3], [s], [1]], outputDTypes: [.uint32, .uint32, .uint32], initValue: filled ? 0 : nil),
             prep: prepKernel.prepare(
                 grid: (128, w, 1), threadGroup: (128, 1, 1),
-                outputShapes: [[w, 2048], [w, 128], [w, 4]], outputDTypes: [.bfloat16, .float32, .uint32], initValue: filled ? 0 : nil),
+                outputShapes: [[w, 2048], [w, 128], [w, 4], [w, 128]], outputDTypes: [.bfloat16, .float32, .uint32, .float32],
+                initValue: filled ? 0 : nil),
             tiles: tilesLaunch(tilesKernel, rows: w, filled: filled),
             tail: Qwen4ExpAccelFront.routeLaunch(rows: w, Qwen4ExpAccelFront.tailCut), banks: banks)
     }
@@ -221,29 +234,93 @@ enum Qwen4ExpReplayFront {
         // Outside 2^-60 ... 2^60 nothing is claimed, for the whole token. (low = 1000: sixteen zeros.) The factor's 2^-18 covers the roundings of up and down.
         const bool tame = low == 1000 || (low > -60 && high < 187);
         const bool exact = low == 1000 || (max(up, down) * (15.0f * (1.0f + 0x1p-18f)) < as_type<float>(uint(clamp(low, -60, 60) + 24 + 127) << 23));
+        loss[token * 128u + step * 32u + lane] = (1.0f + 0x1p-10f) * 15.0f * max(up, down);      // no partial sum is larger
         const uint word = simd_or(uint(!exact) << lane), outside = simd_or(uint(!tame));
         if (lane == 0u) wild[step] = outside;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (lane == 0u) marks[token * 4u + step] = (wild[0] | wild[1] | wild[2] | wild[3]) != 0u ? 0xffffffffu : word;
         """
     private static let prepKernel = MLXFast.metalKernel(
-        name: "qwen4_replay_front_prep", inputNames: ["x"], outputNames: ["xs", "sums", "marks"],
+        name: "qwen4_replay_front_prep", inputNames: ["x"], outputNames: ["xs", "sums", "marks", "loss"],
         source: prepSource, header: plainHeader, ensureRowContiguous: true)
 
     static let tileHeader = """
+        // Rows with a marked sum: their outputs are the packets' within E. Where both ends give one bf16 number, that is the packets'; the others are
+        // formed in the packets' order, one at a time, sixteen columns a lane in each of the four steps.
+        inline void replay_open(
+            const device bfloat* xs, const device float* sums, const device uint* marks, const device uint* panel, const device ushort* coef, const device uint* list,
+            thread bfloat4& a, thread bfloat4& u, thread const float4* out, thread const float4* E, uint3 f, uint cb, uint token, uint row, uint kx, uint lane) {
+          uint left = 0u;
+          if (token != ~0u) {
+            const uint4 w = *(const device uint4*)(marks + 4u * token);
+            if (all(w == ~0u)) left = 255u;
+            else if (any(w != 0u)) EACH(g, 2) {
+              const float4 v = out[g], e = (E[g] + 0x1p-22f * fabs(v)) * (1.0f + 0x1p-10f);
+              const uint4 bit = select(uint4(1u, 2u, 4u, 8u), uint4(0u), as_type<ushort4>(bfloat4(v - e)) == as_type<ushort4>(bfloat4(v + e)));
+              left |= (bit.x | bit.y | bit.z | bit.w) << (4u * g);
+            }
+          }
+          const uint h = lane >> 2u, pr = (lane >> 1u) & 1u, s = lane & 1u;
+          _Pragma("clang loop unroll(disable)")
+          while (true) {
+            const uint b = ctz(left), want = left == 0u ? ~0u : (row << 5u) | ((b & 4u) << 2u) | (kx + (b & 3u)), id = simd_min(want);
+            if (id == ~0u) break;
+            const uint n = id & 31u, o = n & 15u, cy = o & 7u, g = n >> 4u, t = list[f.y + (id >> 5u)] >> 3u, at = ((cy & 3u) << 1u) | ((cy & 4u) << 2u);
+            float acc = 0.0f;
+            _Pragma("clang loop unroll(disable)")
+            for (uint k = 0; k < 4u; ++k) {
+              const device uint* codes = panel + ((f.x * 32u + cb) * 32u + 8u * k + h) * 288u + 32u + 128u * pr + 2u * s + g;
+              const device bfloat* c = (const device bfloat*)coef + (f.x * 32u + (cb >> 1u) + 16u * g) * 2048u + (cb & 1u) * 16u + o + (8u * k + h) * 64u;
+              float four[4];
+              EACH(i, 4) {
+                const uint w = codes[4u * (at | (i & 1u) | ((i & 2u) << 2u))] >> (((o >> 3u) & 1u) << 4u);
+                const float4 p = float4(*(const device bfloat4*)(xs + t * 2048u + k * 512u + 16u * lane + 4u * i)), z = float4(uint4(w & 15u, w & 240u, w & 3840u, w & 61440u));
+                four[i] = (p.x * z.x + p.y * z.y + p.z * z.z + p.w * z.w);
+              }
+              float q = 0.0f + four[0]; q += four[1]; q += four[2]; q += four[3];
+              acc += float(c[0]) * q + sums[t * 128u + k * 32u + lane] * float(c[32]);
+            }
+            acc += simd_shuffle_xor(acc, 1); acc += simd_shuffle_xor(acc, 2); acc += simd_shuffle_xor(acc, 4); acc += simd_shuffle_xor(acc, 8); acc += simd_shuffle_xor(acc, 16);
+            if (want == id) { left &= left - 1u; if (b < 4u) a[b] = bfloat(acc); else u[b - 4u] = bfloat(acc); }
+          }
+        }
+
+        // How far a row's outputs can be from the packets', by its marked sums: the sum itself, 2^-19 of the largest partial sum M there can be (fifteen
+        // additions on either side), then 2^-23 of every partial sum on its way: scale, bias, the lane's four steps, the pair.
+        inline void replay_error(const device float* sums, const device ushort* coef, const device float* loss, uint4 mark, uint token, uint ic, thread float4* E) {
+          const uint any = mark.x | mark.y | mark.z | mark.w;
+          uint pairs = (any | (any >> 1u)) & 0x55555555u;
+          _Pragma("clang loop unroll(disable)")
+          for (; pairs != 0u; pairs &= pairs - 1u) {
+            const uint l = ctz(pairs), h = l >> 2u;
+            const float2 own = select(float2(1.0f), float2(7.0f), bool2((any >> l) & 1u, (any >> (l + 1u)) & 1u));
+            float4 far[2] = {float4(0.0f), float4(0.0f)}, size[2] = {float4(0.0f), float4(0.0f)};
+            _Pragma("clang loop unroll(disable)")
+            for (uint k = 0; k < 4u; ++k) {
+              const float2 M = *(const device float2*)(loss + token * 128u + k * 32u + l), m = fabs(*(const device float2*)(sums + token * 128u + k * 32u + l));
+              const float2 lost = select(float2(0.0f), M, bool2((mark[k] >> l) & 1u, (mark[k] >> (l + 1u)) & 1u));
+              EACH(g, 2) {
+                const device bfloat* c = (const device bfloat*)coef + ic + (8u * k + h) * 64u + g * 16u * 2048u;
+                const float4 s = fabs(float4(*(const device bfloat4*)c)), b = fabs(float4(*(const device bfloat4*)(c + 32)));
+                far[g] += s * (lost.x + lost.y);
+                size[g] += s * dot(own, M) + b * dot(own, m);
+              }
+            }
+            EACH(g, 2) E[g] += 0x1p-19f * far[g] + 0x1p-23f * size[g];
+          }
+        }
+
         // LIVE: rows a lane holds. 1 for up to 8 rows, 2 for up to 16. A 16 x 16 fragment gives a lane four columns from kx on and rows ry, ry + 8.
         template <int LIVE>
         inline void replay_tile(
             const device bfloat* xs, const device float* sums, const device uint* marks, const device uint* panel, const device ushort* coef,
-            const device uint* list, device bfloat* y, threadgroup float4* hold, uint3 f, uint cb, uint sid, uint lane) {
+            const device uint* list, device bfloat* y, threadgroup float4* hold, const device float* loss, uint3 f, uint cb, uint sid, uint lane) {
           const uint e = f.x, own = f.z;
           const uint kx = 4u * ((lane & 1u) + ((lane >> 2) & 2u)), ry = ((lane >> 1) & 3u) + ((lane >> 2) & 4u);
-          uint slot[LIVE], tok[LIVE], evs = 0u;
+          uint slot[LIVE], tok[LIVE];
           EACH(r, LIVE) {
             const uint at = ry + 8u * r; slot[r] = list[f.y + min(at, own - 1u)]; tok[r] = slot[r] >> 3u;
-            if (at < own) EACH(k, 4) evs |= ((marks[tok[r] * 4u + k] >> (8u * sid)) & 255u) << (8u * k);
           }
-          evs = simd_or(evs);
           constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply);
           matmul2d<desc, execution_simdgroup> op;
           auto ca = op.template get_left_input_cooperative_tensor<bfloat, half, float>();
@@ -256,10 +333,11 @@ enum Qwen4ExpReplayFront {
             float4 acc[2][2 * LIVE];
             EACH(s, 2) EACH(v, 2 * LIVE) acc[s][v] = 0.0f;
             const device uint* src = panel + ((e * 32u + cb) * 32u + h) * 288u + 32u + pr * 128u + 4u * lane;
-
+            uint4 next = *(const device uint4*)src;
             _Pragma("clang loop unroll(disable)")
             for (uint k = 0; k < 4u; ++k) {
-              const uint4 w4 = *(const device uint4*)(src + k * 8u * 288u);
+              const uint4 w4 = next;
+              if (k < 3u) next = *(const device uint4*)(src + (k + 1u) * 8u * 288u);
               const device bfloat* c = (const device bfloat*)coef + ic + (8u * k + h) * 64u;
               const float4 sg = float4(*(const device bfloat4*)c), bg = float4(*(const device bfloat4*)(c + 32));
               const float4 su = float4(*(const device bfloat4*)(c + 16u * 2048u)), bu = float4(*(const device bfloat4*)(c + 16u * 2048u + 32u));
@@ -282,29 +360,6 @@ enum Qwen4ExpReplayFront {
                 op.run(ca, cw, q);
                 float4 d[2 * LIVE];
                 EACH(r, LIVE) EACH(j, 4) { d[r][j] = q[4 * r + j]; d[LIVE + r][j] = q[8 + 4 * r + j]; }
-                const uint bit = 2u * pair + s;               // of the eight lanes this SIMD group has
-                if (__builtin_expect(((evs >> (8u * k + bit)) & 1u) != 0u, 0)) {
-                  // The packets' own sums: their scaled inputs, their code numbers, four products in order, then the fours in order, from +0.
-                  _Pragma("clang loop unroll(disable)")
-                  for (uint row = 0; row < min(own, 8u * uint(LIVE)); ++row) {
-                    const uint t = list[f.y + row] >> 3u;
-                    if (((marks[t * 4u + k] >> (8u * sid + bit)) & 1u) == 0u) continue;
-                    const float4 a = float4(*(const device bfloat4*)(xs + t * 2048u + k * 512u + 16u * l + kx));
-                    float4 four;                              // weight rows ry and ry + 8 of gate, then of up
-                    EACH(i, 4) {
-                      const float4 z = float4(float(half(cw[4 * i])), float(half(cw[4 * i + 1])), float(half(cw[4 * i + 2])), float(half(cw[4 * i + 3])));
-                      four[i] = (a.x * z.x + a.y * z.y + a.z * z.z + a.w * z.w);
-                    }
-                    const uint base = lane & ~9u;             // bits 0 and 3 of a lane say which four columns it has
-                    float4 whole = 0.0f + simd_shuffle(four, ushort(base));
-                    whole += simd_shuffle(four, ushort(base | 1u)); whole += simd_shuffle(four, ushort(base | 8u)); whole += simd_shuffle(four, ushort(base | 9u));
-                    EACH(j, 4) {
-                      const uint col = kx + j, cy = col & 7u;
-                      const float4 got = simd_shuffle(whole, ushort(((cy & 3u) << 1u) | ((cy & 4u) << 2u)));
-                      if (row % 8u == ry) { const uint r = row >> 3u; d[r][j] = got[col >> 3u]; d[LIVE + r][j] = got[2u + (col >> 3u)]; }
-                    }
-                  }
-                }
                 EACH(r, LIVE) {
                   acc[s][r] += sg * d[r] + m[r][s] * bg;
                   acc[s][LIVE + r] += su * d[LIVE + r] + m[r][s] * bu;
@@ -318,14 +373,29 @@ enum Qwen4ExpReplayFront {
             }
           }
           threadgroup_barrier(mem_flags::mem_threadgroup);
-          if (sid >= uint(LIVE) || ry + 8u * sid >= own) return;
+          if (sid >= uint(LIVE)) return;
+          const bool here = ry + 8u * sid < own;
+          const uint4 mark = here ? *(const device uint4*)(marks + 4u * tok[sid]) : uint4(0u);
+          const bool some = any(mark != 0u);
+          float4 E[2] = {float4(0.0f), float4(0.0f)};
           float4 out[2];
           EACH(g, 2) {
             float4 n[8];
             EACH(h, 8) n[h] = hold[(h * 2u * LIVE + g * LIVE + sid) * 32u + lane];
+            if (some) {
+              float4 size = 0.0f;
+              EACH(h, 8) size += fabs(n[h]);
+              EACH(h, 4) size += fabs(n[2 * h] + n[2 * h + 1]);
+              E[g] = 0x1p-23f * (size + fabs((n[0] + n[1]) + (n[2] + n[3])) + fabs((n[4] + n[5]) + (n[6] + n[7])));
+            }
             out[g] = ((n[0] + n[1]) + (n[2] + n[3])) + ((n[4] + n[5]) + (n[6] + n[7]));
           }
-          const bfloat4 a = bfloat4(out[0]), u = bfloat4(out[1]);
+          bfloat4 a = bfloat4(out[0]), u = bfloat4(out[1]);
+          if (simd_any(some)) {
+            if (some && !all(mark == ~0u)) replay_error(sums, coef, loss, mark, tok[sid], ic, E);
+            replay_open(xs, sums, marks, panel, coef, list, a, u, out, E, f, cb, here ? tok[sid] : ~0u, ry + 8u * sid, kx, lane);
+          }
+          if (!here) return;
           const bfloat4 v = a * front_sigmoid(a);
           *(device bfloat4*)(y + slot[sid] * 512u + cb * 16u + kx) = v * u;
         }
@@ -338,12 +408,12 @@ enum Qwen4ExpReplayFront {
         const uint3 tg = threadgroup_position_in_grid;
         if (tg.y >= frag_count[0]) return;
         const uint3 f = uint3(frags[3u * tg.y], frags[3u * tg.y + 1u], frags[3u * tg.y + 2u]);
-        if (f.z <= 8u) replay_tile<1>(xs, sums, marks, panel, coef, list, y, hold, f, tg.x, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
-        else replay_tile<2>(xs, sums, marks, panel, coef, list, y, hold, f, tg.x, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+        if (f.z <= 8u) replay_tile<1>(xs, sums, marks, panel, coef, list, y, hold, loss, f, tg.x, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+        else replay_tile<2>(xs, sums, marks, panel, coef, list, y, hold, loss, f, tg.x, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
         """
     private static func makeTiles(_ name: String, _ text: String) -> MLXFast.MLXFastKernel {
         MLXFast.metalKernel(
-            name: name, inputNames: ["xs", "sums", "marks", "panel", "coef", "frags", "list", "frag_count"], outputNames: ["y"],
+            name: name, inputNames: ["xs", "sums", "marks", "panel", "coef", "frags", "list", "frag_count", "loss"], outputNames: ["y"],
             source: tilesSource, header: matrixHeader + activation + text, ensureRowContiguous: true)
     }
     private static let tilesKernel = makeTiles("qwen4_replay_front_tiles", tileHeader)
@@ -536,36 +606,65 @@ enum Qwen4ExpReplayFront {
         return (x, ids, (0 ..< 11).map { [4, 5, 6, 8, 9, 10].contains($0) })
     }
 
-    /// In front of `tiles`' text: how many sums of sixteen products are not what whole numbers give, x in units of `unit`, for four outputs from row n on.
-    /// A zero may have either sign. unit = 0: nothing is asked.
+    /// In front of `tiles`' text, on the built weights, for four outputs from row n on. count_wrong: how many sums of sixteen products are not what whole
+    /// numbers give, x in units of `unit`; a zero may have either sign; unit = 0: nothing is asked. count_apart: how many are further from the packets' sum
+    /// than `replay_error` allows.
     static let countHeader = """
+        inline uint built_code(uint e, uint row, uint g, uint i) {
+          const uint p = (row + 37u * g + 11u * e) % 118u, alpha = p < 112u ? 0x80FF100u >> (4u * (p % 7u)) : 0xF84210u >> (4u * (p - 112u));
+          return row % 64u == 63u ? 0u : (p < 112u && i == p / 7u ? 0x18F1FF1u >> (4u * (p % 7u)) : alpha) & 15u;
+        }
         inline float4 count_wrong(const device bfloat* xs, float unit, uint e, uint n, uint g, float4 sums) {
           float4 wrong = 0.0f;
           if (unit == 0.0f) return wrong;
           _Pragma("clang loop unroll(disable)")
           for (uint j = 0; j < 4u; ++j) {
-            const uint row = n + j, p = (row + 37u * g + 11u * e) % 118u, alpha = p < 112u ? 0x80FF100u >> (4u * (p % 7u)) : 0xF84210u >> (4u * (p - 112u));
             int sum = 0;
             _Pragma("clang loop unroll(disable)")
-            for (uint i = 0; i < 16u; ++i) {
-              const uint code = (p < 112u && i == p / 7u ? 0x18F1FF1u >> (4u * (p % 7u)) : alpha) & 15u;
-              sum += int(float(xs[i]) * float(1u << (4u * (i & 3u))) / unit) * int(row % 64u == 63u ? 0u : code);
-            }
+            for (uint i = 0; i < 16u; ++i) sum += int(float(xs[i]) * float(1u << (4u * (i & 3u))) / unit) * int(built_code(e, n + j, g, i));
             wrong[j] = float(!(sums[j] == float(sum) * unit));
           }
           return wrong;
         }
+        inline float4 count_apart(const device bfloat* xs, float lost, uint e, uint n, uint g, float4 sums) {
+          float4 apart = 0.0f;
+          _Pragma("clang loop unroll(disable)")
+          for (uint j = 0; j < 4u; ++j) {
+            float sum = 0.0f;
+            _Pragma("clang loop unroll(disable)")
+            for (uint i = 0; i < 16u; i += 4u) {
+              const float4 a = float4(*(const device bfloat4*)(xs + i));
+              const float4 z = float4(built_code(e, n + j, g, i), built_code(e, n + j, g, i + 1u) << 4u, built_code(e, n + j, g, i + 2u) << 8u, built_code(e, n + j, g, i + 3u) << 12u);
+              sum += (a.x * z.x + a.y * z.y + a.z * z.z + a.w * z.w);
+            }
+            apart[j] = float(!(fabs(sums[j] - sum) <= lost));
+          }
+          return apart;
+        }
 
         """
     /// The served launch, with accumulators that count instead: every other line of `tileHeader` stays, down to the tree that adds up the lanes.
-    static let countChanges: [(from: String, to: String)] = [
-        ("acc[s][r] += sg * d[r] + m[r][s] * bg;",
-         "acc[s][r] += count_wrong(xs + tok[r] * 2048u + k * 512u + 16u * l, m[r][s], e, cb * 16u + kx, k * 32u + l, d[r]);"),
-        ("acc[s][LIVE + r] += su * d[LIVE + r] + m[r][s] * bu;",
-         "acc[s][LIVE + r] += count_wrong(xs + tok[r] * 2048u + k * 512u + 16u * l, m[r][s], e, 512u + cb * 16u + kx, k * 32u + l, d[LIVE + r]);"),
+    private static func counting(_ name: String, _ given: String) -> [(from: String, to: String)] {
+        let sums = "(xs + tok[r] * 2048u + k * 512u + 16u * l, \(given), e, "
+        return [
+            ("acc[s][r] += sg * d[r] + m[r][s] * bg;", "acc[s][r] += \(name)\(sums)cb * 16u + kx, k * 32u + l, d[r]);"),
+            ("acc[s][LIVE + r] += su * d[LIVE + r] + m[r][s] * bu;", "acc[s][LIVE + r] += \(name)\(sums)512u + cb * 16u + kx, k * 32u + l, d[LIVE + r]);"),
         ("const bfloat4 v = a * front_sigmoid(a);", "const bfloat4 v = a + u;"),
         ("+ cb * 16u + kx) = v * u;", "+ cb * 16u + kx) = v;"),
     ]
+    }
+    static let countChanges = counting("count_wrong", "m[r][s]")
+    static let apartChanges = counting("count_apart", "0x1p-19f * loss[tok[r] * 128u + k * 32u + l]")
+
+    /// Numbers of many sizes in each sum, so that most do not fit: from 2^-12, 2^-19 or 2^-7 up, or one large number among small ones.
+    static func wideInput(rows: Int) -> [UInt16] {
+        var draw = Draw(state: 0x8CB9_2BA7_2F3D_8DD7)
+        return (0 ..< rows * 2048).map { i in
+            let group = i / 16, kind = (group / 128 + group) % 4, from = [-12, -19, -7, -16][kind], to = [2, 0, 3, -10][kind]
+            let e = kind == 3 && i % 16 == group / 4 % 16 ? 3 : from + draw.next(to - from + 1), size: Float = Float(128 + draw.next(128)) * power(e - 7)
+            return bits(draw.next(2) == 0 ? size : -size)
+        }
+    }
 
     /// gate times its sigmoid for all 65,536 bf16 numbers, as `replay_tile` makes it (FOUR = 1) or as the packets do. Two launches: in one kernel the
     /// compiler finds both forms equal and drops the comparison.
@@ -597,17 +696,23 @@ enum Qwen4ExpReplayFront {
         rows w: Int, plan: Plan, built: Built, packets: (_ x: MLXArray, _ ids: [UInt32]) -> [MLXArray]?,
         whole: (_ x: MLXArray, _ ids: [UInt32]) -> [MLXArray]?
     ) throws -> String? {
-        guard let base = Qwen4ExpExpertFront.wideGroupedHeader(), let text = changed(tileHeader, countChanges) else { return "a text is not there" }
+        guard let base = Qwen4ExpExpertFront.wideGroupedHeader(), let exactly = changed(tileHeader, countChanges),
+            let nearly = changed(tileHeader, apartChanges)
+        else { return "a text is not there" }
         func input(_ x: [UInt16]) -> MLXArray { MLXArray(x, [1, w, 2048]).view(dtype: .bfloat16) }
         let sums = sumsInput(rows: w), edge = edgeInput(rows: w), count = sums.frags.count / 3, room = 3 * mostFragments(w) - sums.frags.count
         guard room >= 0 else { return "too many fragments" }
-        let xs = plan.prep([input(sums.x)]), marks = plan.prep([input(edge.x)])
-        guard xs.count == 3, marks.count == 3 else { return "a launch failed" }
-        // The unit's own sums, no slot left to the shader: marks are zero, the unit u stands where the sums of x are.
-        let wrong = tilesLaunch(makeTiles("qwen4_replay_front_count", countHeader + text), rows: w, filled: true)([
-            xs[0], MLXArray(sums.unit, [w, 128]), MLXArray.zeros([w, 4], dtype: .uint32), built.replay.panel, built.replay.coef,
-            MLXArray(sums.frags + [UInt32](repeating: 0, count: room), [room / 3 + count, 3]), MLXArray(sums.list), MLXArray([UInt32(count)]),
-        ])
+        let xs = plan.prep([input(sums.x)]), marks = plan.prep([input(edge.x)]), wide = plan.prep([input(wideInput(rows: w))])
+        guard xs.count == 4, marks.count == 4, wide.count == 4 else { return "a launch failed" }
+        // The units' own sums: where they fit, the unit u in the place of the sums of x; where they do not, against the packets' and `replay_error`'s allowance. No row
+        // is marked, so nothing is formed again.
+        let counted = [("qwen4_replay_front_count", exactly, xs, MLXArray(sums.unit, [w, 128])), ("qwen4_replay_front_apart", nearly, wide, wide[1])].compactMap {
+            name, tile, x, second in
+            tilesLaunch(makeTiles(name, countHeader + tile), rows: w, filled: true)([
+                x[0], second, MLXArray.zeros([w, 4], dtype: .uint32), built.replay.panel, built.replay.coef,
+                MLXArray(sums.frags + [UInt32](repeating: 0, count: room), [room / 3 + count, 3]), MLXArray(sums.list), MLXArray([UInt32(count)]), x[3],
+            ]).first
+        }
         let kernel = MLXFast.metalKernel(
             name: "qwen4_replay_front_activation", inputNames: ["none"], outputNames: ["value"],
             source: activationSource, header: base + "\n" + activation, ensureRowContiguous: true)
@@ -617,17 +722,17 @@ enum Qwen4ExpReplayFront {
                 outputShapes: [[65_536]], outputDTypes: [.bfloat16]).first
         }
         let asked = MLXArray(edge.marked.flatMap { [UInt32](repeating: $0 ? .max : 0, count: 4) }, [11, 4])
-        guard wrong.count == 1, values.count == 2, let want = packets(input(edge.x), edge.ids), let got = whole(input(edge.x), edge.ids) else {
+        guard counted.count == 2, values.count == 2, let want = packets(input(edge.x), edge.ids), let got = whole(input(edge.x), edge.ids) else {
             return "a launch failed"
         }
         let apart: [MLXArray] = [
-            (wrong[0] .!= MLXArray(Float(0)).asType(.bfloat16)).asType(.int32).sum(),
+            (counted[0] .!= MLXArray(Float(0)).asType(.bfloat16)).asType(.int32).sum(), (counted[1] .!= MLXArray(Float(0)).asType(.bfloat16)).asType(.int32).sum(),
             notEqual(values[0].view(dtype: .uint16), values[1].view(dtype: .uint16)).asType(.int32).sum(),
             notEqual(marks[2][0 ..< 11], asked).asType(.int32).sum(), notEqual(plain(want)[2], plain(got)[2]).asType(.int32).sum(),
         ]
         try checkedEval(apart)
         let found = apart.map { $0.item(Int.self) }
-        return found == [0, 0, 0, 0] ? nil : "the matrix units or the activation differ: \(found)"
+        return found == [0, 0, 0, 0, 0] ? nil : "the matrix units or the activation differ: \(found)"
     }
 
     /// `text` with each change made, or nil if one of them is not there exactly once.
