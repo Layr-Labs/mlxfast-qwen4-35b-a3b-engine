@@ -1473,8 +1473,9 @@ const float sc = coeff.x, bi = coeff.y;
 	/// The launch behind the closing tiles takes in the routed tail's rows pass. It serves once every layer gives the front's values as before, and
 	/// for the tail what its own pass makes of them, bit for bit.
 	static func joinTailRows(_ blocks: [Qwen35SparseMoeBlock], rows: Int) {
-		guard let prior = served(rows: rows), prior.accel?.closing != nil, let tail = Qwen4ExpWideGroupTail.served(rows: rows)?.accel,
-			let launch = Qwen4ExpAccelTail.joinedRows(rows: rows, count: tail.count) else { return }
+		guard let prior = served(rows: rows), prior.accel?.closing != nil, let tail = Qwen4ExpWideGroupTail.served(rows: rows)?.accel else { return }
+		if tail.tables.brief { return report(rows, "the tail's rows with the front's last launch: not joined, they need the norms by expert; the tail's own pass serves") }
+		guard let launch = Qwen4ExpAccelTail.joinedRows(rows: rows, count: tail.count) else { return }
 		let all = blocks.compactMap { bankInputs($0) }
 		guard all.count == blocks.count else { return report(rows, "the tail's rows with the front: banks unavailable") }
 		var next = prior
@@ -1605,7 +1606,7 @@ const float sc = coeff.x, bi = coeff.y;
 			func timed(_ l: Launches, _ a: [MLXArray]) -> [MLXArray] {
 				guard let out = runWithPackets(l, a), let tail else { return run(l, a) ?? [] }
 				guard let cut = out.routed else { return [] }
-				return out.outputs + (cut.prepared.isEmpty ? tail.prep([out.outputs[2], cut.place]) : cut.prepared)
+				return out.outputs + (cut.prepared.isEmpty ? tail.rowsAlone(out.outputs[2], cut.place) : cut.prepared)
 			}
 			let won = try Qwen4ExpKernelChoice.preferAlternative(
 				"routed front replay \(rows)", outputs: tail == nil ? 5 : 8, timeGraphConstruction: false, trials: 24, cutoff: 0.985
