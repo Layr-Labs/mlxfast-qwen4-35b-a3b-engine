@@ -380,6 +380,40 @@ enum Qwen4ExpGDNGatedNorm {
 		name: "qwen4_gdn_gated_rms_norm", inputNames: ["x", "gate", "w", "eps"],
 		outputNames: ["y"], source: source, header: header, ensureRowContiguous: true)
 
+	// Read Z in two ranges by whole head. The arithmetic is the same as
+	// the prompt's gated norm. No concatenation or extra rounding.
+	static var delayedZVerified: Bool { promptLock.withLock { promptVerified } }
+
+	static func delayedZ(out: MLXArray, early: MLXArray, late: MLXArray, first: Bool,
+		weight: MLXArray, eps: Float
+	) -> MLXArray? {
+		guard promptEnabled, Qwen4ExpFusions.isEnabled,
+			out.shape == [1, 256, 32, 128], out.dtype == .bfloat16,
+			early.shape == [1, 256, first ? 9280 : 13376], late.shape == [1, 256, first ? 13376 : 2048],
+			weight.shape == [128], weight.dtype == .bfloat16
+		else { return nil }
+		let epsilon: MLXArray = ResidualRMSNorm.Constants.shared.epsilon(eps)
+		return delayedKernel(
+			[out, early, late, weight, epsilon],
+			template: [("T", out.dtype), ("FIRST", first)],
+			grid: (32, 8192, 1), threadGroup: (32, 1, 1),
+			outputShapes: [out.shape], outputDTypes: [out.dtype])[0]
+	}
+
+	private static let delayedKernel: MLXFast.MLXFastKernel = MLXFast.metalKernel(
+		name: "qwen4_gdn_gated_norm_delayed_z", inputNames: ["x", "gate", "later", "w", "eps"],
+		outputNames: ["y"],
+		source: source.replacingOccurrences(
+			of: "const device T* gr = gate + size_t(row) * D + lane * N_READS;",
+			with: """
+				const uint c = (row % 32u) * 128u + lane * N_READS, t = row / 32u;
+				constexpr uint cut = FIRST ? 1024u : 2048u;
+				const device T* gr = c < cut
+					? gate + t * (FIRST ? 9280u : 13376u) + 8192u + c
+					: later + t * (FIRST ? 13376u : 2048u) + (FIRST ? 10240u : 0u) + (c - cut);
+				"""),
+		header: header, ensureRowContiguous: true)
+
 	private static let stridedGateKernel = MLXFast.metalKernel(
 		name: "qwen4_gdn_gated_rms_norm_strided_gate", inputNames: ["x", "gate", "w", "eps"],
 		outputNames: ["y"], source: stridedGateSource, header: header,

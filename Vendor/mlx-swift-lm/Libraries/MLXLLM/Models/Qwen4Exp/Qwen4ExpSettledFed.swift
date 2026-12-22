@@ -1,52 +1,46 @@
 // Copyright © 2026 Eigen Labs.
 //
-// The settled product of `Qwen4ExpSettledQ8` with both operands of the matrix units in registers instead of in memory. Tables, layout, scaled
-// steps, tree and closing are those of `productSource`; the units get the same products in calls of 16 columns that add into one result.
-//
-// The bound. A result's roundings are charged by the values of x below the largest spacing that sums of its products can have, in any order
-// (`cost` in `rowsSource`), so what counts is which products end in one result, not how many calls bring them:
-//   32 columns a scaled step: two calls, the products of the served form, its bound as it is;
-//   64 columns: four calls, so the mass is that of all 64 (`FULL` there). A group then has two fused steps, r = s d + tot and
-//   tot' = (b + 128 s) sum x + r: `size` takes 2 |tot'|, and the row factor's 2 |sum x| |b + 128 s| pays for r and for b + 128 s itself.
-// It assumes that a call that accumulates adds in FP32, rounds to nearest and puts its values where `kx` and `ry` say. `adds` measures that at
-// load, and every tile asks the units for the places and leaves all its outputs open if one differs.
-//
-// `Qwen4ExpSettledQ8.prepare` tries the forms of `Fed.wanted` in turn. One serves if every layer has the served bits with it, if it is at least
-// 3 % faster than what serves, all passes included, and if the same comparison catches it with its bound taken away.
-// `DARKBLOOM_QWEN4_SETTLED_FED`: `0`: none; else the forms to try, such as `32,64w`: 32 or 64 columns a step, `w`: tiles of 32 rows (128 rows only).
-// By default those of 32 columns: a wrong mass in the 64-column charge would be too rare to show in the comparisons at load.
+// akki-rock05 (b7f4e9c0), products fed from registers. The settled-product principle comes from the record line.
+// Keep q157's factors, reduction tree and repair passes. Two 16-column calls accumulate exactly the group
+// of products charged by a 32-column step. Four calls need the mass of all 64 columns in rowsSource.
+// Check FP32 accumulation and rounding at load. Unexpected tile placement leaves every output open.
+// DARKBLOOM_QWEN4_SETTLED_FED defaults to 32,32w. Use 0 for none. Only explicit 64 or 64w tries a full group.
+// Wide tiles cover two blocks of 16 rows at W=128.
 import Foundation
 import MLX
 import MLXLMCommon
 import MLXNN
 
 extension Qwen4ExpSettledQ8 {
-	struct Fed {
-		let full: Bool, wide: Bool
-		/// Load only: next to no bound, which the comparison with the served form has to notice.
-		var blind = false
-		var label: String { "_fed" + (full ? "64" : "32") + (wide ? "w" : "") + (blind ? "_blind" : "") }
-		var defines: String { "#define FULL \(full ? 1 : 0)\n#define RT \(wide ? 2 : 1)\n#define SHRINK \(blind ? "1e-4f" : "1.0f")\n" }
+ struct Fed {
+  let full: Bool, wide: Bool
+  /// Load only: next to no bound, which the comparison with the served form has to notice.
+  var blind = false
+  var label: String { "_fed" + (full ? "64" : "32") + (wide ? "w" : "") + (blind ? "_blind" : "") }
+  var defines: String { "#define FULL \(full ? 1 : 0)\n#define RT \(wide ? 2 : 1)\n#define SHRINK \(blind ? "1e-4f" : "1.0f")\n" }
 
-		private static let forms = (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SETTLED_FED"] ?? "32,32w").lowercased()
-			.split { $0 == "," || $0 == " " }.map(String.init).filter { ["32", "64", "32w", "64w"].contains($0) }
-		/// The forms for a projection and a width: the input, and the outputs of the GDN and the attention.
-		static func wanted(_ shape: Shape, _ w: Int) -> [Fed] {
-			guard w != small, shape.name == input.name || shape.name == output.name else { return [] }
-			return forms.map { Fed(full: $0.hasPrefix("64"), wide: $0.hasSuffix("w")) }.filter { (!$0.wide || w == 128) && ($0.full ? adds64 : adds32) }
-		}
-	}
+  private static let forms: [String] = {
+   let raw: String = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SETTLED_FED"] ?? "32,32w"
+   let names: [Substring] = raw.lowercased().split { $0 == "," || $0 == " " }
+   return names.map(String.init).filter { ["32", "64", "32w", "64w"].contains($0) }
+  }()
+  static func wanted(_ w: Int) -> [Fed] {
+   forms.map { Fed(full: $0.hasPrefix("64"), wide: $0.hasSuffix("w")) }.filter { !$0.wide || w == 128 }
+  }
+  var adds: Bool { full ? adds64 : adds32 }
+ }
 
-	private static let adds32 = adding(32), adds64 = adding(64)
+ private static let adds32: Bool = adding(32)
+ private static let adds64: Bool = adding(64)
 
-	/// Rows of four kinds, every output against its exact sum: few bits, where every sum fits and has to be exact; two values other than 0, where one
-	/// rounding is left in any order and has to be to nearest; sizes over 2^3 and over 2^20, which have to keep to the charge of the rows pass. The kernel
-	/// fills and reads the registers by `kx` and `ry`, so another placement fails here too.
-	private static func adding(_ columns: Int) -> Bool {
-		let tiles = 64, rows = 16 * tiles, outputs = 32 * tiles
-		let fine = (try? withError { fault -> Bool in
-			let test = MLXFast.metalKernel(
-				name: "qwen4_settled_fed_adds", inputNames: ["x", "w"], outputNames: ["values"], source: """
+ /// Rows of four kinds, every output against its exact sum: few bits, where every sum fits and has to be exact; two values other than 0, where one
+ /// rounding is left in any order and has to be to nearest; sizes over 2^3 and over 2^20, which have to keep to the charge of the rows pass. The kernel
+ /// fills and reads the registers by `kx` and `ry`, so another placement fails here too.
+ private static func adding(_ columns: Int) -> Bool {
+  let tiles: Int = 64, rows: Int = 16 * tiles, outputs: Int = 32 * tiles
+  let fine: Bool = (try? withError { fault -> Bool in
+   let test: MLXFast.MLXFastKernel = MLXFast.metalKernel(
+    name: "qwen4_settled_fed_adds", inputNames: ["x", "w"], outputNames: ["values"], source: """
 const uint lane = thread_index_in_simdgroup, t = threadgroup_position_in_grid.x;
 constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
 matmul2d<desc, execution_simdgroup> op;
@@ -63,86 +57,86 @@ for (uint q = 0; q < uint(D / 16); ++q) {
 }
 EVERY(i, 16u) values[(t * 16u + ry + 8u * ((i >> 2u) & 1u)) * 32u + kx + 16u * (i >> 3u) + (i & 3u)] = d[i];
 """, header: matrixHeader, ensureRowContiguous: true)
-			var seed: UInt32 = 83
-			func next(_ n: Int) -> Int { seed = seed &* 1_664_525 &+ 1_013_904_223; return Int(seed >> 8) % n }
-			var x = [Float](repeating: 0, count: rows * columns), code = [Int8](repeating: 0, count: outputs * columns)
-			for i in code.indices { code[i] = Int8(next(256) - 128) }
-			for m in 0 ..< rows {
-				func value(_ bits: Int, _ low: Int) -> Float { Float((next(2) == 0 ? 1 : -1) * (bits + next(bits))) * exp2(Float(-low)) }
-				let one = next(columns), other = (one + 1 + next(columns - 1)) % columns
-				for c in 0 ..< columns {
-					switch m % 4 {
-					case 0: x[m * columns + c] = value(4, next(3))
-					case 1: x[m * columns + c] = c == one ? value(128, 0) : (c == other ? value(128, 14 + next(18)) : 0)
-					default: x[m * columns + c] = value(128, next(m % 4 == 2 ? 4 : 21))
-					}
-				}
-			}
-			let out = test(
-				[MLXArray(x, [rows, columns]).asType(.bfloat16), MLXArray(code, [outputs, columns])], template: [("D", columns)],
-				grid: (32 * tiles, 1, 1), threadGroup: (32, 1, 1), outputShapes: [[rows * 32]], outputDTypes: [.float32])
-			guard out.count == 1 else { return false }
-			try checkedEval(out)
-			try fault.check()
-			let made = out[0].asArray(Float.self)
-			var telling = 0, rounded = 0
-			for m in 0 ..< rows {
-				var mass: Float = 0, lost = 0
-				for c in 0 ..< columns { mass += abs(x[m * columns + c]) }
-				let half = Int((mass * 128.125).bitPattern >> 23)      // as in `rowsSource`
-				for c in 0 ..< columns where x[m * columns + c] != 0 {
-					let bits = x[m * columns + c].bitPattern & 0x7fff_ffff, low = Int(bits >> 23) + Int((bits >> 16) & 127 | 128).trailingZeroBitCount
-					lost += (low + 16 < half ? 1 : 0) + (low + 17 < half ? 1 : 0)
-				}
-				let charge = Double(lost) * exp2(Double(half - 127 - 24))
-				if m % 4 == 0, lost != 0 { return false }
-				for n in 0 ..< 32 {
-					var sum = 0.0
-					for c in 0 ..< columns { sum += Double(x[m * columns + c]) * Double(code[(m / 16 * 32 + n) * columns + c]) }
-					let v = made[m * 32 + n]
-					guard abs(Double(v) - sum) <= charge else { return false }
-					if m % 4 == 1 {
-						guard v == Float(sum) else { return false }
-						if abs(Double(v)) > abs(sum) { telling += 1 }      // cutting off would show here
-					}
-					if Double(v) != sum { rounded += 1 }
-				}
-			}
-			return telling > rows && rounded > rows * 8
-		}) ?? false
-		FileHandle.standardError.write(Data("[qwen4-settled-q8] sums of \(columns) from registers: \(fine ? "exact where they fit, to nearest, within the bound" : "not as the bound needs them")\n".utf8))
-		return fine
-	}
+   var seed: UInt32 = 83
+   func next(_ n: Int) -> Int { seed = seed &* 1_664_525 &+ 1_013_904_223; return Int(seed >> 8) % n }
+   var x = [Float](repeating: 0, count: rows * columns), code = [Int8](repeating: 0, count: outputs * columns)
+   for i in code.indices { code[i] = Int8(next(256) - 128) }
+   for m in 0 ..< rows {
+    func value(_ bits: Int, _ low: Int) -> Float { Float((next(2) == 0 ? 1 : -1) * (bits + next(bits))) * exp2(Float(-low)) }
+    let one: Int = next(columns), other: Int = (one + 1 + next(columns - 1)) % columns
+    for c in 0 ..< columns {
+     switch m % 4 {
+     case 0: x[m * columns + c] = value(4, next(3))
+     case 1: x[m * columns + c] = c == one ? value(128, 0) : (c == other ? value(128, 14 + next(18)) : 0)
+     default: x[m * columns + c] = value(128, next(m % 4 == 2 ? 4 : 21))
+     }
+    }
+   }
+   let left: MLXArray = MLXArray(x, [rows, columns]).asType(.bfloat16)
+   let right: MLXArray = MLXArray(code, [outputs, columns])
+   let out: [MLXArray] = test(
+    [left, right], template: [("D", columns)],
+    grid: (32 * tiles, 1, 1), threadGroup: (32, 1, 1), outputShapes: [[rows * 32]], outputDTypes: [.float32])
+   guard out.count == 1 else { return false }
+   try checkedEval(out)
+   try fault.check()
+   let made: [Float] = out[0].asArray(Float.self)
+   var telling = 0, rounded = 0
+   for m in 0 ..< rows {
+    var mass: Float = 0, lost = 0
+    for c in 0 ..< columns { mass += abs(x[m * columns + c]) }
+    let half: Int = Int((mass * 128.125).bitPattern >> 23)      // as in `rowsSource`
+    for c in 0 ..< columns where x[m * columns + c] != 0 {
+     let bits: UInt32 = x[m * columns + c].bitPattern & 0x7fff_ffff
+     let mantissa: Int = Int((bits >> 16) & 127) | 128
+     let low: Int = Int(bits >> 23) + mantissa.trailingZeroBitCount
+     lost += (low + 16 < half ? 1 : 0) + (low + 17 < half ? 1 : 0)
+    }
+    let charge: Double = Double(lost) * exp2(Double(half - 127 - 24))
+    if m % 4 == 0, lost != 0 { return false }
+    for n in 0 ..< 32 {
+     var sum = 0.0
+     let start: Int = (m / 16 * 32 + n) * columns
+     for c in 0 ..< columns { sum += Double(x[m * columns + c]) * Double(code[start + c]) }
+     let v: Float = made[m * 32 + n]
+     guard abs(Double(v) - sum) <= charge else { return false }
+     if m % 4 == 1 {
+      guard v == Float(sum) else { return false }
+      if abs(Double(v)) > abs(sum) { telling += 1 }      // cutting off would show here
+     }
+     if Double(v) != sum { rounded += 1 }
+    }
+   }
+   return telling > rows && rounded > rows * 8
+  }) ?? false
+  FileHandle.standardError.write(Data("[qwen4-settled-q8] sums of \(columns) from registers: \(fine ? "exact where they fit, to nearest, within the bound" : "not as the bound needs them")\n".utf8))
+  return fine
+ }
 
-	/// The closing of `productSource` for each block of 16 rows of a tile.
-	private static func fedClosing(_ local: Bool) -> String {
-		let text = productSource(local), mark = "// row factors x column factors"
-		guard let from = text.range(of: mark) else { return "#error closing" }
-		var closing = String(text[from.lowerBound...])
-		for (old, new) in [
-			("mt * 16u", "tile * 16u"), ("+ mt * uint(16 * Factors)", "+ tile * uint(16 * Factors)"), ("size[c]", "size[4u * r + c]"), ("bool alike = all(", "bool alike = placed && all("),
-			("(0x1p-24f * (1.0f + 0x1p-10f))", "(0x1p-24f * (1.0f + 0x1p-10f) * SHRINK)"),
-			(local ? "= first[c];" : "= hold[c * 32u];", "= FIRST_(4u * r + c);"),
-		] {
-			guard closing.contains(old) else { return "#error closing" }
-			closing = closing.replacingOccurrences(of: old, with: new)
-		}
-		return closing
-	}
+ // Use the incumbent's factor product, placement checks, residual and mask for each 16-row block.
+ private static let fedClosing: String = {
+  guard let from: String.Index = productSource.range(of: "// row factors x column factors")?.lowerBound else { return "#error closing" }
+  var closing: String = String(productSource[from...])
+  let changes: [(String, String)] = [
+   ("mt * 16u", "tile * 16u"), ("+ mt * uint(16 * Factors)", "+ tile * uint(16 * Factors)"),
+   ("size[c]", "size[4u * r + c]"), ("bool alike = all(", "bool alike = placed && all("),
+   ("(0x1p-24f * (1.0f + 0x1p-10f))", "(0x1p-24f * (1.0f + 0x1p-10f) * SHRINK)"),
+   ("BOTH(c)", "FIRST_(4u * r + c)"),
+  ]
+  for (old, new) in changes {
+   guard closing.contains(old) else { return "#error closing" }
+   closing = closing.replacingOccurrences(of: old, with: new)
+  }
+  return closing
+ }()
 
-	/// RT: blocks of 16 rows a tile. FULL: 64 columns a scaled step.
-	static func fedSource(_ local: Bool) -> String {
-		let nodes = local ? "float4 ev_[C], first_[C];\n#define EVEN(c) ev_[c]\n#define FIRST_(c) first_[c]" : """
-threadgroup float4 hold_[2 * C * 32 * TILES];
-threadgroup float4* hold = hold_ + own * (2u * C * 32u) + lane;
-#define EVEN(c) hold[(p / 2u * C + uint(c)) * 32u]
-#define FIRST_(c) hold[uint(c) * 32u]
-"""
-		return """
+ static let fedSource: String = """
 const uint lane = thread_index_in_simdgroup, own = simdgroup_index_in_threadgroup;
-const uint mt = threadgroup_position_in_grid.x * uint(TILES) + own, nt = uint(NT0) + threadgroup_position_in_grid.y;
+const uint mt = threadgroup_position_in_grid.x * uint(TILES) + own % uint(TILES);
+const uint nt = uint(NT0) + threadgroup_position_in_grid.y * uint(SIDE) + own / uint(TILES);
+if (SIDE > 1 && mt >= uint(BLOCKS)) return;
 constexpr uint C = 4u * uint(RT), G = uint(K / 64);      // a lane holds C vectors of four outputs, four of each block of 16 rows
-constexpr int Factors = K / 16 / JOIN;
+constexpr int Factors = SETS * K / 64 / JOIN;
 constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
 matmul2d<desc, execution_simdgroup> op;
 auto a = op.template get_left_input_cooperative_tensor<bfloat, int8_t, float>();
@@ -166,7 +160,16 @@ auto d2 = op.template get_destination_cooperative_tensor<metal::remove_addrspace
 const ushort kq = ushort((lane & 1u) | ((lane >> 2u) & 2u)), kx = kq * 4, ry = ushort(((lane >> 1u) & 3u) | ((lane >> 2u) & 4u));
 ushort ni[4], mi[4];
 float size[C];
-\(nodes)
+#if REGISTERS
+float4 ev_[C], first_[C];
+#define EVEN(c) ev_[c]
+#define FIRST_(c) first_[c]
+#else
+threadgroup float4 hold_[2 * C * 32 * TILES * SIDE];
+threadgroup float4* hold = hold_ + own * (2u * C * 32u) + lane;
+#define EVEN(c) hold[(p / 2u * C + uint(c)) * 32u]
+#define FIRST_(c) hold[uint(c) * 32u]
+#endif
 EACH {
   const auto at = d.get_multidimensional_index(uint16_t(4 * c));
   ni[c] = ushort(at[0]);
@@ -209,14 +212,14 @@ for (uint p = 0; p < 4u; ++p) {
     #if !FULL
     ALLC {
       tot[c] = fma(DOT(c), s[SC(c)], tot[c]);
-      size[c] += LARGEST(tot[c]);
+      if (STEPS) size[c] += LARGEST(tot[c]);
     }
     ZERO
     #endif
     FEED(2u) FEED(3u)
     ALLC {
       tot[c] = fma(GM(c), bp[SC(c)], fma(DOT(c), s[SC(c)], tot[c]));
-      size[c] = fma(LARGEST(tot[c]), 2.0f, size[c]);
+      size[c] = fma(LARGEST(tot[c]), STEPS ? 2.0f : 3.0f, size[c]);
     }
   }
   ALLC size[c] += LARGEST(tot[c]);
@@ -237,8 +240,7 @@ FULLY for (uint16_t i = 0; i < 8; ++i) { const auto at = a.get_multidimensional_
 FULLY for (uint16_t i = 0; i < 16; ++i) { const auto at = b.get_multidimensional_index(i); placed = placed && uint(at[0]) == uint(kx + (i & 3)) && uint(at[1]) == uint(ry + 8 * (i >> 2)); }
 FULLY for (uint r = 0; r < uint(RT); ++r) {
 const uint tile = mt * uint(RT) + r;
-\(fedClosing(local))
+\(fedClosing)
 }
 """
-	}
 }

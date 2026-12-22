@@ -34,6 +34,7 @@ enum Qwen4ExpMoEPrefillCombine {
 
 	private static let lock = NSLock()
 	nonisolated(unsafe) private static var verifiedFlag = false
+	nonisolated(unsafe) private static var useFour = false
 	/// Set by `preCheck` only.
 	static var verified: Bool { lock.withLock { verifiedFlag } }
 
@@ -43,14 +44,15 @@ enum Qwen4ExpMoEPrefillCombine {
 		sortedOutputs: MLXArray, inverseOrder: MLXArray, weights: MLXArray,
 		sharedGate: MLXArray, sharedY: MLXArray, outputShape: [Int]
 	) -> MLXArray? {
-		guard enabledByEnvironment, verified,
+		let state: (Bool, Bool) = lock.withLock { (verifiedFlag, useFour) }
+		guard enabledByEnvironment, state.0,
 			covers(
 				sortedOutputs: sortedOutputs, inverseOrder: inverseOrder, weights: weights,
 				sharedGate: sharedGate, sharedY: sharedY)
 		else { return nil }
 		return launch(
 			sortedOutputs: sortedOutputs, inverseOrder: inverseOrder, weights: weights,
-			sharedGate: sharedGate, sharedY: sharedY
+			sharedGate: sharedGate, sharedY: sharedY, four: state.1
 		).reshaped(outputShape)
 	}
 
@@ -75,17 +77,18 @@ enum Qwen4ExpMoEPrefillCombine {
 
 	private static func launch(
 		sortedOutputs: MLXArray, inverseOrder: MLXArray, weights: MLXArray,
-		sharedGate: MLXArray, sharedY: MLXArray
+		sharedGate: MLXArray, sharedY: MLXArray, four: Bool = false
 	) -> MLXArray {
 		let hidden = sortedOutputs.dim(1)
 		let tokens = weights.dim(0)
-		return kernel(
+		let wide: Bool = four && hidden == 2048 && tokens == 512 && weights.dim(1) == 8
+		return (wide ? fourKernel : kernel)(
 			[
 				sortedOutputs, inverseOrder, weights, sharedGate.reshaped([tokens]),
 				sharedY.reshaped([tokens, hidden]),
 			],
 			template: [("T", sortedOutputs.dtype), ("K", weights.dim(1))],
-			grid: (hidden, tokens, 1), threadGroup: (64, 4, 1),
+			grid: (wide ? 512 : hidden, tokens, 1), threadGroup: wide ? (512, 1, 1) : (64, 4, 1),
 			outputShapes: [[tokens, hidden]], outputDTypes: [.bfloat16])[0]
 	}
 
@@ -96,6 +99,8 @@ enum Qwen4ExpMoEPrefillCombine {
 		guard enabledByEnvironment, Qwen4ExpFusions.isEnabled,
 			Qwen4WeightedExpertUnsort.isEnabled()
 		else { return (0, 0) }
+		var four = !qwen4Shot4Off("DARKBLOOM_QWEN4_MOE_PREFILL_COMBINE_FOUR")
+			&& hidden == 2048 && topK == 8
 		var checked = 0
 		var failed = 0
 		for (index, tokens) in [17, 128, 512].enumerated() {
@@ -128,14 +133,67 @@ enum Qwen4ExpMoEPrefillCombine {
 				eval(got, want)
 				checked += 1
 				if qwen4Shot4Mismatches(got, want) != 0 { failed += 1 }
+				if four, tokens == 512 {
+					four = (try? withError { fault -> Bool in
+						let wide: MLXArray = launch(
+							sortedOutputs: sorted, inverseOrder: inverse, weights: weights,
+							sharedGate: gate, sharedY: shared, four: true
+						).reshaped([1, tokens, hidden])
+						try fault.check()
+						try checkedEval(wide)
+						try fault.check()
+						return qwen4Shot4Mismatches(wide, got) == 0
+					}) ?? false
+				}
 			}
 		}
-		lock.withLock { verifiedFlag = checked > 0 && failed == 0 }
+		let serves: Bool = four && checked == 9 && failed == 0
+		lock.withLock {
+			verifiedFlag = checked > 0 && failed == 0
+			useFour = serves
+		}
+		qwen4Shot4Log("moe-prefill-combine four features, \(serves ? "same bits, serves" : "off")")
 		qwen4Shot4Log(
 			"moe-prefill-combine self-check: \(checked) probes, \(failed) mismatched"
 				+ (failed == 0 ? "" : " (keeps the two-launch path)"))
 		return (checked, failed)
 	}
+
+	// iwantaname21 (98495755). Four adjacent features per thread. Keep the slot order and BF16 rounding of each term.
+	// Compare all three magnitudes with the scalar launch at the only size served.
+	private static let fourKernel: MLXFast.MLXFastKernel = MLXFast.metalKernel(
+		name: "qwen4_moe_prefill_unsort_combine_shared_four",
+		inputNames: ["sorted_outputs", "inverse_order", "weights", "gate", "shared"],
+		outputNames: ["output"],
+		source: """
+const uint feature = thread_position_in_grid.x * 4u, width = threads_per_grid.x * 4u;
+uint token = thread_position_in_grid.y;
+
+vec<T, 4> accumulator = vec<T, 4>((T)0);
+const uint assignment_base = token * (uint)K;
+for (uint slot = 0; slot < (uint)K; ++slot) {
+    const uint assignment = assignment_base + slot;
+    const uint sorted_row = (uint)inverse_order[assignment];
+    const float4 term = float4(*(const device vec<T, 4>*)(sorted_outputs + sorted_row * width + feature));
+    const float by = (float)weights[assignment];
+    const vec<T, 4> weighted = vec<T, 4>(term * by);
+    accumulator = accumulator + weighted;
+}
+const T g = gate[token];
+const T s = Qwen4PrefillCombineSigmoid()(g);
+const vec<T, 4> weighted_shared = s * *(const device vec<T, 4>*)(shared + token * width + feature);
+*(device vec<T, 4>*)(output + token * width + feature) = accumulator + weighted_shared;
+""",
+		header: """
+struct Qwen4PrefillCombineSigmoid {
+  template <typename U>
+  U operator()(U x) thread {
+    auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
+    return (x < 0) ? y : 1 - y;
+  }
+};
+""",
+		ensureRowContiguous: true)
 
 	// Lines 1-13: `weighted_expert_unsort` (SwitchLayers.swift). Tail:
 	// `qwen4_a3b_combine_shared_bf16_exact` (Qwen4ExpMoEDecodeFusions.swift).
