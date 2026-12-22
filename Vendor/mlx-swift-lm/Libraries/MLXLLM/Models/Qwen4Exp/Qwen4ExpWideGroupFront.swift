@@ -1273,9 +1273,14 @@ enum Qwen4ExpWideGroupFront {
         }
         """
 
+    /// `DARKBLOOM_QWEN4_SHARED_FOUR_BESIDE_FRONT=0`: the standalone tiles run beside the route, and the routed front waits for them.
+    static let besideFront = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SHARED_FOUR_BESIDE_FRONT")
+
+    /// The shared expert's tiles for a front of routed experts only. They take the route's ids as a last input and do not read them:
+    /// MLX then sets its barrier before these tiles, and they run beside the routed front.
     static func standaloneSharedFourLaunch(rows: Int) -> Launch? {
         guard sharedFourEnabled, let base = Qwen4ExpExpertFront.wideGroupedHeader() else { return nil }
-        return sharedFourLaunch(rows: rows, header: base + "\n" + Qwen4ExpLaneSums.header)
+        return sharedFourLaunch(rows: rows, header: base + "\n" + Qwen4ExpLaneSums.header, after: besideFront)
     }
 
     // A SIMD group still scores four tokens against four gate/up pairs.
@@ -1314,12 +1319,12 @@ enum Qwen4ExpWideGroupFront {
             outputShapes: [[1, rows, 512], [1, rows, 1]], outputDTypes: [.bfloat16, .bfloat16])
     }
 
-    private static func sharedFourLaunch(rows: Int, header: String) -> Launch? {
+    private static func sharedFourLaunch(rows: Int, header: String, after: Bool = false) -> Launch? {
         guard sharedFourEnabled, rows % 4 == 0 else { return nil }
         let logitPacks = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
         let kernel = MLXFast.metalKernel(
-            name: "qwen4_wide_group_front_shared4",
-            inputNames: ["x", "w_g", "s_g", "b_g", "w_u", "s_u", "b_u", "w_l", "s_l", "b_l"],
+            name: "qwen4_wide_group_front_shared4" + (after ? "_after" : ""),
+            inputNames: ["x", "w_g", "s_g", "b_g", "w_u", "s_u", "b_u", "w_l", "s_l", "b_l"] + (after ? ["ids"] : []),
             outputNames: ["y", "yl"],
             source: """
                 const uint tile = threadgroup_position_in_grid.z;

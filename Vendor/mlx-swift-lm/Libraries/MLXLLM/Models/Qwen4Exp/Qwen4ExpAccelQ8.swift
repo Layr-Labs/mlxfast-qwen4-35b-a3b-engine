@@ -311,8 +311,9 @@ enum Qwen4ExpAccelQ8 {
     static func apart(
         _ q: QuantizedLinear, _ biases: MLXArray, _ x: MLXArray, k: Int, n: Int, checking: Bool
     ) -> (parts: [MLXArray], late: Late?)? {
-        guard partsEnabled, n == 12_352, checking || lock.withLock({ partsServed.contains(x.dim(1)) }),
-            let (site, plan) = find(q, biases, x, k: k, n: n),
+        guard partsEnabled, n == 12_352, checking || lock.withLock({ partsServed.contains(x.dim(1)) }) else { return nil }
+        if let y = Qwen4ExpSettledQ8.apart(q, biases, x, k: k, n: n) { return (y.parts, lateEnabled ? y.late : nil) }
+        guard let (site, plan) = find(q, biases, x, k: k, n: n),
             let y = plan.apart(x, site.table, nil, lastFirst: !lateEnabled) else { return nil }
         Qwen4ExpServedLog.note(.q8, "matrix units, in parts", (k, n, x.dim(1)))
         return (y.parts, lateEnabled ? y.late : nil)
