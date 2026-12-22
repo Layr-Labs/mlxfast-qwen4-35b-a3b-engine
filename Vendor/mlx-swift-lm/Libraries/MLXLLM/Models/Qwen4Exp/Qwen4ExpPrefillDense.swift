@@ -117,6 +117,9 @@ enum Qwen4ExpPrefillDense {
         return run(e.kind, e.bank, x, variant: e.variant, expanded: e.expanded, panel: e.panel)
     }
 
+    private static let smallInputGroups =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_INPUT_SG2"] == "1"
+
     /// `x` `[rows, K]` bf16 -> `[rows, N]`.
     private static func run(
         _ kind: Kind, _ bank: QuantizedLinear, _ x: MLXArray, variant: Variant = .stock,
@@ -126,8 +129,19 @@ enum Qwen4ExpPrefillDense {
         if let expanded {
             if let panel { return project(panel, kind, x, expanded) }
             let sm = 32
-            let sg = kind.k == 2048 ? 4 : 2
+            // Reduce rows per group on small input projections without changing K order.
+            let small = smallInputGroups && kind == .gdnIn && rows <= 8 * sm
+            let sg = kind.k == 2048 && !small ? 4 : 2
             if rows % (sm * sg) == 0 {
+                if qsaBandsEnabled, kind == .qsaQ || kind == .qsaO {
+                    return directBanded(
+                        [x, expanded], template: [
+                            ("T", x.dtype), ("K", kind.k), ("N", kind.n),
+                            ("SM", sm), ("SN", 32), ("SG", sg), ("BAND", kind == .qsaQ ? 2 : 4),
+                        ], grid: (32 * sg * (kind.n / 32), rows / (sm * sg), 1),
+                        threadGroup: (32 * sg, 1, 1), outputShapes: [[rows, kind.n]],
+                        outputDTypes: [x.dtype])[0]
+                }
                 return direct(
                     [x, expanded], template: [
                         ("T", x.dtype), ("K", kind.k), ("N", kind.n),
@@ -385,6 +399,39 @@ enum Qwen4ExpPrefillDense {
     private static let direct = MLXFast.metalKernel(
         name: "qwen4_prompt_dense_direct", inputNames: ["x", "w"], outputNames: ["y"],
         source: directSource, header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n",
+        ensureRowContiguous: true)
+
+    // Preserve the flat BF16 weights and K loop. Only the order of output tiles changes:
+    // column bands of BAND tiles, each covering every row tile (a bijection of the grid).
+    // On by default for the QSA q (band 2) and o (band 4) projections;
+    // `DARKBLOOM_QWEN4_PREFILL_QSA_BANDS=0` turns it off. Off as well when the tile-index
+    // line is not in `directSource`.
+    private static let bandAnchor = "const uint gy=threadgroup_position_in_grid.y, gx=threadgroup_position_in_grid.x;"
+    private static let qsaBandsEnabled: Bool = {
+        let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PREFILL_QSA_BANDS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if ["0", "off", "false", "no"].contains(r) { return false }
+        guard directSource.components(separatedBy: bandAnchor).count == 2 else {
+            FileHandle.standardError.write(Data("[qwen4-prefill-dense] qsa bands: tile index line not found, off\n".utf8))
+            return false
+        }
+        return true
+    }()
+    private static let directBanded = MLXFast.metalKernel(
+        name: "qwen4_prompt_dense_qsa_banded", inputNames: ["x", "w"], outputNames: ["y"],
+        source: directSource.replacingOccurrences(of: bandAnchor, with: """
+            uint gx=threadgroup_position_in_grid.x, gy=threadgroup_position_in_grid.y;
+            if constexpr (BAND > 0) {
+              const uint nx=threadgroups_per_grid.x, ny=threadgroups_per_grid.y;
+              const uint idx=gy*nx+gx;
+              const uint first=idx/(uint(BAND)*ny)*uint(BAND);
+              const uint width=min(uint(BAND), nx-first);
+              const uint rem=idx-first*ny;
+              gx=first+rem%width;
+              gy=rem/width;
+            }
+            """),
+        header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n",
         ensureRowContiguous: true)
 
     // Pack each 16x16 BF16 fragment in SIMD lane order. Keep only

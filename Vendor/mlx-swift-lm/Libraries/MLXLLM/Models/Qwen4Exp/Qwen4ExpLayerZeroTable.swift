@@ -198,15 +198,14 @@ final class Qwen4ExpLayerZeroTable: @unchecked Sendable {
         gdn: Qwen35GatedDeltaNet, vocabulary: Int, n: Int, hc: Int
     ) -> Qwen4ExpLayerZeroTable? {
         let bytes = vocabulary * (n + hc) * 2
-        let ram = Int(ProcessInfo.processInfo.physicalMemory)
         guard Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_LAYER0_PROMPT"),
             Qwen4ExpGDNPrefill.isEnabled, n == 12352, hc == 4,
             vocabulary >= 512, vocabulary.isMultiple(of: 512),
-            Memory.activeMemory + bytes + (16 << 30) < min(ram, Memory.memoryLimit)
+            fits(bytes, strict: true)
         else { return nil }
         return try? withError { error -> Qwen4ExpLayerZeroTable? in
-            var p = MLXArray.zeros([vocabulary, n], dtype: .bfloat16)
-            var i = MLXArray.zeros([vocabulary, hc], dtype: .bfloat16)
+            let p = MLXArray.zeros([vocabulary, n], dtype: .bfloat16)
+            let i = MLXArray.zeros([vocabulary, hc], dtype: .bfloat16)
             eval(p, i)
             try error.check()
             for start in stride(from: 0, to: vocabulary, by: 512) {
@@ -266,6 +265,23 @@ final class Qwen4ExpLayerZeroTable: @unchecked Sendable {
 
     // MARK: - Load
 
+    /// The fit test for a table of `bytes` with the 16 GiB reserve. When it fails only because
+    /// of the optional resident HC up copies, those are released first (their mixers take the
+    /// 8-bit up path again with the same bits): the layer-zero tables outrank them.
+    private static func fits(_ bytes: Int, strict: Bool) -> Bool {
+        let cap = min(Int(ProcessInfo.processInfo.physicalMemory), Memory.memoryLimit)
+        func room() -> Bool {
+            let need = Memory.activeMemory + bytes + (16 << 30)
+            return strict ? need < cap : need <= cap
+        }
+        if room() { return true }
+        let held = Qwen4ExpHCPrefillNax.residentUpBytes
+        guard held > 0, Memory.activeMemory - held + bytes + (16 << 30) < cap else { return false }
+        Qwen4ExpHCPrefillNax.releaseResidentUp()
+        log("released \(held >> 20) MiB of resident HC up copies to fit \(bytes >> 20) MiB")
+        return room()
+    }
+
     private static func log(_ line: String) {
         FileHandle.standardError.write(Data("[qwen4-layer0-table] \(line)\n".utf8))
     }
@@ -312,7 +328,7 @@ final class Qwen4ExpLayerZeroTable: @unchecked Sendable {
         let n = gdn.convDim + gdn.valueDim + 2 * gdn.numVHeads
         let bytes = vocabulary * (n + hc) * 2
         let ram = Int(ProcessInfo.processInfo.physicalMemory)
-        guard forced || Memory.activeMemory + bytes + (16 << 30) <= min(ram, Memory.memoryLimit) else {
+        guard forced || fits(bytes, strict: false) else {
             log(
                 "skipped: \(bytes >> 20) MiB does not fit (active \(Memory.activeMemory >> 20) MiB, "
                     + "limit \(Memory.memoryLimit >> 20) MiB, RAM \(ram >> 20) MiB)")
@@ -330,8 +346,8 @@ final class Qwen4ExpLayerZeroTable: @unchecked Sendable {
             try withError { fault in
                 // Build: 4-row windows; a tail of 1–3 ids takes the last full window.
                 let peakBefore = Memory.peakMemory
-                var projection = MLXArray.zeros([vocabulary, n], dtype: .bfloat16)
-                var injection = MLXArray.zeros([vocabulary, hc], dtype: .bfloat16)
+                let projection = MLXArray.zeros([vocabulary, n], dtype: .bfloat16)
+                let injection = MLXArray.zeros([vocabulary, hc], dtype: .bfloat16)
                 eval(projection, injection)
                 try fault.check()
                 func build(_ starts: [Int]) throws {

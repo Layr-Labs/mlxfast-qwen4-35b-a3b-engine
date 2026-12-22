@@ -1375,6 +1375,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
         let w = x.dim(1)
         guard plain, w >= 24, w % 8 == 0, x.dtype == .bfloat16,
             let (q, qb, k, n) = asQ8(linear) else { return nil }
+        if let y = Qwen4ExpSettledQ8.serve(q, qb, x, k: k, n: n) { return y }
         if let y = Qwen4ExpAccelQ8.serve(q, qb, x, k: k, n: n) { return y }
         // A checked fragment plan serves first (`prepareDirectFragments`);
         // any miss falls through to the projection it was checked against.

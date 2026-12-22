@@ -23,7 +23,7 @@
 // The single variant uses one 64-column direct dot. Its extra error term depends on the
 // norm of the signed weight group. It competes with the winner above on complete parts.
 // DARKBLOOM_QWEN4_SINGLE_DOT=0 leaves the two-product choice in place.
-// Its tile is 16x32 with one SIMD group; DARKBLOOM_QWEN4_WIDE_Q8_SINGLE_TILES (default 64x32x2,32x64x4) adds larger ones, each
+// Its tile is 16x32 with one SIMD group; DARKBLOOM_QWEN4_WIDE_Q8_SINGLE_TILES (default 16x64x2 at 104, then 32x64x4 and 64x32x2) adds tiles, each
 // checked at load as the 16-row one is and raced against the winner so far; =0 keeps the 16-row tile alone.
 //
 // Buffers, W tokens, K inputs, N outputs (row-contiguous):
@@ -50,9 +50,27 @@ enum Qwen4ExpAccelQ8 {
     static let brief = !["0", "false", "off", "no"].contains(
         (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_Q8_BRIEF_REDO"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
 
+    // Tighten the partial-sum bound with the observed signed group dot.
+    // The old interval and layout remain available for comparison.
+    static let signedRange = !["0", "false", "off", "no"].contains(
+        (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_Q8_SIGNED_RANGE"] ?? "").lowercased())
+    // Place neighbouring correction groups on a small strip of rows.
+    // Zero keeps the earlier order. Other values are checked before use.
+    private static let retryRows = Int(Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_Q8_RETRY_ROWS"] ?? "1") ?? 1
+    // Control the output projection independently of the input projections.
+    private static let signedOut = !["0", "false", "off", "no"].contains(
+        (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_Q8_SIGNED_OUT"] ?? "").lowercased())
+    private static let strideList = !["0", "false", "off", "no"].contains(
+        (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_Q8_LIST_STRIDE"] ?? "").lowercased())
+    /// Compact open columns into shared lists for 2048-wide inputs when using a single product.
+    /// A list carries original unsigned weight bytes and preserves the per-output dot order.
+    static let poolInput = !["0", "false", "off", "no"].contains(
+        (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_Q8_POOL_INPUT"] ?? "").lowercased())
+
     /// One projection's immutable tables, made once at load.
     struct Table {
         let scales, biases: MLXArray
+        let originalBytes: MLXArray
         let codes: MLXArray  // [N, K] int8: the codes less 128
         let pairs: MLXArray  // [N / 32][K / 64][32 scales, 32 biases] bf16
         let singleCaps: MLXArray  // The second block holds abs(scale) only for code norms above 480.
@@ -83,7 +101,10 @@ enum Qwen4ExpAccelQ8 {
         guard out.count == 4 else { return nil }
         try checkedEval(out + [inside])
         guard inside.item(Bool.self) else { return nil }
-        return Table(scales: scales, biases: biases, codes: out[0], pairs: out[1], singleCaps: out[3], caps: out[2])
+        let needsBytes = (k == 4096 && strideList) || (k == 2048 && poolInput && brief)
+        let bytes = needsBytes ? weight.view(dtype: .int8).contiguous() : out[0]
+        if needsBytes { try checkedEval(bytes) }
+        return Table(scales: scales, biases: biases, originalBytes: bytes, codes: out[0], pairs: out[1], singleCaps: out[3], caps: out[2])
     }
 
     /// Two launches in a row for `Plan.together`. MLX sets its barriers from the order of the launches. Left to itself it may put
@@ -137,6 +158,7 @@ enum Qwen4ExpAccelQ8 {
         let rows, product, redo: Launch
         let direct: Bool
         let single: Bool
+        let pooled: Bool
         /// The product again, with the places of its results compared (CHECK).
         let checked: Launch
         /// Empty: one product only.
@@ -164,7 +186,7 @@ enum Qwen4ExpAccelQ8 {
                 guard !second.isEmpty else { return nil }
                 p = depends(inputs: p, dependencies: second)
             }
-            guard let y = redo([x, t.codes, t.scales, t.biases, p[1], p[0]] + r[bands...]).first else { return nil }
+            guard let y = redo([x, (k == 4096 || pooled) ? t.originalBytes : t.codes, t.scales, t.biases, p[1], p[0]] + r[bands...]).first else { return nil }
             return (y, second)
         }
 
@@ -185,7 +207,7 @@ enum Qwen4ExpAccelQ8 {
             var second = [MLXArray]()
             var done = [MLXArray](), open = [MLXArray](), after = r[0]
             func recompute(_ part: Part, _ p: [MLXArray]) -> MLXArray? {
-                part.redo([x, t.codes, t.scales, t.biases, p[1], p[0]] + r[bands...]).first
+                part.redo([x, pooled ? t.originalBytes : t.codes, t.scales, t.biases, p[1], p[0]] + r[bands...]).first
             }
             func close(_ part: Part, _ p: [MLXArray]) -> Bool {
                 guard let y = recompute(part, p) else { return false }
@@ -414,7 +436,9 @@ enum Qwen4ExpAccelQ8 {
             }) ?? false
             if wins {
                 var winner = plan
-                let forms: [(Bool, TileSpec?)] = [(false, nil), (true, nil)] + singleTiles.map { (true, $0) }
+                let slim = TileSpec(mt: 16, nt: 64, sg: 2)
+                let choices = singleTiles.filter { w == 104 || $0 != slim }
+                let forms: [(Bool, TileSpec?)] = [(false, nil), (true, nil)] + choices.map { (true, $0) }
                 for (single, ts) in forms where !three && brief && !plan.parts.isEmpty && checkDirect {
                     // Keep the two short products as a fallback. As in a3fb69dc the 16-row
                     // tile leaves only eight unused rows at width 104.
@@ -422,6 +446,14 @@ enum Qwen4ExpAccelQ8 {
                     if single && !(ts.map { singleTileChecked[$0] == true } ?? checkedSixteen) { continue }
                     guard let direct = makePlan(w: w, k: k, n: n, tile: ts, direct: true, single: single) else { continue }
                     let prior = winner
+                    let wideTile = w == 128 && ts == TileSpec(mt: 32, nt: 64, sg: 4)
+                    // At 104 rows compare the next wider tile on equal terms after
+                    // either small tile wins. Retain the other margins.
+                    let even = w == 104 && n == 12_352 && prior.single
+                        && ((prior.label == "single 16x32x1" && ts == TileSpec(mt: 64, nt: 32, sg: 2))
+                            || (prior.label == "single 16x64x2" && ts == TileSpec(mt: 32, nt: 64, sg: 4)))
+                        && Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_Q8_SINGLE_EVEN"] != "0"
+                    let margin = even ? 1.0 : (ts == slim ? 0.987 : (wideTile ? 0.98 : 0.97))
                     let faster = (try? withError { fault -> Bool in
                         guard try direct.placesAgree(xs[0], first.table) else { return false }
                         func parts(_ candidate: Plan, _ i: Int, _ x: MLXArray) -> [MLXArray] {
@@ -446,7 +478,7 @@ enum Qwen4ExpAccelQ8 {
                         }
                         return try Qwen4ExpKernelChoice.preferAlternative(
                             "wide Q8 direct \(w) \(k)x\(n) \(direct.label) vs \(prior.label)", outputs: 4 * plan.parts.count,
-                            timeGraphConstruction: false, trials: 16, cutoff: 0.97
+                            timeGraphConstruction: false, trials: ts == slim || wideTile ? 32 : 16, cutoff: margin
                         ) { alt, t in
                             (0 ..< 4).flatMap { j in
                                 parts(alt ? direct : prior, (4 * t + j) % all.count, xs[j % 2])
@@ -580,7 +612,7 @@ enum Qwen4ExpAccelQ8 {
     /// More tiles for the single product, `MTxNTxSG` apart by commas, each checked at load as the 16-row one and raced against the
     /// winner so far: `DARKBLOOM_QWEN4_WIDE_Q8_SINGLE_TILES=0` keeps the 16x32 tile alone.
     static let singleTiles: [TileSpec] = {
-        let text = (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_Q8_SINGLE_TILES"] ?? "64x32x2,32x64x4").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let text = (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_Q8_SINGLE_TILES"] ?? "16x64x2,32x64x4,64x32x2").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !["0", "false", "off", "no", ""].contains(text) else { return [] }
         return text.split(separator: ",").compactMap { item -> TileSpec? in
             let f = item.split(separator: "x").compactMap { Int($0) }
@@ -693,6 +725,7 @@ enum Qwen4ExpAccelQ8 {
 
     static func makePlan(w: Int, k: Int, n: Int, tile ts: TileSpec? = nil, direct: Bool = false, single: Bool = false) -> Plan? {
         guard !single || (direct && (k == 2048 || k == 4096) && (w == 104 || w == 128)) else { return nil }
+        let fence = single && signedRange && (k != 4096 || signedOut) ? 1 : 0
         let def = single ? (16, 32, 1) : tile(rowsLaunched(w))
         let chosen = ts ?? TileSpec(mt: def.0, nt: def.1, sg: def.2)
         let (mt, nt, sg) = (chosen.mt, chosen.nt, chosen.sg), span = 1
@@ -700,25 +733,34 @@ enum Qwen4ExpAccelQ8 {
         guard p >= w, p % mt == 0, n % nt == 0, n % 32 == 0, k % 2048 == 0 else { return nil }
         func product(_ kernel: MLXFast.MLXFastKernel, check: Int, _ part: Cut) -> Launch {
             kernel.prepare(
-                template: [("K", k), ("N", part.count), ("W", p), ("MT", mt), ("NT", nt), ("SG", sg), ("CAP", max(mt, 16) * nt / (32 * sg)), ("LIM", factors(k)), ("CHECK", check),
+                template: [("K", k), ("N", part.count), ("W", p), ("MT", mt), ("NT", nt), ("SG", sg), ("CAP", max(mt, 16) * nt / (32 * sg)), ("LIM", factors(k)), ("FENCE", fence), ("CHECK", check),
                     ("LOW", part.low), ("SKIP", part.skip), ("GAP", part.gap)],
                 grid: (32 * sg * (p / mt), part.count / nt, 1), threadGroup: (32 * sg, 1, 1),
                 outputShapes: [[1, p, part.count], [p, part.count / 4]], outputDTypes: [.bfloat16, .uint8])
         }
+        let pooled = k == 2048 && single && brief && poolInput && (n == 12352 || n == 8192)
         func redo(_ part: Cut) -> Launch {
-            if k == 4096 {
+            if pooled || k == 4096 {
                 // Four outputs at once, four SIMD groups, 512 outputs a threadgroup, of which some 70 are open. On recorded inputs with the
                 // rows pass and the product 163 us at 128 rows and 149 at 104; the fragments take 198 and 167, `briefKernel` 260 and 230.
-                let groups = 4, columns = 512
-                return listKernel.prepare(
+                // Each input list uses two columns per SIMD group. Larger input
+                // banks share the row across four groups, smaller ones across two.
+                let large = n == 12352
+                let groups = pooled && !large ? 2 : 4
+                let columns = 512
+                return ((pooled || strideList) ? strideKernel : listKernel).prepare(
                     template: [("K", k), ("N", part.count), ("W", w), ("LOW", part.low), ("SKIP", part.skip), ("GAP", part.gap),
-                        ("TAKE", 4), ("SGS", groups), ("SPAN", columns)],
+                        ("TAKE", pooled ? 2 : 4), ("SGS", groups), ("SPAN", columns)],
                     grid: (32 * groups * w * ((part.count + columns - 1) / columns), 1, 1), threadGroup: (32 * groups, 1, 1),
                     outputShapes: [[1, w, part.count]], outputDTypes: [.bfloat16])
             }
+            let strip = brief && k == 2048 && partWidths.contains(w) && [1, 2, 4, 8, 16, 32, 64].contains(retryRows) ? retryRows : 0
+            let grid = strip > 0 ? (part.count * strip, (w + strip - 1) / strip, 1)
+                : (32 * w, (part.count + 32 * span - 1) / (32 * span), 1)
             return (brief ? briefKernel : redoKernel).prepare(
-                template: [("K", k), ("N", part.count), ("SPAN", span), ("LOW", part.low), ("SKIP", part.skip), ("GAP", part.gap)],
-                grid: (32 * w, (part.count + 32 * span - 1) / (32 * span), 1), threadGroup: (32, 1, 1),
+                template: [("K", k), ("N", part.count), ("SPAN", span), ("LOW", part.low), ("SKIP", part.skip), ("GAP", part.gap),
+                    ("STRIP", max(strip, 1)), ("REORDER", strip > 0 ? 1 : 0), ("LIVE", w)],
+                grid: grid, threadGroup: (32, 1, 1),
                 outputShapes: [[1, w, part.count]], outputDTypes: [.bfloat16])
         }
         if direct && (three || !brief || (!single && (mt != 64 || nt != 32 || sg != 2 || k != 2048))) { return nil }
@@ -730,13 +772,13 @@ enum Qwen4ExpAccelQ8 {
         return Plan(
             w: w, k: k, n: n,
             rows: (single ? singleRows : (direct ? directRows : (three ? rowsThree : rowsMixed))).prepare(
-                template: [("W", p), ("K", k), ("LIM", factors(k))], grid: (w * 256, 1, 1), threadGroup: (256, 1, 1),
-                outputShapes: (direct ? [] : [[p, k]]) + [three ? [2, p, k] : [p, k], [p, k / 64, 2], [p, factors(k)]]
+                template: [("W", p), ("K", k), ("LIM", factors(k)), ("FENCE", fence)], grid: (w * 256, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: (direct ? [] : [[p, k]]) + [three ? [2, p, k] : [p, k], [p, k / 64, fence == 0 ? 2 : 4], [p, factors(k)]]
                     + (brief ? [[p, k / 8 + k / 64]] : []),
                 outputDTypes: (direct ? [] : [DType.int8]) + [three ? .int8 : .bfloat16, .float32, .bfloat16]
                     + (brief ? [.float32] : [])),
             product: product(one, check: 0, whole),
-            redo: redo(whole), direct: direct, single: single,
+            redo: redo(whole), direct: direct, single: single, pooled: pooled,
             checked: product(one, check: 1, whole),
             parts: cuts.map { Part(product: product(part, check: 0, $0), redo: redo($0)) },
             label: "\(single ? "single" : (direct ? "direct" : "mixed")) \(mt)x\(nt)x\(sg)")
@@ -757,7 +799,7 @@ enum Qwen4ExpAccelQ8 {
         guard brief, !three, checkDirect, checkedSixteen else { return nil }
         let lanes = min(k / 8, 256)
         return singleRows.prepare(
-            template: [("W", w), ("K", k), ("LIM", factors(k))], grid: (w * lanes, 1, 1), threadGroup: (lanes, 1, 1),
+            template: [("W", w), ("K", k), ("LIM", factors(k)), ("FENCE", 0)], grid: (w * lanes, 1, 1), threadGroup: (lanes, 1, 1),
             outputShapes: [[w, k], [w, k / 64, 2], [w, factors(k)], [w, k / 8 + k / 64]],
             outputDTypes: [.bfloat16, .float32, .bfloat16, .float32])
     }
@@ -791,7 +833,7 @@ enum Qwen4ExpAccelQ8 {
             name: "qwen4_accel_q8_rows_late_\(parts)", inputNames: ["x"], outputNames: ["rest", "grp", "lim", "octets"], source: rowsSource,
             header: header(false) + "#define DIRECT 1\n#define SINGLE 1\n#define OCTETS 1\n#define LATE \(parts)\n" + own, ensureRowContiguous: true
         ).prepare(
-            template: [("W", w), ("K", 256), ("LIM", factors(256))], grid: (w * 32, 1, 1), threadGroup: (32, 1, 1),
+            template: [("W", w), ("K", 256), ("LIM", factors(256)), ("FENCE", 0)], grid: (w * 32, 1, 1), threadGroup: (32, 1, 1),
             outputShapes: [[1, w, 256], [w, 4, 2], [w, factors(256)], [w, 36]], outputDTypes: [.bfloat16, .float32, .bfloat16, .float32])
     }
 
@@ -842,6 +884,9 @@ enum Qwen4ExpAccelQ8 {
         name: "qwen4_accel_q8_redo_brief", inputNames: ["x", "w", "sc", "bi", "mask", "y1", "octets"], outputNames: ["y"],
         source: briefSource, header: "using namespace metal;\n", ensureRowContiguous: true)
 
+    private static let strideKernel = MLXFast.metalKernel(
+        name: "qwen4_accel_q8_list_stride", inputNames: ["x", "w", "sc", "bi", "mask", "y1", "octets"], outputNames: ["y"],
+        source: strideSource, header: "using namespace metal;\n", ensureRowContiguous: true)
     private static let listKernel = MLXFast.metalKernel(
         name: "qwen4_accel_q8_redo_list", inputNames: ["x", "w", "sc", "bi", "mask", "y1", "octets"], outputNames: ["y"],
         source: listSource, header: "using namespace metal;\n", ensureRowContiguous: true)
@@ -914,8 +959,9 @@ enum Qwen4ExpAccelQ8 {
             power += simd_shuffle_xor(power, u);
           }
           const float limit = 128.0f * piece;
-          const float smaller = min(limit, 480.0f * sqrt(power));
+          const float smaller = FENCE == 1 ? limit : min(limit, 480.0f * sqrt(power));
           float2 cost;
+          float fine_cost = 0.0f, room = 0.0f;
           _Pragma("clang loop unroll(full)")
           for (uint level = 0; level < 2; ++level) {
             const float bound = level == 0 ? smaller : limit;
@@ -931,6 +977,21 @@ enum Qwen4ExpAccelQ8 {
             const float4 due = select(float4(0), float4(h), a != xa) + select(float4(0), float4(h), b != xb);
             const float4 extra = select(float4(0), float4(h), a != ya) + select(float4(0), float4(h), b != yb);
             cost[level] = regular ? dot(due + extra, float4(1.0f)) : limit;
+            if (level == 0 && FENCE != 0 && regular) {
+              // For any subset of the signed products, the exact sum has
+              // magnitude <= (total absolute mass + |full signed dot|)/2.
+              // The guard includes room for both the full dot and an
+              // arbitrary partial sum to have had FP32 rounding error.
+              // If |D| + U * (1 + 2^-8) < 2^(e+1), each subtree
+              // remains below 2^e. The largest spacing is then h/2.
+              // Count off-grid inputs for h/2 and h/4 in that case.
+              const float ceiling = h * 0x1p24f;
+              room = ceiling - bound * (1.0f + 0x1p-8f);
+              const float4 za = rint(a * (4.0f * inv)) * (h * 0.25f);
+              const float4 zb = rint(b * (4.0f * inv)) * (h * 0.25f);
+              const float4 tail = select(float4(0), float4(h), a != za) + select(float4(0), float4(h), b != zb);
+              fine_cost = dot(extra + tail, float4(0.5f));
+            }
           }
         #else
           // Keep x unchanged. For 32 values of absolute mass M, all intermediate magnitudes are
@@ -1003,6 +1064,7 @@ enum Qwen4ExpAccelQ8 {
         #if DIRECT
         #if SINGLE
           float2 loss = cost;
+          RED8(fine_cost)
         #else
           float loss = regular ? dot(cost, float4(4.0f)) : piece * 128.0f;
         #endif
@@ -1025,7 +1087,9 @@ enum Qwen4ExpAccelQ8 {
         #endif
         #if DIRECT
         #if SINGLE
-          const float left = max(0.0f, loss.y - loss.x) * 0x1p24f, scaled = loss.x * (0x1p24f * grow);
+          const float least = FENCE == 0 ? loss.x : fine_cost;
+          const float left = FENCE == 1 ? 0.0f : max(0.0f, loss.y - least) * 0x1p24f;
+          const float scaled = loss.x * (0x1p24f * grow);
         #else
           // The direct loss multiplies abs(scale) inside the product. No extra column table.
           const float left = 0.0f, scaled = loss * (0x1p24f * grow);
@@ -1045,7 +1109,15 @@ enum Qwen4ExpAccelQ8 {
             const uint g = col >> 6u, at = m * uint(LIM) + uint(K / BLK) + g;
         #if DIRECT
             const bool valid = usable && low >= 0x1p-80f;
+        #if SINGLE
+            if (FENCE == 0) {
+              ((device float2*)grp)[m * uint(K / 64) + g] = float2(valid ? total : NAN, valid ? scaled : INFINITY);
+            } else {
+              ((device float4*)grp)[m * uint(K / 64) + g] = float4(valid ? total : NAN, valid ? scaled : INFINITY, valid ? least * (0x1p24f * grow) : INFINITY, room);
+            }
+        #else
             ((device float2*)grp)[m * uint(K / 64) + g] = float2(valid ? total : NAN, valid ? scaled : INFINITY);
+        #endif
         #else
             ((device float2*)grp)[m * uint(K / 64) + g] = float2(usable ? total : NAN, scaled);   // an unusable group sends its row to the redo stage
         #endif
@@ -1139,13 +1211,21 @@ enum Qwen4ExpAccelQ8 {
           for (uint16_t c = 0; c < C / 4; ++c) {
             const uint n = n0 + ni[c], at = ((n >> 5u) * uint(K / 64) + uint(g)) * 64u + (n & 31u);
             const float4 sv = float4(*(const device bfloat4*)(co + at)), bv = float4(*(const device bfloat4*)(co + at + 32u));
+        #if SINGLE
+            const uint pos = (m0 + mi[c]) * uint(K / 64) + uint(g);
+            const float4 gx = FENCE == 0 ? float4(((const device float2*)grp)[pos], 0.0f, 0.0f)
+                : ((const device float4*)grp)[pos];
+        #else
             const float2 gx = ((const device float2*)grp)[(m0 + mi[c]) * uint(K / 64) + uint(g)];
+        #endif
             // sum x (s q + b) = s sum x (q - 128) + (b + 128 s) sum x
             const float4 bp = fma(sv, 128.0f, bv);
         #if DIRECT
         #if SINGLE
             const float4 dg = float4(ih[4 * c], ih[4 * c + 1], ih[4 * c + 2], ih[4 * c + 3]);
-            run[c] += gx.y * abs(sv);
+            const float4 paid = FENCE == 0 ? float4(gx.y)
+                : select(float4(gx.y), float4(gx.z), abs(dg) < gx.w);
+            run[c] += paid * abs(sv);
         #else
             const float4 high = float4(ih[4 * c], ih[4 * c + 1], ih[4 * c + 2], ih[4 * c + 3]);
             const float4 low = float4(il[4 * c], il[4 * c + 1], il[4 * c + 2], il[4 * c + 3]);
@@ -1251,7 +1331,10 @@ enum Qwen4ExpAccelQ8 {
     /// FP32's normal range: with every x zero or at least 2^-93 all of them are multiples of 2^-124. Other rows, and those
     /// with a group out of range (0 in `octets`), take the engine's steps one by one: there a product may overflow by itself.
     private static let briefSource = """
-        const uint lane = thread_index_in_simdgroup, m = threadgroup_position_in_grid.x, first = threadgroup_position_in_grid.y * 32u;
+        const uint lane = thread_index_in_simdgroup, tx = threadgroup_position_in_grid.x, ty = threadgroup_position_in_grid.y;
+        const uint m = REORDER ? ty * uint(STRIP) + tx % uint(STRIP) : tx;
+        const uint first = (REORDER ? tx / uint(STRIP) : ty) * 32u;
+        if (m >= uint(LIVE)) return;
         constexpr uint P = uint(K / 256);
         const uint skip = (first >= uint(LOW) ? uint(SKIP) : 0u) + (first >> 8u) * uint(GAP);   // from an output to its column of the tables
         uint bits = simd_or(lane < 8u ? uint(mask[m * uint(N / 4) + (first >> 2u) + lane]) << (lane * 4u) : 0u);
@@ -1289,6 +1372,102 @@ enum Qwen4ExpAccelQ8 {
         if (simd_all(octet[uint(K / 8) + lane] >= 0x1p-93f)) { RECOMPUTE(BRIEF, 0x1p24f) } else { RECOMPUTE(APART, 1.0f) }
         """
 
+    /// Keep the producer's BF16 row and its eight-term sums. One group takes
+    /// two or four open columns at a time and advances by the number
+    /// handled by all SIMD groups. This is valid on each output cut,
+    /// including the disjoint interleaved query and gate columns.
+    /// The sum, scale and byte expansion follow the brief kernel. Each nonzero
+    /// activation is at least 2^-93 on the fast path, so multiplying by a
+    /// byte times 2^-24 has normal FP32 quantum at least 2^-124. Other rows
+    /// take the original operations. The input codes here are the unchanged
+    /// bytes of the packed weight. Only the product uses centred codes.
+    private static let strideSource = """
+        const uint lane = thread_index_in_simdgroup, sid = simdgroup_index_in_threadgroup, me = sid * 32u + lane;
+        const uint m = threadgroup_position_in_grid.x % uint(W), first = threadgroup_position_in_grid.x / uint(W) * uint(SPAN);
+        constexpr uint P = uint(K / 256), T = uint(SGS) * 32u, EACH = uint(SPAN) / (T * 4u);   // EACH: fours of outputs a lane looks after
+        static_assert(EACH > 0u && EACH <= 8u && EACH * T * 4u == uint(SPAN), "whole fours a lane");
+        threadgroup uint4 row[K / 8]; threadgroup float sums[K / 8];
+        threadgroup ushort list[SPAN]; threadgroup uint counts[SGS];
+
+        const device uint4* xr = (const device uint4*)(x + m * uint(K));
+        const device float* octet = octets + m * uint(K / 8 + K / 64);
+        #define COLUMN(c) ((c) + ((c) >= uint(LOW) ? uint(SKIP) : 0u) + ((c) >> 8u) * uint(GAP))   // from an output to its column of the tables
+        uint own = 0u;
+        _Pragma("clang loop unroll(full)")
+        for (uint j = 0; j < EACH; ++j) {
+          const uint c = first + (me * EACH + j) * 4u, at = m * uint(N) + c;
+          if (c < uint(N)) { own |= uint(mask[at >> 2u]) << (j * 4u); *(device bfloat4*)(y + at) = *(const device bfloat4*)(y1 + at); }
+        }
+        const uint before = simd_prefix_exclusive_sum(popcount(own)), mine = simd_sum(popcount(own));
+        _Pragma("clang loop unroll(full)")
+        for (uint i = me; i < uint(K / 8); i += T) {
+          row[i] = xr[i];
+          sums[i] = octet[i];
+        }
+        const device float* scale_test = octet + uint(K / 8);
+        bool allowed = true;
+        for (uint i = lane; i < uint(K / 64); i += 32u) allowed = allowed && scale_test[i] >= 0x1p-93f;
+        const bool fits = simd_all(allowed);
+        if (lane == 0u) counts[sid] = mine;
+        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+        uint base = 0u, total = 0u;
+        _Pragma("clang loop unroll(full)")
+        for (uint s = 0; s < uint(SGS); ++s) { base += s < sid ? counts[s] : 0u; total += counts[s]; }
+        if (total == 0u) return;
+        for (uint at = base + before; own != 0u; own &= own - 1u) list[at++] = ushort(first + me * EACH * 4u + ctz(own));
+        constexpr float back = 0x1p24f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (fits) {
+          for (uint b0 = sid * uint(TAKE); b0 < total; b0 += uint(TAKE * SGS)) {
+            uint to[TAKE], from[TAKE]; float sum[TAKE];
+            _Pragma("clang loop unroll(full)")
+            for (uint r = 0; r < uint(TAKE); ++r) { to[r] = uint(list[b0 + r < total ? b0 + r : b0]); from[r] = COLUMN(to[r]); sum[r] = 0.0f; }
+            for (uint i = 0; i < P; ++i) {   // keep the input groups in order
+              const uint4 xw = row[i * 32u + lane]; const bfloat4 a = as_type<bfloat4>(xw.xy), b = as_type<bfloat4>(xw.zw);
+              const float sm = sums[i * 32u + lane];
+              _Pragma("clang loop unroll(full)")
+              for (uint r = 0; r < uint(TAKE); ++r) {
+                const uint2 ww = *(const device uint2*)(w + from[r] * uint(K) + i * 256u + lane * 8u);
+                const uint2 even = ww & 0x00FF00FFu, odd = (ww >> 8u) & 0x00FF00FFu;
+                const half2 h0 = as_type<half2>(even.x), h1 = as_type<half2>(odd.x), h2 = as_type<half2>(even.y), h3 = as_type<half2>(odd.y);
+                float q = float(a.x) * float(h0.x); q = fma(float(a.y), float(h1.x), q); q = fma(float(a.z), float(h0.y), q); q = fma(float(a.w), float(h1.y), q);
+                q = fma(float(b.x), float(h2.x), q); q = fma(float(b.y), float(h3.x), q); q = fma(float(b.z), float(h2.y), q); q = fma(float(b.w), float(h3.y), q);
+                const uint c = from[r] * uint(K / 64) + i * 4u + (lane >> 3u);
+                sum[r] += fma(float(sc[c]) * back, q, sm * float(bi[c]));
+              }
+            }
+            // One closing tree for all TAKE sums: at each level a lane keeps one output of a pair and hands the other to its partner.
+            _Pragma("clang loop unroll(full)")
+            for (uint b = 1; b < uint(TAKE); b *= 2) {
+              _Pragma("clang loop unroll(full)")
+              for (uint r = 0; r < uint(TAKE) / (2u * b); ++r) {
+                const float keep = (lane & b) != 0u ? sum[2u * r + 1u] : sum[2u * r], give = (lane & b) != 0u ? sum[2u * r] : sum[2u * r + 1u];
+                sum[r] = keep + simd_shuffle_xor(give, ushort(b));
+              }
+            }
+            float v = sum[0];
+            _Pragma("clang loop unroll(full)")
+            for (uint b = uint(TAKE); b < 32u; b *= 2) v += simd_shuffle_xor(v, ushort(b));
+            if (lane < uint(TAKE) && b0 + lane < total) y[m * uint(N) + to[lane]] = bfloat(v);
+          }
+          return;
+        }
+        for (uint b0 = sid; b0 < total; b0 += uint(SGS)) {
+          const uint to = uint(list[b0]), from = COLUMN(to);
+          float sum = 0.0f;
+          for (uint i = 0; i < P; ++i) {
+            const uint4 xw = xr[i * 32u + lane]; const float4 a = float4(as_type<bfloat4>(xw.xy)), b = float4(as_type<bfloat4>(xw.zw));
+            const uint2 ww = *(const device uint2*)(w + from * uint(K) + i * 256u + lane * 8u);
+            const float4 pa = a * float4(as_type<uchar4>(ww.x)), pb = b * float4(as_type<uchar4>(ww.y));
+            float q = pa.x; q += pa.y; q += pa.z; q += pa.w; q += pb.x; q += pb.y; q += pb.z; q += pb.w;
+            const uint c = from * uint(K / 64) + i * 4u + (lane >> 3u);
+            sum += fma(float(sc[c]), q, sums[i * 32u + lane] * float(bi[c]));
+          }
+          sum += simd_shuffle_xor(sum, 1); sum += simd_shuffle_xor(sum, 2); sum += simd_shuffle_xor(sum, 4); sum += simd_shuffle_xor(sum, 8); sum += simd_shuffle_xor(sum, 16);
+          if (lane == 0u) y[m * uint(N) + to] = bfloat(sum);
+        }
+        """
+
     /// The same values from lists. A threadgroup has one row and SPAN outputs. It keeps the row in threadgroup memory, lists the
     /// marked outputs, and its SIMD groups take TAKE of them at a time from a counter (as joshuaswarren's 3e8c7123 hands out the
     /// columns of a strip), so x is read and converted once for all of them.
@@ -1303,7 +1482,7 @@ enum Qwen4ExpAccelQ8 {
         constexpr uint P = uint(K / 256), T = uint(SGS) * 32u, EACH = uint(SPAN) / (T * 4u);   // EACH: fours of outputs a lane looks after
         static_assert(EACH > 0u && EACH <= 8u && EACH * T * 4u == uint(SPAN), "whole fours a lane");
         threadgroup uint4 row[K / 8]; threadgroup float sums[K / 8];
-        threadgroup ushort list[SPAN]; threadgroup uint counts[SGS]; threadgroup float tops[SGS]; threadgroup uint odd_ones[SGS];
+        threadgroup ushort list[SPAN]; threadgroup uint counts[SGS]; threadgroup float tops[SGS]; threadgroup uint odd_ones[SGS], lost_any[SGS];
         threadgroup atomic_uint next;
         const device uint4* xr = (const device uint4*)(x + m * uint(K));
         const device float* octet = octets + m * uint(K / 8 + K / 64);
@@ -1348,13 +1527,13 @@ enum Qwen4ExpAccelQ8 {
             row[i] = uint4(as_type<uint2>(ha), as_type<uint2>(hb));
           }
           lost = simd_or(lost);
-          if (lane == 0u) odd_ones[sid] = lost;
+          if (lane == 0u) lost_any[sid] = lost;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (fits) {
           uint lost = 0u;
           _Pragma("clang loop unroll(full)")
-          for (uint s = 0; s < uint(SGS); ++s) lost |= odd_ones[s];
+          for (uint s = 0; s < uint(SGS); ++s) lost |= lost_any[s];
           fits = lost == 0u;
         }
         while (fits) {
