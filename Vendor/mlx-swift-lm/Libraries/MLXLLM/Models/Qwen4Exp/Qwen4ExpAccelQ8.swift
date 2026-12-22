@@ -23,7 +23,7 @@
 // The single variant uses one 64-column direct dot. Its extra error term depends on the
 // norm of the signed weight group. It competes with the winner above on complete parts.
 // DARKBLOOM_QWEN4_SINGLE_DOT=0 leaves the two-product choice in place.
-// Its tile is 16x32 with one SIMD group; DARKBLOOM_QWEN4_WIDE_Q8_SINGLE_TILES (default 16x64x2 at 104, then 32x64x4 and 64x32x2) adds tiles, each
+// Its tile is 16x32 with one SIMD group; DARKBLOOM_QWEN4_WIDE_Q8_SINGLE_TILES (default 16x64x2 at 104, then 32x64x4, 64x32x2 and 64x32x4) adds tiles, each
 // checked at load as the 16-row one is and raced against the winner so far; =0 keeps the 16-row tile alone.
 // The attention query at 104 rows chooses its tile once more with the keys beside it (`chooseQueryTile`).
 //
@@ -322,7 +322,7 @@ enum Qwen4ExpAccelQ8 {
 
     /// The single tiles of the attention query at 104 rows that passed the bit check, whichever won in `prepare`: `chooseQueryTile` times
     /// them again with the keys beside the product, which changes the order. The projection alone is fastest as 32x64x4; from the layer's
-    /// input to its scores 64x32x2 takes 274 us, 32x64x4 281 and 16x32x1 294 (recorded inputs).
+    /// input to its scores 64x32x4 takes 267 us, 64x32x2 274, 32x64x4 281 and 16x32x1 294 (recorded inputs).
     nonisolated(unsafe) private static var queryTiles = [Int: [Plan]]()
     /// Load only: the place in `queryTiles` of the tile a sample runs, whatever serves.
     @TaskLocal private static var trialTile: Int?
@@ -361,13 +361,18 @@ enum Qwen4ExpAccelQ8 {
         return (y.parts, lateEnabled ? y.late : nil)
     }
 
-    /// The attention query and its gate apart, with the launches beside them. The caller has compared them (`SplitQSA`).
+    /// The attention query and its gate apart, with the launches beside them. The caller has compared them (`SplitQSA`). No `late`: the gate
+    /// was finished with the query.
     static func queryApart(
         _ q: QuantizedLinear, _ biases: MLXArray, _ x: MLXArray, k: Int, n: Int, beside: Beside
-    ) -> (parts: [MLXArray], late: Late, beside: [MLXArray])? {
-        guard queryPartsEnabled, n == 8192, let (site, served) = find(q, biases, x, k: k, n: n) else { return nil }
+    ) -> (parts: [MLXArray], late: Late?, beside: [MLXArray])? {
+        guard queryPartsEnabled, n == 8192 else { return nil }
+        if k == Qwen4ExpSettledQ8.query.k, trialTile == nil, let y = Qwen4ExpSettledQ8.queryApart(q, biases, x, beside: beside) {
+            return (y.parts, nil, y.beside)
+        }
+        guard let (site, served) = find(q, biases, x, k: k, n: n) else { return nil }
         let plan = trialTile.flatMap { i in lock.withLock { queryTiles[x.dim(1)]?[i] } } ?? served
-        return plan.apart(x, site.table, beside, lastFirst: false)
+        return plan.apart(x, site.table, beside, lastFirst: false).map { ($0.parts, $0.late, $0.beside) }
     }
 
     private static func find(_ q: QuantizedLinear, _ biases: MLXArray, _ x: MLXArray, k: Int, n: Int) -> (Site, Plan)? {
@@ -767,14 +772,16 @@ enum Qwen4ExpAccelQ8 {
     static let singleEven = !["0", "false", "off", "no"].contains(
         (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_Q8_SINGLE_EVEN"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
     static func wideSingleCutoff(w: Int, n: Int, tile: TileSpec?, prior: Plan, otherwise: Double = 0.97) -> Double {
-        guard singleEven, w == 104, n == 12_352, prior.single, prior.label.hasPrefix("16x32s1"),
-            tile == TileSpec(mt: 64, nt: 32, sg: 2) else { return otherwise }
-        return 1.0
+        guard singleEven, w == 104, n == 12_352, prior.single else { return otherwise }
+        // The second case is akki-rock05's (4c99c0dd): the next wider tile on equal terms with the 16x64x2 one.
+        let even = (prior.label.hasPrefix("16x32s1") && tile == TileSpec(mt: 64, nt: 32, sg: 2))
+            || (prior.label.hasPrefix("16x64s2") && tile == TileSpec(mt: 32, nt: 64, sg: 4))
+        return even ? 1.0 : otherwise
     }
     /// More tiles for the single product, `MTxNTxSG` apart by commas, each checked at load as the 16-row one and raced against the
     /// winner so far: `DARKBLOOM_QWEN4_WIDE_Q8_SINGLE_TILES=0` keeps the 16x32 tile alone.
     static let singleTiles: [TileSpec] = {
-        let text = (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_Q8_SINGLE_TILES"] ?? "16x64x2,32x64x4,64x32x2").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let text = (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_Q8_SINGLE_TILES"] ?? "16x64x2,32x64x4,64x32x2,64x32x4").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !["0", "false", "off", "no", ""].contains(text) else { return [] }
         return text.split(separator: ",").compactMap { item -> TileSpec? in
             let f = item.split(separator: "x").compactMap { Int($0) }
@@ -906,7 +913,7 @@ enum Qwen4ExpAccelQ8 {
                 // banks share the row across four groups, smaller ones across two.
                 let large = n == 12352
                 let groups = pooled && !large ? 2 : 4
-                let columns = pooled && large ? 1024 : 512
+                let columns = 512
                 return ((pooled || strideList) ? strideKernel : listKernel).prepare(
                     template: [("K", k), ("N", part.count), ("W", w), ("LOW", part.low), ("SKIP", part.skip), ("GAP", part.gap),
                         ("TAKE", pooled ? 2 : 4), ("SGS", groups), ("SPAN", columns)],

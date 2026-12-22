@@ -134,7 +134,7 @@ enum Qwen4ExpAccelTail {
         func callAsFunction(_ xr: MLXArray, _ w: MLXArray, _ sb: MLXArray, scores: MLXArray, _ r: Qwen4ExpAccelFront.Routed) -> MLXArray? {
             guard let code = tables.lookup(w, sb) else { return nil }
             let v = prep([xr, r.place])
-            guard v.count == 2 else { return nil }
+            guard v.count == 3 else { return nil }
             Qwen4ExpServedLog.note(.tail, "matrix units and packets", (512, 2048, rows))
             return main(v + [w, sb, code, scores, xr, r.all[1]] + r.left + [r.tiles32, r.tiles16, r.count]).first
         }
@@ -148,7 +148,7 @@ enum Qwen4ExpAccelTail {
             rows: w,
             prep: rowsKernel.prepare(
                 grid: (32 * s, 1, 1), threadGroup: (128, 1, 1),
-                outputShapes: [[s + 32, 512], [s + 32, 8, 4]], outputDTypes: [.bfloat16, .float32]),
+                outputShapes: [[s + 32, 512], [s + 32, 8, 4], [s]], outputDTypes: [.bfloat16, .float32, .uint32]),
             // One threadgroup for each piece of work: at most (S + 3 * 256) / 4 packets of 16 pieces, and a tile has no more
             // than the packets of its rows would.
             main: mainKernel.prepare(
@@ -336,7 +336,18 @@ enum Qwen4ExpAccelTail {
         // One slot per SIMD group, 16 columns a lane (one lane of the packets), four lanes to a 64-column group. Slots on a tile are written at their place.
         const uint slot = threadgroup_position_in_grid.x * 4u + simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
         const uint pl = place[slot];
-        if ((pl >> 31) == 0u) return;
+        // The packet tests the same 512 entries for each of 32 output strips. This SIMD
+        // group already owns all of one slot. Keep its unsigned exponent test verbatim.
+        if ((pl >> 31) == 0u) {
+          const device ushort4* p = (const device ushort4*)(xr + slot * 512u + lane * 16u);
+          ushort4 largest = ushort4(0);
+          _Pragma("clang loop unroll(full)")
+          for (uint k = 0; k < 4u; ++k) largest = max(largest, ushort4((p[k] & ushort4(0x7fff)) - ushort4(34u << 7)));
+          const bool bad = simd_any(any(largest >= ushort4(202u << 7)));
+          if (lane == 0u) unsafeSlot[slot] = bad ? 1u : 0u;
+          return;
+        }
+        if (lane == 0u) unsafeSlot[slot] = 0u;
         const uint q = pl & 0xffffu;
         const device bfloat4* src = (const device bfloat4*)(xr + slot * 512u + lane * 16u);
         float4 x[4]; float sum = 0.0f, l1 = 0.0f, sq = 0.0f, big = 0.0f, low = INFINITY, wq = 0.0f, plus = 0.0f, minus = 0.0f;
@@ -402,7 +413,7 @@ enum Qwen4ExpAccelTail {
         }
         """
     private static let rowsKernel = MLXFast.metalKernel(
-        name: "qwen4_accel_tail_rows", inputNames: ["xr", "place"], outputNames: ["rounded", "grp"],
+        name: "qwen4_accel_tail_rows", inputNames: ["xr", "place"], outputNames: ["rounded", "grp", "unsafeSlot"],
         source: rowsSource, header: "using namespace metal;\n" + rowsHeader + "\n", ensureRowContiguous: true)
     private static let rowsHeader = """
         #define TAIL_UP16(v) ushort((as_type<uint>(v) + 0xffffu) >> 16)
@@ -445,16 +456,11 @@ enum Qwen4ExpAccelTail {
           const uint2 ps(slots2[2u * job], slots2[2u * job + 1u]);
           const uint sl[4] = {ps.x & 65535u, ps.x >> 16u, ps.y & 65535u, ps.y >> 16u};
           // Codes as FP16 fractions (code * 2^-24, the scale takes 2^24) where the exponents of all activations of the SIMD group allow it, see `splitRoutedSource`.
-          ushort4 largest = ushort4(0);
+          // OR over the active slots is the same as a SIMD-wide OR over their union.
+          uint bad = 0u;
           _Pragma("clang loop unroll(full)")
-          for (uint j = 0; j < 4u; ++j) {
-            if (j < cnt) {
-              const device ushort4* p = (const device ushort4*)(xr + sl[j] * 512u + lane * 16u);
-              _Pragma("clang loop unroll(full)")
-              for (uint k = 0; k < 4u; ++k) largest = max(largest, ushort4((p[k] & ushort4(0x7fff)) - ushort4(34u << 7)));
-            }
-          }
-          if (!simd_any(any(largest >= ushort4(202u << 7)))) {
+          for (uint j = 0; j < 4u; ++j) if (j < cnt) bad |= unsafeSlot[sl[j]];
+          if (bad == 0u) {
         #ifdef QWEN4_TAIL_INTERLEAVE
             if (cnt == 4u) gt_routed_packet<bfloat, 4, 2, 32, true>(xr, w_r, sb_r, scores, sl, cnt, ebase, nb, lane, yp);
             else if (cnt == 3u) gt_routed_packet<bfloat, 3, 2, 32, true>(xr, w_r, sb_r, scores, sl, cnt, ebase, nb, lane, yp);
@@ -492,7 +498,7 @@ enum Qwen4ExpAccelTail {
         MLXFast.metalKernel(
             name: interleave ? "qwen4_accel_tail_interleave" : "qwen4_accel_tail_main",
             inputNames: [
-                "rounded", "grp", "w_r", "sb_r", "code", "scores", "xr", "slots", "jobs2", "slots2", "count2",
+                "rounded", "grp", "unsafeSlot", "w_r", "sb_r", "code", "scores", "xr", "slots", "jobs2", "slots2", "count2",
                 "tiles32", "tiles16", "tile_count",
             ],
             outputNames: ["yp"], source: mainSource, header: $0, ensureRowContiguous: true)
