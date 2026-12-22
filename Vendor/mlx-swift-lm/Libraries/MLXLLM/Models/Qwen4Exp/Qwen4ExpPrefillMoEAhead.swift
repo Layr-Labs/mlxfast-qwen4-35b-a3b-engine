@@ -613,9 +613,26 @@ METAL_FUNC void run_tile(
   // descriptor, offsets within it, and the K order are unchanged.
   constexpr bool interleave = PANEL && GX >= 64 && GX % 4 == 0;
   const uint it = interleave ? (tg.x & 3u) * uint(GX / 4) + (tg.x >> 2u) : tg.x;
-  const int tile = int(tg.y / uint(col_blocks)) * GX + int(it);
+  int tile = int(tg.y / uint(col_blocks)) * GX + int(it);
+  int col_block = int(tg.y % uint(col_blocks));
+#ifdef QWEN4_PANEL_STRIP
+  // Reorder only complete groups of 32 descriptors. Keep the original order at either extreme of reuse.
+  if constexpr (PANEL && GX >= 64 && GX % 32 == 0 && !MERGE && BN == 64) {
+    // Sample the sorted descriptors for adjacent packets of one expert.
+    // Every full SIMD group sees the same ballot, including surplus tiles.
+    const uint index = (lane * tc) >> 5;
+    const uint repeat = index + 1u < tc && tiles[4u * index + 1u] == tiles[4u * index + 5u];
+    const uint matches = simd_sum(repeat);
+    if (matches > 8u && matches < 24u) {
+      const uint linear = tg.y * GX + tg.x;
+      const uint slot = linear & 31u;
+      const uint local = EPI ? slot : ((slot & 3u) * 8u + (slot >> 2u));
+      tile = int(linear / (32u * col_blocks) * 32u + local);
+      col_block = int((linear >> 5u) % col_blocks);
+    }
+  }
+#endif
   if (tile >= int(tc)) return;
-  const int col_block = int(tg.y % uint(col_blocks));
   constexpr short kRF = MERGE ? 4 : kTM;
   const device uint4* descs = (const device uint4*)tiles;
   const uint4 desc = descs[tile];
@@ -1269,6 +1286,10 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
         header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header + bn128Header + bn256Header,
         ensureRowContiguous: true, mathMode: .safe)
 
+    private static let stripHeader =
+        Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PANEL_STRIP")
+        ? "#define QWEN4_PANEL_STRIP 1\n" : ""
+
     private static let panelKernel = MLXFast.metalKernel(
         name: "qwen4_pfmoe_panels_nax",
         inputNames: ["x", "panels", "tiles", "tile_count", "row_map"], outputNames: ["y"],
@@ -1278,7 +1299,7 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                 x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y,
                 tg, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
             """,
-        header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header,
+        header: MiMoV26NAXMetalSources.mlxHeader + "\n" + stripHeader + header,
         ensureRowContiguous: true, mathMode: .safe)
 
     // Unroll two 64-column blocks together and issue a load in

@@ -5873,6 +5873,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
             model.layers, hcWindow: hcWindow, finalMixer: model.hyperConnectionMixer)
         Qwen4ExpWideWindow.prepareWideQ8(model.layers)
         Qwen4ExpGDNWideSplit.prepareParts(model.layers.compactMap(\.linearAttn))
+        Qwen4ExpSettledQ8.prepare(model.layers)
         Qwen4ExpHCPrefillNax.preCheckStaged(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCPrefillNax.preCheckLate(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCPrefillNax.prepareResident(model.layers)

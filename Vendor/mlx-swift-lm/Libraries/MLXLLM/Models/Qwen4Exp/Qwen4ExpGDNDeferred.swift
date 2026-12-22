@@ -1677,10 +1677,13 @@ extension Qwen35GatedDeltaNet {
                     } else if useFusedReplay, let pending,
                         pending.keep + keep <= Qwen4ExpGDNDeferred.maxFusedReplayKeep
                     {
-                        let combinedTape = carried ? tape : contiguous(
-                            concatenated([pending.tape[0..., 0 ..< pending.keep], tape], axis: 1))
-                        let combinedGB = carried ? tapeGB : contiguous(
-                            concatenated([pending.tapeGB[0..., 0 ..< pending.keep], tapeGB], axis: 1))
+                        // A concatenation is already dense from offset 0. `contiguous` would only
+                        // copy it again when its buffer came back from the cache with more than
+                        // 16 KB to spare (as for the replay tape, `tapeInPlace`).
+                        let joinedTape = concatenated([pending.tape[0..., 0 ..< pending.keep], tape], axis: 1)
+                        let joinedGB = concatenated([pending.tapeGB[0..., 0 ..< pending.keep], tapeGB], axis: 1)
+                        let combinedTape = carried ? tape : (Qwen4ExpGDNDeferred.tapeInPlace ? joinedTape : contiguous(joinedTape))
+                        let combinedGB = carried ? tapeGB : (Qwen4ExpGDNDeferred.tapeInPlace ? joinedGB : contiguous(joinedGB))
                         let totalKeep = pending.keep + keep
                         nextSSM = {
                             Qwen4ExpGDNDeferred.fold(

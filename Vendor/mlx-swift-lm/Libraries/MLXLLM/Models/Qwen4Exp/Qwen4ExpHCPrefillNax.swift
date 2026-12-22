@@ -170,6 +170,15 @@ enum Qwen4ExpHCPrefillNax {
     }
     nonisolated(unsafe) private static var residentUpTable: [ObjectIdentifier: ResidentUpEntry] = [:]
 
+    /// Bytes held by the installed resident up copies (one 8192 x 256 BF16 bank each).
+    static var residentUpBytes: Int { launchLock.withLock { residentUpTable.count } * 8192 * 256 * 2 }
+
+    /// Drops the resident up copies. Every mixer then takes the 8-bit up path again, which the
+    /// copies matched bit for bit before they were installed.
+    static func releaseResidentUp() {
+        launchLock.withLock { residentUpTable = [:] }
+    }
+
     private static func residentUpWeight(for up: QuantizedLinear) -> MLXArray? {
         launchLock.withLock {
             guard let entry = residentUpTable[ObjectIdentifier(up)], entry.bank === up else {
@@ -276,12 +285,15 @@ enum Qwen4ExpHCPrefillNax {
         _ act: MLXArray, wBF16: MLXArray, normed: MLXArray, injectRaw: MLXArray,
         tokens: Int, hidden: Int
     ) -> [MLXArray] {
+        // Four 16-row tiles per group of four SIMD groups at 512 rows (`residentBanded`).
+        let band = tokens == 512 ? residentBanded : nil
+        let groups = band == nil ? 1 : 4
         let gridX: Int = (hidden / 16) * 32
         let gridY: Int = (tokens + 15) / 16
         let tpl: [(String, any KernelTemplateArg)] = [
             ("T", DType.bfloat16), ("R", 256), ("H", hidden), ("INJECT", true),
         ]
-        return directUpKernel(
+        return (band ?? directUpKernel)(
             [
                 act.reshaped([tokens, 256]),
                 wBF16,
@@ -289,8 +301,8 @@ enum Qwen4ExpHCPrefillNax {
                 injectRaw.reshaped([tokens, 4]),
             ],
             template: tpl,
-            grid: (gridX, gridY, 1),
-            threadGroup: (32, 1, 1),
+            grid: (gridX * groups, gridY / groups, 1),
+            threadGroup: (32 * groups, 1, 1),
             outputShapes: [[1, tokens, hidden], [1, tokens, 4]],
             outputDTypes: [.bfloat16, .bfloat16])
     }
@@ -299,7 +311,7 @@ enum Qwen4ExpHCPrefillNax {
     /// (`320` and `512`), and cold multi-bank timing race (`>= 1%` faster).
     static func prepareResident(_ layers: [Qwen4ExpDecoderLayer]) {
         launchLock.withLock { residentUpTable = [:] }
-        guard residentEnabled, isEnabled(), available, Qwen4ExpHCFused.isPrefillEnabled(),
+        guard residentEnabled || residentBandEnabled, isEnabled(), available, Qwen4ExpHCFused.isPrefillEnabled(),
             Device.defaultDevice().deviceType == .gpu
         else { return }
 
@@ -700,7 +712,7 @@ enum Qwen4ExpHCPrefillNax {
         let tokens = act.dim(1)
         let rows = act.dim(2)
         let hasInject = injectRaw != nil
-        if probe == nil, lateProbe == nil, bankOverride == nil, residentEnabled,
+        if probe == nil, lateProbe == nil, bankOverride == nil, residentEnabled || residentBandEnabled,
             hasInject, rows == 256, hidden == 2048,
             tokens == 512 || tokens == 320,
             act.dtype == .bfloat16, normed.dtype == .bfloat16, injectRaw?.dtype == .bfloat16,
@@ -794,6 +806,56 @@ enum Qwen4ExpHCPrefillNax {
             """,
         header: "using namespace metal;\n",
         ensureRowContiguous: true)
+
+    /// Resident BF16 up banks at 512 rows in bands: each group of four SIMD groups takes four
+    /// 16-row tiles of one column tile (64 rows), one injection writer per element. Same products,
+    /// order and epilogue as the direct kernel, under the same load bit check (320 and 512 rows,
+    /// every bank) and race against the Q8 path. On by default for the up banks only (the down
+    /// and inject banks keep `DARKBLOOM_QWEN4_HC_PREFILL_RESIDENT`);
+    /// `DARKBLOOM_QWEN4_HC_RESIDENT_BANDS=0` turns it off. Off as well when a line it rewrites is
+    /// not in the direct source.
+    static let residentBandEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_RESIDENT_BANDS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "off", "false", "no"].contains(raw ?? "")
+    }()
+    private static let residentBanded: MLXFast.MLXFastKernel? = {
+        guard residentBandEnabled else { return nil }
+        let edits: [(String, String)] = [
+            ("const uint t = thread_index_in_threadgroup;\n", ""),
+            ("""
+            const int span = 2*(int(act_shape[0])/16);
+            const int tg_x = linear / span * 2 + linear % 2;
+            const int y = (linear % span / 2) * 16;
+            """, """
+            const int span = 4*(int(act_shape[0])/64);
+            const int tg_x = linear / span * 4 + linear % 4;
+            const int y = (linear % span / 4) * 64;
+            """),
+            ("""
+              for (int i = int(t); i < 16 * 4; i += 32) {
+                const size_t idx = size_t(y) * 4u + uint(i);
+            """, """
+              for (int i = int(thread_index_in_simdgroup); i < 16 * 4; i += 32) {
+                const size_t idx = size_t(m) * 4u + uint(i);
+            """),
+        ]
+        var text = directUpSource
+        for (old, new) in edits {
+            guard text.components(separatedBy: old).count == 2 else {
+                FileHandle.standardError.write(Data("[qwen4-hc-up-tail] resident bands: source changed, off\n".utf8))
+                return nil
+            }
+            text = text.replacingOccurrences(of: old, with: new)
+        }
+        return MLXFast.metalKernel(
+            name: "qwen4_hc_band_up_tail_nax_panel",
+            inputNames: ["act", "w", "xn", "raw"],
+            outputNames: ["mixed", "inj"],
+            source: text,
+            header: header,
+            ensureRowContiguous: true)
+    }()
 
     // Direct resident-BF16 up+tail: 0 B TGP, 0 barriers, ~58 live 32-bit GPRs.
     private static let directUpKernel = MLXFast.metalKernel(
