@@ -2310,18 +2310,30 @@ ensureRowContiguous: true)
         rest = simd_sum(rest);
         hi_sq = simd_sum(hi_sq);
         size = simd_sum(size);
+        const float bias_sq = simd_sum(b_raw * b_raw);  // over the 32 lanes
         if (lane == 0u) {
           const float hnorm = metal::sqrt(hi_sq);
+          // 2^-17 of `size` is 128 roundings in FP32; the exact row and the norm have at most 67 one after another.
+          // The scan's own sums and halves are paid for by the 2^-10 of `hnorm`.
           const float bound = (metal::sqrt(rest) + hnorm * (0x1p-10f + 0x1p-19f)
-              + metal::sqrt(size) * 0x1p-12f) * (1.0f + 0x1p-9f);
-          bounds[row * 8u + block] = plane_half_up(bound);
+              + metal::sqrt(size) * 0x1p-17f) * (1.0f + 0x1p-9f);
+          // Never below a twelfth of the norm of the lanes' biases: the terms' `lost` rests on it.
+          bounds[row * 8u + block] = plane_half_up(metal::max(bound, metal::sqrt(bias_sq) * ((1.0f + 0x1p-9f) / 12.0f)));
         }
         """
+    /// `meta`: for each block the norm of x and what the head's own lane sums lose, then the norm of the row.
+    /// The head adds the four values of a half lane in bf16, each of the three additions rounded, the two halves in FP32, and multiplies
+    /// that sum by the lane's bias. The scan reads x itself. So a block's part of a logit differs from the scan's exact counterpart by
+    /// the sum over its 32 lanes of bias * ld, ld = the head's lane sum less the true one, besides the FP32 roundings that 2^-17 of
+    /// `size` pays for (the error of the FP32 sum subtracted below is among them). By Cauchy-Schwarz that sum is at most |biases| |ld|,
+    /// and `bounds` is at least |biases| / 12 in every row and block. So 12 |ld| beside |x| pays for it wherever `bounds` times `meta` is
+    /// the allowance: at every width and in every form of the FP4 scan. |ld| is measured, not estimated.
+    /// Below a norm of 2^-30 squares may vanish: there the row counts as not finite and every tile is opened.
     private static let termsPair8NAXSource = """
         const uint t = threadgroup_position_in_grid.y;
         const uint lane = thread_index_in_simdgroup;
         const uint block = simdgroup_index_in_threadgroup;
-        threadgroup float parts[8];
+        threadgroup float parts[8], lost[8];
         threadgroup float tg_inv[1];
         const device T* xsrc = (t < 4u) ? a : b;
         const uint tl = t & 3u;
@@ -2334,18 +2346,22 @@ ensureRowContiguous: true)
         const float lsum = plane_lane_sum(v);
         p[256u + lane] = lsum;
         const float part = simd_sum(dot(va, va) + dot(vb, vb));
-        if (lane == 0u) parts[block] = part;
+        const float off = lsum - ((va.x + va.y + va.z + va.w) + (vb.x + vb.y + vb.z + vb.w));
+        const float off_sq = simd_sum(off * off);
+        if (lane == 0u) { parts[block] = part; lost[block] = off_sq; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (lane == 0u && block == 0u) {
           float tot = parts[0];
           for (uint k = 1; k < 8; ++k) tot += parts[k];
           const float norm = metal::sqrt(tot) * (1.0f + 0x1p-10f);
-          const bool ok = isfinite(norm) && norm < 1.0e15f;
-          const float sn = ok ? metal::max(norm, 1.0e-15f) : INFINITY;
-          const float inv = (ok && tot > 0.0f) ? (1.0f / sn) : 0.0f;
+          const bool ok = isfinite(norm) && norm < 1.0e15f && tot >= 0x1p-60f;
+          const float sn = ok ? norm : INFINITY;
+          const float inv = ok ? (1.0f / sn) : 0.0f;
           tg_inv[0] = inv;
           for (uint k = 0; k < 8; ++k) {
-            meta[t * 16u + k] = ok ? (metal::sqrt(metal::max(parts[k], 0.0f)) * inv + 1.0e-5f) : 1.0f;
+            float size = metal::sqrt(metal::max(parts[k], 0.0f));
+            size += 12.0f * metal::sqrt(lost[k]);
+            meta[t * 16u + k] = ok ? (size * inv + 1.0e-5f) : 1.0f;
           }
           meta[t * 16u + 8u] = sn;
         }
@@ -3647,6 +3663,7 @@ ensureRowContiguous: true)
 private static let i8TermsKernel: MLXFast.MLXFastKernel? = Qwen4ExpWideWindows.edited(termsPair8NAXSource, [
 ("const device T* xsrc = (t < 4u) ? a : b;", "const device T* xsrc = x;"),
 ("const uint tl = t & 3u;", "const uint tl = t;"),
+("size += 12.0f * metal::sqrt(lost[k]);", ""),  // here `eps` pays for it, against the biases' own norm
 ("device half4* hx = (device half4*)(scan_x + (t * 8u + block) * 256u);", ""),
 ("const device float4* cs4 = (const device float4*)(col_s + block * 256u + lane * 8u);", ""),
 ("hx[2u * lane] = half4((va * inv) * cs4[0]);", ""),
@@ -3685,8 +3702,8 @@ inline uint v4_key_up(float v) { const uint u = as_type<uint>(v); return plane_k
 inline float v4_value(uint key) { return float(as_type<bfloat>(ushort((key & 0x8000u) ? key ^ 0x8000u : ~key))); }
 
 """
-/// From `15b2940f` (akki-rock05): four SIMD groups form a part at 104 and 128 rows too, the loop over the blocks unrolled. Races against the
-/// eight. `DARKBLOOM_QWEN4_HEAD_INT8_SCREEN_FOUR=0`: no.
+/// From `15b2940f` (akki-rock05): four SIMD groups form a part at 128 rows too, the loop over the blocks unrolled. Races against the eight.
+/// Not at 104 rows, where it takes 1.39 of their time. `DARKBLOOM_QWEN4_HEAD_INT8_SCREEN_FOUR=0`: no.
 private static let i8FourEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HEAD_INT8_SCREEN_FOUR")
 private static let i8ScanKernel = i8Scan(unrolled: false), i8ScanUnrolledKernel = i8Scan(unrolled: true)
 private static func i8Scan(unrolled: Bool) -> MLXFast.MLXFastKernel {
@@ -3898,7 +3915,7 @@ concatenated(probes8[(g * planes) ..< ((g + 1) * planes)], axis: 1)
 if probes8.count % planes != 0, probes8.count >= planes {
 inputs.append(concatenated(probes8[(probes8.count - planes)...], axis: 1))
 }
-let candidateSGs = rows <= 32 ? [4, 8] : (i8FourEnabled ? [8, 4] : [8])
+let candidateSGs = rows <= 32 ? [4, 8] : (i8FourEnabled && rows == 128 ? [8, 4] : [8])
 var exactScreens = [(sg: Int, screen: WideI8)]()
 if !inputs.isEmpty {
     for sg in candidateSGs {

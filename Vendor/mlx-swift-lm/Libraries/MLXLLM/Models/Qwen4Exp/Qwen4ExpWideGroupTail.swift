@@ -306,10 +306,12 @@ enum Qwen4ExpWideGroupTail {
     /// `xs, w_s, s_s, b_s, xr, idx, w_r, <routed scale form>, scores, gate`.
     /// `packets`: the grouped front's, for the same ids; nil cuts them here.
     /// `routed`: the front's cut into tiles, which `accel` needs.
+    /// `sink`: the residual the sum goes into, where nothing else reads it.
     static func run(
         _ l: Launches, _ a: [MLXArray], packets: [MLXArray]? = nil,
         routed: Qwen4ExpAccelFront.Routed? = nil,
-        original: (MLXArray, MLXArray)? = nil
+        original: (MLXArray, MLXArray)? = nil,
+        sink: Qwen4ExpSettledQ8.Sink? = nil
     ) -> MLXArray? {
         let routedCount = l.form == 1 ? 1 : 2
         guard a.count == 9 + routedCount else { return nil }
@@ -329,11 +331,13 @@ enum Qwen4ExpWideGroupTail {
                 ? sharedProj([a[0], a[1], a[2], a[3]]) : nil
             let yp: [MLXArray]
             // The shared expert's activations are packed beside the front's last launch, not beside the packets.
-            var ready: [MLXArray]?, xr = a[4]
+            var ready: [MLXArray]?, ends: [MLXArray]?, xr = a[4]
             if l.accel != nil, routed != nil, routedCount == 1, let matrix = l.matrix, Qwen4ExpWideGroupFront.sharedPlace(rows: l.rows) != .graph {
-                let packed = matrix.prep([depends(input: a[0], dependencies: [xr])])
-                guard packed.count == 2 else { return nil }
-                ready = packed
+                let x = depends(input: a[0], dependencies: [xr])
+                ends = sink.flatMap { matrix.pack(x, for: $0) }
+                let packed = ends ?? matrix.prep([x])
+                guard packed.count >= 2 else { return nil }
+                if ends == nil { ready = packed }
                 xr = depends(input: xr, dependencies: [packed[0]])
             }
             if let accel = l.accel, let routed, routedCount == 1,
@@ -351,6 +355,7 @@ enum Qwen4ExpWideGroupTail {
             }
             guard yp.count == 1 else { return nil }
             if let matrix = l.matrix {
+                if let ends, let sink, let y = matrix.close(a, yp[0], a[8 + routedCount], packed: ends, sink) { return y }
                 return matrix.apply(a, yp[0], a[8 + routedCount], packed: ready)
             }
             if let finish = l.sharedReduce {
@@ -916,6 +921,79 @@ enum Qwen4ExpWideGroupTail {
         report(rows, "matrix units: \(note)")
     }
 
+    /// `DARKBLOOM_QWEN4_DOWN_ABSORB=0`: the shared expert's down is the engine's value everywhere, not only where the residual shows it.
+    static let absorbEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_DOWN_ABSORB")
+
+    /// Whether the sum of a window of `w` rows is served with the residual it goes into.
+    static func absorbs(_ w: Int) -> Bool { served(rows: w).map { $0.accel != nil && $0.matrix?.settled != nil } ?? false }
+
+    /// Behind `accelerate`: the shared expert's down as both ends of an interval (`Qwen4ExpSettledDown`, which checks them on every layer) and
+    /// the sum that closes what the residual shows of it. Served once the residual has the bits of the present tail's on every layer.
+    static func settle(_ blocks: [Qwen35SparseMoeBlock], rows: Int, cut: Launch) {
+        guard absorbEnabled, MatrixFinish.apart, Qwen4ExpWideGroupFront.sharedPlace(rows: rows) != .graph, let prior = served(rows: rows),
+            prior.sharedProj != nil, prior.form == 1, prior.accel != nil, let matrix = prior.matrix else { return }
+        let all = blocks.compactMap { bankInputs($0, form: 1) }
+        guard all.count == blocks.count, let groups = all.first?[2].dim(1), [4, 8].contains(groups), all.allSatisfy({ $0[2].dim(1) == groups }),
+            let product = Qwen4ExpSettledDown.prepare(all.map { ($0[0], $0[1], $0[2]) }, matrix: matrix)
+        else { return report(rows, "shared down: as before") }
+        var candidate = prior
+        candidate.matrix?.settled = (product, MatrixFinish.closingSum(rows: rows, groups: groups), nil)
+        do {
+            let wrong = try withError { fault -> String? in
+                let wrong = try residualDiffers(candidate, prior, all, rows: rows, cut: cut)
+                try fault.check()
+                return wrong
+            }
+            if wrong == nil { lock.withLock { selected[rows] = candidate } }
+            report(rows, "shared down closed in the sum: \(wrong ?? "the residual is bit-exact on \(all.count) layers, selected")")
+        } catch {
+            report(rows, "shared down: error: \(String(describing: error).prefix(300))")
+        }
+    }
+
+    /// What differs in the residual that the serving injection makes from the sum of `l`, which only closes what `sink` shows, and from the one
+    /// of `exact`, on every layer; nil: nothing. The sums have to differ somewhere, or nothing was tested.
+    private static func residualDiffers(_ l: Launches, _ exact: Launches, _ banks: [[MLXArray]], rows: Int, cut: Launch) throws -> String? {
+        // As in `accelerate`, then the shared expert's rows from the probes of its product: spread sizes, cancelling sums, zeros, level rows, the
+        // ends of the range with infinities and NaN; last, rows of one sign.
+        let routes: [(Route, Float)] = [(.uneven, 0.25), (.uneven, 4), (.same, 1), (.mixed, 0.05), (.copy, 1), (.singles, 1)]
+        let sign: MLXArray = abs(MLXRandom.normal([1, rows, 512], key: MLXRandom.key(0x4754_77FF)) * Float(0.25))
+        let probes = Qwen4ExpSettledDown.probes(rows: rows) + [contiguous(sign.asType(.bfloat16))]
+        try checkedEval(probes)
+        var skipped = false
+        for (i, bank) in banks.enumerated() {
+            var equal = [MLXArray](), moved = [MLXArray]()
+            for j in 0 ..< routes.count + probes.count {
+                let (route, scale) = j < routes.count ? routes[j] : (.uneven, 0.25)
+                var a = tailInputs(bank, rows: rows, route: route, seed: 0x4754_7000 + 16 * i + j, scale: scale)
+                if j >= routes.count { a[0] = probes[j - routes.count].reshaped(a[0].shape) }
+                guard let r = Qwen4ExpAccelFront.routed(cut, a[5]), let y = run(exact, a, packets: r.all, routed: r) else { return "no sum" }
+                let want = contiguous(y.reshaped(1, rows, 2048))
+                // From far below the branch to far above it; every third time so far above that the branch is about half a step of the residual,
+                // where the last rounding is nearest to a tie.
+                let spread: MLXArray = exp(MLXRandom.normal([1, rows, 1], key: MLXRandom.key(UInt64(0x4754_7800 + i * 16 + j))) * Float(2))
+                let sink = Qwen4ExpSettledQ8.sink(for: want, size: j % 3 == 2 ? MLXArray(Float(181)) : spread, one: j % 2 == 1, 0x800 + i * 16 + j)
+                try checkedEval([want, sink.hyper, sink.injection])
+                guard let z = run(l, a, packets: r.all, routed: r, sink: sink) else { return "no closing sum" }
+                let got = z.reshaped(1, rows, 2048)
+                guard let u = Qwen4ExpHCFused.wideInjected(hyper: sink.hyper, branch: want, injection: sink.injection),
+                    let v = Qwen4ExpHCFused.wideInjected(hyper: sink.hyper, branch: got, injection: sink.injection) else { return "no residual" }
+                equal.append(Qwen4ExpSettledQ8.alike(u, v))
+                if j == 0 {
+                    // The injection of the last layer and before a per-layer embedding.
+                    let p = Qwen4ExpFusions.hyperInjection(branch: want, hyper: sink.hyper, injection: sink.injection)
+                    let q = Qwen4ExpFusions.hyperInjection(branch: got, hyper: sink.hyper, injection: sink.injection)
+                    equal[0] = equal[0] .&& Qwen4ExpSettledQ8.alike(p, q)
+                }
+                moved.append((want.view(dtype: .uint16) .!= got.view(dtype: .uint16)).any())
+            }
+            try checkedEval(equal + moved)
+            if let j = equal.firstIndex(where: { !$0.item(Bool.self) }) { return "layer \(i) input \(j) differs" }
+            skipped = skipped || moved[0].item(Bool.self)
+        }
+        return skipped ? nil : "nothing absorbed"
+    }
+
     // Retain each slot in top-k order, rounding the running sum at
     // every step and the scaled shared term before the last addition.
     struct MatrixFinish {
@@ -927,6 +1005,8 @@ enum Qwen4ExpWideGroupTail {
         /// the sum over the slots.
         let down: Launch, sum: Launch
         var bound: [MLXArray]?
+        /// The product as both ends of an interval, and the sum that closes it; nil: not checked.
+        var settled: (product: Qwen4ExpSettledDown.Plan, sum: Launch, bound: [MLXArray]?)?
         /// `DARKBLOOM_QWEN4_WIDE_SHARED_DOWN_APART=0`: one launch behind the routed experts.
         static let apart = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_SHARED_DOWN_APART")
 
@@ -949,6 +1029,80 @@ enum Qwen4ExpWideGroupTail {
                 return sum([routed, gate, shared]).first
             }
             return finish([packed[0], table[0], table[1], packed[1], routed, gate]).first
+        }
+
+        /// The rows `x` for the product in both ends, in the place of `prep`; nil: that one serves.
+        func pack(_ x: MLXArray, for sink: Qwen4ExpSettledQ8.Sink) -> [MLXArray]? {
+            guard let settled, Self.apart, bank.stream == .default, sink.fits(rows) else { return nil }
+            return settled.product.pack(x)
+        }
+
+        /// `down` and `sum` for a sum that `sink` alone reads. The residual has the bits it gets from those two, the sum itself may not.
+        func close(
+            _ a: [MLXArray], _ routed: MLXArray, _ gate: MLXArray, packed: [MLXArray], _ sink: Qwen4ExpSettledQ8.Sink
+        ) -> MLXArray? {
+            guard let settled, a[0].dtype == .bfloat16, a[0].size == rows * 512, routed.dtype == .bfloat16, routed.size == rows * 8 * 2048,
+                gate.dtype == .bfloat16, gate.size == rows, let table = settled.bound ?? settled.product.table(a[1], a[2], a[3]),
+                let ends = settled.product(depends(inputs: packed, dependencies: [routed]), table)
+            else { return nil }
+            return settled.sum([routed, gate] + ends + [sink.hyper, sink.injection, a[0], a[1], a[2], a[3]]).first
+        }
+
+        /// The sum of `sum`, bit for bit, wherever the residual shows it. Between two ends of the product every step up to the residual is
+        /// monotone: scaling by the gate's sigmoid, adding to the parts, one product and one sum for each stream. Where both ends give the
+        /// same bits in all four streams, the engine's value gives them too. Elsewhere it is formed again here.
+        static func closingSum(rows: Int, groups: Int) -> Launch {
+            MLXFast.metalKernel(
+                name: "qwen4_closing_slot_sum",
+                inputNames: ["yp", "gate", "lower", "marks", "upper", "hyper", "inject", "x", "w", "sc", "bi"], outputNames: ["y"],
+                source: """
+            const device uchar* codes = (const device uchar*)w;
+            const uint lane = thread_index_in_simdgroup, own = threadgroup_position_in_grid.x * simdgroups_per_threadgroup + simdgroup_index_in_threadgroup;
+            const uint row = own >> 4u, col = (own & 15u) * 128u + lane * 4u, base = row * 2048u + col;
+            const uint4 bits = uint4(1u, 2u, 4u, 8u);
+            const bfloat scale = DedupSharedSigmoid()(gate[row]);
+            bfloat4 mixed = bfloat4(bfloat(0.0f));
+            for (uint slot = 0; slot < 8u; ++slot)
+              mixed = bfloat4(float4(mixed) + float4(*(const device bfloat4*)(yp + (row * 8u + slot) * 2048u + col)));
+            bfloat4 part = *(const device bfloat4*)(lower + base);
+            const bfloat4 weighted = bfloat4(scale) * part;      // rounded on its own, as in the engine
+            bfloat4 sum = mixed + weighted;
+            uint left = (marks[row * 64u + (col >> 5u)] >> (col & 31u)) & 15u;
+            if (left != 0u) {
+              const bfloat4 top = bfloat4(scale) * select(part, *(const device bfloat4*)(upper + base), bool4(uint4(left) & bits)), high = mixed + top;
+              const uint4 open = select(bits, uint4(0u), absorbed(sum, high, hyper + row * 8192u + col, inject + row * 4u));
+              left &= open.x | open.y | open.z | open.w;
+            }
+            const uint closing = left;
+            _Pragma("clang loop unroll(disable)")
+            while (true) {
+              const uint n = simd_min(left != 0u ? col + ctz(left) : 2048u);
+              if (n == 2048u) break;
+              float2 r = 0.0f, xsum = 0.0f;
+              const uint2 o = uint2(lane, lane + 32u) * 8u;      // two octets a lane
+              _Pragma("clang loop unroll(full)")
+              for (uint h = 0; h < 2u; ++h) {
+                const float4 a = float4(*(const device bfloat4*)(x + row * 512u + o.x + 4u * h)), b = float4(*(const device bfloat4*)(x + row * 512u + o.y + 4u * h));
+                const float4 c = float4(*(const device uchar4*)(codes + n * 512u + o.x + 4u * h)), d = float4(*(const device uchar4*)(codes + n * 512u + o.y + 4u * h));
+                _Pragma("clang loop unroll(full)")
+                for (uint q = 0; q < 4u; ++q) { const float2 v = float2(a[q], b[q]); r = fma(v, float2(c[q], d[q]), r); xsum += v; }
+              }
+              const uint g = n * uint(G) + lane * uint(G) / 64u, far = uint(G) / 2u;      // G scales for the 512 columns
+              const float2 shift = xsum * float2(float(bi[g]), float(bi[g + far])), term = fma(float2(float(sc[g]), float(sc[g + far])), r, shift);
+              float y1 = term.x + term.y;
+              _Pragma("clang loop unroll(full)")
+              for (ushort d = 1; d < 32; d *= 2) y1 += simd_shuffle_xor(y1, d);
+              if (n >> 2u == col >> 2u) { part[n & 3u] = bfloat(y1); left &= left - 1u; }
+            }
+            if (closing != 0u) {
+              const bfloat4 exact = bfloat4(scale) * part, again = mixed + exact;
+              sum = select(sum, again, bool4(uint4(closing) & bits));
+            }
+            *(device bfloat4*)(y + base) = sum;
+            """,
+                header: Qwen4ExpMoEFrontDedup.frontDedupHeader + Qwen4ExpSettledQ8.absorbedSource, ensureRowContiguous: true
+            ).prepare(
+                template: [("G", groups)], grid: (rows * 512, 1, 1), threadGroup: (64, 1, 1), outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])
         }
     }
 

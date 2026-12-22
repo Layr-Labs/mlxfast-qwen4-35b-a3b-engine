@@ -2363,22 +2363,31 @@ final class Qwen4ExpAttention: Module {
                             false
                         )
                     }
-                    let attended =
-                        paged.qwen4AttendDense(
-                            queries: queries, keys: keys, values: values, scale: scale)
-                        ?? cache.updateAndAttend(
-                            queries: queries, keys: keys, values: values,
-                            scale: scale, sinks: nil)
+                    var attended = paged.qwen4AttendDense(
+                        queries: queries, keys: keys, values: values, scale: scale)
+                    if attended == nil {
+                        if L == CBv2Qwen4PromptAttention.rows, fusedGate.dtype == x.dtype {
+                            // The prompt's attention may apply the gate itself.
+                            let whole = paged.updateAndAttend(
+                                queries: queries, keys: keys, values: values, scale: scale, promptGate: fusedGate)
+                            if whole.gated { return (whole.output.transposed(0, 2, 1, 3).reshaped(B, L, -1), true) }
+                            attended = whole.output
+                        } else {
+                            attended = cache.updateAndAttend(
+                                queries: queries, keys: keys, values: values, scale: scale, sinks: nil)
+                        }
+                    }
+                    let attendedRows = attended!
                     if L > 1, Qwen4ExpDenseIndexKeyOnly.prefillStridedGateEnabled,
-                        attended.dtype == fusedGate.dtype, fusedGate.dtype == x.dtype
+                        attendedRows.dtype == fusedGate.dtype, fusedGate.dtype == x.dtype
                     {
                         let gatedOut = Qwen35DecodeFusions.sigmoidGate(
-                            attended.transposed(0, 2, 1, 3), fusedGate
+                            attendedRows.transposed(0, 2, 1, 3), fusedGate
                         ).reshaped(B, L, -1)
                         return (gatedOut, true)
                     }
                     return (
-                        attended.transposed(0, 2, 1, 3).reshaped(B, L, -1).asType(x.dtype), false
+                        attendedRows.transposed(0, 2, 1, 3).reshaped(B, L, -1).asType(x.dtype), false
                     )
                 },
                 arrays: { [$0.output] })
@@ -3353,6 +3362,14 @@ final class Qwen4ExpDecoderLayer: Module {
             weights: [isLinear ? linearAttn!.inProjQKV.weight : selfAttn!.qProj.weight],
             anchor: attnAnchor)
         var gdnOutputHalves: Qwen4ExpGDNPrefill.OutputHalves?
+        // This branch is read by the injection below and nothing else, so its
+        // projection may keep any value that leaves the residual's bits alone.
+        let sink: Qwen4ExpSettledQ8.Sink? =
+            captureRecurrentWindow && deferredFirstInjection == nil && selectOutputRow == nil
+                && moeTailRows == 0 && !promptTail && !P.evaluatingHooksArmed
+                && P.dumpDirectory == nil && Qwen4ExpStageRepeat.spec == nil
+                && Qwen4ExpSettledQ8.absorbs(attnInput.dim(1))
+            ? .init(hyper: attnHyper, injection: attnInject) : nil
         let attnBranch: MLXArray
         if let attentionBranch {
             attnBranch = attentionBranch
@@ -3360,7 +3377,7 @@ final class Qwen4ExpDecoderLayer: Module {
             precondition(attentionCache == nil, "Qwen4 recurrent layer received attention KV")
             // Its window step may move the FP32 state rows as float4s
             // (`Qwen4ExpGDNVecState`, same bits; this layer's scope).
-            attnBranch = Qwen4ExpGDNVecState.$scope.withValue(vecGDNState) {
+            attnBranch = Qwen4ExpSettledQ8.$sink.withValue(sink) { Qwen4ExpGDNVecState.$scope.withValue(vecGDNState) {
                 P.stage("gdn") { () -> MLXArray in
                     // The double-inject mixer can use both GDN outputs directly.
                     // Keep the existing joined output for independent consumers.
@@ -3419,17 +3436,19 @@ final class Qwen4ExpDecoderLayer: Module {
                             recurrentState: recurrentState)
                     }
                 }
-            }
+            } }
         } else {
             guard let attentionCache else {
                 preconditionFailure("Qwen4 QSA layer is missing its CBv2 cache")
             }
-            attnBranch = P.stage("qsa") {
+            // `cbv2Forward` reads the gate half of its query through the output
+            // gate's sigmoid alone, so any gate with the same sigmoid will do.
+            attnBranch = Qwen4ExpSettledQ8.$gateOnly.withValue(true) { Qwen4ExpSettledQ8.$sink.withValue(sink) { P.stage("qsa") {
                 selfAttn!.cbv2Forward(
                     attnInput, cache: attentionCache, positionIds: positionIds,
                     promptTail: promptTail && moeTailRows == Qwen4ExpAttentionRows.queryRows,
                     assistantRow: selectOutputRow, deferCopyQuery: deferCopyQuery)
-            }
+            } } }
         }
         P.dumpStage("attn_branch", layer: modelLayerIndex, attnBranch)
         submitFirstMixer?(attnBranch)
@@ -3567,7 +3586,11 @@ final class Qwen4ExpDecoderLayer: Module {
                 return mlpInput
             }
             if Qwen4ExpWideWindow.rows > 8, P.dumpDirectory == nil, Qwen4ExpStageRepeat.spec == nil,
-                let wide = Qwen4ExpWideWindow.experts(self, mlpInput)
+                // The next injection reads this branch and nothing else does: its bits may differ where that injection's do not.
+                let wide = Qwen4ExpWideWindow.experts(
+                    self, mlpInput,
+                    sink: captureRecurrentWindow && selectOutputRow == nil && !promptTail && !P.evaluatingHooksArmed
+                        && Qwen4ExpWideGroupTail.absorbs(mlpInput.dim(1)) ? .init(hyper: mlpHyper, injection: mlpInject) : nil)
             {
                 return wide
             }
@@ -3966,10 +3989,31 @@ final class Qwen4ExpTextModelInner: Module {
             // Keep the real layer plan's four recent roots and layer count untouched.
             // As for a failed layer submission, leave all remaining work to
             // the engine's checked final evaluation.
+            // At the start of a wide round the GPU waits for the host's graph of layer 0's experts. The per-layer embedding's part
+            // that reads the tokens only fills that time (`Qwen4ExpPLEHeadStart`).
+            // Rounds of 128 rows alone: 0.1 ms less there, level at 104 (alternating requests).
+            let startsPLE = captureRecurrentWindow && plan.sequenceWidth == 128 && CBv2CopiedWide.widths.contains(128)
+                ? Qwen4ExpPLEHeadStart.order : 0
+            func startPLE() {
+                guard let ple = layers.first(where: { $0.ple != nil })?.ple,
+                    let roots = ple.startWindow(inputs, evaluation: recurrentState[0])
+                else { return }
+                do {
+                    try withError { fault in
+                        asyncEval(roots)
+                        try fault.check()
+                    }
+                } catch {
+                    ple.dropStart()
+                    layerSubmission = nil
+                }
+            }
+            if startsPLE == 1 { startPLE() }
             submitFirstMixer = { branch in
                 let mixer = Qwen4ExpLayerSubmission.Plan(
                     sequenceWidth: plan.sequenceWidth, caches: plan.caches)
                 if !mixer.submit(branch) { layerSubmission = nil }
+                if startsPLE == 2, layerSubmission != nil { startPLE() }
             }
         } else if Qwen4ExpPrefillHeadStart.enabled, startLayer == 0, earlyPromptLayers > 0,
             let first = layers.first, first.isLinear, !first.hasPLE,
@@ -5423,9 +5467,12 @@ final class Qwen4ExpTextModelInner: Module {
         prefix.aheadRoots = switch Qwen4ExpCopyPrefix.openingLeadAhead {
         case 1: ahead
         case 2: stages.first ?? []
+        // Everything the round behind takes over, so that nothing is left to start once the bonus is read.
+        case 3: (stages.first ?? []) + (layerIndices.count == 1 ? residualRoots : [])
         default: []
         }
-        prefix.stageRoots = stages
+        // The GPU has the first mixer while the host encodes the rest of the layer.
+        prefix.stageRoots = Qwen4ExpCopyPrefix.openingLeadSplit && !ahead.isEmpty ? [ahead] + stages : stages
         if wide > 0 {
             Qwen4ExpCopyPrefix.recordWideLead(
                 adopted: false, layers: layerIndices.count, position: expectedPosition)
@@ -5922,6 +5969,8 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         {
             CBv2Qwen4CausalSoftmax.preCheck(
                 heads: attention.attentionHeads, kvHeads: attention.kvHeads)
+            // ... and the whole attention of a prompt window in one launch.
+            CBv2Qwen4PromptAttention.prepare(heads: attention.attentionHeads, kvHeads: attention.kvHeads)
         }
         if configuration.modelType.hasPrefix("qwen4_moe") {
             Qwen4ExpWeightWarm.prepareAttnMixerUp(model.layers)
@@ -7100,11 +7149,32 @@ enum Qwen4ExpCopyPrefix {
         ids + root.reshaped([-1])[0 ..< 1].asType(.int32) * Int32(0)
     }
 
+    /// Of `windows` (Int32, one shape), the one whose first token is the last one of `tokens`; the last window if none is. Ready only
+    /// once `tokens` is.
+    static func ids(_ windows: [MLXArray], startingWithLastOf tokens: MLXArray) -> MLXArray {
+        let last = tokens.reshaped([-1])[(tokens.size - 1) ..< tokens.size].asType(.int32)
+        return windows.dropLast().reversed().reduce(windows[windows.count - 1]) { others, window in
+            which(last .== window[0..., 0 ..< 1], window, others)
+        }
+    }
+
     /// Run `ids(_:behind:)` once at load: with the default twenty early layers
     /// nothing else builds its small integer kernels before the first use.
     static func warmPairFill() {
         _ = pairLeadShare
         _ = pairLast
+        if enabledByEnvironment, openingLeadAhead == 3 {
+            // The choice of a window by the bonus: its two small kernels.
+            try? withError { fault in
+                let windows = [Int32(1), 2].map { MLXArray([$0, 3, 4, 5]).reshaped([1, 4]) }
+                for type in [DType.int32, .uint32] {
+                    let tokens = MLXArray([Int32(7), 1]).asType(type)
+                    eval(tokens)
+                    eval(ids(windows, startingWithLastOf: tokens))
+                }
+                try fault.check()
+            }
+        }
         guard enabledByEnvironment, adjacentLayers > 0,
             pairTail || pairLeadLayers > 0
                 || (CBv2MTPCopyPrefixScope.pairFillLayers > 0
@@ -7135,21 +7205,31 @@ enum Qwen4ExpCopyPrefix {
         return count
     }()
 
-    /// The same for the 104 rows behind the 24-row opening of a copy, where the host starts them once it has read the opening's
-    /// bonus: they run while it builds the rest of the round (`DARKBLOOM_QWEN4_MTP_OPENING_LEAD_LAYERS=1...3`, default 1:
-    /// 2 with the work ahead of the bonus gained nothing on M5 Max; a copy that breaks at the opening never uses it).
+    /// The same for the 104 rows behind the 24-row opening of a copy: they run while the host builds the rest of the round
+    /// (`DARKBLOOM_QWEN4_MTP_OPENING_LEAD_LAYERS=1...3`). The first one is started as `openingLeadAhead` says. The graphs of the
+    /// others are built during the opening too, but they are started only once the host has read an opening that holds: the first
+    /// layer covers the time to that point, and a copy that breaks at the opening never runs them.
     static let openingLeadLayers: Int = {
         guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_OPENING_LEAD_LAYERS"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        else { return 1 }
-        guard let count = Int(raw), (1 ... recurrentOnlyLayers).contains(count) else { return 1 }
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            let count = Int(raw), (1 ... recurrentOnlyLayers).contains(count)
+        else { return openingLeadLayersByDefault }
         return count
     }()
+    private static let openingLeadLayersByDefault = 1
 
     /// How much of the first of those layers runs right behind the opening, before the bonus is known. The GPU waits about 0.6 ms
     /// for the host there. 1: up to its DeltaNet output, which is shorter than that wait, so a wrong guess costs nothing but the
-    /// work; 2: all of it, 1.1 ms; 0: nothing (`DARKBLOOM_QWEN4_MTP_OPENING_LEAD_AHEAD`, default 0).
-    static let openingLeadAhead = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_OPENING_LEAD_AHEAD"].flatMap { Int($0) } ?? 0
+    /// work; 2: all of it, 1.1 ms; 3: all of it, and also where the copy's sources name different windows behind the opening: the GPU
+    /// then takes the window that starts with the bonus it found itself; 0: nothing
+    /// (`DARKBLOOM_QWEN4_MTP_OPENING_LEAD_AHEAD`, default 3).
+    static let openingLeadAhead = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_OPENING_LEAD_AHEAD"].flatMap { Int($0) } ?? 3
+    /// The most windows such a lead is built for.
+    static let openingLeadChoices = 4
+
+    /// The first mixer of that lead in a command buffer of its own. Alternating inside one load, the first decode of a copy with an
+    /// edit is 0.24 ms shorter (38 pairs, standard error 0.026). `DARKBLOOM_QWEN4_MTP_OPENING_LEAD_SPLIT=0`: the layer in one piece.
+    static let openingLeadSplit = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_OPENING_LEAD_SPLIT")
 
     /// A paired pass also runs the first layers of the next two copied windows,
     /// behind its own result (or beside it, `pairLeadBeside`), for the pass after
@@ -7668,7 +7748,7 @@ final class Qwen4ExpPairLeadBuild {
 final class Qwen4ExpSpeculativeVerifyPrefix: CBv2MTPSpeculativeVerifyPrefix {
     let owner: Qwen4ExpTextModelInner
     let requestID: CBv2RequestID
-    let expectedTokens: [Int]
+    private(set) var expectedTokens: [Int]
     let expectedPosition: Int
     let layerIndices: [Int]
     let stateIndices: [Int]
@@ -7679,6 +7759,8 @@ final class Qwen4ExpSpeculativeVerifyPrefix: CBv2MTPSpeculativeVerifyPrefix {
     let verifyTile8Active: Bool
     let stream: MLX.Stream
     let evaluationRoots: [MLXArray]
+    /// The windows this lead was built for, when the GPU picked one of them by the bonus (`settle`).
+    var windows = [[Int]]()
     /// The caches the prefix's attention layers ran on, in layer order.
     let attentionViews: [PagedLayerCache]
     let attentionChain: PagedLayerCache.AheadChain?
@@ -7698,6 +7780,14 @@ final class Qwen4ExpSpeculativeVerifyPrefix: CBv2MTPSpeculativeVerifyPrefix {
     var awaitsLateLayers: Bool { lead?.late != nil }
     var pairLead: (any CBv2MTPSpeculativeVerifyPrefix)?
     var layerCount: Int { layerIndices.count }
+    func settle(bonus: Int) -> Bool {
+        if windows.count > 1 {
+            guard let window = windows.first(where: { $0.first == bonus }) else { return false }
+            expectedTokens = window
+            windows = []
+        }
+        return expectedTokens.first == bonus
+    }
     static let fillerMissHolds = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_FILL_HOLDS"] == "1"
     var isFiller: Bool {
         !Self.fillerMissHolds && !isAdjacent
@@ -8019,8 +8109,6 @@ extension Qwen4ExpTextModel: CBv2MTPCopyPrefixTargetProviding {
         return model.copyPrefixStateIndices(model.wideLeadLayerIndices())
     }
 
-    /// Under the wide window's own scopes, so the layers run the arithmetic of
-    /// the round that adopts them.
     package func cbv2BuildMTPWideLead(
         requestID: CBv2RequestID,
         tokens: [Int],
@@ -8029,20 +8117,61 @@ extension Qwen4ExpTextModel: CBv2MTPCopyPrefixTargetProviding {
         sortMinimumAssignments: Int?,
         after: MLXArray
     ) -> (any CBv2MTPSpeculativeVerifyPrefix)? {
+        wideLead(
+            requestID: requestID, windows: [tokens], expectedPosition: expectedPosition,
+            detachedEvaluation: detachedEvaluation,
+            sortMinimumAssignments: sortMinimumAssignments, after: after)
+    }
+
+    package var cbv2MTPOpeningLeadChoices: Int {
+        Qwen4ExpCopyPrefix.openingLeadAhead == 3 ? Qwen4ExpCopyPrefix.openingLeadChoices : 0
+    }
+
+    package func cbv2BuildMTPOpeningLead(
+        requestID: CBv2RequestID,
+        windows: [[Int]],
+        expectedPosition: Int,
+        detachedEvaluation: CBv2RecurrentStateEvaluation,
+        sortMinimumAssignments: Int?,
+        after: MLXArray
+    ) -> (any CBv2MTPSpeculativeVerifyPrefix)? {
+        wideLead(
+            requestID: requestID, windows: windows, expectedPosition: expectedPosition,
+            detachedEvaluation: detachedEvaluation,
+            sortMinimumAssignments: sortMinimumAssignments, after: after)
+    }
+
+    /// Under the wide window's own scopes, so the layers run the arithmetic of
+    /// the round that adopts them. Several windows (each with another first token): the one that starts with `after`'s last token.
+    private func wideLead(
+        requestID: CBv2RequestID,
+        windows: [[Int]],
+        expectedPosition: Int,
+        detachedEvaluation: CBv2RecurrentStateEvaluation,
+        sortMinimumAssignments: Int?,
+        after: MLXArray
+    ) -> (any CBv2MTPSpeculativeVerifyPrefix)? {
         let layers = model.wideLeadLayerIndices()
-        guard !layers.isEmpty, !mmapPLE,
-            tokens.allSatisfy({ (0 ..< configuration.vocabularySize).contains($0) })
+        guard !layers.isEmpty, !mmapPLE, let tokens = windows.first,
+            windows.allSatisfy({ window in
+                window.count == tokens.count
+                    && window.allSatisfy { (0 ..< configuration.vocabularySize).contains($0) }
+            })
         else { return nil }
-        let plain = MLXArray(tokens.map { Int32($0) }).reshaped([1, tokens.count])
-        let wide = Qwen4ExpWideWindow.width(of: plain)
+        let plain = windows.map { MLXArray($0.map { Int32($0) }).reshaped([1, tokens.count]) }
+        let wide = Qwen4ExpWideWindow.width(of: plain[0])
         guard wide == tokens.count else { return nil }
-        let inputIds = Qwen4ExpCopyPrefix.ids(plain, behind: after)
+        let inputIds = plain.count == 1
+            ? Qwen4ExpCopyPrefix.ids(plain[0], behind: after)
+            : Qwen4ExpCopyPrefix.ids(plain, startingWithLastOf: after)
         return withWideWindowScopes(inputIds, width: wide) {
-            model.buildSpeculativeCopyVerifyPrefix(
+            let prefix = model.buildSpeculativeCopyVerifyPrefix(
                 requestID: requestID, tokens: tokens, inputIds: inputIds,
                 expectedPosition: expectedPosition, detachedEvaluation: detachedEvaluation,
                 sortMinimumAssignments: sortMinimumAssignments, after: after,
                 wideLayers: layers)
+            prefix?.windows = windows
+            return prefix
         }
     }
 
@@ -8179,6 +8308,22 @@ extension Qwen4ExpModel: CBv2MTPCopyPrefixTargetProviding {
     ) -> (any CBv2MTPSpeculativeVerifyPrefix)? {
         languageModel.cbv2BuildMTPWideLead(
             requestID: requestID, tokens: tokens, expectedPosition: expectedPosition,
+            detachedEvaluation: detachedEvaluation,
+            sortMinimumAssignments: sortMinimumAssignments, after: after)
+    }
+
+    package var cbv2MTPOpeningLeadChoices: Int { languageModel.cbv2MTPOpeningLeadChoices }
+
+    package func cbv2BuildMTPOpeningLead(
+        requestID: CBv2RequestID,
+        windows: [[Int]],
+        expectedPosition: Int,
+        detachedEvaluation: CBv2RecurrentStateEvaluation,
+        sortMinimumAssignments: Int?,
+        after: MLXArray
+    ) -> (any CBv2MTPSpeculativeVerifyPrefix)? {
+        languageModel.cbv2BuildMTPOpeningLead(
+            requestID: requestID, windows: windows, expectedPosition: expectedPosition,
             detachedEvaluation: detachedEvaluation,
             sortMinimumAssignments: sortMinimumAssignments, after: after)
     }

@@ -16,6 +16,8 @@ import MLXLMCommon
 ///   and both read them. `1` is today's shape in this file's text (a control).
 /// - `DARKBLOOM_QWEN4_SHARED_LAST=1`: the shared expert's launches are encoded
 ///   behind the routed ones of the same stage, not before them. Order only.
+/// - `DARKBLOOM_QWEN4_SHARED_DOWN_FIRST=1`: but its down projection before the
+///   routed one. Order only.
 ///
 /// Every output element keeps its chain: the same 16-row fragments, the same
 /// 16-deep steps in ascending order, the same roundings. At load each form is
@@ -48,6 +50,7 @@ enum Qwen4ExpPromptExpertForms {
     private static let up = form("PFMOE_FORM_UP", "1w")
     private static let down = form("PFMOE_FORM_DOWN", "2w")
     static let sharedLast = value("SHARED_LAST", "1") == "1"
+    static let sharedDownFirst = value("SHARED_DOWN_FIRST", "1") == "1"
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var served: (up: Bool, down: Bool) = (false, false)

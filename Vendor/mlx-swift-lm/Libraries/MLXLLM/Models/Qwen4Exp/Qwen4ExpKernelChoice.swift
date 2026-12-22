@@ -147,6 +147,10 @@ enum Qwen4ExpKernelChoice {
         "HC window projection rows=2": true,
         "HC window projection rows=3": true,
         "HC window projection rows=4": true,
+        // Three unrelated launches at once don't show what the smaller groups save at the barrier behind each mixer launch. Switched
+        // from request to request inside one load, 3 and 4 rows this way take 2.6 ms less of 619 (28 of 28 pairs).
+        "HC window 4p rows=3": true,
+        "HC window 4p rows=4": true,
         "paired HC upmix rows=2": false,
         "paired HC upmix rows=3": false,
         "paired HC upmix rows=4": false,
@@ -174,6 +178,10 @@ enum Qwen4ExpKernelChoice {
         "settled query 128": true,
         "wide QSA accel 104 keys": false,
         "wide QSA accel 128 keys": false,
+        // From `f205f1dc` (bellum19): only the key fragments let the query and its gate serve apart, and in two of six loads there they lost
+        // the race on the median. In our loads they always won it.
+        "wide QSA accel 104 key fragments": true,
+        "wide QSA accel 128 key fragments": true,
         "expert front separate vs folded rows=4": true,
         "expert front deduplicated vs separate rows=4": false,
         "expert front words vs separate rows=4": false,
@@ -288,7 +296,11 @@ enum Qwen4ExpKernelChoice {
         "draft Q4 rescore fused panel_t1 vs t1 tail=false confidence=true k=16": false,
         "mtp fullseq direct sdpa W=1": true,
         "mtp fuse mlp_residual+final_hc T=1": true,
+        // One launch fewer each. The race evaluates three samples together, so it hardly sees the wait between two launches:
+        // ratios of 0.98 and 0.977 around its line, won in half of 330 loads.
+        "mtp fuse embed+inputs T=1": true,
         "mtp fuse embed+inputs T=4": true,
+        "index query norm+rope 0-tg fast vs baseline": true,
         // The race label carries the variant; the bare key above matches no label.
         "prompt tail 1-row head (coalesced)": true,
         "prompt tail 1-row head (legacy)": true,
