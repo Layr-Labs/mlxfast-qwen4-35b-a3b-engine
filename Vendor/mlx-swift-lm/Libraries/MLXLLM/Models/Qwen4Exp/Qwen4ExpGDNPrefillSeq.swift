@@ -80,18 +80,34 @@ enum Qwen4ExpGDNPrefillSeq {
 
 	enum FastKind: String, CaseIterable, Sendable {
 		case p8v, p8g1, p8g2, p8g8, p8g16, p8d2, p8d4, p4v, p8i4, p8i8, p8next
-		var compact: Bool { self == .p8i4 || self == .p8i8 || self == .p8next }
-		var rowsPerSG: Int { self == .p4v ? 8 : 4 }
+		case p8next8, p16next4, p16next8, p32next4, p32next8, p32next16
+		var isNext: Bool {
+			switch self {
+			case .p8next, .p8next8, .p16next4, .p16next8, .p32next4, .p32next8, .p32next16: true
+			default: false
+			}
+		}
+		var isNewNext: Bool { isNext && self != .p8next }
+		var compact: Bool { self == .p8i4 || self == .p8i8 || isNext }
+		var rowsPerSG: Int {
+			switch self {
+			case .p4v: 8
+			case .p16next4, .p16next8: 2
+			case .p32next4, .p32next8, .p32next16: 1
+			default: 4
+			}
+		}
 		var tgSG: Int {
 			switch self {
 			case .p8g1: 1
 			case .p8g2: 2
-			case .p8g8, .p8i8: 8
-			case .p8g16: 16
+			case .p8g8, .p8i8, .p8next8, .p16next8, .p32next8: 8
+			case .p8g16, .p32next16: 16
 			default: 4
 			}
 		}
 	}
+	static let p32NextEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_PREFILL_P32NEXT")
 
 	/// `p8next` serves after its bit check: the race of eleven kept `p8i8` in one load of eight, 0.16 ms a prompt slower (standard error 0.08).
 	/// `DARKBLOOM_QWEN4_GDN_PREFILL_FAST=race`: the race.
@@ -106,6 +122,7 @@ enum Qwen4ExpGDNPrefillSeq {
 	nonisolated(unsafe) private static var selected:
 		[Geometry: (variant: Variant?, paired: Bool)] = [:]
 	nonisolated(unsafe) private static var selectedFast: [Geometry: FastKind] = [:]
+	nonisolated(unsafe) private static var selectedFastWide: [Geometry: FastKind] = [:]
 	nonisolated(unsafe) private static var fastLaunches: [String: MLXFast.MLXFastKernel.Launch] = [:]
 	nonisolated(unsafe) private static var fastKernels: [FastKind: MLXFast.MLXFastKernel] = [:]
 	nonisolated(unsafe) private static var kernels: [Int: MLXFast.MLXFastKernel] = [:]
@@ -242,7 +259,7 @@ enum Qwen4ExpGDNPrefillSeq {
 			return nil
 		}
 		let geom = geometry(q: q, v: v)
-		let fast = lock.withLock { selectedFast[geom] }
+		let fast = lock.withLock { q.dim(1) < 256 ? (selectedFastWide[geom] ?? selectedFast[geom]) : selectedFast[geom] }
 		let plan = lock.withLock { selected[geom] }
 		guard fast != nil || plan != nil else { return nil }
 		if let fast, q.dtype == .bfloat16, q.dim(1) >= minT, q.dim(3) == keyHeadDim,
@@ -524,8 +541,8 @@ enum Qwen4ExpGDNPrefillSeq {
 	) -> MLXFast.MLXFastKernel.Launch {
 		// Limit extra specialization to complete blocks. Other shapes use
 		// the same compact four-SIMD-group kernel tested in chooseFast.
-		let useBlocks = T > 0 && T <= 1024 && T % 128 == 0
-		let kind: FastKind = kind == .p8next && !useBlocks ? .p8i4 : kind
+		let useBlocks = T > 0 && T <= 1024 && (p32NextEnabled ? T % 8 == 0 : T % 128 == 0)
+		let kind: FastKind = kind.isNext && !useBlocks ? .p8i4 : kind
 		let key = "\(kind.rawValue)_\(B)_\(T)_\(Hk)_\(Hv)_\(Dk)_\(Dv)_\(dtype)"
 		return lock.withLock {
 			if let l = fastLaunches[key] { return l }
@@ -542,7 +559,7 @@ enum Qwen4ExpGDNPrefillSeq {
 			var args: [(String, any KernelTemplateArg)] = [
 				("InT", dtype), ("Dk", Dk), ("Dv", Dv), ("Hk", Hk), ("Hv", Hv),
 			]
-			if kind == .p8next {
+			if kind.isNext {
 				args.append(("STEPS", T))
 			}
 			let l = k.prepare(
@@ -576,13 +593,14 @@ enum Qwen4ExpGDNPrefillSeq {
 		guard fastMode != "off", dtype == .bfloat16, keyDim == 128, valueDim == 128,
 			Device.defaultDevice().deviceType == .gpu
 		else { return nil }
+		let pool = p32NextEnabled ? FastKind.allCases : FastKind.allCases.filter { !$0.isNewNext }
 		let cands =
 			fastMode == "race"
-			? FastKind.allCases
-			: FastKind.allCases.filter { $0.rawValue == fastMode }
+			? pool
+			: pool.filter { $0.rawValue == fastMode }
 		guard !cands.isEmpty else { return nil }
 		var testWins = [Window]()
-		for (i, t) in [512, 256, 77, 160].enumerated() {
+		for (i, t) in [512, 256, 128, 104, 77, 160].enumerated() {
 			testWins.append(
 				randomWindow(
 					seed: UInt64(9500 + i), T: t, keyHeads: keyHeads, valueHeads: valueHeads,
@@ -661,12 +679,200 @@ enum Qwen4ExpGDNPrefillSeq {
 			Data(
 				"[qwen4-gdn-prefill-fast] 10 cold T=512: winner=\(best?.rawValue ?? "incumbent") [\(notes.joined(separator: ", "))]\n"
 					.utf8))
+		if p32NextEnabled {
+			let wideWins = (0 ..< 10).map { i in
+				randomWindow(
+					seed: UInt64(9700 + i), T: 128, keyHeads: keyHeads, valueHeads: valueHeads,
+					keyDim: keyDim, valueDim: valueDim, dtype: dtype)
+			}
+			func smpW(_ kind: FastKind?) -> Double? {
+				var outs = [MLXArray]()
+				outs.reserveCapacity(wideWins.count * 2)
+				for w in wideWins {
+					if let kind {
+						outs += runFast(kind, q: w.q, k: w.k, v: w.v, g: w.g, beta: w.beta, state: w.state)
+					} else {
+						let (y, s) = incumbent(w)
+						outs.append(y); outs.append(s)
+					}
+				}
+				let t0 = DispatchTime.now().uptimeNanoseconds
+				eval(outs)
+				let dt = DispatchTime.now().uptimeNanoseconds - t0
+				return dt == 0 ? nil : Double(dt)
+			}
+			var bestW: FastKind? = best
+			var notesW = [String]()
+			for cand in ok where cand != bestW && (cand.isNext || cand == .p8i4 || cand == .p8i8) {
+				guard smpW(bestW) != nil, smpW(cand) != nil else { continue }
+				var rs = [Double]()
+				let trials = 12
+				var valid = true
+				for t in 0 ..< trials {
+					let af = t % 2 == 1
+					guard let a = smpW(af ? cand : bestW), let b = smpW(af ? bestW : cand) else { valid = false; break }
+					rs.append(af ? a / b : b / a)
+				}
+				if valid, rs.count == trials {
+					let med = rs.sorted()[trials / 2]
+					notesW.append(String(format: "%@=%.4f", cand.rawValue, med))
+					if med < 0.985 { bestW = cand }
+				}
+			}
+			if let bestW {
+				lock.withLock { selectedFastWide[geometry] = bestW }
+			}
+			FileHandle.standardError.write(
+				Data("[qwen4-gdn-prefill-fast] 10 cold T=128: winner=\(bestW?.rawValue ?? "incumbent") [\(notesW.joined(separator: ", "))]\n".utf8))
+		}
 		return best
 	}
 }
 
 private func gdnPrefillFastSource(_ kind: Qwen4ExpGDNPrefillSeq.FastKind) -> String {
-	if kind == .p8next {
+	if kind == .p32next4 || kind == .p32next8 || kind == .p32next16 {
+		// 32 lanes per row (4 keys/lane -> float4 st in 4 regs, 57 est live regs, 0 B alloca, 4x shorter recurrence latency).
+		// Preserves the exact 4-term Kahan sum and 5-level binary reduction tree bit-for-bit.
+		let sgs = kind.tgSG
+		return """
+constexpr int T = STEPS;
+const uint n = threadgroup_position_in_grid.z;
+const uint hv = n % Hv, hk = hv / (Hv / Hk), b = n / Hv;
+const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+const uint dv = threadgroup_position_in_grid.y * \(sgs)u + sg;
+const uint qk = (b * T * Hk + hk) * Dk + lane * 4u;
+const uint vy = (b * T * Hv + hv) * Dv + dv;
+const uint gb = b * T * Hv + hv;
+const uint sb = (n * Dv + dv) * Dk + lane * 4u;
+float4 st = *(const device float4*)(state_in + sb);
+if (T > 0) {
+  uint2 nk0 = *(const device uint2*)(k + qk);
+  uint2 nq0 = *(const device uint2*)(q + qk);
+  float ng = g[gb], nb = beta[gb], nv = float(v[vy]);
+  #pragma clang loop unroll_count(2)
+  for (int t = 0; t < T; ++t) {
+	const uint2 kr0 = nk0, qr0 = nq0;
+	const float gt = ng, bt = nb, vt = nv;
+	float kv;
+	{
+	  #pragma clang fp reassociate(off)
+	  #pragma clang fp contract(off)
+	  const float4 kf = float4(as_type<vec<InT,4>>(kr0));
+	  st[0] *= gt;
+	  float cs = 0.0f + st[0] * kf[0], cp = 0.0f;
+	  #pragma clang loop unroll(full)
+	  for (int i = 1; i < 4; ++i) {
+		st[i] *= gt;
+		float pr = st[i] * kf[i], cr = pr - cp, ns = cs + cr;
+		cp = (ns - cs) - cr; cs = ns;
+	  }
+	  kv = cs;
+	}
+	kv += simd_shuffle_xor(kv, 1); kv += simd_shuffle_xor(kv, 2); kv += simd_shuffle_xor(kv, 4);
+	kv += simd_shuffle_xor(kv, 8); kv += simd_shuffle_xor(kv, 16);
+	const float delta = (vt - kv) * bt;
+	const uint step = uint(t + 1 == T ? 0 : t + 1);
+	const uint next = qk + step * (Hk * Dk);
+	nk0 = *(const device uint2*)(k + next);
+	nq0 = *(const device uint2*)(q + next);
+	ng = g[gb + step * Hv];
+	nb = beta[gb + step * Hv];
+	nv = float(v[vy + step * (Hv * Dv)]);
+	const float4 kf = float4(as_type<vec<InT,4>>(kr0));
+	const float4 qf = float4(as_type<vec<InT,4>>(qr0));
+	float out = 0.0f;
+	#pragma clang loop unroll(full)
+	for (int i = 0; i < 4; ++i) { st[i] += kf[i] * delta; out += st[i] * qf[i]; }
+	out += simd_shuffle_xor(out, 1); out += simd_shuffle_xor(out, 2); out += simd_shuffle_xor(out, 4);
+	out += simd_shuffle_xor(out, 8); out += simd_shuffle_xor(out, 16);
+	if (lane == 0) y[vy + uint(t) * (Hv * Dv)] = InT(out);
+  }
+}
+*(device float4*)(state_out + sb) = st;
+"""
+	}
+	if kind == .p16next4 || kind == .p16next8 {
+		// 16 lanes per row (8 keys/lane -> float4 st[2], 121 est live regs, 2x shorter recurrence latency).
+		let sgs = kind.tgSG
+		return """
+constexpr int T = STEPS;
+const uint n = threadgroup_position_in_grid.z;
+const uint hv = n % Hv, hk = hv / (Hv / Hk), b = n / Hv;
+const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+const uint lr = lane >> 1u, rg = lane & 1u;
+const uint dv = (threadgroup_position_in_grid.y * \(sgs)u + sg) * 2u + rg;
+const uint qk = (b * T * Hk + hk) * Dk + lr * 8u;
+const uint vy = (b * T * Hv + hv) * Dv + dv;
+const uint gb = b * T * Hv + hv;
+const uint sb = (n * Dv + dv) * Dk + lr * 8u;
+float4 st[2];
+st[0] = *(const device float4*)(state_in + sb);
+st[1] = *(const device float4*)(state_in + sb + 4);
+if (T > 0) {
+  uint4 nk0 = *(const device uint4*)(k + qk);
+  uint4 nq0 = *(const device uint4*)(q + qk);
+  float ng = g[gb], nb = beta[gb], nv = float(v[vy]);
+  #pragma clang loop unroll_count(2)
+  for (int t = 0; t < T; ++t) {
+	const uint4 kr0 = nk0, qr0 = nq0;
+	const float gt = ng, bt = nb, vt = nv;
+	float kv;
+	{
+	  #pragma clang fp reassociate(off)
+	  #pragma clang fp contract(off)
+	  float kc[2];
+	  #pragma clang loop unroll(full)
+	  for (int c = 0; c < 2; ++c) {
+		const uint2 kw = (c == 0) ? kr0.xy : kr0.zw;
+		const float4 kf = float4(as_type<vec<InT,4>>(kw));
+		st[c][0] *= gt;
+		float cs = 0.0f + st[c][0] * kf[0], cp = 0.0f;
+		#pragma clang loop unroll(full)
+		for (int i = 1; i < 4; ++i) {
+		  st[c][i] *= gt;
+		  float pr = st[c][i] * kf[i], cr = pr - cp, ns = cs + cr;
+		  cp = (ns - cs) - cr; cs = ns;
+		}
+		kc[c] = cs;
+	  }
+	  kv = kc[0] + kc[1];
+	}
+	kv += simd_shuffle_xor(kv, 2); kv += simd_shuffle_xor(kv, 4); kv += simd_shuffle_xor(kv, 8); kv += simd_shuffle_xor(kv, 16);
+	const float delta = (vt - kv) * bt;
+	const uint step = uint(t + 1 == T ? 0 : t + 1);
+	const uint next = qk + step * (Hk * Dk);
+	nk0 = *(const device uint4*)(k + next);
+	nq0 = *(const device uint4*)(q + next);
+	ng = g[gb + step * Hv];
+	nb = beta[gb + step * Hv];
+	nv = float(v[vy + step * (Hv * Dv)]);
+	float oc[2];
+	#pragma clang loop unroll(full)
+	for (int c = 0; c < 2; ++c) {
+	  const uint2 kw = (c == 0) ? kr0.xy : kr0.zw;
+	  const uint2 qw = (c == 0) ? qr0.xy : qr0.zw;
+	  const float4 kf = float4(as_type<vec<InT,4>>(kw));
+	  const float4 qf = float4(as_type<vec<InT,4>>(qw));
+	  float co = 0.0f;
+	  #pragma clang loop unroll(full)
+	  for (int i = 0; i < 4; ++i) { st[c][i] += kf[i] * delta; co += st[c][i] * qf[i]; }
+	  oc[c] = co;
+	}
+	float out;
+	{
+	  #pragma clang fp reassociate(off)
+	  out = oc[0] + oc[1];
+	}
+	out += simd_shuffle_xor(out, 2); out += simd_shuffle_xor(out, 4); out += simd_shuffle_xor(out, 8); out += simd_shuffle_xor(out, 16);
+	if (lr == 0) y[vy + uint(t) * (Hv * Dv)] = InT(out);
+  }
+}
+*(device float4*)(state_out + sb) = st[0];
+*(device float4*)(state_out + sb + 4) = st[1];
+"""
+	}
+	if kind == .p8next || kind == .p8next8 {
+		let sgs = kind.tgSG
 		// As in p8i4, each row uses eight lanes with sixteen keys each.
 		// Adjacent lanes now cover adjacent V rows. Move both butterflies
 		// to bits 1..3 so the additions keep exactly the same order.
@@ -677,7 +883,7 @@ const uint n = threadgroup_position_in_grid.z;
 const uint hv = n % Hv, hk = hv / (Hv / Hk), b = n / Hv;
 const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
 const uint lr = (lane >> 1u) & 7u, rg = (lane & 1u) + ((lane >> 4u) << 1u);
-const uint dv = (threadgroup_position_in_grid.y * 4u + sg) * 4u + rg;
+const uint dv = (threadgroup_position_in_grid.y * \(sgs)u + sg) * 4u + rg;
 const uint qk = (b * T * Hk + hk) * Dk + lr * 16u;
 const uint vy = (b * T * Hv + hv) * Dv + dv;
 const uint gb = b * T * Hv + hv;
