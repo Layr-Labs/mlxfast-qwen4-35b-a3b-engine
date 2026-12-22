@@ -842,8 +842,10 @@ enum Qwen4ExpSettledQ8 {
 
     /// Plain values, sizes spread over 2^24, sums that cancel, zeros of both signs with empty groups, one value for a whole row, and
     /// values from the ends of the range, infinities and NaN in some rows.
-    static func probes(w: Int, _ shape: Shape) -> [(name: String, x: MLXArray)] {
-        let k = shape.k, groups = shape.groups
+    static func probes(w: Int, _ shape: Shape) -> [(name: String, x: MLXArray)] { probes(w: w, k: shape.k) }
+
+    static func probes(w: Int, k: Int) -> [(name: String, x: MLXArray)] {
+        let groups = k / 64
         func normal(_ i: Int) -> MLXArray { MLXRandom.normal([1, w, k], key: MLXRandom.key(UInt64(0x5351_8000 + w * 16 + i))) }
         func pick(_ i: Int, _ shape: [Int]) -> MLXArray { MLXRandom.uniform(0.0 ..< 1.0, shape, key: MLXRandom.key(UInt64(0x5351_C000 + w * 16 + i))) }
         let spread: MLXArray = exp(pick(0, [1, w, k]) * Float(16.6) - Float(11))
@@ -1042,7 +1044,7 @@ enum Qwen4ExpSettledQ8 {
         name: "qwen4_settled_gate", inputNames: ["x"], outputNames: ["y"],
         source: "const uint i = thread_position_in_grid.x; y[i] = gate_sigmoid(x[i]);", header: "using namespace metal;\n" + gateSource, ensureRowContiguous: true)
 
-    private static let matrixHeader = """
+    static let matrixHeader = """
         #include <metal_tensor>
         #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
         using namespace metal;

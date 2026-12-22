@@ -427,6 +427,8 @@ enum Qwen4ExpKernelChoice {
         "routed down on the matrix units 128": true,
         // Gate, up and activation of all routed experts in one launch: every check still runs, only the race is skipped.
         "routed front replay 104": true, "routed front replay 128": true,
+        // The router's scores on the matrix units: every check still runs, only the race is skipped.
+        "settled router 104": true, "settled router 128": true,
         // Dense Q8 and KVI fragments: the default tile.
         "wide KVI fragments 104 p1q4": true,
         "wide KVI fragments 128 p2q2": true,
@@ -459,6 +461,14 @@ enum Qwen4ExpKernelChoice {
         "wide32 front sep_route_sh4 vs sep_route_sums": true,
         "wide32 front sep_route_sh4 vs sep_route_shared8": true,
         "wide32 front sep_route_sh4 vs sep_route_sums_shared8": true,
+        // The head's screens, switched on and off between whole decodes of one load (24 pairs each; standard errors 0.02 ms). At 24 rows
+        // the four-bit screen took 0.36 ms less than the 8-bit one in one launch and 0.24 ms less than that in two; the 8-bit screen in two
+        // launches took 0.20 ms less at 104 rows and 0.12 ms less at 128. The unrolled scan is within 1 % of it at load at 128 rows and
+        // was not timed in a decode, so the form that was timed stays.
+        "plane head wide 24 i4 vs i8": true,
+        "plane head wide 104 i8 tiles8 vs sg8": true,
+        "plane head wide 128 i8 tiles8 vs sg4": true,
+        "plane head wide 128 i8 tiles8 unrolled vs tiles8": false,
         "compact grouped vs stock front 24": false,
         "folded router rows 104": true,
         "folded router rows 128": true,

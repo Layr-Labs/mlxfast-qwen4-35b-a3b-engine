@@ -1383,21 +1383,19 @@ enum Qwen4ExpWideGroupFront {
     /// `Qwen4ExpReplayFront` on top of the front as it serves now, which stays beside it for the tail's cut and to go back to. Checked: what the proof takes
     /// from the machine (`machineFault`); every layer's panel against its weights; on every layer two whole fronts, all outputs, bit for bit, into memory
     /// filled beforehand: `tellingInputs` against the present front, the packets alone and the stock front, and one of 36 pairs of route and size against
-    /// the present and the stock front. Then the race, one run behind the other as in a round. True if it serves. `stock`: the layer's number, x and the
-    /// router's logits.
+    /// the present and the stock front. Then the race, one run behind the other as in a round. Whole blocks are compared behind it, where a difference
+    /// gives up the replay before anything else. `stock`: the layer's number, x and the router's logits.
     static func serveReplay(
         _ blocks: [Qwen35SparseMoeBlock], rows: Int, panels: [Qwen4ExpPrefillMoEAhead.Panel?],
         stock: (_ layer: Int, _ x: MLXArray, _ logits: MLXArray) -> [MLXArray]?
-    ) -> Bool {
-        guard Qwen4ExpReplayFront.enabled, Qwen4ExpReplayFront.widths.contains(rows), let prior = served(rows: rows) else { return false }
+    ) {
+        guard Qwen4ExpReplayFront.enabled, Qwen4ExpReplayFront.widths.contains(rows), let prior = served(rows: rows) else { return }
         let start = Date(), all = blocks.compactMap { bankInputs($0) }
         guard let tables = prior.accel?.tables, prior.matrix != nil, !sharedLate, !all.isEmpty, all.count == blocks.count else {
-            report(rows, "replay front: off, the present front has no tiles or no shared product")
-            return false
+            return report(rows, "replay front: off, the present front has no tiles or no shared product")
         }
         guard panels.count == all.count, panels.allSatisfy({ $0 != nil }) else {
-            report(rows, "replay front: off, no prompt panels")
-            return false
+            return report(rows, "replay front: off, no prompt panels")
         }
         var packets = prior
         packets.accel = nil
@@ -1450,17 +1448,22 @@ enum Qwen4ExpWideGroupFront {
                 frontInputs(all[(2 * i + 1) * all.count / 16], rows: rows, route: .uneven, seed: 0x4746_7600 + i, scale: 0.25)
             }
             let zero = MLXArray(Float(0)).asType(.bfloat16)
+            try checkedEval(cases.flatMap { $0 } + [zero])
+            // Twelve triples of inputs, each once in either direction, with the other front first on the way back. The way back is two triples ahead: no input
+            // comes twice in a row.
             var last: MLXArray?, calls = 0
             let won = try Qwen4ExpKernelChoice.preferAlternative(
                 "routed front replay \(rows)", outputs: 5, timeGraphConstruction: false, trials: 24, cutoff: 0.985
             ) { alt, i in
-                var a = cases[(calls / 6 * 3 + i) % cases.count]
+                let pair = calls / 6, back = pair % 2 == 1
+                var a = cases[((pair / 2 + (back ? 2 : 0)) % 12 * 3 + (back ? 2 - i : i)) % cases.count]
                 calls += 1
                 if i > 0, let last {
                     a[0] = a[0] + last
                     a[13] = a[13] + last
                 }
-                guard let out = run(alt ? candidate : prior, a) else { return [] }
+                let own = alt ? plan.bank(a[10], a[11], a[12]).flatMap { runReplay(candidate, plan, $0, a)?.outputs } : run(prior, a)
+                guard let out = own else { return [] }
                 last = out[2][0, 0] * zero
                 return out
             }
@@ -1470,13 +1473,12 @@ enum Qwen4ExpWideGroupFront {
         }
         if let made { lock.withLock { selected[rows] = made } }
         report(rows, "replay front: \(note)")
-        return made != nil
     }
 
     /// Back to the front beside it.
     static func dropReplay(rows: Int) {
         lock.withLock { selected[rows]?.replay = nil }
-        report(rows, "replay front: dropped, a whole block differs")
+        report(rows, "replay front: dropped, a whole block differs or a trace does not hold")
     }
 
     private static func report(_ rows: Int, _ text: String) {

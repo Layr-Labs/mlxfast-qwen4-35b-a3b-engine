@@ -5941,6 +5941,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         prepareRouterGEMVSelfChecks()
         Qwen4ExpRouterGEMV.prepareFoldedRouter(
             model.layers.map { $0.mlp.gate }, widths: Array(CBv2CopiedWide.widths))
+        Qwen4ExpSettledRouter.prepare(model.layers.map { $0.mlp.gate })
         if configuration.modelType.hasPrefix("qwen4_moe") {
             CBv2ParallelArgMax.prepareGreedyWindows()
         }
