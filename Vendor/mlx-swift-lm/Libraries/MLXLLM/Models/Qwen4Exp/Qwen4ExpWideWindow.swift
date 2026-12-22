@@ -131,7 +131,7 @@ enum Qwen4ExpWideWindow {
 	// MARK: Wide Q8 dense (W=32: 1x weight read, 76/77 GPR, 0B spill, 0B TGP)
 	private static let wideQ8Kernel = MLXFast.metalKernel(
 		name: "qwen4_wide_q8", inputNames: ["x", "w", "scales", "biases"], outputNames: ["y"],
-        source: """
+		source: """
 static_assert(W==32&&K%256==0&&N%4==0&&alignof(packed_uint2)==4,"s");
 constexpr int TPG=W/8;
 uint r0=threadgroup_position_in_grid.y*4u,t0=simdgroup_index_in_threadgroup*uint(TPG),lane=thread_index_in_simdgroup,WS=uint(K)/4u,GS=uint(K)/64u;
@@ -161,42 +161,42 @@ _Pragma("clang loop unroll(full)") for(int t=0;t<TPG;++t)_Pragma("clang loop unr
 	// Same per-output FP32 graph as `qwen4_wide_q8`: 0x64006400u paired half4 byte unpack,
 	// WQ8LaneHalve<8/16/32> closing butterfly (4-5 shuffles vs 80-160), optional st+=2048
 	// hoisted scales/biases via simd_shuffle, and pre-converted float4 activations (0 allocas).
-    private static let wideQ8PairHeader = """
+	private static let wideQ8PairHeader = """
 using namespace metal;
 template <int M, int STRIDE, bool DUAL = false>
 struct WQ8LaneHalve {
   static __attribute__((always_inline)) inline float run(const thread float* v, uint lane) {
-    const bool upper = (lane & uint(STRIDE)) != 0u;
-    float next[M / 2];
-    _Pragma("clang loop unroll(full)")
-    for (int i = 0; i < M / 2; ++i) {
-      const float va = v[2 * i], vb = v[2 * i + 1];
-      if (DUAL && STRIDE <= 2) {
-        // Exchange each column with its own partner before choosing.
-        // This keeps the same lane tree and operand order on both paths.
-        const float lo = va + simd_shuffle_xor(va, ushort(STRIDE));
-        const float hi = vb + simd_shuffle_xor(vb, ushort(STRIDE));
-        next[i] = select(lo, hi, upper);
-      } else {
-        next[i] = select(va, vb, upper) + simd_shuffle_xor(select(vb, va, upper), ushort(STRIDE));
-      }
-    }
-    return WQ8LaneHalve<M / 2, 2 * STRIDE, DUAL>::run(next, lane);
+	const bool upper = (lane & uint(STRIDE)) != 0u;
+	float next[M / 2];
+	_Pragma("clang loop unroll(full)")
+	for (int i = 0; i < M / 2; ++i) {
+	  const float va = v[2 * i], vb = v[2 * i + 1];
+	  if (DUAL && STRIDE <= 2) {
+		// Exchange each column with its own partner before choosing.
+		// This keeps the same lane tree and operand order on both paths.
+		const float lo = va + simd_shuffle_xor(va, ushort(STRIDE));
+		const float hi = vb + simd_shuffle_xor(vb, ushort(STRIDE));
+		next[i] = select(lo, hi, upper);
+	  } else {
+		next[i] = select(va, vb, upper) + simd_shuffle_xor(select(vb, va, upper), ushort(STRIDE));
+	  }
+	}
+	return WQ8LaneHalve<M / 2, 2 * STRIDE, DUAL>::run(next, lane);
   }
 };
 template <int STRIDE, bool DUAL>
 struct WQ8LaneHalve<1, STRIDE, DUAL> {
   static __attribute__((always_inline)) inline float run(const thread float* v, uint) {
-    float x = v[0];
-    _Pragma("clang loop unroll(full)")
-    for (int s = STRIDE; s < 32; s *= 2) x = x + simd_shuffle_xor(x, ushort(s));
-    return x;
+	float x = v[0];
+	_Pragma("clang loop unroll(full)")
+	for (int s = STRIDE; s < 32; s *= 2) x = x + simd_shuffle_xor(x, ushort(s));
+	return x;
   }
 };
 template <typename T, int K, int N, int R, int TPG, int HOIST, int F32X>
 static __attribute__((always_inline)) inline void wq8_pair_run(
-    const device T* x, const device uint* w, const device T* scales, const device T* biases,
-    device T* y, uint tg_y, uint sg, uint lane) {
+	const device T* x, const device uint* w, const device T* scales, const device T* biases,
+	device T* y, uint tg_y, uint sg, uint lane) {
   static_assert(K % 256 == 0 && (HOIST == 0 || K % 2048 == 0) && (R == 4 || R == 8) && N % R == 0 && alignof(packed_uint2) == 4, "s");
   constexpr int FLAT = TPG * R;
   constexpr uint RSHIFT = (R == 4) ? 2u : 3u;
@@ -204,109 +204,109 @@ static __attribute__((always_inline)) inline void wq8_pair_run(
   const uint r0 = tg_y * uint(R), t0 = sg * uint(TPG), WS = uint(K) / 4u, GS = uint(K) / 64u;
   float acc[TPG][R] = {};
   if (HOIST != 0) {
-    #pragma clang loop unroll(disable)
-    for (uint st = 0u; st < uint(K); st += 2048u) {
-      uint fac[R];
-      _Pragma("clang loop unroll(full)")
-      for (int r = 0; r < R; ++r) {
-        const uint gi = (r0 + uint(r)) * GS + (st >> 6u) + lane;
-        fac[r] = as_type<uint>(ushort2(as_type<ushort>(scales[gi]), as_type<ushort>(biases[gi])));
-      }
-      #pragma clang loop unroll(disable)
-      for (uint sp = 0u; sp < 8u; ++sp) {
-        const uint col = st + sp * 256u + lane * 8u, wi = col >> 2u;
-        const ushort own = ushort(sp * 4u + (lane >> 3u));
-        float4 uf[F32X ? TPG : 1], vf[F32X ? TPG : 1];
-        vec<T, 4> ub[F32X ? 1 : TPG], vb[F32X ? 1 : TPG];
-        float sm[TPG];
-        _Pragma("clang loop unroll(full)") for (int t = 0; t < TPG; ++t) {
-          const uint4 pk = *(const device uint4*)(x + uint(t0 + uint(t)) * uint(K) + col);
-          const vec<T, 4> u0 = as_type<vec<T, 4>>(pk.xy), v0 = as_type<vec<T, 4>>(pk.zw);
-          float s = 0.0f;
-          if (F32X != 0) {
-            uf[t] = float4(u0); vf[t] = float4(v0);
-            for (int j = 0; j < 4; ++j) s += uf[t][j];
-            for (int j = 0; j < 4; ++j) s += vf[t][j];
-          } else {
-            ub[t] = u0; vb[t] = v0;
-            for (int j = 0; j < 4; ++j) s += float(u0[j]);
-            for (int j = 0; j < 4; ++j) s += float(v0[j]);
-          }
-          sm[t] = s;
-        }
-        _Pragma("clang loop unroll(full)") for (int r = 0; r < R; ++r) {
-          const uint rr = r0 + uint(r);
-          const uint2 pw = uint2(*(const device packed_uint2*)(w + rr * WS + wi));
-          const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
-          const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
-          const float4 lof(float(ev.x), float(od.x), float(ev.y), float(od.y));
-          const float4 hif(float(ev.z), float(od.z), float(ev.w), float(od.w));
-          const ushort2 sb = as_type<ushort2>(simd_shuffle(fac[r], own));
-          const float sc = float(as_type<T>(sb.x)), bi = float(as_type<T>(sb.y));
-          _Pragma("clang loop unroll(full)") for (int t = 0; t < TPG; ++t) {
-            float q = 0.0f;
-            if (F32X != 0) {
-              for (int j = 0; j < 4; ++j) q += uf[t][j] * lof[j];
-              for (int j = 0; j < 4; ++j) q += vf[t][j] * hif[j];
-            } else {
-              for (int j = 0; j < 4; ++j) q += float(ub[t][j]) * lof[j];
-              for (int j = 0; j < 4; ++j) q += float(vb[t][j]) * hif[j];
-            }
-            acc[t][r] += sc * q + sm[t] * bi;
-          }
-        }
-      }
-    }
+	#pragma clang loop unroll(disable)
+	for (uint st = 0u; st < uint(K); st += 2048u) {
+	  uint fac[R];
+	  _Pragma("clang loop unroll(full)")
+	  for (int r = 0; r < R; ++r) {
+		const uint gi = (r0 + uint(r)) * GS + (st >> 6u) + lane;
+		fac[r] = as_type<uint>(ushort2(as_type<ushort>(scales[gi]), as_type<ushort>(biases[gi])));
+	  }
+	  #pragma clang loop unroll(disable)
+	  for (uint sp = 0u; sp < 8u; ++sp) {
+		const uint col = st + sp * 256u + lane * 8u, wi = col >> 2u;
+		const ushort own = ushort(sp * 4u + (lane >> 3u));
+		float4 uf[F32X ? TPG : 1], vf[F32X ? TPG : 1];
+		vec<T, 4> ub[F32X ? 1 : TPG], vb[F32X ? 1 : TPG];
+		float sm[TPG];
+		_Pragma("clang loop unroll(full)") for (int t = 0; t < TPG; ++t) {
+		  const uint4 pk = *(const device uint4*)(x + uint(t0 + uint(t)) * uint(K) + col);
+		  const vec<T, 4> u0 = as_type<vec<T, 4>>(pk.xy), v0 = as_type<vec<T, 4>>(pk.zw);
+		  float s = 0.0f;
+		  if (F32X != 0) {
+			uf[t] = float4(u0); vf[t] = float4(v0);
+			for (int j = 0; j < 4; ++j) s += uf[t][j];
+			for (int j = 0; j < 4; ++j) s += vf[t][j];
+		  } else {
+			ub[t] = u0; vb[t] = v0;
+			for (int j = 0; j < 4; ++j) s += float(u0[j]);
+			for (int j = 0; j < 4; ++j) s += float(v0[j]);
+		  }
+		  sm[t] = s;
+		}
+		_Pragma("clang loop unroll(full)") for (int r = 0; r < R; ++r) {
+		  const uint rr = r0 + uint(r);
+		  const uint2 pw = uint2(*(const device packed_uint2*)(w + rr * WS + wi));
+		  const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
+		  const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+		  const float4 lof(float(ev.x), float(od.x), float(ev.y), float(od.y));
+		  const float4 hif(float(ev.z), float(od.z), float(ev.w), float(od.w));
+		  const ushort2 sb = as_type<ushort2>(simd_shuffle(fac[r], own));
+		  const float sc = float(as_type<T>(sb.x)), bi = float(as_type<T>(sb.y));
+		  _Pragma("clang loop unroll(full)") for (int t = 0; t < TPG; ++t) {
+			float q = 0.0f;
+			if (F32X != 0) {
+			  for (int j = 0; j < 4; ++j) q += uf[t][j] * lof[j];
+			  for (int j = 0; j < 4; ++j) q += vf[t][j] * hif[j];
+			} else {
+			  for (int j = 0; j < 4; ++j) q += float(ub[t][j]) * lof[j];
+			  for (int j = 0; j < 4; ++j) q += float(vb[t][j]) * hif[j];
+			}
+			acc[t][r] += sc * q + sm[t] * bi;
+		  }
+		}
+	  }
+	}
   } else {
-    #pragma clang loop unroll(disable)
-    for (uint k = 0u; k < uint(K); k += 256u) {
-      const uint col = k + lane * 8u, grp = col >> 6u, wi = col >> 2u;
-      float4 uf[F32X ? TPG : 1], vf[F32X ? TPG : 1];
-      vec<T, 4> ub[F32X ? 1 : TPG], vb[F32X ? 1 : TPG];
-      float sm[TPG];
-      _Pragma("clang loop unroll(full)") for (int t = 0; t < TPG; ++t) {
-        const uint4 pk = *(const device uint4*)(x + uint(t0 + uint(t)) * uint(K) + col);
-        const vec<T, 4> u0 = as_type<vec<T, 4>>(pk.xy), v0 = as_type<vec<T, 4>>(pk.zw);
-        float s = 0.0f;
-        if (F32X != 0) {
-          uf[t] = float4(u0); vf[t] = float4(v0);
-          for (int j = 0; j < 4; ++j) s += uf[t][j];
-          for (int j = 0; j < 4; ++j) s += vf[t][j];
-        } else {
-          ub[t] = u0; vb[t] = v0;
-          for (int j = 0; j < 4; ++j) s += float(u0[j]);
-          for (int j = 0; j < 4; ++j) s += float(v0[j]);
-        }
-        sm[t] = s;
-      }
-      _Pragma("clang loop unroll(full)") for (int r = 0; r < R; ++r) {
-        const uint rr = r0 + uint(r), gg = rr * GS + grp;
-        const uint2 pw = uint2(*(const device packed_uint2*)(w + rr * WS + wi));
-        const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
-        const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
-        const float4 lof(float(ev.x), float(od.x), float(ev.y), float(od.y));
-        const float4 hif(float(ev.z), float(od.z), float(ev.w), float(od.w));
-        const float sc = float(scales[gg]), bi = float(biases[gg]);
-        _Pragma("clang loop unroll(full)") for (int t = 0; t < TPG; ++t) {
-          float q = 0.0f;
-          if (F32X != 0) {
-            for (int j = 0; j < 4; ++j) q += uf[t][j] * lof[j];
-            for (int j = 0; j < 4; ++j) q += vf[t][j] * hif[j];
-          } else {
-            for (int j = 0; j < 4; ++j) q += float(ub[t][j]) * lof[j];
-            for (int j = 0; j < 4; ++j) q += float(vb[t][j]) * hif[j];
-          }
-          acc[t][r] += sc * q + sm[t] * bi;
-        }
-      }
-    }
+	#pragma clang loop unroll(disable)
+	for (uint k = 0u; k < uint(K); k += 256u) {
+	  const uint col = k + lane * 8u, grp = col >> 6u, wi = col >> 2u;
+	  float4 uf[F32X ? TPG : 1], vf[F32X ? TPG : 1];
+	  vec<T, 4> ub[F32X ? 1 : TPG], vb[F32X ? 1 : TPG];
+	  float sm[TPG];
+	  _Pragma("clang loop unroll(full)") for (int t = 0; t < TPG; ++t) {
+		const uint4 pk = *(const device uint4*)(x + uint(t0 + uint(t)) * uint(K) + col);
+		const vec<T, 4> u0 = as_type<vec<T, 4>>(pk.xy), v0 = as_type<vec<T, 4>>(pk.zw);
+		float s = 0.0f;
+		if (F32X != 0) {
+		  uf[t] = float4(u0); vf[t] = float4(v0);
+		  for (int j = 0; j < 4; ++j) s += uf[t][j];
+		  for (int j = 0; j < 4; ++j) s += vf[t][j];
+		} else {
+		  ub[t] = u0; vb[t] = v0;
+		  for (int j = 0; j < 4; ++j) s += float(u0[j]);
+		  for (int j = 0; j < 4; ++j) s += float(v0[j]);
+		}
+		sm[t] = s;
+	  }
+	  _Pragma("clang loop unroll(full)") for (int r = 0; r < R; ++r) {
+		const uint rr = r0 + uint(r), gg = rr * GS + grp;
+		const uint2 pw = uint2(*(const device packed_uint2*)(w + rr * WS + wi));
+		const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
+		const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+		const float4 lof(float(ev.x), float(od.x), float(ev.y), float(od.y));
+		const float4 hif(float(ev.z), float(od.z), float(ev.w), float(od.w));
+		const float sc = float(scales[gg]), bi = float(biases[gg]);
+		_Pragma("clang loop unroll(full)") for (int t = 0; t < TPG; ++t) {
+		  float q = 0.0f;
+		  if (F32X != 0) {
+			for (int j = 0; j < 4; ++j) q += uf[t][j] * lof[j];
+			for (int j = 0; j < 4; ++j) q += vf[t][j] * hif[j];
+		  } else {
+			for (int j = 0; j < 4; ++j) q += float(ub[t][j]) * lof[j];
+			for (int j = 0; j < 4; ++j) q += float(vb[t][j]) * hif[j];
+		  }
+		  acc[t][r] += sc * q + sm[t] * bi;
+		}
+	  }
+	}
   }
   float flat[FLAT];
   _Pragma("clang loop unroll(full)") for (int t = 0; t < TPG; ++t)
-    _Pragma("clang loop unroll(full)") for (int r = 0; r < R; ++r) flat[t * R + r] = acc[t][r];
+	_Pragma("clang loop unroll(full)") for (int r = 0; r < R; ++r) flat[t * R + r] = acc[t][r];
   const float val = WQ8LaneHalve<FLAT, 1>::run(flat, lane);
   if (FLAT == 32 || lane < uint(FLAT))
-    y[uint(t0 + (lane >> RSHIFT)) * uint(N) + r0 + (lane & RMASK)] = T(val);
+	y[uint(t0 + (lane >> RSHIFT)) * uint(N) + r0 + (lane & RMASK)] = T(val);
 }
 """
 	// Split the token dimension into adjacent groups, keeping every SIMD
@@ -316,7 +316,7 @@ static __attribute__((always_inline)) inline void wq8_pair_run(
 	private static let stripedQ8 = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_Q8_STRIPES")
 	private static let wideQ8PairKernel = MLXFast.metalKernel(
 		name: "qwen4_wide_q8_pair_v2", inputNames: ["x", "w", "scales", "biases"], outputNames: ["y"],
-        source: """
+		source: """
 static_assert(W % 8 == 0 && W <= 128, "w");
 static_assert(PARTS > 0 && W % (TPG * PARTS) == 0, "complete token stripes");
 constexpr uint perStripe = W / (TPG * PARTS);
@@ -327,11 +327,11 @@ wq8_pair_run<T, K, N, R, TPG, HOIST, F32X>(x, w, scales, biases, y, group / PART
 
 	// Zero-spill single-read W=64/W=96 dense Q8 kernel supporting TPG=4 (FLAT=16/32)
 	// and TPG=6 (FLAT=24 via exact WQ8LaneHalve<16> + WQ8LaneHalve<8>, 90 GPR, 0 B spill).
-    private static let wideQ8SingleHeader = wideQ8PairHeader + """
+	private static let wideQ8SingleHeader = wideQ8PairHeader + """
 template <typename T, int K, int N, int R, int TPG, int F32X>
 static __attribute__((always_inline)) inline void wq8_single_run(
-    const device T* x, const device uint* w, const device T* scales, const device T* biases,
-    device T* y, uint tg_y, uint sg, uint lane) {
+	const device T* x, const device uint* w, const device T* scales, const device T* biases,
+	device T* y, uint tg_y, uint sg, uint lane) {
   static_assert(K % 256 == 0 && (R == 4 || R == 8) && N % R == 0 && alignof(packed_uint2) == 4, "s");
   constexpr uint RSHIFT = (R == 4) ? 2u : 3u;
   constexpr uint RMASK = uint(R - 1);
@@ -339,70 +339,70 @@ static __attribute__((always_inline)) inline void wq8_single_run(
   float acc[TPG][R] = {};
   #pragma clang loop unroll(disable)
   for (uint k = 0u; k < uint(K); k += 256u) {
-    const uint col = k + lane * 8u, grp = col >> 6u, wi = col >> 2u;
-    float4 uf[F32X ? TPG : 1], vf[F32X ? TPG : 1];
-    vec<T, 4> ub[F32X ? 1 : TPG], vb[F32X ? 1 : TPG];
-    float sm[TPG];
-    _Pragma("clang loop unroll(full)") for (int t = 0; t < TPG; ++t) {
-      const uint4 pk = *(const device uint4*)(x + uint(t0 + uint(t)) * uint(K) + col);
-      const vec<T, 4> u0 = as_type<vec<T, 4>>(pk.xy), v0 = as_type<vec<T, 4>>(pk.zw);
-      float s = 0.0f;
-      if (F32X != 0) {
-        uf[t] = float4(u0); vf[t] = float4(v0);
-        for (int j = 0; j < 4; ++j) s += uf[t][j];
-        for (int j = 0; j < 4; ++j) s += vf[t][j];
-      } else {
-        ub[t] = u0; vb[t] = v0;
-        for (int j = 0; j < 4; ++j) s += float(u0[j]);
-        for (int j = 0; j < 4; ++j) s += float(v0[j]);
-      }
-      sm[t] = s;
-    }
-    _Pragma("clang loop unroll(full)") for (int r = 0; r < R; ++r) {
-      const uint rr = r0 + uint(r), gg = rr * GS + grp;
-      const uint2 pw = uint2(*(const device packed_uint2*)(w + rr * WS + wi));
-      const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
-      const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
-      const float4 lof(float(ev.x), float(od.x), float(ev.y), float(od.y));
-      const float4 hif(float(ev.z), float(od.z), float(ev.w), float(od.w));
-      const float sc = float(scales[gg]), bi = float(biases[gg]);
-      _Pragma("clang loop unroll(full)") for (int t = 0; t < TPG; ++t) {
-        float q = 0.0f;
-        if (F32X != 0) {
-          for (int j = 0; j < 4; ++j) q += uf[t][j] * lof[j];
-          for (int j = 0; j < 4; ++j) q += vf[t][j] * hif[j];
-        } else {
-          for (int j = 0; j < 4; ++j) q += float(ub[t][j]) * lof[j];
-          for (int j = 0; j < 4; ++j) q += float(vb[t][j]) * hif[j];
-        }
-        acc[t][r] += sc * q + sm[t] * bi;
-      }
-    }
+	const uint col = k + lane * 8u, grp = col >> 6u, wi = col >> 2u;
+	float4 uf[F32X ? TPG : 1], vf[F32X ? TPG : 1];
+	vec<T, 4> ub[F32X ? 1 : TPG], vb[F32X ? 1 : TPG];
+	float sm[TPG];
+	_Pragma("clang loop unroll(full)") for (int t = 0; t < TPG; ++t) {
+	  const uint4 pk = *(const device uint4*)(x + uint(t0 + uint(t)) * uint(K) + col);
+	  const vec<T, 4> u0 = as_type<vec<T, 4>>(pk.xy), v0 = as_type<vec<T, 4>>(pk.zw);
+	  float s = 0.0f;
+	  if (F32X != 0) {
+		uf[t] = float4(u0); vf[t] = float4(v0);
+		for (int j = 0; j < 4; ++j) s += uf[t][j];
+		for (int j = 0; j < 4; ++j) s += vf[t][j];
+	  } else {
+		ub[t] = u0; vb[t] = v0;
+		for (int j = 0; j < 4; ++j) s += float(u0[j]);
+		for (int j = 0; j < 4; ++j) s += float(v0[j]);
+	  }
+	  sm[t] = s;
+	}
+	_Pragma("clang loop unroll(full)") for (int r = 0; r < R; ++r) {
+	  const uint rr = r0 + uint(r), gg = rr * GS + grp;
+	  const uint2 pw = uint2(*(const device packed_uint2*)(w + rr * WS + wi));
+	  const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
+	  const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+	  const float4 lof(float(ev.x), float(od.x), float(ev.y), float(od.y));
+	  const float4 hif(float(ev.z), float(od.z), float(ev.w), float(od.w));
+	  const float sc = float(scales[gg]), bi = float(biases[gg]);
+	  _Pragma("clang loop unroll(full)") for (int t = 0; t < TPG; ++t) {
+		float q = 0.0f;
+		if (F32X != 0) {
+		  for (int j = 0; j < 4; ++j) q += uf[t][j] * lof[j];
+		  for (int j = 0; j < 4; ++j) q += vf[t][j] * hif[j];
+		} else {
+		  for (int j = 0; j < 4; ++j) q += float(ub[t][j]) * lof[j];
+		  for (int j = 0; j < 4; ++j) q += float(vb[t][j]) * hif[j];
+		}
+		acc[t][r] += sc * q + sm[t] * bi;
+	  }
+	}
   }
   constexpr int FLAT = TPG * R;
   if constexpr (FLAT == 16 || FLAT == 32) {
-    float flat[FLAT];
-    _Pragma("clang loop unroll(full)") for (int t = 0; t < TPG; ++t)
-      _Pragma("clang loop unroll(full)") for (int r = 0; r < R; ++r) flat[t * R + r] = acc[t][r];
-    const float val = WQ8LaneHalve<FLAT, 1>::run(flat, lane);
-    if (FLAT == 32 || lane < uint(FLAT))
-      y[uint(t0 + (lane >> RSHIFT)) * uint(N) + r0 + (lane & RMASK)] = T(val);
+	float flat[FLAT];
+	_Pragma("clang loop unroll(full)") for (int t = 0; t < TPG; ++t)
+	  _Pragma("clang loop unroll(full)") for (int r = 0; r < R; ++r) flat[t * R + r] = acc[t][r];
+	const float val = WQ8LaneHalve<FLAT, 1>::run(flat, lane);
+	if (FLAT == 32 || lane < uint(FLAT))
+	  y[uint(t0 + (lane >> RSHIFT)) * uint(N) + r0 + (lane & RMASK)] = T(val);
   } else if constexpr (FLAT == 24) {
-    float f16[16], f8[8];
-    _Pragma("clang loop unroll(full)") for (int t = 0; t < 4; ++t)
-      _Pragma("clang loop unroll(full)") for (int r = 0; r < 4; ++r) f16[t * 4 + r] = acc[t][r];
-    _Pragma("clang loop unroll(full)") for (int t = 0; t < 2; ++t)
-      _Pragma("clang loop unroll(full)") for (int r = 0; r < 4; ++r) f8[t * 4 + r] = acc[4 + t][r];
-    const float v0 = WQ8LaneHalve<16, 1>::run(f16, lane);
-    const float v1 = WQ8LaneHalve<8, 1>::run(f8, lane);
-    if (lane < 16u) y[uint(t0 + (lane >> 2u)) * uint(N) + r0 + (lane & 3u)] = T(v0);
-    if (lane < 8u)  y[uint(t0 + 4u + (lane >> 2u)) * uint(N) + r0 + (lane & 3u)] = T(v1);
+	float f16[16], f8[8];
+	_Pragma("clang loop unroll(full)") for (int t = 0; t < 4; ++t)
+	  _Pragma("clang loop unroll(full)") for (int r = 0; r < 4; ++r) f16[t * 4 + r] = acc[t][r];
+	_Pragma("clang loop unroll(full)") for (int t = 0; t < 2; ++t)
+	  _Pragma("clang loop unroll(full)") for (int r = 0; r < 4; ++r) f8[t * 4 + r] = acc[4 + t][r];
+	const float v0 = WQ8LaneHalve<16, 1>::run(f16, lane);
+	const float v1 = WQ8LaneHalve<8, 1>::run(f8, lane);
+	if (lane < 16u) y[uint(t0 + (lane >> 2u)) * uint(N) + r0 + (lane & 3u)] = T(v0);
+	if (lane < 8u)  y[uint(t0 + 4u + (lane >> 2u)) * uint(N) + r0 + (lane & 3u)] = T(v1);
   }
 }
 """
 	private static let wideQ8SingleKernel = MLXFast.metalKernel(
 		name: "qwen4_wide_q8_single", inputNames: ["x", "w", "scales", "biases"], outputNames: ["y"],
-        source: """
+		source: """
 static_assert((W == 64 || W == 96 || W == 104 || W == 128) && W % TPG == 0, "w");
 wq8_single_run<T, K, N, R, TPG, F32X>(x, w, scales, biases, y, threadgroup_position_in_grid.y, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
 """, header: wideQ8SingleHeader, ensureRowContiguous: true)
@@ -411,11 +411,11 @@ wq8_single_run<T, K, N, R, TPG, F32X>(x, w, scales, biases, y, threadgroup_posit
 	// use the same weight rows in three different tiles of the activation.
 	private static let wideQ8Triplet = MLXFast.metalKernel(
 		name: "qwen4_wide_q8_triplet", inputNames: ["x", "w", "scales", "biases"], outputNames: ["y"],
-        source: """
+		source: """
 const uint group = threadgroup_position_in_grid.y;
 const uint row = (group % 3u) * 32u;
 wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
-    y + uint(row) * uint(N), group / 3u, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+	y + uint(row) * uint(N), group / 3u, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
 """, header: wideQ8PairHeader, ensureRowContiguous: true)
 
 	// Eight-column sums are invariant across output tiles. Preserve the
@@ -441,7 +441,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
 		// Convert each unsigned byte losslessly, before any scaling. The
 		// low and high byte of each halfword are different K positions.
 		static let expandBytes = MLXFast.metalKernel(
-            name: "qwen4_q8_frag_expand", inputNames: ["w"], outputNames: ["z"], source: """
+			name: "qwen4_q8_frag_expand", inputNames: ["w"], outputNames: ["z"], source: """
 const uint t = thread_position_in_grid.x;
 const uchar4 p = as_type<uchar4>(w[t]);
 const bfloat2 lo = bfloat2(p.xz), hi = bfloat2(p.yw);
@@ -629,7 +629,7 @@ const bfloat2 lo = bfloat2(p.xz), hi = bfloat2(p.yw);
 		// disables this family even if final BF16 rounding hides it.
 		static let checkDot = MLXFast.metalKernel(
 			name: "qwen4_fragment_order", inputNames: ["seed"], outputNames: ["diff"],
-            source: """
+			source: """
 const uint lane = thread_index_in_simdgroup;
 const uint r = ((lane/4)&4)+((lane/2)%4);
 const uint c = ((lane/4)&2)*2+(lane%2)*2;
@@ -638,40 +638,40 @@ const uint v = g + seed[0];
 using Mat = simdgroup_matrix<float,8,8>;
 Mat A, B, D;
 for (uint t=0; t<2; ++t) {
-    A.thread_elements()[t] = q8_probe_x(v,r,c+t);
-    B.thread_elements()[t] = q8_probe_w(v,r,c+t);
+	A.thread_elements()[t] = q8_probe_x(v,r,c+t);
+	B.thread_elements()[t] = q8_probe_w(v,r,c+t);
 }
 simdgroup_multiply_accumulate(D,A,B,make_filled_simdgroup_matrix<float,8,8>(0.0f));
 uint bad = 0;
 for (uint t=0; t<2; ++t) {
-    float expected = 0;
-    for (uint h=0; h<8; ++h)
-        expected += q8_probe_x(v,r,h) * q8_probe_w(v,h,c+t);
-    bad |= as_type<uint>(expected) ^ as_type<uint>(D.thread_elements()[t]);
+	float expected = 0;
+	for (uint h=0; h<8; ++h)
+		expected += q8_probe_x(v,r,h) * q8_probe_w(v,h,c+t);
+	bad |= as_type<uint>(expected) ^ as_type<uint>(D.thread_elements()[t]);
 }
 diff[thread_position_in_grid.x] = bad;
 """, header: """
 #include <metal_simdgroup_matrix>
 using namespace metal;
 inline uint q8_probe_bits(uint u) {
-    u ^= u >> 16;
-    u *= 0x85ebca6bu;
-    u ^= u >> 13;
-    return u;
+	u ^= u >> 16;
+	u *= 0x85ebca6bu;
+	u ^= u >> 13;
+	return u;
 }
 inline float q8_probe_x(uint v, uint i, uint h) {
-    if (v < 64) {
-        if (h == v / 8) return 67108864.0f;
-        if (h == v % 8) return -67108864.0f;
-        return h == i ? 1.0f : 0.0f;
-    }
-    const uint b = q8_probe_bits(v*64u+i*8u+h);
-    const uint e = 127u - ((b>>9) % (v%2 == 0 ? 13u : 93u));
-    return as_type<float>((b & 0x807f0000u) | (e << 23));
+	if (v < 64) {
+		if (h == v / 8) return 67108864.0f;
+		if (h == v % 8) return -67108864.0f;
+		return h == i ? 1.0f : 0.0f;
+	}
+	const uint b = q8_probe_bits(v*64u+i*8u+h);
+	const uint e = 127u - ((b>>9) % (v%2 == 0 ? 13u : 93u));
+	return as_type<float>((b & 0x807f0000u) | (e << 23));
 }
 inline float q8_probe_w(uint v, uint h, uint j) {
-    if (v < 64) return 1.0f;
-    return float(q8_probe_bits(v*467u+h*8u+j) & 255u);
+	if (v < 64) return 1.0f;
+	return float(q8_probe_bits(v*467u+h*8u+j) & 255u);
 }
 """, ensureRowContiguous: true)
 
@@ -689,17 +689,17 @@ inline float q8_probe_w(uint v, uint h, uint j) {
 			}) ?? false
 		}
 
-        static let layout = """
+		static let layout = """
 using namespace metal;
 inline uint matrix_pair_lane(uint i, uint j) {
-    return ((i & 4u) << 2) | ((i & 3u) << 1) | ((j & 2u) << 2) | (j & 1u);
+	return ((i & 4u) << 2) | ((i & 3u) << 1) | ((j & 2u) << 2) | (j & 1u);
 }
 """
 		// Adjacent bytes of a word are two different K lanes of the
 		// same weight row. The second halfword is the neighboring row.
 		static let weightPack = MLXFast.metalKernel(
 			name: "qwen4_q8_frag_weights", inputNames: ["w", "sc", "bi"],
-            outputNames: ["packed", "coeff"], source: """
+			outputNames: ["packed", "coeff"], source: """
 const uint t = thread_position_in_grid.x;
 const uint row = 2u * (t / (K / 16));
 const uint group = t / 4u % (K / 64);
@@ -713,23 +713,23 @@ const uint4 a = *(const device uint4*)(w + base);
 const uint4 b = *(const device uint4*)(w + base + step * (K / 4));
 #pragma clang loop unroll(full)
 for (uint r = 0; r < 8; ++r) {
-    const uint shift = 8 * (r % 4u);
-    const uint lo = ((a[r/4] >> shift) & 255u) | (((a[2+r/4] >> shift) & 255u) << 8);
-    const uint hi = ((b[r/4] >> shift) & 255u) | (((b[2+r/4] >> shift) & 255u) << 8);
-    const uint lane = matrix_pair_lane(r, row % 8u / 2u);
-    packed[((tile * 2u + h/2u) * 32u + lane) * 2u + h%2u] = lo | (hi << 16);
+	const uint shift = 8 * (r % 4u);
+	const uint lo = ((a[r/4] >> shift) & 255u) | (((a[2+r/4] >> shift) & 255u) << 8);
+	const uint hi = ((b[r/4] >> shift) & 255u) | (((b[2+r/4] >> shift) & 255u) << 8);
+	const uint lane = matrix_pair_lane(r, row % 8u / 2u);
+	packed[((tile * 2u + h/2u) * 32u + lane) * 2u + h%2u] = lo | (hi << 16);
 }
 if (h == 0u) {
-    for (uint i = 0u; i < 2u; ++i) {
-        // Duplicate a shared expert's 128-channel factors across
-        // adjacent 64-channel panels, preserving their original bits.
-        const uint m = (start + i * step) * (K / G) + group / (G / 64);
-        coeff[tile * 8u + row%8u + i] = as_type<uint>(bfloat2(sc[m], bi[m]));
-    }
+	for (uint i = 0u; i < 2u; ++i) {
+		// Duplicate a shared expert's 128-channel factors across
+		// adjacent 64-channel panels, preserving their original bits.
+		const uint m = (start + i * step) * (K / G) + group / (G / 64);
+		coeff[tile * 8u + row%8u + i] = as_type<uint>(bfloat2(sc[m], bi[m]));
+	}
 }
 """, header: layout, ensureRowContiguous: true)
 
-        static let activationSource = """
+		static let activationSource = """
 const uint u = thread_position_in_grid.x;
 const uint token = u / (K / 8);
 const uint block = u / 8u % (K / 64);
@@ -742,12 +742,12 @@ const float s = prior[u];
 float s = 0;
 #endif
 for (uint i = 0u; i < 4u; ++i) {
-    const uint d = matrix_pair_lane(row, i);
-    pairs[(tile * 32u + d)*4u + u%4u] = v[i];
+	const uint d = matrix_pair_lane(row, i);
+	pairs[(tile * 32u + d)*4u + u%4u] = v[i];
 #if !defined(Q4_HAVE_SUM8)
-    const float2 h = float2(as_type<bfloat2>(v[i]));
-    s += h.x;
-    s += h.y;
+	const float2 h = float2(as_type<bfloat2>(v[i]));
+	s += h.x;
+	s += h.y;
 #endif
 }
 sums[(tile * 8u + row)*4u + u%4u] = s;
@@ -759,73 +759,73 @@ sums[(tile * 8u + row)*4u + u%4u] = s;
 			name: "qwen4_q8_frag_from_sums", inputNames: ["x", "prior"], outputNames: ["pairs", "sums"],
 			source: activationSource, header: layout + "\n#define Q4_HAVE_SUM8 1\n", ensureRowContiguous: true)
 
-        static let dotSource = """
+		static let dotSource = """
 // One SIMD group covers four or eight adjacent scalar lanes.
 #if defined(Q8_FOUR_GROUPS)
-    constexpr int Seg = 2, Groups = 4;
-    static_assert(P*Q<=4, "one writer per tile");
+	constexpr int Seg = 2, Groups = 4;
+	static_assert(P*Q<=4, "one writer per tile");
 #else
-    constexpr int Seg = 1, Groups = 8;
+	constexpr int Seg = 1, Groups = 8;
 #endif
 static_assert(W%(8*P)==0 && N%(8*Q)==0 && P*Q<=4 && K%256==0, "layout");
 constexpr int Out = P*Q;
 const uint lane = thread_index_in_simdgroup;
 const uint sid = simdgroup_index_in_threadgroup;
 #if defined(HC_DOWN_FRAGMENTS)
-    // Keep the four injection rows on their original four-column path.
-    // The remaining groups consume normalized input without transposing it.
-    #if defined(HC_SPLIT_INJECTION)
-    constexpr bool SPLIT_INJECT = true;
-    #else
-    constexpr bool SPLIT_INJECT = false;
-    #endif
-    constexpr uint injectGroups = SPLIT_INJECT ? W/2 : (W+31)/32;
-    const uint group = threadgroup_position_in_grid.y;
-    if (group < injectGroups) {
-        if (SPLIT_INJECT) {
-            // Each SIMD group finishes one projection for one token.
-            const uint task = group * 8u + sid;
-            hc_lane_project<T,4,256,1,1>(x, inject_w, inject_s, inject_b,
-                combined, act, sums, act_sums, task % 4u, task / 4u, lane);
-            return;
-        }
-        const uint t = (group*8u + sid)*4u;
-        if (t < W) {
-            hc_lane_project<T,4,256,4,4>(x, inject_w, inject_s, inject_b,
-                combined, act, sums, act_sums, 0u, t, lane);
-        }
-        return;
-    }
-    const uint id = group - injectGroups;
+	// Keep the four injection rows on their original four-column path.
+	// The remaining groups consume normalized input without transposing it.
+	#if defined(HC_SPLIT_INJECTION)
+	constexpr bool SPLIT_INJECT = true;
+	#else
+	constexpr bool SPLIT_INJECT = false;
+	#endif
+	constexpr uint injectGroups = SPLIT_INJECT ? W/2 : (W+31)/32;
+	const uint group = threadgroup_position_in_grid.y;
+	if (group < injectGroups) {
+		if (SPLIT_INJECT) {
+			// Each SIMD group finishes one projection for one token.
+			const uint task = group * 8u + sid;
+			hc_lane_project<T,4,256,1,1>(x, inject_w, inject_s, inject_b,
+				combined, act, sums, act_sums, task % 4u, task / 4u, lane);
+			return;
+		}
+		const uint t = (group*8u + sid)*4u;
+		if (t < W) {
+			hc_lane_project<T,4,256,4,4>(x, inject_w, inject_s, inject_b,
+				combined, act, sums, act_sums, 0u, t, lane);
+		}
+		return;
+	}
+	const uint id = group - injectGroups;
 #elif defined(Q8_GATE_UP)
-    static_assert(K==2048 && N==1024 && Q%2==0 && W%Groups==0, "shared layout");
-    const uint idx = threadgroup_position_in_grid.z;
-    if (idx < W/Groups) {
-        const uint token = idx*Groups + sid;
-        float logit[4] = {};
-        qwen4_qmv_rows<T, 8, 64, PPT2, 2048, 1>(
-            raw + token * 2048u, w_l, s_l, b_l, 0, lane, logit);
-        const float r = simd_sum(logit[0]);
-        if (lane == 0) yl[token] = T(r);
-        return;
-    }
-    const uint id = idx - W/Groups;
+	static_assert(K==2048 && N==1024 && Q%2==0 && W%Groups==0, "shared layout");
+	const uint idx = threadgroup_position_in_grid.z;
+	if (idx < W/Groups) {
+		const uint token = idx*Groups + sid;
+		float logit[4] = {};
+		qwen4_qmv_rows<T, 8, 64, PPT2, 2048, 1>(
+			raw + token * 2048u, w_l, s_l, b_l, 0, lane, logit);
+		const float r = simd_sum(logit[0]);
+		if (lane == 0) yl[token] = T(r);
+		return;
+	}
+	const uint id = idx - W/Groups;
 #else
-    const uint id = threadgroup_position_in_grid.z;
+	const uint id = threadgroup_position_in_grid.z;
 #endif
 const uint xi = (id%(W/(8*P)))*P;
 const uint panel = (id/(W/(8*P)))*Q;
 #if defined(Q8_ALL_QSA)
-    // Each output panel lies wholly in a single bank. Select
-    // its local address before doing the usual projection.
-    static_assert(N==9344 && K==2048 && 16%Q==0, "QSA layout");
-    const uint wi = panel >= 1152 ? panel-1152 : panel >= 1088 ? panel-1088 : panel >= 1024 ? panel-1024 : panel;
-    const device uint *w = panel >= 1152 ? iw : panel >= 1088 ? vw : panel >= 1024 ? kw : qw;
-    const device uint *params = panel >= 1152 ? ip : panel >= 1088 ? vp : panel >= 1024 ? kp : qp;
+	// Each output panel lies wholly in a single bank. Select
+	// its local address before doing the usual projection.
+	static_assert(N==9344 && K==2048 && 16%Q==0, "QSA layout");
+	const uint wi = panel >= 1152 ? panel-1152 : panel >= 1088 ? panel-1088 : panel >= 1024 ? panel-1024 : panel;
+	const device uint *w = panel >= 1152 ? iw : panel >= 1088 ? vw : panel >= 1024 ? kw : qw;
+	const device uint *params = panel >= 1152 ? ip : panel >= 1088 ? vp : panel >= 1024 ? kp : qp;
 #elif defined(Q8_GATE_UP)
-    const uint wi = panel/2;
+	const uint wi = panel/2;
 #else
-    const uint wi = panel;
+	const uint wi = panel;
 #endif
 const uint i = ((lane/4)&4)+((lane/2)%4);
 const uint j = ((lane/4)&2)*2+(lane%2)*2;
@@ -833,172 +833,172 @@ using Mat = simdgroup_matrix<float,8,8>;
 float2 acc[Out][4*Seg] = {};
 #pragma clang loop unroll(disable)
 for (uint k=0; k<K/64; k+=4u) {
-    uint4 aa[P][Seg];
-    float4 sm[P][Seg], coeff[Q];
-    #if defined(Q8_EXPANDED)
-        uint4 bb[Q][Seg];
-    #else
-        uint2 bb[Q][Seg];
-    #endif
-    #pragma clang loop unroll(full)
-    for (int u=0; u<P; ++u) {
-        #if defined(HC_DOWN_FRAGMENTS)
-            const uint token = (xi+u)*8u+i;
-            const uint base = token*K+k*64u+sid*32u;
-            _Pragma("clang loop unroll(full)")
-            for (uint r=0; r<4; r++) aa[u][0][r] = *(const device uint*)(x+base+r*8u+j);
-            sm[u][0] = *(const device float4*)(sums+base/8u);
-        #else
-            _Pragma("clang loop unroll(full)")
-            for (int g=0; g<Seg; ++g) {
-            #if defined(Q8_RAW_GDN)
-                const uint base = ((xi+u)*8u+i)*K+k*64u+(sid*Seg+g)*32u;
-                _Pragma("clang loop unroll(full)")
-                for (uint r=0; r<4; r++) aa[u][g][r] = *(const device uint*)(x+base+r*8u+j);
-                sm[u][g] = *(const device float4*)(sums+base/8u);
-            #else
-                const uint a = ((xi+u)*(K/64)+k)*2u+sid*Seg+g;
-                aa[u][g] = *(const device uint4*)(x+(a*32u+lane)*4u);
-                sm[u][g] = *(const device float4*)(sums+(a*8u+i)*4u);
-            #endif
-            }
-        #endif
-    }
-    #pragma clang loop unroll(full)
-    for (int v=0; v<Q; ++v) {
-        #if defined(Q8_GATE_UP)
-            const uint b = ((wi+v/2)*(K/64)+k)*2u+sid*Seg;
-            const device uint *w = (v%2 == 0) ? wg : wu;
-            const device uint *params = (v%2 == 0) ? pg : pu;
-        #else
-            const uint b = ((wi+v)*(K/64)+k)*2u+sid*Seg;
-        #endif
-        _Pragma("clang loop unroll(full)")
-        for (int g=0; g<Seg; ++g)
-            #if defined(Q8_EXPANDED)
-                bb[v][g] = *(const device uint4*)(w+((b+g)*32u+lane)*4u);
-            #else
-                bb[v][g] = *(const device uint2*)(w+((b+g)*32u+lane)*2u);
-            #endif
-        coeff[v] = float4(as_type<bfloat4>(*(const device uint2*)(params+(b/2u)*8u+j)));
-    }
-    #pragma clang loop unroll(full)
-    for (int r=0; r<4*Seg; ++r) {
-        Mat A[P], B[Q];
-        #pragma clang loop unroll(full)
-        for (int u=0; u<P; ++u) {
-            const float2 ax = float2(as_type<bfloat2>(aa[u][r/4][r%4]));
-            A[u].thread_elements()[0] = ax.x;
-            A[u].thread_elements()[1] = ax.y;
-        }
-        #pragma clang loop unroll(full)
-        for (int v=0; v<Q; ++v) {
-            #if defined(Q8_EXPANDED)
-                const float2 wv = float2(as_type<bfloat2>(bb[v][r/4][r%4]));
-            #else
-                const uint bits = (bb[v][r/4][(r%4)/2] >> ((r%2)*8)) & 0x00ff00ffu;
-                const float2 wv = float2(as_type<half2>(bits | 0x64006400u) - half(1024));
-            #endif
-            B[v].thread_elements()[0] = wv.x;
-            B[v].thread_elements()[1] = wv.y;
-        }
-        #pragma clang loop unroll(full)
-        for (int u=0; u<P; ++u) {
-            #pragma clang loop unroll(full)
-            for (int v=0; v<Q; ++v) {
-                Mat D;
-                simdgroup_multiply_accumulate(D,A[u],B[v],make_filled_simdgroup_matrix<float,8,8>(0.0f));
-                const float2 part = float2(D.thread_elements()[0],D.thread_elements()[1]);
-                acc[u*Q+v][r] += coeff[v].xz*part + sm[u][r/4][r%4]*coeff[v].yw;
-            }
-        }
-    }
+	uint4 aa[P][Seg];
+	float4 sm[P][Seg], coeff[Q];
+	#if defined(Q8_EXPANDED)
+		uint4 bb[Q][Seg];
+	#else
+		uint2 bb[Q][Seg];
+	#endif
+	#pragma clang loop unroll(full)
+	for (int u=0; u<P; ++u) {
+		#if defined(HC_DOWN_FRAGMENTS)
+			const uint token = (xi+u)*8u+i;
+			const uint base = token*K+k*64u+sid*32u;
+			_Pragma("clang loop unroll(full)")
+			for (uint r=0; r<4; r++) aa[u][0][r] = *(const device uint*)(x+base+r*8u+j);
+			sm[u][0] = *(const device float4*)(sums+base/8u);
+		#else
+			_Pragma("clang loop unroll(full)")
+			for (int g=0; g<Seg; ++g) {
+			#if defined(Q8_RAW_GDN)
+				const uint base = ((xi+u)*8u+i)*K+k*64u+(sid*Seg+g)*32u;
+				_Pragma("clang loop unroll(full)")
+				for (uint r=0; r<4; r++) aa[u][g][r] = *(const device uint*)(x+base+r*8u+j);
+				sm[u][g] = *(const device float4*)(sums+base/8u);
+			#else
+				const uint a = ((xi+u)*(K/64)+k)*2u+sid*Seg+g;
+				aa[u][g] = *(const device uint4*)(x+(a*32u+lane)*4u);
+				sm[u][g] = *(const device float4*)(sums+(a*8u+i)*4u);
+			#endif
+			}
+		#endif
+	}
+	#pragma clang loop unroll(full)
+	for (int v=0; v<Q; ++v) {
+		#if defined(Q8_GATE_UP)
+			const uint b = ((wi+v/2)*(K/64)+k)*2u+sid*Seg;
+			const device uint *w = (v%2 == 0) ? wg : wu;
+			const device uint *params = (v%2 == 0) ? pg : pu;
+		#else
+			const uint b = ((wi+v)*(K/64)+k)*2u+sid*Seg;
+		#endif
+		_Pragma("clang loop unroll(full)")
+		for (int g=0; g<Seg; ++g)
+			#if defined(Q8_EXPANDED)
+				bb[v][g] = *(const device uint4*)(w+((b+g)*32u+lane)*4u);
+			#else
+				bb[v][g] = *(const device uint2*)(w+((b+g)*32u+lane)*2u);
+			#endif
+		coeff[v] = float4(as_type<bfloat4>(*(const device uint2*)(params+(b/2u)*8u+j)));
+	}
+	#pragma clang loop unroll(full)
+	for (int r=0; r<4*Seg; ++r) {
+		Mat A[P], B[Q];
+		#pragma clang loop unroll(full)
+		for (int u=0; u<P; ++u) {
+			const float2 ax = float2(as_type<bfloat2>(aa[u][r/4][r%4]));
+			A[u].thread_elements()[0] = ax.x;
+			A[u].thread_elements()[1] = ax.y;
+		}
+		#pragma clang loop unroll(full)
+		for (int v=0; v<Q; ++v) {
+			#if defined(Q8_EXPANDED)
+				const float2 wv = float2(as_type<bfloat2>(bb[v][r/4][r%4]));
+			#else
+				const uint bits = (bb[v][r/4][(r%4)/2] >> ((r%2)*8)) & 0x00ff00ffu;
+				const float2 wv = float2(as_type<half2>(bits | 0x64006400u) - half(1024));
+			#endif
+			B[v].thread_elements()[0] = wv.x;
+			B[v].thread_elements()[1] = wv.y;
+		}
+		#pragma clang loop unroll(full)
+		for (int u=0; u<P; ++u) {
+			#pragma clang loop unroll(full)
+			for (int v=0; v<Q; ++v) {
+				Mat D;
+				simdgroup_multiply_accumulate(D,A[u],B[v],make_filled_simdgroup_matrix<float,8,8>(0.0f));
+				const float2 part = float2(D.thread_elements()[0],D.thread_elements()[1]);
+				acc[u*Q+v][r] += coeff[v].xz*part + sm[u][r/4][r%4]*coeff[v].yw;
+			}
+		}
+	}
 }
 // First two stages of the original butterfly in registers, then
 // combine groups in lane order. One unique writer per output pair.
 threadgroup float2 parts[Groups*Out*32];
 #pragma clang loop unroll(full)
 for (int r=0; r<Out; ++r) {
-    const float2 lo = acc[r][0] + acc[r][1];
-    const float2 hi = acc[r][2] + acc[r][3];
-    #if defined(Q8_FOUR_GROUPS)
-        const float2 next = (acc[r][4]+acc[r][5]) + (acc[r][6]+acc[r][7]);
-        parts[(sid*Out+r)*32+lane] = (lo+hi)+next;
-    #else
-        parts[(sid*Out+r)*32+lane] = lo+hi;
-    #endif
+	const float2 lo = acc[r][0] + acc[r][1];
+	const float2 hi = acc[r][2] + acc[r][3];
+	#if defined(Q8_FOUR_GROUPS)
+		const float2 next = (acc[r][4]+acc[r][5]) + (acc[r][6]+acc[r][7]);
+		parts[(sid*Out+r)*32+lane] = (lo+hi)+next;
+	#else
+		parts[(sid*Out+r)*32+lane] = lo+hi;
+	#endif
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 #if defined(Q8_GATE_UP)
 if (sid < Out/2) {
-    bfloat2 outputs[2];
-    _Pragma("clang loop unroll(full)")
-    for (int u=0; u<2; ++u) {
-        float2 a[Groups];
-        _Pragma("clang loop unroll(full)")
-        for (int g=0; g<Groups; ++g) a[g]=parts[(g*Out+2*sid+u)*32+lane];
-        #if defined(Q8_FOUR_GROUPS)
-            outputs[u] = bfloat2((a[0]+a[1])+(a[2]+a[3]));
-        #else
-            outputs[u] = bfloat2(((a[0]+a[1])+(a[2]+a[3]))+((a[4]+a[5])+(a[6]+a[7])));
-        #endif
-    }
-    const uint row = (xi+(2*sid)/Q)*8u+i;
-    const uint col = (wi+(2*sid%Q)/2)*8u+j;
-    const bfloat2 g = outputs[0];
-    const bfloat2 sv = bfloat2(Qwen4SharedSigmoid()(g.x), Qwen4SharedSigmoid()(g.y));
-    const bfloat2 gv = g*sv;
-    *(device bfloat2*)(y+row*512+col) = gv*outputs[1];
+	bfloat2 outputs[2];
+	_Pragma("clang loop unroll(full)")
+	for (int u=0; u<2; ++u) {
+		float2 a[Groups];
+		_Pragma("clang loop unroll(full)")
+		for (int g=0; g<Groups; ++g) a[g]=parts[(g*Out+2*sid+u)*32+lane];
+		#if defined(Q8_FOUR_GROUPS)
+			outputs[u] = bfloat2((a[0]+a[1])+(a[2]+a[3]));
+		#else
+			outputs[u] = bfloat2(((a[0]+a[1])+(a[2]+a[3]))+((a[4]+a[5])+(a[6]+a[7])));
+		#endif
+	}
+	const uint row = (xi+(2*sid)/Q)*8u+i;
+	const uint col = (wi+(2*sid%Q)/2)*8u+j;
+	const bfloat2 g = outputs[0];
+	const bfloat2 sv = bfloat2(Qwen4SharedSigmoid()(g.x), Qwen4SharedSigmoid()(g.y));
+	const bfloat2 gv = g*sv;
+	*(device bfloat2*)(y+row*512+col) = gv*outputs[1];
 }
 #else
 if (sid<Out) {
-    float2 a[Groups];
-    #pragma clang loop unroll(full)
-    for (int g=0; g<Groups; g++) a[g] = parts[(g*Out+sid)*32+lane];
-    #if defined(Q8_FOUR_GROUPS)
-        const float2 lo = a[0]+a[1], hi = a[2]+a[3];
-    #else
-        const float2 lo = (a[0]+a[1]) + (a[2]+a[3]);
-        const float2 hi = (a[4]+a[5]) + (a[6]+a[7]);
-    #endif
-    const uint row = (xi+sid/Q)*8u+i;
-    const uint col = (wi+sid%Q)*8u+j;
-    #if defined(HC_DOWN_FRAGMENTS)
-        const bfloat2 value = bfloat2(lo+hi);
-        *(device bfloat2*)(combined+row*260u+col) = value;
-        const bfloat2 activated = bfloat2(hca_activate(value.x), hca_activate(value.y));
-        *(device bfloat2*)(act+row*N+col) = activated;
-        // The four lanes for one output row differ in bits zero and three.
-        // Accumulate eight rounded activations in the original column order.
-        float sm = 0;
-        _Pragma("clang loop unroll(full)")
-        for (uint part=0; part<4; part++) {
-            const uint index = (lane&22u) | (part&1u) | ((part&2u)<<2u);
-            const uint bits = simd_shuffle(as_type<uint>(activated), ushort(index));
-            const bfloat2 v = as_type<bfloat2>(bits);
-            sm += float(v.x);
-            sm += float(v.y);
-        }
-        if (j==0u) act_sums[row*32u+col/8u] = sm;
-    #elif defined(Q8_ORDERED_MIX)
-        const bfloat2 vals = bfloat2(lo+hi);
-        const bfloat scale = DedupSharedSigmoid()(gate[row]);
-        const bfloat2 weighted = bfloat2(scale) * vals;
-        bfloat2 mixed = bfloat2(bfloat(0.0f));
-        _Pragma("clang loop unroll(full)")
-        for (uint slot = 0; slot < 8u; ++slot) {
-            const auto ix = (row*8u+slot)*2048u+col;
-            const bfloat2 value = *(const device bfloat2*)(yp+ix);
-            mixed = bfloat2(float2(mixed) + float2(value));
-        }
-        *(device bfloat2*)(y+row*2048u+col) = mixed + weighted;
-    #elif defined(Q8_ALL_QSA)
-        device bfloat *y = panel >= 1152 ? index_keys : panel >= 1088 ? values : panel >= 1024 ? keys : queries;
-        const uint stride = panel >= 1152 ? 128 : panel >= 1024 ? 512 : 8192;
-        *(device bfloat2*)(y+row*stride+col) = bfloat2(lo+hi);
-    #else
-        *(device bfloat2*)(y+row*N+col) = bfloat2(lo+hi);
-    #endif
+	float2 a[Groups];
+	#pragma clang loop unroll(full)
+	for (int g=0; g<Groups; g++) a[g] = parts[(g*Out+sid)*32+lane];
+	#if defined(Q8_FOUR_GROUPS)
+		const float2 lo = a[0]+a[1], hi = a[2]+a[3];
+	#else
+		const float2 lo = (a[0]+a[1]) + (a[2]+a[3]);
+		const float2 hi = (a[4]+a[5]) + (a[6]+a[7]);
+	#endif
+	const uint row = (xi+sid/Q)*8u+i;
+	const uint col = (wi+sid%Q)*8u+j;
+	#if defined(HC_DOWN_FRAGMENTS)
+		const bfloat2 value = bfloat2(lo+hi);
+		*(device bfloat2*)(combined+row*260u+col) = value;
+		const bfloat2 activated = bfloat2(hca_activate(value.x), hca_activate(value.y));
+		*(device bfloat2*)(act+row*N+col) = activated;
+		// The four lanes for one output row differ in bits zero and three.
+		// Accumulate eight rounded activations in the original column order.
+		float sm = 0;
+		_Pragma("clang loop unroll(full)")
+		for (uint part=0; part<4; part++) {
+			const uint index = (lane&22u) | (part&1u) | ((part&2u)<<2u);
+			const uint bits = simd_shuffle(as_type<uint>(activated), ushort(index));
+			const bfloat2 v = as_type<bfloat2>(bits);
+			sm += float(v.x);
+			sm += float(v.y);
+		}
+		if (j==0u) act_sums[row*32u+col/8u] = sm;
+	#elif defined(Q8_ORDERED_MIX)
+		const bfloat2 vals = bfloat2(lo+hi);
+		const bfloat scale = DedupSharedSigmoid()(gate[row]);
+		const bfloat2 weighted = bfloat2(scale) * vals;
+		bfloat2 mixed = bfloat2(bfloat(0.0f));
+		_Pragma("clang loop unroll(full)")
+		for (uint slot = 0; slot < 8u; ++slot) {
+			const auto ix = (row*8u+slot)*2048u+col;
+			const bfloat2 value = *(const device bfloat2*)(yp+ix);
+			mixed = bfloat2(float2(mixed) + float2(value));
+		}
+		*(device bfloat2*)(y+row*2048u+col) = mixed + weighted;
+	#elif defined(Q8_ALL_QSA)
+		device bfloat *y = panel >= 1152 ? index_keys : panel >= 1088 ? values : panel >= 1024 ? keys : queries;
+		const uint stride = panel >= 1152 ? 128 : panel >= 1024 ? 512 : 8192;
+		*(device bfloat2*)(y+row*stride+col) = bfloat2(lo+hi);
+	#else
+		*(device bfloat2*)(y+row*N+col) = bfloat2(lo+hi);
+	#endif
 }
 #endif
 """
@@ -1090,7 +1090,7 @@ if (sid<Out) {
 
 	private static let sum8 = MLXFast.metalKernel(
 		name: "qwen4_wide_q8_sum8", inputNames: ["x"], outputNames: ["sums"],
-        source: """
+		source: """
 const uint j = thread_position_in_grid.x;
 const uint4 p = *(const device uint4*)(x + 8u * j);
 const float4 a = float4(as_type<vec<T,4>>(p.xy));
@@ -1101,7 +1101,7 @@ for (int i = 0; i < 4; ++i) s += b[i];
 sums[j] = s;
 """, header: "using namespace metal;\n", ensureRowContiguous: true)
 
-    private static let sum8ProjectionSource = """
+	private static let sum8ProjectionSource = """
 const uint group = threadgroup_position_in_grid.y;
 // In a stripe every SIMD group consumes the same four
 // tokens, but owns a different eight-row output tile.
@@ -1109,8 +1109,8 @@ const uint group = threadgroup_position_in_grid.y;
 // weight rows for two adjacent tiles of four input tokens.
 const uint local = simdgroup_index_in_threadgroup;
 const uint sg = STRIPE == 2 ? (group % uint(PARTS)) * 2u + (local & 1u)
-    : STRIPE ? group % uint(PARTS)
-    : (group % uint(PARTS)) * uint(SG) + simdgroup_index_in_threadgroup;
+	: STRIPE ? group % uint(PARTS)
+	: (group % uint(PARTS)) * uint(SG) + simdgroup_index_in_threadgroup;
 // If the last row tile is partial,
 // slide the entire read left and mask the overlapping stores.
 // This avoids clamping every row in every iteration of K.
@@ -1118,8 +1118,8 @@ constexpr uint R = uint(ROWS), PAD = R == 4u ? 16u : 32u;
 static_assert(K % 256 == 0 && ROWS * TOKENS <= PAD && ROWS > 0, "tile");
 const uint block = group / uint(PARTS);
 const uint r0 = STRIPE == 2 ? (block * uint(SG / 2) + (local >> 1)) * R
-    : STRIPE ? (block * uint(SG) + simdgroup_index_in_threadgroup) * R
-    : block * R;
+	: STRIPE ? (block * uint(SG) + simdgroup_index_in_threadgroup) * R
+	: block * R;
 const uint read0 = min(r0, uint(N) - R);
 const uint t0 = sg * uint(TOKENS), lane = thread_index_in_simdgroup;
 float acc[PAD] = {};
@@ -1134,34 +1134,34 @@ for (uint k = 0; k < uint(K); k += 256u) {
   float sm[TOKENS];
   _Pragma("clang loop unroll(full)")
   for (uint t = 0; t < uint(TOKENS); ++t) {
-    const uint off = (t0 + t) * uint(K) + col;
-    const uint4 pk = *(const device uint4*)(x + off);
-    u[t] = float4(as_type<vec<T,4>>(pk.xy));
-    v[t] = float4(as_type<vec<T,4>>(pk.zw));
-    sm[t] = sums[off >> 3u];
+	const uint off = (t0 + t) * uint(K) + col;
+	const uint4 pk = *(const device uint4*)(x + off);
+	u[t] = float4(as_type<vec<T,4>>(pk.xy));
+	v[t] = float4(as_type<vec<T,4>>(pk.zw));
+	sm[t] = sums[off >> 3u];
   }
   _Pragma("clang loop unroll(full)")
   for (uint r = 0; r < R; ++r) {
-    const uint off = (read0 + r) * uint(K) + col;
-    const uint2 pw = uint2(*(const device packed_uint2*)(w + (off >> 2u)));
-    const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
-    const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
-    const float4 lo(float(ev.x), float(od.x), float(ev.y), float(od.y));
-    const float4 hi(float(ev.z), float(od.z), float(ev.w), float(od.w));
+	const uint off = (read0 + r) * uint(K) + col;
+	const uint2 pw = uint2(*(const device packed_uint2*)(w + (off >> 2u)));
+	const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
+	const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+	const float4 lo(float(ev.x), float(od.x), float(ev.y), float(od.y));
+	const float4 hi(float(ev.z), float(od.z), float(ev.w), float(od.w));
 #if defined(QWEN4_Q8_GROUP_COEFF)
-    const uint coeff = params[bloc + 4u * r + (lane >> 3u)];
-    const float2 metadata = float2(as_type<vec<T,2>>(coeff));
-    const float sc = metadata.x, bi = metadata.y;
+	const uint coeff = params[bloc + 4u * r + (lane >> 3u)];
+	const float2 metadata = float2(as_type<vec<T,2>>(coeff));
+	const float sc = metadata.x, bi = metadata.y;
 #else
-    const float sc = float(scales[off >> 6u]), bi = float(biases[off >> 6u]);
+	const float sc = float(scales[off >> 6u]), bi = float(biases[off >> 6u]);
 #endif
-    _Pragma("clang loop unroll(full)")
-    for (uint t = 0; t < uint(TOKENS); ++t) {
-      float q = 0;
-      for (int j = 0; j < 4; ++j) q += u[t][j] * lo[j];
-      for (int j = 0; j < 4; ++j) q += v[t][j] * hi[j];
-      acc[t * R + r] += sc * q + sm[t] * bi;
-    }
+	_Pragma("clang loop unroll(full)")
+	for (uint t = 0; t < uint(TOKENS); ++t) {
+	  float q = 0;
+	  for (int j = 0; j < 4; ++j) q += u[t][j] * lo[j];
+	  for (int j = 0; j < 4; ++j) q += v[t][j] * hi[j];
+	  acc[t * R + r] += sc * q + sm[t] * bi;
+	}
   }
 }
 // The unused suffix of the butterfly contains only zeros.
@@ -1401,15 +1401,15 @@ if (lane < uint(TOKENS) * R && rr >= r0) y[(t0 + lane / R) * uint(N) + rr] = T(v
 		return Qwen4ExpAccelQ8.apart(q, qb, x, k: k, n: n, checking: checking)
 	}
 
-	/// `packed`: x in the fragment layout, already made for the KVI (`widePacked`).
+	/// `packed`: x in the fragment layout, already made for the KVI (`widePacked`). `made`: as in `Qwen4ExpSettledQ8.serve`.
 	static func applyWideQ8(
-		_ linear: Linear, _ x: MLXArray, plain: Bool, sums: MLXArray? = nil, packed: [MLXArray]? = nil
+		_ linear: Linear, _ x: MLXArray, plain: Bool, sums: MLXArray? = nil, packed: [MLXArray]? = nil, made: [MLXArray] = []
 	) -> MLXArray? {
 		let w = x.dim(1)
 		guard plain, w >= 24, w % 8 == 0, x.dtype == .bfloat16,
 			let (q, qb, k, n) = asQ8(linear) else { return nil }
 		// Chosen last, against whatever the rest of this function serves.
-		if let y = Qwen4ExpSettledQ8.serve(q, qb, x, k: k, n: n) { return y }
+		if let y = Qwen4ExpSettledQ8.serve(q, qb, x, k: k, n: n, made: made) { return y }
 		if let y = Qwen4ExpAccelQ8.serve(q, qb, x, k: k, n: n) { return y }
 		// A checked fragment plan serves first (`prepareDirectFragments`);
 		// any miss falls through to the projection it was checked against.
@@ -1470,7 +1470,7 @@ if (lane < uint(TOKENS) * R && rr >= r0) y[(t0 + lane / R) * uint(N) + rr] = T(v
 		name: "qwen4_wide_kvi",
 		inputNames: ["x", "kw", "ks", "kb", "vw", "vs", "vb", "iw", "iscl", "ib"],
 		outputNames: ["keys", "values", "index_keys"],
-        source: """
+		source: """
 const uint ix = threadgroup_position_in_grid.y;
 const uint row = ix / uint(PARTS);
 const uint sg = simdgroup_index_in_threadgroup + (ix % uint(PARTS)) * uint(SG);
@@ -1484,41 +1484,41 @@ if (row < 64u) {
 }
 """, header: wideQ8PairHeader, ensureRowContiguous: true)
 
-    private static let keySumsHeader = wideQ8PairHeader + """
+	private static let keySumsHeader = wideQ8PairHeader + """
 template <typename T, int N>
 static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
-    const device T* x, const device uint* w, const device T* scales, const device T* biases,
-    const device float* sums, device T* y, uint tg_y, uint sg, uint lane) {
+	const device T* x, const device uint* w, const device T* scales, const device T* biases,
+	const device float* sums, device T* y, uint tg_y, uint sg, uint lane) {
   constexpr uint K = 2048u, R = 8u, TPG = 4u, WS = 512u, GS = 32u;
   const uint r0 = tg_y * R, t0 = sg * TPG;
   float acc[32] = {};
   #pragma clang loop unroll(disable)
   for (uint k = 0u; k < K; k += 256u) {
-    const uint col = k + lane * 8u, grp = col >> 6u, wi = col >> 2u;
-    float4 uf[4], vf[4];
-    float sm[4];
-    _Pragma("clang loop unroll(full)") for (uint t = 0u; t < 4u; ++t) {
-      const uint off = (t0 + t) * K + col;
-      const uint4 pk = *(const device uint4*)(x + off);
-      uf[t] = float4(as_type<vec<T, 4>>(pk.xy));
-      vf[t] = float4(as_type<vec<T, 4>>(pk.zw));
-      sm[t] = sums[off >> 3u];
-    }
-    _Pragma("clang loop unroll(full)") for (uint r = 0u; r < 8u; ++r) {
-      const uint rr = r0 + r, gg = rr * GS + grp;
-      const uint2 pw = *(const device uint2*)(w + rr * WS + wi);
-      const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
-      const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
-      const float4 lo(float(ev.x), float(od.x), float(ev.y), float(od.y));
-      const float4 hi(float(ev.z), float(od.z), float(ev.w), float(od.w));
-      const float sc = float(scales[gg]), bi = float(biases[gg]);
-      _Pragma("clang loop unroll(full)") for (uint t = 0u; t < 4u; ++t) {
-        float q = 0.0f;
-        for (int j = 0; j < 4; ++j) q += uf[t][j] * lo[j];
-        for (int j = 0; j < 4; ++j) q += vf[t][j] * hi[j];
-        acc[t * 8u + r] += sc * q + sm[t] * bi;
-      }
-    }
+	const uint col = k + lane * 8u, grp = col >> 6u, wi = col >> 2u;
+	float4 uf[4], vf[4];
+	float sm[4];
+	_Pragma("clang loop unroll(full)") for (uint t = 0u; t < 4u; ++t) {
+	  const uint off = (t0 + t) * K + col;
+	  const uint4 pk = *(const device uint4*)(x + off);
+	  uf[t] = float4(as_type<vec<T, 4>>(pk.xy));
+	  vf[t] = float4(as_type<vec<T, 4>>(pk.zw));
+	  sm[t] = sums[off >> 3u];
+	}
+	_Pragma("clang loop unroll(full)") for (uint r = 0u; r < 8u; ++r) {
+	  const uint rr = r0 + r, gg = rr * GS + grp;
+	  const uint2 pw = *(const device uint2*)(w + rr * WS + wi);
+	  const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
+	  const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+	  const float4 lo(float(ev.x), float(od.x), float(ev.y), float(od.y));
+	  const float4 hi(float(ev.z), float(od.z), float(ev.w), float(od.w));
+	  const float sc = float(scales[gg]), bi = float(biases[gg]);
+	  _Pragma("clang loop unroll(full)") for (uint t = 0u; t < 4u; ++t) {
+		float q = 0.0f;
+		for (int j = 0; j < 4; ++j) q += uf[t][j] * lo[j];
+		for (int j = 0; j < 4; ++j) q += vf[t][j] * hi[j];
+		acc[t * 8u + r] += sc * q + sm[t] * bi;
+	  }
+	}
   }
   const float val = WQ8LaneHalve<32, 1>::run(acc, lane);
   y[(t0 + (lane >> 3u)) * uint(N) + r0 + (lane & 7u)] = T(val);
@@ -1528,7 +1528,7 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
 		name: "qwen4_wide_kvi_sums",
 		inputNames: ["x", "kw", "ks", "kb", "vw", "vs", "vb", "iw", "iscl", "ib", "sums"],
 		outputNames: ["keys", "values", "index_keys"],
-        source: """
+		source: """
 const uint ix = threadgroup_position_in_grid.y;
 const uint row = ix / uint(PARTS);
 const uint sg = simdgroup_index_in_threadgroup + (ix % uint(PARTS)) * uint(SG);
@@ -1589,7 +1589,7 @@ if (row < 64u) {
 		name: "qwen4_kvi_frag_dot",
 		inputNames: ["x", "sums", "kw", "kc", "vw", "vc", "iw", "ic"],
 		outputNames: ["keys", "values", "index_keys"],
-        source: """
+		source: """
 static_assert(W%(8*P)==0 && 128%(8*Q)==0 && P*Q<=4 && K%256==0, "layout");
 constexpr int Out = P*Q;
 constexpr uint XT = W/(8*P);
@@ -1611,66 +1611,66 @@ using Mat = simdgroup_matrix<float,8,8>;
 float2 acc[Out][4] = {};
 #pragma clang loop unroll(disable)
 for (uint k=0; k<K/64; k+=4u) {
-    uint4 aa[P];
-    float4 sm[P], coeff[Q];
-    uint2 bb[Q];
-    #pragma clang loop unroll(full)
-    for (int u=0; u<P; ++u) {
-        const uint a = ((xi+u)*(K/64)+k)*2u+sid;
-        aa[u] = *(const device uint4*)(x+(a*32u+lane)*4u);
-        sm[u] = *(const device float4*)(sums+(a*8u+i)*4u);
-    }
-    #pragma clang loop unroll(full)
-    for (int v=0; v<Q; ++v) {
-        const uint b = ((wi+v)*(K/64)+k)*2u+sid;
-        bb[v] = *(const device uint2*)(w+(b*32u+lane)*2u);
-        coeff[v] = float4(as_type<bfloat4>(*(const device uint2*)(params+(b/2u)*8u+j)));
-    }
-    #pragma clang loop unroll(full)
-    for (int r=0; r<4; ++r) {
-        Mat A[P], B[Q];
-        #pragma clang loop unroll(full)
-        for (int u=0; u<P; ++u) {
-            const float2 ax = float2(as_type<bfloat2>(aa[u][r]));
-            A[u].thread_elements()[0] = ax.x;
-            A[u].thread_elements()[1] = ax.y;
-        }
-        #pragma clang loop unroll(full)
-        for (int v=0; v<Q; ++v) {
-            const uint bits = (bb[v][r/2] >> ((r%2)*8)) & 0x00ff00ffu;
-            const float2 wv = float2(as_type<half2>(bits | 0x64006400u) - half(1024));
-            B[v].thread_elements()[0] = wv.x;
-            B[v].thread_elements()[1] = wv.y;
-        }
-        #pragma clang loop unroll(full)
-        for (int u=0; u<P; ++u) {
-            #pragma clang loop unroll(full)
-            for (int v=0; v<Q; ++v) {
-                Mat D;
-                simdgroup_multiply_accumulate(D,A[u],B[v],make_filled_simdgroup_matrix<float,8,8>(0.0f));
-                const float2 part = float2(D.thread_elements()[0],D.thread_elements()[1]);
-                acc[u*Q+v][r] += coeff[v].xz*part + sm[u][r]*coeff[v].yw;
-            }
-        }
-    }
+	uint4 aa[P];
+	float4 sm[P], coeff[Q];
+	uint2 bb[Q];
+	#pragma clang loop unroll(full)
+	for (int u=0; u<P; ++u) {
+		const uint a = ((xi+u)*(K/64)+k)*2u+sid;
+		aa[u] = *(const device uint4*)(x+(a*32u+lane)*4u);
+		sm[u] = *(const device float4*)(sums+(a*8u+i)*4u);
+	}
+	#pragma clang loop unroll(full)
+	for (int v=0; v<Q; ++v) {
+		const uint b = ((wi+v)*(K/64)+k)*2u+sid;
+		bb[v] = *(const device uint2*)(w+(b*32u+lane)*2u);
+		coeff[v] = float4(as_type<bfloat4>(*(const device uint2*)(params+(b/2u)*8u+j)));
+	}
+	#pragma clang loop unroll(full)
+	for (int r=0; r<4; ++r) {
+		Mat A[P], B[Q];
+		#pragma clang loop unroll(full)
+		for (int u=0; u<P; ++u) {
+			const float2 ax = float2(as_type<bfloat2>(aa[u][r]));
+			A[u].thread_elements()[0] = ax.x;
+			A[u].thread_elements()[1] = ax.y;
+		}
+		#pragma clang loop unroll(full)
+		for (int v=0; v<Q; ++v) {
+			const uint bits = (bb[v][r/2] >> ((r%2)*8)) & 0x00ff00ffu;
+			const float2 wv = float2(as_type<half2>(bits | 0x64006400u) - half(1024));
+			B[v].thread_elements()[0] = wv.x;
+			B[v].thread_elements()[1] = wv.y;
+		}
+		#pragma clang loop unroll(full)
+		for (int u=0; u<P; ++u) {
+			#pragma clang loop unroll(full)
+			for (int v=0; v<Q; ++v) {
+				Mat D;
+				simdgroup_multiply_accumulate(D,A[u],B[v],make_filled_simdgroup_matrix<float,8,8>(0.0f));
+				const float2 part = float2(D.thread_elements()[0],D.thread_elements()[1]);
+				acc[u*Q+v][r] += coeff[v].xz*part + sm[u][r]*coeff[v].yw;
+			}
+		}
+	}
 }
 threadgroup float2 parts[8*Out*32];
 #pragma clang loop unroll(full)
 for (int r=0; r<Out; ++r) {
-    const float2 lo = acc[r][0] + acc[r][1];
-    const float2 hi = acc[r][2] + acc[r][3];
-    parts[(sid*Out+r)*32+lane] = lo+hi;
+	const float2 lo = acc[r][0] + acc[r][1];
+	const float2 hi = acc[r][2] + acc[r][3];
+	parts[(sid*Out+r)*32+lane] = lo+hi;
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 if (sid<Out) {
-    float2 a[8];
-    #pragma clang loop unroll(full)
-    for (int g=0; g<8; g++) a[g] = parts[(g*Out+sid)*32+lane];
-    const float2 lo = (a[0]+a[1]) + (a[2]+a[3]);
-    const float2 hi = (a[4]+a[5]) + (a[6]+a[7]);
-    const uint row = (xi+sid/Q)*8u+i;
-    const uint col = (wi+sid%Q)*8u+j;
-    *(device bfloat2*)(y+row*N+col) = bfloat2(lo+hi);
+	float2 a[8];
+	#pragma clang loop unroll(full)
+	for (int g=0; g<8; g++) a[g] = parts[(g*Out+sid)*32+lane];
+	const float2 lo = (a[0]+a[1]) + (a[2]+a[3]);
+	const float2 hi = (a[4]+a[5]) + (a[6]+a[7]);
+	const uint row = (xi+sid/Q)*8u+i;
+	const uint col = (wi+sid%Q)*8u+j;
+	*(device bfloat2*)(y+row*N+col) = bfloat2(lo+hi);
 }
 """, header: "#include <metal_simdgroup_matrix>\nusing namespace metal;\n",
 		ensureRowContiguous: true)
@@ -2796,23 +2796,23 @@ if (sid<Out) {
 			// Optional Q8_FOUR_GROUPS (unused by the tuned tiles): four SIMD groups of two K
 			// segments, partials combined in the original tree ((g0+g1)+(g2+g3))+((g4+g5)+(g6+g7)).
 			// RAW_SX only reorders which threadgroup computes which output tile.
-            let rawSource = """
+			let rawSource = """
 static_assert(K == 4096 && N == 2048 && W % (8*P) == 0 && N % (8*Q) == 0 && P*Q <= 4, "raw GDN tile");
 #if defined(Q8_FOUR_GROUPS)
-    constexpr int Seg = 2, Groups = 4;
+	constexpr int Seg = 2, Groups = 4;
 #else
-    constexpr int Seg = 1, Groups = 8;
+	constexpr int Seg = 1, Groups = 8;
 #endif
 constexpr int Out = P*Q;
 const uint lane = thread_index_in_simdgroup;
 const uint sid = simdgroup_index_in_threadgroup;
 #if defined(RAW_SX)
-    // Two adjacent output tiles take consecutive threadgroups (dispatch order only).
-    static_assert((N/(8*Q)) % 2 == 0, "paired output tiles");
-    const uint tid = threadgroup_position_in_grid.z, tiles = uint(W/(8*P));
-    const uint id = ((tid/2u)/tiles*2u + tid%2u)*tiles + (tid/2u)%tiles;
+	// Two adjacent output tiles take consecutive threadgroups (dispatch order only).
+	static_assert((N/(8*Q)) % 2 == 0, "paired output tiles");
+	const uint tid = threadgroup_position_in_grid.z, tiles = uint(W/(8*P));
+	const uint id = ((tid/2u)/tiles*2u + tid%2u)*tiles + (tid/2u)%tiles;
 #else
-    const uint id = threadgroup_position_in_grid.z;
+	const uint id = threadgroup_position_in_grid.z;
 #endif
 const uint xi = (id%(W/(8*P)))*P;
 const uint wi = (id/(W/(8*P)))*Q;
@@ -2822,80 +2822,80 @@ using Mat = simdgroup_matrix<float,8,8>;
 float2 acc[Out][4*Seg] = {};
 #pragma clang loop unroll(disable)
 for (uint k=0; k<K/64; k+=4u) {
-    uint4 aa[P][Seg];
-    float4 sm[P][Seg], coeff[Q];
-    uint2 bb[Q][Seg];
-    #pragma clang loop unroll(full)
-    for (int u=0; u<P; ++u) {
-        #pragma clang loop unroll(full)
-        for (int g=0; g<Seg; ++g) {
-            const uint base = ((xi+u)*8u+i)*K+k*64u+(sid*Seg+g)*32u;
-            #pragma clang loop unroll(full)
-            for (uint r=0; r<4; r++) aa[u][g][r] = *(const device uint*)(x+base+r*8u+j);
-            sm[u][g] = *(const device float4*)(sums+base/8u);
-        }
-    }
-    #pragma clang loop unroll(full)
-    for (int v=0; v<Q; ++v) {
-        const uint b = ((wi+v)*(K/64)+k)*2u+sid*Seg;
-        #pragma clang loop unroll(full)
-        for (int g=0; g<Seg; ++g) bb[v][g] = *(const device uint2*)(w+((b+g)*32u+lane)*2u);
-        coeff[v] = float4(as_type<bfloat4>(*(const device uint2*)(params+(b/2u)*8u+j)));
-    }
-    #pragma clang loop unroll(full)
-    for (int r=0; r<4*Seg; ++r) {
-        Mat A[P], B[Q];
-        #pragma clang loop unroll(full)
-        for (int u=0; u<P; ++u) {
-            const float2 ax = float2(as_type<bfloat2>(aa[u][r/4][r%4]));
-            A[u].thread_elements()[0] = ax.x;
-            A[u].thread_elements()[1] = ax.y;
-        }
-        #pragma clang loop unroll(full)
-        for (int v=0; v<Q; ++v) {
-            const uint bits = (bb[v][r/4][(r%4)/2] >> ((r%2)*8)) & 0x00ff00ffu;
-            const float2 wv = float2(as_type<half2>(bits | 0x64006400u) - half(1024));
-            B[v].thread_elements()[0] = wv.x;
-            B[v].thread_elements()[1] = wv.y;
-        }
-        #pragma clang loop unroll(full)
-        for (int u=0; u<P; ++u) {
-            #pragma clang loop unroll(full)
-            for (int v=0; v<Q; ++v) {
-                Mat D;
-                simdgroup_multiply_accumulate(D,A[u],B[v],make_filled_simdgroup_matrix<float,8,8>(0.0f));
-                const float2 part = float2(D.thread_elements()[0],D.thread_elements()[1]);
-                acc[u*Q+v][r] += coeff[v].xz*part + sm[u][r/4][r%4]*coeff[v].yw;
-            }
-        }
-    }
+	uint4 aa[P][Seg];
+	float4 sm[P][Seg], coeff[Q];
+	uint2 bb[Q][Seg];
+	#pragma clang loop unroll(full)
+	for (int u=0; u<P; ++u) {
+		#pragma clang loop unroll(full)
+		for (int g=0; g<Seg; ++g) {
+			const uint base = ((xi+u)*8u+i)*K+k*64u+(sid*Seg+g)*32u;
+			#pragma clang loop unroll(full)
+			for (uint r=0; r<4; r++) aa[u][g][r] = *(const device uint*)(x+base+r*8u+j);
+			sm[u][g] = *(const device float4*)(sums+base/8u);
+		}
+	}
+	#pragma clang loop unroll(full)
+	for (int v=0; v<Q; ++v) {
+		const uint b = ((wi+v)*(K/64)+k)*2u+sid*Seg;
+		#pragma clang loop unroll(full)
+		for (int g=0; g<Seg; ++g) bb[v][g] = *(const device uint2*)(w+((b+g)*32u+lane)*2u);
+		coeff[v] = float4(as_type<bfloat4>(*(const device uint2*)(params+(b/2u)*8u+j)));
+	}
+	#pragma clang loop unroll(full)
+	for (int r=0; r<4*Seg; ++r) {
+		Mat A[P], B[Q];
+		#pragma clang loop unroll(full)
+		for (int u=0; u<P; ++u) {
+			const float2 ax = float2(as_type<bfloat2>(aa[u][r/4][r%4]));
+			A[u].thread_elements()[0] = ax.x;
+			A[u].thread_elements()[1] = ax.y;
+		}
+		#pragma clang loop unroll(full)
+		for (int v=0; v<Q; ++v) {
+			const uint bits = (bb[v][r/4][(r%4)/2] >> ((r%2)*8)) & 0x00ff00ffu;
+			const float2 wv = float2(as_type<half2>(bits | 0x64006400u) - half(1024));
+			B[v].thread_elements()[0] = wv.x;
+			B[v].thread_elements()[1] = wv.y;
+		}
+		#pragma clang loop unroll(full)
+		for (int u=0; u<P; ++u) {
+			#pragma clang loop unroll(full)
+			for (int v=0; v<Q; ++v) {
+				Mat D;
+				simdgroup_multiply_accumulate(D,A[u],B[v],make_filled_simdgroup_matrix<float,8,8>(0.0f));
+				const float2 part = float2(D.thread_elements()[0],D.thread_elements()[1]);
+				acc[u*Q+v][r] += coeff[v].xz*part + sm[u][r/4][r%4]*coeff[v].yw;
+			}
+		}
+	}
 }
 threadgroup float2 parts[Groups*Out*32];
 #pragma clang loop unroll(full)
 for (int r=0; r<Out; ++r) {
-    const float2 lo = acc[r][0] + acc[r][1];
-    const float2 hi = acc[r][2] + acc[r][3];
-    #if defined(Q8_FOUR_GROUPS)
-        const float2 next = (acc[r][4] + acc[r][5]) + (acc[r][6] + acc[r][7]);
-        parts[(sid*Out+r)*32+lane] = (lo+hi) + next;
-    #else
-        parts[(sid*Out+r)*32+lane] = lo+hi;
-    #endif
+	const float2 lo = acc[r][0] + acc[r][1];
+	const float2 hi = acc[r][2] + acc[r][3];
+	#if defined(Q8_FOUR_GROUPS)
+		const float2 next = (acc[r][4] + acc[r][5]) + (acc[r][6] + acc[r][7]);
+		parts[(sid*Out+r)*32+lane] = (lo+hi) + next;
+	#else
+		parts[(sid*Out+r)*32+lane] = lo+hi;
+	#endif
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 if (sid < Out) {
-    float2 a[Groups];
-    #pragma clang loop unroll(full)
-    for (int g=0; g<Groups; g++) a[g] = parts[(g*Out+sid)*32+lane];
-    #if defined(Q8_FOUR_GROUPS)
-        const float2 lo = a[0]+a[1], hi = a[2]+a[3];
-    #else
-        const float2 lo = (a[0]+a[1]) + (a[2]+a[3]);
-        const float2 hi = (a[4]+a[5]) + (a[6]+a[7]);
-    #endif
-    const uint row = (xi+sid/Q)*8u+i;
-    const uint col = (wi+sid%Q)*8u+j;
-    *(device bfloat2*)(y+row*N+col) = bfloat2(lo+hi);
+	float2 a[Groups];
+	#pragma clang loop unroll(full)
+	for (int g=0; g<Groups; g++) a[g] = parts[(g*Out+sid)*32+lane];
+	#if defined(Q8_FOUR_GROUPS)
+		const float2 lo = a[0]+a[1], hi = a[2]+a[3];
+	#else
+		const float2 lo = (a[0]+a[1]) + (a[2]+a[3]);
+		const float2 hi = (a[4]+a[5]) + (a[6]+a[7]);
+	#endif
+	const uint row = (xi+sid/Q)*8u+i;
+	const uint col = (wi+sid%Q)*8u+j;
+	*(device bfloat2*)(y+row*N+col) = bfloat2(lo+hi);
 }
 """
 			func rawKernel(_ four: Bool, sx: Bool) -> MLXFast.MLXFastKernel {
@@ -3582,9 +3582,9 @@ if (sid < Out) {
 		return w
 	}
 
-	static func experts(_ layer: Qwen4ExpDecoderLayer, _ x: MLXArray, sink: Qwen4ExpSettledQ8.Sink? = nil) -> MLXArray? {
+	static func experts(_ layer: Qwen4ExpDecoderLayer, _ x: MLXArray) -> MLXArray? {
 		guard CBv2CopiedWide.widths.contains(rows), x.shape == [1, rows, 2048] else { return nil }
-		return layer.wideExperts.run(layer.mlp, contiguous(x), sink: sink)?.first
+		return layer.wideExperts.run(layer.mlp, contiguous(x))?.first
 	}
 }
 
@@ -3616,9 +3616,8 @@ enum Qwen4ExpWidePrewarm {
 		(49152, 0, 1), (32768, 0, 1), (24704, 0, 1), (24576, 0, 1), (16384, 9, 1), (16384, 0, 7),
 		(8192, 0, 1), (4096, 0, 4), (1024, 0, 3),
 	]
-	/// What the first 5 ms of a round of 128 rows allocated all the same, in the order of need: 1.5 ms of the host's time. The sizes follow from
-	/// the row count. They come before the others and have room of their own. (At 104 rows, behind an opening, the same cost more than it saved.)
-	/// `DARKBLOOM_QWEN4_WIDE_PREWARM_FIRST=0`: without them.
+	/// From `a389043d` (Meganpark980320). What the first 5 ms of a round of 128 rows allocated all the same, in the order of need. The sizes
+	/// follow from the row count. They come before the others and have room of their own. `DARKBLOOM_QWEN4_WIDE_PREWARM_FIRST=0`: without them.
 	private static let firstNeeded = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_PREWARM_FIRST")
 	static let first: [Int: [(bytes: Int, count: Int)]] = [
 		128: [

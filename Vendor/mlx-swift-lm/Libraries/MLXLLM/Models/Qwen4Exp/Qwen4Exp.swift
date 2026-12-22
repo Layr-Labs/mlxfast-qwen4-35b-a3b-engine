@@ -3441,14 +3441,12 @@ final class Qwen4ExpDecoderLayer: Module {
 			guard let attentionCache else {
 				preconditionFailure("Qwen4 QSA layer is missing its CBv2 cache")
 			}
-			// `cbv2Forward` reads the gate half of its query through the output
-			// gate's sigmoid alone, so any gate with the same sigmoid will do.
-			attnBranch = Qwen4ExpSettledQ8.$gateOnly.withValue(true) { Qwen4ExpSettledQ8.$sink.withValue(sink) { P.stage("qsa") {
+			attnBranch = Qwen4ExpSettledQ8.$sink.withValue(sink) { P.stage("qsa") {
 				selfAttn!.cbv2Forward(
 					attnInput, cache: attentionCache, positionIds: positionIds,
 					promptTail: promptTail && moeTailRows == Qwen4ExpAttentionRows.queryRows,
 					assistantRow: selectOutputRow, deferCopyQuery: deferCopyQuery)
-			} } }
+			} }
 		}
 		P.dumpStage("attn_branch", layer: modelLayerIndex, attnBranch)
 		submitFirstMixer?(attnBranch)
@@ -3586,11 +3584,7 @@ final class Qwen4ExpDecoderLayer: Module {
 				return mlpInput
 			}
 			if Qwen4ExpWideWindow.rows > 8, P.dumpDirectory == nil, Qwen4ExpStageRepeat.spec == nil,
-				// The next injection reads this branch and nothing else does: its bits may differ where that injection's do not.
-				let wide = Qwen4ExpWideWindow.experts(
-					self, mlpInput,
-					sink: captureRecurrentWindow && selectOutputRow == nil && !promptTail && !P.evaluatingHooksArmed
-						&& Qwen4ExpWideGroupTail.absorbs(mlpInput.dim(1)) ? .init(hyper: mlpHyper, injection: mlpInject) : nil)
+				let wide = Qwen4ExpWideWindow.experts(self, mlpInput)
 			{
 				return wide
 			}
@@ -5468,7 +5462,7 @@ final class Qwen4ExpTextModelInner: Module {
 		case 1: ahead
 		case 2: stages.first ?? []
 		// Everything the round behind takes over, so that nothing is left to start once the bonus is read.
-		case 3, 4: (stages.first ?? []) + (layerIndices.count == 1 ? residualRoots : [])
+		case 3: (stages.first ?? []) + (layerIndices.count == 1 ? residualRoots : [])
 		default: []
 		}
 		// The GPU has the first mixer while the host encodes the rest of the layer.
@@ -5921,6 +5915,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
 		Qwen4ExpWideWindow.prepareWideQ8(model.layers)
 		Qwen4ExpGDNWideSplit.prepareParts(model.layers.compactMap(\.linearAttn))
 		Qwen4ExpSettledQ8.prepare(model.layers)
+		Qwen4ExpGDNWideSplit.prepareOutRows(model.layers.compactMap(\.linearAttn))
 		Qwen4ExpHCPrefillNax.preCheckStaged(model.layers.first?.attnHyperConnection)
 		Qwen4ExpHCPrefillNax.preCheckLate(model.layers.first?.attnHyperConnection)
 		Qwen4ExpHCPrefillNax.prepareResident(model.layers)
@@ -5940,6 +5935,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
 		prepareRouterGEMVSelfChecks()
 		Qwen4ExpRouterGEMV.prepareFoldedRouter(
 			model.layers.map { $0.mlp.gate }, widths: Array(CBv2CopiedWide.widths))
+		Qwen4ExpSettledRouter.prepare(model.layers.map { $0.mlp.gate })
 		if configuration.modelType.hasPrefix("qwen4_moe") {
 			CBv2ParallelArgMax.prepareGreedyWindows()
 		}
@@ -7162,7 +7158,6 @@ enum Qwen4ExpCopyPrefix {
 			which(last .== window[0..., 0 ..< 1], window, others)
 		}
 	}
-
 	/// Run `ids(_:behind:)` once at load: with the default twenty early layers
 	/// nothing else builds its small integer kernels before the first use.
 	static func warmPairFill() {
@@ -7221,7 +7216,7 @@ enum Qwen4ExpCopyPrefix {
 		else { return openingLeadLayersByDefault }
 		return count
 	}()
-	private static let openingLeadLayersByDefault = 1
+	private static let openingLeadLayersByDefault = 2
 
 	/// How much of the first of those layers runs right behind the opening, before the bonus is known. The GPU waits about 0.6 ms
 	/// for the host there. 1: up to its DeltaNet output, which is shorter than that wait, so a wrong guess costs nothing but the
@@ -7334,7 +7329,7 @@ enum Qwen4ExpCopyPrefix {
 	}()
 	private static let leadMarkKernel = MLXFast.metalKernel(
 		name: "qwen4_pair_lead_mark", inputNames: ["x"], outputNames: ["y"],
-        source: """
+		source: """
 if (thread_position_in_grid.x == 0) {
   y[0] = T(x[0]);
 }
@@ -8388,7 +8383,7 @@ enum Qwen4ExpStageRepeat {
 
 	private static let emptyKernel = MLXFast.metalKernel(
 		name: "qwen4_stage_empty", inputNames: ["x"], outputNames: ["y"],
-        source: """
+		source: """
 if (thread_position_in_grid.x == 0 && thread_position_in_grid.y == 0) {
   y[0] = T(0);
 }

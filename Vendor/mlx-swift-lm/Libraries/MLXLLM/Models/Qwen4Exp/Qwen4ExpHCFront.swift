@@ -96,6 +96,9 @@ enum Qwen4ExpHCFront {
 	/// 1.3 us a mixer faster. At 104 rows both forms take six with `halfLists`, else eight.
 	private static let pairSteps = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_PAIR_STEPS")
 	private static let closeFour = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_CLOSE_FOUR")
+	/// Also from `133958f7` (akki-rock05): the paired norm reads and writes four values at once, and at 128 rows its lanes exchange both halves
+	/// before they choose. `DARKBLOOM_QWEN4_HC_NORM_VECTORS=0`: no.
+	private static let normVectors = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_NORM_VECTORS")
 	/// From `aae7e4d9` (spariev): the norm of form `runs` with one owner for every octet of the bound. 256 threads do two of the old norm's groups
 	/// each; with 512, both lanes of a pair build the same octet. It races with every tile group of the form.
 	/// `DARKBLOOM_QWEN4_HC_RUNS_PAIRED_NORM=0` leaves it out.
@@ -271,9 +274,9 @@ enum Qwen4ExpHCFront {
 		let paired = pairSteps && w == 104, strips = split && closeFour && w == 128 ? 4 : (halfLists && w == 104 ? 6 : 8)
 		let one = pairedNorm && !split, threads = one ? 256 : 512
 		let normKernel = MLXFast.metalKernel(
-			name: "qwen4_hc_front_norm" + suffix + (one ? "_pair" : ""), inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv"],
+			name: "qwen4_hc_front_norm" + suffix + (one ? (normVectors ? "_pair_vectors" : "_pair") : ""), inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv"],
 			outputNames: ["hidden", "normed", "grp", "lim", "octets"], source: (one ? pairedNormSource : text) + (split ? rowsSource : runsRowsSource),
-			header: "using namespace metal;\n#define HC_WIDE_SUMS 1\n" + (one ? "#define HC_PAIR_RUNS 1\n" : "") + layout, ensureRowContiguous: true)
+			header: "using namespace metal;\n#define HC_WIDE_SUMS 1\n" + (one ? "#define HC_PAIR_RUNS 1\n" + (normVectors ? "#define HC_NORM_VECTORS 1\n" + (w == 128 ? "#define HC_BOTH_PEERS 1\n" : "") : "") : "") + layout, ensureRowContiguous: true)
 		func norm(_ residual: Bool) -> Launch {
 			normKernel.prepare(
 				template: [("T", DType.bfloat16), ("WT", tables.gains), ("H", 2048), ("RESIDUAL", residual), ("K", k)]
@@ -363,7 +366,7 @@ enum Qwen4ExpHCFront {
 	private static let matrixHeader = "#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace metal;\nusing namespace mpp::tensor_ops;\n"
 
 	/// Piece p holds the groups of node p % 4, `GP` steps of the engine's loop from step GP (p / 4) on. Factor f of group g stands with its piece's.
-    private static let layout = """
+	private static let layout = """
 constant constexpr uint KP = \(pieces)u, GP = \(groups / pieces)u;
 #define FACTOR(g, f) ((((g) & 3u) + 4u * (((g) >> 2u) / GP)) * (4u * GP) + (f) * GP + ((g) >> 2u) % GP)
 #define LSB(v) (isinf(v) ? INFINITY : as_type<float>((as_type<uint>(v) >> 23) << 23))
@@ -374,7 +377,7 @@ constant constexpr uint KP = \(pieces)u, GP = \(groups / pieces)u;
 	/// Load only, as `Qwen4ExpAccelQ8.columns`: the integer sums are exact; a norm adds 2^-20 of the terms it was formed from, then rounds up.
 	private static let columns = MLXFast.metalKernel(
 		name: "qwen4_hc_front_columns", inputNames: ["w", "sc", "bi"], outputNames: ["codes", "pairs", "caps"],
-        source: """
+		source: """
 const uint g = thread_position_in_grid.x, n = thread_position_in_grid.y, at = ((n >> 5u) * uint(K / 64) + g) * 64u + (n & 31u);
 const bfloat s0 = sc[n * uint(K / 64) + g], b0 = bi[n * uint(K / 64) + g];
 pairs[at] = s0; pairs[at + 32u] = b0;
@@ -398,7 +401,7 @@ c[FACTOR(g, 3u)] = UP16(level);
 
 	/// Behind the norm's own statements: the rows pass of `Qwen4ExpAccelQ8.rowsSource` (single product, signed range) on the rounded values.
 	/// Two lanes share an octet: the even one has its first four values, the odd one goes on from there and ends with the octet's sums.
-    private static let rowsSource = """
+	private static let rowsSource = """
 {
   #define RED(v) v += simd_shuffle_xor(v, 2); v += simd_shuffle_xor(v, 4); v += simd_shuffle_xor(v, 8);
   const float4 a = float4(rounded), aa = abs(a);
@@ -411,12 +414,12 @@ c[FACTOR(g, 3u)] = UP16(level);
   float s = other.x, mass = odd ? other.y : 0.0f, sq = odd ? other.z : 0.0f, low = odd ? other.w : INFINITY, pre = 0.0f, walkP = 0.0f, walkT = 0.0f;
   _Pragma("clang loop unroll(full)")
   for (int j = 0; j < 4; ++j) {
-    sq = fma(a[j], a[j], sq); s = j == 0 && !odd ? a[0] : s + a[j]; mass += aa[j]; low = min(low, some4[j]);
-    const float cap = LSB(low) * 131072.0f; const bool deep = low > 0x1p-100f, counts = j != 0 || odd;
-    const float size = abs(s);
-    // A prefix rounds only where its products do not fit 24 bits above the lowest bit in use.
-    if (counts && !(mass * 256.0f < cap && deep)) { pre += sqrt(sq) + 0x1p-60f; walkP += size; }
-    if (counts && !(mass * 1.01f < cap && deep)) walkT += size;
+	sq = fma(a[j], a[j], sq); s = j == 0 && !odd ? a[0] : s + a[j]; mass += aa[j]; low = min(low, some4[j]);
+	const float cap = LSB(low) * 131072.0f; const bool deep = low > 0x1p-100f, counts = j != 0 || odd;
+	const float size = abs(s);
+	// A prefix rounds only where its products do not fit 24 bits above the lowest bit in use.
+	if (counts && !(mass * 256.0f < cap && deep)) { pre += sqrt(sq) + 0x1p-60f; walkP += size; }
+	if (counts && !(mass * 1.01f < cap && deep)) walkT += size;
   }
   pre += simd_shuffle_xor(pre, 1);
   // The group: its largest value, its size, and what the matrix unit's sum can lose. All partial sums stay below bound = 128 sum |x|, so a
@@ -445,22 +448,22 @@ c[FACTOR(g, 3u)] = UP16(level);
   low = min(low, simd_shuffle_xor(low, 2)); low = min(low, simd_shuffle_xor(low, 4)); low = min(low, simd_shuffle_xor(low, 8));
   if (odd) octets[m * uint(K / 8 + K / 64) + (col >> 3u)] = s;
   if ((lane & 15u) == 1u) {
-    octets[m * uint(K / 8 + K / 64) + uint(K / 8) + g] = usable ? low : 0.0f;
-    const bool whole = mass == 0.0f || (mass * 1.01f < LSB(low) * 131072.0f && low > 0x1p-100f), valid = usable && low >= 0x1p-80f;
-    // An unusable group makes its row's sums NaN: every output open.
-    ((device float4*)grp)[m * uint(K / 64) + g] = float4(valid ? sum8 : NAN, valid ? cost.x * (0x1p24f * grow) : INFINITY, valid ? cost.y * (0x1p24f * grow) : INFINITY, room);
-    device bfloat* to = lim + m * uint(LIM);
-    to[FACTOR(g, 0u)] = UP16(usable ? sqrt(ao) * grow : 0.0f);   // against |w|
-    to[FACTOR(g, 1u)] = bfloat(0.0f);
-    to[FACTOR(g, 2u)] = UP16(usable ? (2.0f * along + walk.x + walk.y) * grow : 0.0f);   // against |b|
-    to[FACTOR(g, 3u)] = UP16(usable ? (3.0f * abs(sum8) + (whole ? 0.0f : abs(sum8) + 2.0f * along + walk.y)) * grow : 0.0f);   // against |b + 128 s|
+	octets[m * uint(K / 8 + K / 64) + uint(K / 8) + g] = usable ? low : 0.0f;
+	const bool whole = mass == 0.0f || (mass * 1.01f < LSB(low) * 131072.0f && low > 0x1p-100f), valid = usable && low >= 0x1p-80f;
+	// An unusable group makes its row's sums NaN: every output open.
+	((device float4*)grp)[m * uint(K / 64) + g] = float4(valid ? sum8 : NAN, valid ? cost.x * (0x1p24f * grow) : INFINITY, valid ? cost.y * (0x1p24f * grow) : INFINITY, room);
+	device bfloat* to = lim + m * uint(LIM);
+	to[FACTOR(g, 0u)] = UP16(usable ? sqrt(ao) * grow : 0.0f);   // against |w|
+	to[FACTOR(g, 1u)] = bfloat(0.0f);
+	to[FACTOR(g, 2u)] = UP16(usable ? (2.0f * along + walk.x + walk.y) * grow : 0.0f);   // against |b|
+	to[FACTOR(g, 3u)] = UP16(usable ? (3.0f * abs(sum8) + (whole ? 0.0f : abs(sum8) + 2.0f * along + walk.y)) * grow : 0.0f);   // against |b + 128 s|
   }
 }
 """
 
 	/// x bf16 [1, W, K], grp f32 [W, G, 4], lim bf16 [W, LIM], codes int8 [N, K], pairs, caps bf16 [N, LIM] -> parts f32 [W, KP, 2, N]: a piece's sum
 	/// of sum x (s q + b) = s sum x (q - 128) + (b + 128 s) sum x over its groups, and its share of the allowance.
-    private static let productSource = """
+	private static let productSource = """
 constexpr uint G = uint(K / 64), LP = 4u * GP, C = uint(MT * NT / 32), BLOCKS_M = uint((W + MT - 1) / MT);
 const uint sg = simdgroup_index_in_threadgroup, sm = sg % uint(TM), sn = sg / uint(TM);
 const uint kp = threadgroup_position_in_grid.x, node = kp & 3u, from = (kp >> 2u) * GP;
@@ -486,14 +489,14 @@ for (uint i = from; i < from + GP; ++i) {
   op.run(ls, ys, il);
   _Pragma("clang loop unroll(full)")
   for (uint16_t c = 0; c < C / 4; ++c) {
-    const uint n = n0 + ni[c], at = ((n >> 5u) * G + g) * 64u + (n & 31u);
-    const float4 sv = float4(*(const device bfloat4*)(co + at)), bv = float4(*(const device bfloat4*)(co + at + 32u));
-    const float4 gx = ((const device float4*)grp)[(m0 + mi[c]) * G + g];
-    const float4 dg = float4(il[4 * c], il[4 * c + 1], il[4 * c + 2], il[4 * c + 3]), bp = fma(sv, 128.0f, bv);
-    const float4 paid = select(float4(gx.y), float4(gx.z), abs(dg) < gx.w);
-    const float4 t = fma(dg, sv, gx.x * bp);
-    tot[c] += t;
-    run[c] += paid * abs(sv) + fma(abs(t), 5.0f, abs(tot[c]));
+	const uint n = n0 + ni[c], at = ((n >> 5u) * G + g) * 64u + (n & 31u);
+	const float4 sv = float4(*(const device bfloat4*)(co + at)), bv = float4(*(const device bfloat4*)(co + at + 32u));
+	const float4 gx = ((const device float4*)grp)[(m0 + mi[c]) * G + g];
+	const float4 dg = float4(il[4 * c], il[4 * c + 1], il[4 * c + 2], il[4 * c + 3]), bp = fma(sv, 128.0f, bv);
+	const float4 paid = select(float4(gx.y), float4(gx.z), abs(dg) < gx.w);
+	const float4 t = fma(dg, sv, gx.x * bp);
+	tot[c] += t;
+	run[c] += paid * abs(sv) + fma(abs(t), 5.0f, abs(tot[c]));
   }
 }
 // Row factors times column factors: non-negative terms, both factors rounded up; the closing factor carries 2^-6.
@@ -530,7 +533,7 @@ for (uint16_t c = 0; c < C / 4; ++c) {
 
 	// Form `runs`. Tiles of 16 rows t and 32 outputs j, blocks of 64 columns g of a tile, LS = 96 factors of a node: 32 steps for each of three.
 	private static let runsColumns = MLXFast.metalKernel(
-        name: "qwen4_hc_front_columns_runs", inputNames: ["w", "sc", "bi"], outputNames: ["codes", "pairs", "caps"], source: """
+		name: "qwen4_hc_front_columns_runs", inputNames: ["w", "sc", "bi"], outputNames: ["codes", "pairs", "caps"], source: """
 const uint g = thread_position_in_grid.x, n = thread_position_in_grid.y, j = n & 31u, block = (n >> 5u) * uint(K / 64) + g;
 constexpr uint G = uint(K / 64), LS = uint(LIM) / 4u;
 const device uchar* c = (const device uchar*)w + n * uint(K) + g * 64u;
@@ -550,7 +553,7 @@ to[0] = UP16(sqrt(square) * grow); to[G / 4u] = UP16(abs(s) * grow); to[G / 2u] 
 	/// One physical SIMD group computes two of frontNormSource's groups.
 	/// Each reduction has the same 32 inputs, lane order and final 16 partials.
 	/// The two quartets per lane are live together only through the norm.
-    private static let pairedNormSource = """
+	private static let pairedNormSource = """
 static_assert(H == 2048, "eight pairs of 128 channels");
 const uint stream = threadgroup_position_in_grid.y, tok = threadgroup_position_in_grid.z;
 const uint sg0 = 2u * simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
@@ -562,23 +565,38 @@ for (uint q = 0u; q < 2u; ++q) {
   const uint lid = (sg0 + q) * 32u + lane;
   const size_t base = (size_t(tok) * 4 + stream) * H + lid * 4;
   const size_t branch_base = size_t(tok) * H + lid * 4;
+		  #ifdef HC_NORM_VECTORS
+		  const vec<WT, 4> ws = *(const device vec<WT, 4>*)(weight + stream * H + lid * 4u);
+		  vec<T, 4> val = *(const device vec<T, 4>*)(hyper + base);
+		  if (RESIDUAL) {
+			const vec<T, 4> mod = *(const device vec<T, 4>*)(branch + branch_base) * inject[tok * 4 + stream];
+			val = val + mod;
+			*(device vec<T, 4>*)(hidden + base) = val;
+		  }
+		  for (int i = 0; i < 4; ++i) gamma[q][i] = ws[i];
+		  #else
   for (int i = 0; i < 4; ++i) gamma[q][i] = weight[stream * H + lid * 4 + i];
+		  #endif
   float total = 0.0f;
   for (int i = 0; i < 4; ++i) {
-    T h;
-    if (RESIDUAL) {
-      T b = branch[branch_base + i];
-      T g = inject[tok * 4 + stream];
-      T weighted = b * g;
-      h = hyper[base + i] + weighted;
-      hidden[base + i] = h;
-    } else {
-      h = hyper[base + i];
-    }
-    float y = static_cast<float>(h);
-    xs[q][i] = y;
-    float sq = y * y;
-    total = sq + total;
+	T h;
+			#ifdef HC_NORM_VECTORS
+			h = val[i];
+			#else
+	if (RESIDUAL) {
+	  T b = branch[branch_base + i];
+	  T g = inject[tok * 4 + stream];
+	  T weighted = b * g;
+	  h = hyper[base + i] + weighted;
+	  hidden[base + i] = h;
+	} else {
+	  h = hyper[base + i];
+	}
+			#endif
+	float y = static_cast<float>(h);
+	xs[q][i] = y;
+	float sq = y * y;
+	total = sq + total;
   }
   float partial = simd_sum(total);
   if (lane == 0u) shared[sg0 + q] = partial;
@@ -595,26 +613,36 @@ for (uint q = 0u; q < 2u; ++q) {
   const uint lid = (sg0 + q) * 32u + lane;
   const size_t base = (size_t(tok) * 4 + stream) * H + lid * 4;
   for (int i = 0; i < 4; ++i) {
-    float scaled = xs[q][i] * r;
-    float factor = 1.0f + static_cast<float>(gamma[q][i]);
-    float out = scaled * factor;
-    normed[base + i] = static_cast<T>(out);
-    rounded[q][i] = T(out);
+	float scaled = xs[q][i] * r;
+	float factor = 1.0f + static_cast<float>(gamma[q][i]);
+	float out = scaled * factor;
+			#ifndef HC_NORM_VECTORS
+	normed[base + i] = static_cast<T>(out);
+			#endif
+	rounded[q][i] = T(out);
   }
+		  #ifdef HC_NORM_VECTORS
+		  *(device vec<T, 4>*)(normed + base) = rounded[q];
+		  #endif
 }
 
 """
 
 	/// Behind `frontNormSource`: grp f32 [tiles, G, 16], sums of x; lim bf16 [tiles, 4, 16, LS]; octets as in `rowsSource`.
-    private static let runsRowsSource = """
+	private static let runsRowsSource = """
 {
   #ifdef HC_PAIR_RUNS
   // Even lanes assemble the first group's octets, odd lanes the second's.
   // XOR distances 2, 4 and 8 below stay inside the corresponding parity.
   const bool second = (lane & 1u) != 0u;
   const uint2 first4 = as_type<uint2>(rounded[0]), last4 = as_type<uint2>(rounded[1]);
+		  #ifdef HC_BOTH_PEERS
+		  const uint2 peer_a = simd_shuffle_xor(first4, ushort(1)), peer_b = simd_shuffle_xor(last4, ushort(1));
+		  const uint4 raw = second ? uint4(peer_b, last4) : uint4(first4, peer_a);
+		  #else
   const uint2 peer = simd_shuffle_xor(second ? first4 : last4, ushort(1));
   const uint4 raw = second ? uint4(peer, last4) : uint4(first4, peer);
+		  #endif
   const uint m = tok, j = stream * uint(H / 8) + (sg0 + (lane & 1u)) * 16u + (lane >> 1u);
   const uint step = j >> 5u, g = j >> 3u, o = j & 7u;
   const bool writer = true;
@@ -649,9 +677,9 @@ for (uint q = 0u; q < 2u; ++q) {
   #define LOSES(side, unit) ((side) > 65793.0f * UNIT(unit) ? (side) : 0.0f)
   #define LOSET(side, unit) ((side) >= 16777216.0f * UNIT(unit) ? (side) : 0.0f)
   float pre = LOSES(max(p2, n2), u2) + LOSES(max(p3, n3), u3) + LOSES(max(p4, n4), u4) + LOSES(max(p5, n5), u5)
-    + LOSES(max(p6, n6), u6) + LOSES(max(p7, n7), u7) + LOSES(max(p8, n8), u8);
+	+ LOSES(max(p6, n6), u6) + LOSES(max(p7, n7), u7) + LOSES(max(p8, n8), u8);
   float walk = LOSET(max(p2, n2), u2) + LOSET(max(p3, n3), u3) + LOSET(max(p4, n4), u4) + LOSET(max(p5, n5), u5)
-    + LOSET(max(p6, n6), u6) + LOSET(max(p7, n7), u7) + LOSET(max(p8, n8), u8);
+	+ LOSET(max(p6, n6), u6) + LOSET(max(p7, n7), u7) + LOSET(max(p8, n8), u8);
   #define SUM8(v) v += simd_shuffle_xor(v, 2); v += simd_shuffle_xor(v, 4); v += simd_shuffle_xor(v, 8);
   #define HALF(v) v += simd_shuffle_xor(v, 2); v += simd_shuffle_xor(v, 4);
   float mass = p8 + n8, along = abs(s), total = s, square = dot(a, a) + dot(b, b);
@@ -672,15 +700,15 @@ for (uint q = 0u; q < 2u; ++q) {
   float cost = off == 0.0f ? 0.0f : off * as_type<float>(eh << 23u);
   SUM8(cost)
   if (o == 0u && writer) {
-    constexpr float grow = 1.0f + 0x1p-10f;
-    const bool whole = mass < 16777216.0f * UNIT(fine);
-    const float bias = 2.0f * abs(total) + abs(half_sum) + 0x1p-18f * half_mass + (whole ? 0.0f : 3.0f * along + walk);
-    // By tile, node, row, factor, step: what the product's small one reads in one piece.
-    device bfloat* to = lim + ((tile * 4u + (g & 3u)) * 16u + t) * LS + step;
-    to[0] = UP16((sqrt(ao) + (sqrt(half_square) + 0x1p-60f)) * grow);   // against |w|
-    to[G / 4u] = UP16((255.0f * pre + cost) * grow);   // against |s|
-    to[G / 2u] = UP16((along + walk + bias) * grow);   // against max(|b|, |b + 128 s|)
-    grp[(tile * G + g) * 16u + t] = total;
+	constexpr float grow = 1.0f + 0x1p-10f;
+	const bool whole = mass < 16777216.0f * UNIT(fine);
+	const float bias = 2.0f * abs(total) + abs(half_sum) + 0x1p-18f * half_mass + (whole ? 0.0f : 3.0f * along + walk);
+	// By tile, node, row, factor, step: what the product's small one reads in one piece.
+	device bfloat* to = lim + ((tile * 4u + (g & 3u)) * 16u + t) * LS + step;
+	to[0] = UP16((sqrt(ao) + (sqrt(half_square) + 0x1p-60f)) * grow);   // against |w|
+	to[G / 4u] = UP16((255.0f * pre + cost) * grow);   // against |s|
+	to[G / 2u] = UP16((along + walk + bias) * grow);   // against max(|b|, |b + 128 s|)
+	grp[(tile * G + g) * 16u + t] = total;
   }
   #ifdef HC_PAIR_RUNS
   // Two votes preserve the old 128-channel domain even on outliers.
@@ -690,15 +718,15 @@ for (uint q = 0u; q < 2u; ++q) {
   const bool odd = simd_any(!inside);
   #endif
   if (writer) {
-    octets[m * (uint(K / 8) + G) + j] = s;
-    if (o == 0u) octets[m * (uint(K / 8) + G) + uint(K / 8) + g] = odd ? 0.0f : 1.0f;   // read as the smallest size is
+	octets[m * (uint(K / 8) + G) + j] = s;
+	if (o == 0u) octets[m * (uint(K / 8) + G) + uint(K / 8) + g] = odd ? 0.0f : 1.0f;   // read as the smallest size is
   }
 }
 """
 
 	/// x bf16 [1, W, K], grp, lim, codes int8 [N / 32, G, 2, 32, 32], co, cl -> sums f32 [W, 4 RUNS, N], sizes f32 [W, 4 RUNS, N / 4], bounds f32 [W, N].
 	/// Task r * 4 + p forms run r of node p, one more the bounds.
-    private static let runsProductSource = """
+	private static let runsProductSource = """
 constexpr uint C = 4u, G = uint(K / 64), LS = 3u * G / 4u, TASKS = 4u * uint(RUNS), STEPS = G / TASKS;   // a lane holds C vectors of four outputs
 // A SIMD group forms a tile, a threadgroup neighbouring ones. The last tile of 104 rows starts early and leaves the rows before `first` to its neighbour.
 const uint sid = simdgroup_index_in_threadgroup;
@@ -713,8 +741,8 @@ ushort ni[C], mi[C]; bool alike = true;
 #define PLACES(d) alike = uint(d.get_capacity()) == 4u * C; \
   EACH { const auto at = d.get_multidimensional_index(uint16_t(4 * c)); ni[c] = ushort(at[0]); mi[c] = ushort(at[1]); } \
   EACH { alike = alike && ni[c] == ni[c & 2u] && mi[c] == mi[c & 1u]; \
-    _Pragma("clang loop unroll(full)") \
-    for (uint16_t j = 0; j < 4; ++j) { const auto at = d.get_multidimensional_index(uint16_t(4 * c + j)); alike = alike && uint(at[0]) == ni[c] + j && uint(at[1]) == mi[c]; } }
+	_Pragma("clang loop unroll(full)") \
+	for (uint16_t j = 0; j < 4; ++j) { const auto at = d.get_multidimensional_index(uint16_t(4 * c + j)); alike = alike && uint(at[0]) == ni[c] + j && uint(at[1]) == mi[c]; } }
 if (task == TASKS) {
   // Row factors times column factors, all four nodes.
   using LT = tensor<device bfloat, extents<int32_t, int(LS), 16>, tensor_inline>; using ZT = tensor<device bfloat, extents<int32_t, int(LS), 32>, tensor_inline>;
@@ -724,10 +752,10 @@ if (task == TASKS) {
   PLACES(d)
   float4 all[C]; EACH all[c] = 0.0f;
   for (uint p = 0; p < 4u; ++p) {
-    LT rows(const_cast<device bfloat*>(lim) + (tile * 4u + p) * 16u * LS, extents<int32_t, int(LS), 16>());
-    ZT columns(const_cast<device bfloat*>(cl) + (nt * 4u + p) * 32u * LS, extents<int32_t, int(LS), 32>());
-    op.run(rows, columns, d);
-    EACH all[c] += FOUR(d);
+	LT rows(const_cast<device bfloat*>(lim) + (tile * 4u + p) * 16u * LS, extents<int32_t, int(LS), 16>());
+	ZT columns(const_cast<device bfloat*>(cl) + (nt * 4u + p) * 32u * LS, extents<int32_t, int(LS), 32>());
+	op.run(rows, columns, d);
+	EACH all[c] += FOUR(d);
   }
   EACH { const uint m = m0 + mi[c]; if (m >= first) *(device float4*)(bounds + m * uint(N) + nt * 32u + ni[c]) = all[c] + (alike ? 0.0f : INFINITY); }
   return;
@@ -743,22 +771,22 @@ _Pragma("clang loop unroll(disable)")
 for (uint i = from; i < from + STEPS; ++i) {
   const uint g = 4u * i + node, block = nt * G + g;
   #define RUN(h) { \
-    AT rows(const_cast<device bfloat*>(x) + m0 * uint(K) + g * 64u + (h) * 32u, extents<int32_t, 32, 16>(), array<int32_t, 2>{1, K}); \
-    YT columns(const_cast<device int8_t*>(codes) + block * 2048u + (h) * 1024u, extents<int32_t, 32, 32>()); \
-    op.run(rows, columns, d); }
+	AT rows(const_cast<device bfloat*>(x) + m0 * uint(K) + g * 64u + (h) * 32u, extents<int32_t, 32, 16>(), array<int32_t, 2>{1, K}); \
+	YT columns(const_cast<device int8_t*>(codes) + block * 2048u + (h) * 1024u, extents<int32_t, 32, 32>()); \
+	op.run(rows, columns, d); }
   RUN(0u)
   float4 s[2], bp[2]; float gx[2];
   _Pragma("clang loop unroll(full)")
   for (uint h = 0; h < 2u; ++h) {
-    const device bfloat* pair = co + block * 64u + ni[2u * h];
-    s[h] = float4(*(const device bfloat4*)pair); bp[h] = fma(s[h], 128.0f, float4(*(const device bfloat4*)(pair + 32)));
-    gx[h] = grp[(tile * G + g) * 16u + mi[h]];
+	const device bfloat* pair = co + block * 64u + ni[2u * h];
+	s[h] = float4(*(const device bfloat4*)pair); bp[h] = fma(s[h], 128.0f, float4(*(const device bfloat4*)(pair + 32)));
+	gx[h] = grp[(tile * G + g) * 16u + mi[h]];
   }
   EACH tot[c] = fma(FOUR(d), s[c >> 1u], tot[c]);
   RUN(1u)
   EACH {
-    tot[c] = fma(gx[c & 1u], bp[c >> 1u], fma(FOUR(d), s[c >> 1u], tot[c]));
-    const float4 z = abs(tot[c]); most[c] = fma(max(max(z.x, z.y), max(z.z, z.w)), 3.0f, most[c]);
+	tot[c] = fma(gx[c & 1u], bp[c >> 1u], fma(FOUR(d), s[c >> 1u], tot[c]));
+	const float4 z = abs(tot[c]); most[c] = fma(max(max(z.x, z.y), max(z.z, z.w)), 3.0f, most[c]);
   }
 }
 EACH {
@@ -773,7 +801,7 @@ EACH {
 	/// From `133958f7` (akki-rock05): the open outputs' list in two halves, one barrier for both, and six SIMD groups at 104 rows.
 	/// `DARKBLOOM_QWEN4_HC_HALF_LISTS=0`: no.
 	private static let halfLists = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_HALF_LISTS")
-    private static let closeSource = """
+	private static let closeSource = """
 const uint lane = thread_index_in_simdgroup, sid = simdgroup_index_in_threadgroup, me = sid * 32u + lane, m = threadgroup_position_in_grid.x;
 constexpr uint P = uint(K / 256), SGS = uint(STRIPS), FOURS = uint(N) / 4u, G = uint(K / 64), TAKE = 2u;
 static_assert(FOURS <= SGS * 32u && KP % 4u == 0u, "layout");
@@ -793,12 +821,12 @@ if (me < FOURS) {
   // The runs of each node: every sum that joins two is charged with its size, the node once more for the engine's own rounding.
   _Pragma("clang loop unroll(full)")
   for (uint p = 0; p < 4u; ++p) {
-    float4 s = ((const device float4*)(sums + (m * TASKS + p) * uint(N)))[me]; size += sizes[(m * TASKS + p) * uint(N / 4) + me];
-    _Pragma("clang loop unroll(full)")
-    for (uint at = m * TASKS + 4u + p; at < (m + 1u) * TASKS; at += 4u) {
-      s += ((const device float4*)(sums + at * uint(N)))[me]; size += sizes[at * uint(N / 4) + me] + abs(s);
-    }
-    node[p] = s; size += abs(s);
+	float4 s = ((const device float4*)(sums + (m * TASKS + p) * uint(N)))[me]; size += sizes[(m * TASKS + p) * uint(N / 4) + me];
+	_Pragma("clang loop unroll(full)")
+	for (uint at = m * TASKS + 4u + p; at < (m + 1u) * TASKS; at += 4u) {
+	  s += ((const device float4*)(sums + at * uint(N)))[me]; size += sizes[at * uint(N / 4) + me] + abs(s);
+	}
+	node[p] = s; size += abs(s);
   }
   // The engine's last two levels, in both orders, and once more the output for V - d and V + d.
   const float4 a = node[0] + node[1], b = node[2] + node[3], tot = a + b;
@@ -815,9 +843,9 @@ if (me < FOURS) {
   // The pieces of each node, then the engine's last two levels. Every sum formed here is charged with its size.
   _Pragma("clang loop unroll(full)")
   for (uint p = 0; p < 4u; ++p) {
-    v[p] = pt[p * uint(2 * N / 4)]; d += pt[p * uint(2 * N / 4) + uint(N / 4)];
-    _Pragma("clang loop unroll(full)")
-    for (uint h = 4u; h < KP; h += 4u) { v[p] += pt[(p + h) * uint(2 * N / 4)]; d += pt[(p + h) * uint(2 * N / 4) + uint(N / 4)] + abs(v[p]); }
+	v[p] = pt[p * uint(2 * N / 4)]; d += pt[p * uint(2 * N / 4) + uint(N / 4)];
+	_Pragma("clang loop unroll(full)")
+	for (uint h = 4u; h < KP; h += 4u) { v[p] += pt[(p + h) * uint(2 * N / 4)]; d += pt[(p + h) * uint(2 * N / 4) + uint(N / 4)] + abs(v[p]); }
   }
   const float4 a = v[0] + v[1], b = v[2] + v[3], tot = a + b;
   d = ((1.0f + 0x1p-6f) * 0x1p-24f) * (d + abs(a) + abs(b) + 2.0f * abs(tot));
@@ -859,50 +887,50 @@ if (total != 0u) {
   #endif
   threadgroup bfloat* act = (threadgroup bfloat*)acts;
   if (fits) {
-    // As `Qwen4ExpAccelQ8.strideSource`: a code c is the half c 2^-24, exact, and the scale takes 2^24 back. No value here is subnormal.
-    constexpr float back = 0x1p24f;
-    for (uint b0 = sid * TAKE; b0 < total; b0 += TAKE * SGS) {
-      uint to[TAKE]; float sum[TAKE];
-      _Pragma("clang loop unroll(full)")
-      for (uint r = 0; r < TAKE; ++r) { to[r] = uint(LISTED((b0 + r < total ? b0 + r : b0))); sum[r] = 0.0f; }
-      _Pragma("clang loop unroll_count(4)")
-      for (uint i = 0; i < P; ++i) {
-        const uint4 xw = xr[i * 32u + lane]; const bfloat4 a = as_type<bfloat4>(xw.xy), b = as_type<bfloat4>(xw.zw);
-        const float sm = octet[i * 32u + lane];
-        _Pragma("clang loop unroll(full)")
-        for (uint r = 0; r < TAKE; ++r) {
-          const uint2 ww = CODES(to[r] * uint(K) + i * 256u + lane * 8u);
-          const uint2 even = ww & 0x00FF00FFu, odd = (ww >> 8u) & 0x00FF00FFu;
-          const half2 h0 = as_type<half2>(even.x), h1 = as_type<half2>(odd.x), h2 = as_type<half2>(even.y), h3 = as_type<half2>(odd.y);
-          float q = float(a.x) * float(h0.x); q = fma(float(a.y), float(h1.x), q); q = fma(float(a.z), float(h0.y), q); q = fma(float(a.w), float(h1.y), q);
-          q = fma(float(b.x), float(h2.x), q); q = fma(float(b.y), float(h3.x), q); q = fma(float(b.z), float(h2.y), q); q = fma(float(b.w), float(h3.y), q);
-          const uint c = to[r] * G + i * 4u + (lane >> 3u);
-          sum[r] += fma(float(sc[c]) * back, q, sm * float(bi[c]));
-        }
-      }
-      // The closing tree for two outputs at once: the lanes of a pair each keep one.
-      const bool upper = (lane & 1u) != 0u;
-      float v = (upper ? sum[1] : sum[0]) + simd_shuffle_xor(upper ? sum[0] : sum[1], ushort(1));
-      _Pragma("clang loop unroll(full)")
-      for (uint b = TAKE; b < 32u; b *= 2) v += simd_shuffle_xor(v, ushort(b));
-      if (lane < TAKE && b0 + lane < total) act[to[lane]] = bfloat(v);
-    }
+	// As `Qwen4ExpAccelQ8.strideSource`: a code c is the half c 2^-24, exact, and the scale takes 2^24 back. No value here is subnormal.
+	constexpr float back = 0x1p24f;
+	for (uint b0 = sid * TAKE; b0 < total; b0 += TAKE * SGS) {
+	  uint to[TAKE]; float sum[TAKE];
+	  _Pragma("clang loop unroll(full)")
+	  for (uint r = 0; r < TAKE; ++r) { to[r] = uint(LISTED((b0 + r < total ? b0 + r : b0))); sum[r] = 0.0f; }
+	  _Pragma("clang loop unroll_count(4)")
+	  for (uint i = 0; i < P; ++i) {
+		const uint4 xw = xr[i * 32u + lane]; const bfloat4 a = as_type<bfloat4>(xw.xy), b = as_type<bfloat4>(xw.zw);
+		const float sm = octet[i * 32u + lane];
+		_Pragma("clang loop unroll(full)")
+		for (uint r = 0; r < TAKE; ++r) {
+		  const uint2 ww = CODES(to[r] * uint(K) + i * 256u + lane * 8u);
+		  const uint2 even = ww & 0x00FF00FFu, odd = (ww >> 8u) & 0x00FF00FFu;
+		  const half2 h0 = as_type<half2>(even.x), h1 = as_type<half2>(odd.x), h2 = as_type<half2>(even.y), h3 = as_type<half2>(odd.y);
+		  float q = float(a.x) * float(h0.x); q = fma(float(a.y), float(h1.x), q); q = fma(float(a.z), float(h0.y), q); q = fma(float(a.w), float(h1.y), q);
+		  q = fma(float(b.x), float(h2.x), q); q = fma(float(b.y), float(h3.x), q); q = fma(float(b.z), float(h2.y), q); q = fma(float(b.w), float(h3.y), q);
+		  const uint c = to[r] * G + i * 4u + (lane >> 3u);
+		  sum[r] += fma(float(sc[c]) * back, q, sm * float(bi[c]));
+		}
+	  }
+	  // The closing tree for two outputs at once: the lanes of a pair each keep one.
+	  const bool upper = (lane & 1u) != 0u;
+	  float v = (upper ? sum[1] : sum[0]) + simd_shuffle_xor(upper ? sum[0] : sum[1], ushort(1));
+	  _Pragma("clang loop unroll(full)")
+	  for (uint b = TAKE; b < 32u; b *= 2) v += simd_shuffle_xor(v, ushort(b));
+	  if (lane < TAKE && b0 + lane < total) act[to[lane]] = bfloat(v);
+	}
   } else {
-    for (uint b0 = sid; b0 < total; b0 += SGS) {
-      const uint to = uint(LISTED(b0)); float sum = 0.0f;
-      for (uint i = 0; i < P; ++i) {
-        const uint4 xw = xr[i * 32u + lane]; const float4 a = float4(as_type<bfloat4>(xw.xy)), b = float4(as_type<bfloat4>(xw.zw));
-        const uint2 ww = CODES(to * uint(K) + i * 256u + lane * 8u);
-        const float4 ca = float4(as_type<uchar4>(ww.x)), cb = float4(as_type<uchar4>(ww.y));
-        // Fused, as MLX's own sum is: from |x| of about 2^120 on x c alone can overflow, and a product rounded by itself gave NaN for its infinity.
-        float q = a.x * ca.x; q = fma(a.y, ca.y, q); q = fma(a.z, ca.z, q); q = fma(a.w, ca.w, q);
-        q = fma(b.x, cb.x, q); q = fma(b.y, cb.y, q); q = fma(b.z, cb.z, q); q = fma(b.w, cb.w, q);
-        const uint c = to * G + i * 4u + (lane >> 3u);
-        sum += fma(float(sc[c]), q, octet[i * 32u + lane] * float(bi[c]));
-      }
-      sum += simd_shuffle_xor(sum, 1); sum += simd_shuffle_xor(sum, 2); sum += simd_shuffle_xor(sum, 4); sum += simd_shuffle_xor(sum, 8); sum += simd_shuffle_xor(sum, 16);
-      if (lane == 0u) act[to] = bfloat(sum);
-    }
+	for (uint b0 = sid; b0 < total; b0 += SGS) {
+	  const uint to = uint(LISTED(b0)); float sum = 0.0f;
+	  for (uint i = 0; i < P; ++i) {
+		const uint4 xw = xr[i * 32u + lane]; const float4 a = float4(as_type<bfloat4>(xw.xy)), b = float4(as_type<bfloat4>(xw.zw));
+		const uint2 ww = CODES(to * uint(K) + i * 256u + lane * 8u);
+		const float4 ca = float4(as_type<uchar4>(ww.x)), cb = float4(as_type<uchar4>(ww.y));
+		// Fused, as MLX's own sum is: from |x| of about 2^120 on x c alone can overflow, and a product rounded by itself gave NaN for its infinity.
+		float q = a.x * ca.x; q = fma(a.y, ca.y, q); q = fma(a.z, ca.z, q); q = fma(a.w, ca.w, q);
+		q = fma(b.x, cb.x, q); q = fma(b.y, cb.y, q); q = fma(b.z, cb.z, q); q = fma(b.w, cb.w, q);
+		const uint c = to * G + i * 4u + (lane >> 3u);
+		sum += fma(float(sc[c]), q, octet[i * 32u + lane] * float(bi[c]));
+	  }
+	  sum += simd_shuffle_xor(sum, 1); sum += simd_shuffle_xor(sum, 2); sum += simd_shuffle_xor(sum, 4); sum += simd_shuffle_xor(sum, 8); sum += simd_shuffle_xor(sum, 16);
+	  if (lane == 0u) act[to] = bfloat(sum);
+	}
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }

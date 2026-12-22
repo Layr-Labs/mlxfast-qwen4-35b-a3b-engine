@@ -5020,6 +5020,21 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
 		return windows
 	}
 
+	/// `DARKBLOOM_QWEN4_MTP_OPENING_LEAD_OMISSION=0`: the opening's lead is built for the plain continuation alone.
+	static let openingLeadOmission = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_OPENING_LEAD_OMISSION")
+
+	package func predictWindowsAfterOmission(
+		requestState: any CBv2MTPRequestState, width: Int, stopTokens: Set<Int>
+	) -> [[Int]] {
+		guard Self.openingLeadOmission, Self.omitCopyToken, width <= Self.postBreakMaximumWidth,
+			let state = requestState as? RequestState, !state.isReleased,
+			state.delayedPrime, state.delayedCurrent != nil, state.delayedWindows.isEmpty,
+			let copy = state.contextCopy, copy.count == state.committedHostEnd
+		else { return [] }
+		return copy.windowsAfterOmission(drafts: state.roundCopy, width: width, margin: Self.wideSeamMargin)
+			.filter { !$0.contains(where: stopTokens.contains) }
+	}
+
 	/// `bonus`: the opening's bonus, read. Only the projected opening takes it:
 	/// its window is then named from the sources that continue with the drafts
 	/// and that bonus, all of which must agree. `choices`: called instead of naming
@@ -5388,7 +5403,7 @@ inline void fs_upd(float sc, const thread float* v, thread float& ms, thread flo
 	name: "qwen4_mtp_fullseq_direct_sdpa",
 	inputNames: ["xq","xk","xv","gate","k_buf","v_buf","meta","sel_row","previous","scale","wq","wk","eps","log_base"],
 	outputNames: ["out","fence"],
-    source: """
+	source: """
 constexpr int BN=32, BDP=33, D=256, HQ=16, GQA=8, ROT=64, HALF=32;
 threadgroup float outputs[RB][BN*BDP], max_s[BN], sum_s[BN];
 alignas(16) threadgroup T qrow[D], krow[4][D];
@@ -5406,31 +5421,31 @@ if (int(sg)<=qL) {
   {
 #pragma clang fp reassociate(off)
 #pragma clang fp contract(off)
-    for (int blk=0;blk<2;++blk) for (int i2=0;i2<4;++i2) { int idx=blk*128+int(lid)*4+i2; float v0=float(isq?xq[base+idx*step]:xk[base+idx*step]); vals[blk*4+i2]=v0; tot=(v0*v0)+tot; }
-    tot=0.0f+tot;
+	for (int blk=0;blk<2;++blk) for (int i2=0;i2<4;++i2) { int idx=blk*128+int(lid)*4+i2; float v0=float(isq?xq[base+idx*step]:xk[base+idx*step]); vals[blk*4+i2]=v0; tot=(v0*v0)+tot; }
+	tot=0.0f+tot;
   }
   tot=simd_sum(tot); T nrm[8], pt[4];
   {
 #pragma clang fp reassociate(off)
 #pragma clang fp contract(off)
-    float inv=metal::precise::rsqrt(tot*(1.0f/256.0f)+eps[0]);
-    for (int e=0;e<8;++e) nrm[e]=static_cast<T>((vals[e]*inv)*(1.0f+wvs[e]));
+	float inv=metal::precise::rsqrt(tot*(1.0f/256.0f)+eps[0]);
+	for (int e=0;e<8;++e) nrm[e]=static_cast<T>((vals[e]*inv)*(1.0f+wvs[e]));
   }
   threadgroup T* row=isq?qrow:krow[sg-1];
   for (int i2=0;i2<4;++i2) pt[i2]=as_type<T>(simd_shuffle_down(as_type<ushort>(nrm[i2]),ushort(8)));
   for (int blk=0;blk<2;++blk) for (int i2=0;i2<4;++i2) {
-    int d=blk*128+int(lid)*4+i2;
-    if (d>=ROT) row[d]=nrm[blk*4+i2];
-    else if (d<HALF) { float x1=float(nrm[i2]), x2=float(pt[i2]); row[d]=static_cast<T>(x1*ct[i2]-x2*st[i2]); row[d+HALF]=static_cast<T>(x1*st[i2]+x2*ct[i2]); }
+	int d=blk*128+int(lid)*4+i2;
+	if (d>=ROT) row[d]=nrm[blk*4+i2];
+	else if (d<HALF) { float x1=float(nrm[i2]), x2=float(pt[i2]); row[d]=static_cast<T>(x1*ct[i2]-x2*st[i2]); row[d+HALF]=static_cast<T>(x1*st[i2]+x2*ct[i2]); }
   }
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 if (gy==0 && (qh%GQA)==0) {
   int64_t vs1=xv_strides[1], vs2=xv_strides[2], vs3=xv_strides[3];
   for (int vi=int(lin);vi<qL*32;vi+=1024) {
-    int vd=vi&31, wt=vi>>5; size_t dst=(size_t(kvh)*size_t(cap)+size_t(fr+wt))*D+size_t(vd)*8;
-    *((device uint4*)(k_buf+dst))=*((const threadgroup uint4*)(&krow[wt][vd*8]));
-    fs_c8<T>(v_buf+dst,xv,int64_t(wt)*vs1+int64_t(kvh)*vs2+int64_t(vd*8)*vs3,vs3);
+	int vd=vi&31, wt=vi>>5; size_t dst=(size_t(kvh)*size_t(cap)+size_t(fr+wt))*D+size_t(vd)*8;
+	*((device uint4*)(k_buf+dst))=*((const threadgroup uint4*)(&krow[wt][vd*8]));
+	fs_c8<T>(v_buf+dst,xv,int64_t(wt)*vs1+int64_t(kvh)*vs2+int64_t(vd*8)*vs3,vs3);
   }
   if (qh==0 && lin==0) fence[0]=previous[0]+1;
 }

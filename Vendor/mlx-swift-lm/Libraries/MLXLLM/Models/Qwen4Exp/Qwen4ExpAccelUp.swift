@@ -298,7 +298,7 @@ enum Qwen4ExpAccelUp {
 		outputNames: ["mixed", "injection"], source: togetherSource,
 		header: "using namespace metal;\n" + Qwen4ExpLaneSums.header + own, ensureRowContiguous: true)
 
-    private static let own = """
+	private static let own = """
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace mpp::tensor_ops;
@@ -308,7 +308,7 @@ inline bfloat4 up_gates(bfloat4 x, const device bfloat* gate) { const ushort4 u 
 """
 
 	/// The single form as in `b9fef709`: nothing is shared between the SIMD groups of a threadgroup. Sizes and second pass as in `mainSource`.
-    private static let togetherSource = """
+	private static let togetherSource = """
 const uint lane = thread_index_in_simdgroup, own_tile = simdgroup_index_in_threadgroup;
 // 104 rows are no whole number of tiles: the last one starts eight rows early and leaves the rows before `from` to its neighbour.
 const uint below = threadgroup_position_in_grid.x * uint(TOGETHER) + own_tile % uint(TOGETHER);
@@ -339,17 +339,17 @@ uint count = 0u; bool every = false;
   bool placed = simd_all(uint(il.get_capacity()) == C && uint(ib.get_capacity()) == C);
   if (placed) _Pragma("clang loop unroll(full)")
   for (uint16_t c = 0; c < C / 4; ++c) {
-    const auto at = il.get_multidimensional_index(uint16_t(4 * c));
-    tot[c] = 0.0f; run[c] = 0.0f; ni[c] = ushort(at[0]); mi[c] = ushort(at[1]);
-    placed = placed && (ni[c] & 3u) == 0u && ni[c] < uint(NT) && mi[c] < uint(MT);
-    _Pragma("clang loop unroll(full)")
-    for (uint16_t j = 0; j < 4; ++j) {
-      const uint16_t i = 4 * c + j;
-      placed = placed && il.is_valid_element(i) && ib.is_valid_element(i);
-      const auto a = il.get_multidimensional_index(i), d = ib.get_multidimensional_index(i);
-      placed = placed && uint(a[0]) == uint(ni[c]) + j && uint(a[1]) == uint(mi[c])
-        && uint(d[0]) == uint(a[0]) && uint(d[1]) == uint(a[1]);
-    }
+	const auto at = il.get_multidimensional_index(uint16_t(4 * c));
+	tot[c] = 0.0f; run[c] = 0.0f; ni[c] = ushort(at[0]); mi[c] = ushort(at[1]);
+	placed = placed && (ni[c] & 3u) == 0u && ni[c] < uint(NT) && mi[c] < uint(MT);
+	_Pragma("clang loop unroll(full)")
+	for (uint16_t j = 0; j < 4; ++j) {
+	  const uint16_t i = 4 * c + j;
+	  placed = placed && il.is_valid_element(i) && ib.is_valid_element(i);
+	  const auto a = il.get_multidimensional_index(i), d = ib.get_multidimensional_index(i);
+	  placed = placed && uint(a[0]) == uint(ni[c]) + j && uint(a[1]) == uint(mi[c])
+		&& uint(d[0]) == uint(a[0]) && uint(d[1]) == uint(a[1]);
+	}
   }
   // Results in other places: nothing below reads or stores them, and every value goes through the reference's order.
   every = ALL != 0 || !simd_all(placed);
@@ -358,34 +358,34 @@ uint count = 0u; bool every = false;
   if (!every) {
   _Pragma("clang loop unroll(disable)")
   for (int g = 0; g < K / 64; ++g) {
-    auto ls = L.template slice<64, MT>(g * 64, 0); auto ys = Y.template slice<64, NT>(g * 64, 0);
-    op.run(ls, ys, il);
-    _Pragma("clang loop unroll(full)")
-    for (uint16_t c = 0; c < C / 4; ++c) {
-      const uint n = n0 + ni[c], at = ((n >> 5u) * uint(K / 64) + uint(g)) * 64u + (n & 31u);
-      const float4 sv = float4(*(const device bfloat4*)(pairs + at)), bv = float4(*(const device bfloat4*)(pairs + at + 32u));
-      const float2 gx = ((const device float2*)grp)[(m0 + mi[c]) * uint(K / 64) + uint(g)];
-      // sum x (s q + b) = s sum x (q - 128) + (b + 128 s) sum x
-      const float4 bp = fma(sv, 128.0f, bv);
-      const float4 dg = float4(il[4 * c], il[4 * c + 1], il[4 * c + 2], il[4 * c + 3]);
-      const float4 t = fma(dg, sv, gx.x * bp);
-      tot[c] += t;
-      float4 size = fma(abs(t), 5.0f, abs(tot[c]));
-      size += gx.y * abs(sv);   // what the product itself can lose, from the rows pass
-      run[c] += LARGEST(size);
-    }
+	auto ls = L.template slice<64, MT>(g * 64, 0); auto ys = Y.template slice<64, NT>(g * 64, 0);
+	op.run(ls, ys, il);
+	_Pragma("clang loop unroll(full)")
+	for (uint16_t c = 0; c < C / 4; ++c) {
+	  const uint n = n0 + ni[c], at = ((n >> 5u) * uint(K / 64) + uint(g)) * 64u + (n & 31u);
+	  const float4 sv = float4(*(const device bfloat4*)(pairs + at)), bv = float4(*(const device bfloat4*)(pairs + at + 32u));
+	  const float2 gx = ((const device float2*)grp)[(m0 + mi[c]) * uint(K / 64) + uint(g)];
+	  // sum x (s q + b) = s sum x (q - 128) + (b + 128 s) sum x
+	  const float4 bp = fma(sv, 128.0f, bv);
+	  const float4 dg = float4(il[4 * c], il[4 * c + 1], il[4 * c + 2], il[4 * c + 3]);
+	  const float4 t = fma(dg, sv, gx.x * bp);
+	  tot[c] += t;
+	  float4 size = fma(abs(t), 5.0f, abs(tot[c]));
+	  size += gx.y * abs(sv);   // what the product itself can lose, from the rows pass
+	  run[c] += LARGEST(size);
+	}
   }
   bop.run(ps, zs, ib);
   _Pragma("clang loop unroll(full)")
   for (uint16_t c = 0; c < C / 4; ++c) {
-    const float4 d = ((1.0f + 0x1p-6f) * 0x1p-24f) * (run[c] + abs(tot[c]) + float4(ib[4 * c], ib[4 * c + 1], ib[4 * c + 2], ib[4 * c + 3]));
-    // Only the gate of the bf16 value goes on. It never falls as its argument rises (checked for every bf16 number at load), so where
-    // both ends of the allowance have the same gate, the reference's value has that gate too.
-    const bfloat4 a = bfloat4(tot[c] - d), b = bfloat4(tot[c] + d), ga = up_gates(a, gate);
-    const bool4 one = a == b;
-    const bool4 same = (all(one) ? one : ga == up_gates(b, gate)) && isfinite(d) && isfinite(a) && isfinite(b) && abs(tot[c]) > 0x1p-60f;
-    *(threadgroup bfloat4*)(gates + uint(mi[c]) * uint(NT) + ni[c]) = ga;
-    marks |= m0 + mi[c] < from ? 0u : ((same.x ? 0u : 1u) | (same.y ? 0u : 2u) | (same.z ? 0u : 4u) | (same.w ? 0u : 8u)) << (4u * c);
+	const float4 d = ((1.0f + 0x1p-6f) * 0x1p-24f) * (run[c] + abs(tot[c]) + float4(ib[4 * c], ib[4 * c + 1], ib[4 * c + 2], ib[4 * c + 3]));
+	// Only the gate of the bf16 value goes on. It never falls as its argument rises (checked for every bf16 number at load), so where
+	// both ends of the allowance have the same gate, the reference's value has that gate too.
+	const bfloat4 a = bfloat4(tot[c] - d), b = bfloat4(tot[c] + d), ga = up_gates(a, gate);
+	const bool4 one = a == b;
+	const bool4 same = (all(one) ? one : ga == up_gates(b, gate)) && isfinite(d) && isfinite(a) && isfinite(b) && abs(tot[c]) > 0x1p-60f;
+	*(threadgroup bfloat4*)(gates + uint(mi[c]) * uint(NT) + ni[c]) = ga;
+	marks |= m0 + mi[c] < from ? 0u : ((same.x ? 0u : 1u) | (same.y ? 0u : 2u) | (same.z ? 0u : 4u) | (same.w ? 0u : 8u)) << (4u * c);
   }
   }
   const uint own = popcount(marks); uint to = simd_prefix_exclusive_sum(own);
@@ -399,19 +399,19 @@ for (uint k = 0; k < count; k += 4u) {
   float acc[4]; ushort to[4];
   _Pragma("clang loop unroll(full)")
   for (uint i = 0; i < 4u; ++i) {
-    const uint at = min(k + i, count - 1u);
-    to[i] = every ? ushort(at) : open[at];
-    const uint m = m0 + to[i] / uint(NT), n = n0 + to[i] % uint(NT);
-    const uint4 xw = *(const device uint4*)(act + m * uint(K) + lane * 8u);
-    const float4 xa = float4(as_type<bfloat4>(xw.xy)), xc = float4(as_type<bfloat4>(xw.zw));
-    const uint2 ww = *(const device uint2*)(codes + n * uint(K) + lane * 8u) ^ 0x80808080u;
-    // Fused, as in `mainSource`.
-    const float4 ca = float4(as_type<uchar4>(ww.x)), cb = float4(as_type<uchar4>(ww.y));
-    float q = xa.x * ca.x; q = fma(xa.y, ca.y, q); q = fma(xa.z, ca.z, q); q = fma(xa.w, ca.w, q);
-    q = fma(xc.x, cb.x, q); q = fma(xc.y, cb.y, q); q = fma(xc.z, cb.z, q); q = fma(xc.w, cb.w, q);
-    float s = 0; s += xa.x; s += xa.y; s += xa.z; s += xa.w; s += xc.x; s += xc.y; s += xc.z; s += xc.w;
-    const uint c0 = ((n >> 5u) * uint(K / 64) + (lane >> 3u)) * 64u + (n & 31u);
-    acc[i] = 0.0f + fma(float(pairs[c0]), q, s * float(pairs[c0 + 32u]));
+	const uint at = min(k + i, count - 1u);
+	to[i] = every ? ushort(at) : open[at];
+	const uint m = m0 + to[i] / uint(NT), n = n0 + to[i] % uint(NT);
+	const uint4 xw = *(const device uint4*)(act + m * uint(K) + lane * 8u);
+	const float4 xa = float4(as_type<bfloat4>(xw.xy)), xc = float4(as_type<bfloat4>(xw.zw));
+	const uint2 ww = *(const device uint2*)(codes + n * uint(K) + lane * 8u) ^ 0x80808080u;
+	// Fused, as in `mainSource`.
+	const float4 ca = float4(as_type<uchar4>(ww.x)), cb = float4(as_type<uchar4>(ww.y));
+	float q = xa.x * ca.x; q = fma(xa.y, ca.y, q); q = fma(xa.z, ca.z, q); q = fma(xa.w, ca.w, q);
+	q = fma(xc.x, cb.x, q); q = fma(xc.y, cb.y, q); q = fma(xc.z, cb.z, q); q = fma(xc.w, cb.w, q);
+	float s = 0; s += xa.x; s += xa.y; s += xa.z; s += xa.w; s += xc.x; s += xc.y; s += xc.z; s += xc.w;
+	const uint c0 = ((n >> 5u) * uint(K / 64) + (lane >> 3u)) * 64u + (n & 31u);
+	acc[i] = 0.0f + fma(float(pairs[c0]), q, s * float(pairs[c0 + 32u]));
   }
   const bfloat value = bfloat(qwen4_lane_sum<4>(acc, lane));
   if (lane < 4u && k + lane < count) gates[to[lane]] = gate[as_type<ushort>(value)];
@@ -427,7 +427,7 @@ if (lane < uint(MT * NT / 16) && m >= from) {
   bfloat4 g[4];
   _Pragma("clang loop unroll(full)")
   for (uint s = 0; s < 4u; ++s)
-    g[s] = *(const threadgroup bfloat4*)(gates + base + s * 8u) * *(const device bfloat4*)(normed + m * 8192u + s * 2048u + col) + bfloat(0);
+	g[s] = *(const threadgroup bfloat4*)(gates + base + s * 8u) * *(const device bfloat4*)(normed + m * 8192u + s * 2048u + col) + bfloat(0);
   *(device bfloat4*)(mixed + m * 2048u + col) = (g[3] + (g[2] + (g[1] + g[0]))) * bfloat(0.25f);
 }
 if (n0 == 0u) for (uint a = lane; a < uint(MT * 4); a += 32u) {
@@ -436,7 +436,7 @@ if (n0 == 0u) for (uint a = lane; a < uint(MT * 4); a += 32u) {
 }
 """
 
-    private static let mainSource = """
+	private static let mainSource = """
 const uint lane = thread_index_in_simdgroup, sid = simdgroup_index_in_threadgroup, me = sid * 32u + lane;
 // 104 rows are no whole number of tiles: the last one starts eight rows early and leaves the rows before `from` to its neighbour.
 const uint from = threadgroup_position_in_grid.x * uint(MT), m0 = min(from, uint(W - MT)), n0 = threadgroup_position_in_grid.y * uint(NT);
@@ -474,17 +474,17 @@ ushort where[MT * NT / (128 * SG)];
   bool placed = simd_all(uint(ih.get_capacity()) == C && uint(il.get_capacity()) == C && uint(ib.get_capacity()) == C);
   if (placed) _Pragma("clang loop unroll(full)")
   for (uint16_t c = 0; c < C / 4; ++c) {
-    const auto at = ih.get_multidimensional_index(uint16_t(4 * c));
-    tot[c] = 0.0f; run[c] = 0.0f; ni[c] = ushort(at[0]); mi[c] = ushort(at[1]);
-    placed = placed && (ni[c] & 3u) == 0u && ni[c] < uint(NT) && mi[c] < uint(MT);
-    _Pragma("clang loop unroll(full)")
-    for (uint16_t j = 0; j < 4; ++j) {
-      const uint16_t i = 4 * c + j;
-      placed = placed && ih.is_valid_element(i) && il.is_valid_element(i) && ib.is_valid_element(i);
-      const auto a = ih.get_multidimensional_index(i), b = il.get_multidimensional_index(i), d = ib.get_multidimensional_index(i);
-      placed = placed && uint(a[0]) == uint(ni[c]) + j && uint(a[1]) == uint(mi[c]) && uint(b[0]) == uint(a[0]) && uint(b[1]) == uint(a[1])
-        && uint(d[0]) == uint(a[0]) && uint(d[1]) == uint(a[1]);
-    }
+	const auto at = ih.get_multidimensional_index(uint16_t(4 * c));
+	tot[c] = 0.0f; run[c] = 0.0f; ni[c] = ushort(at[0]); mi[c] = ushort(at[1]);
+	placed = placed && (ni[c] & 3u) == 0u && ni[c] < uint(NT) && mi[c] < uint(MT);
+	_Pragma("clang loop unroll(full)")
+	for (uint16_t j = 0; j < 4; ++j) {
+	  const uint16_t i = 4 * c + j;
+	  placed = placed && ih.is_valid_element(i) && il.is_valid_element(i) && ib.is_valid_element(i);
+	  const auto a = ih.get_multidimensional_index(i), b = il.get_multidimensional_index(i), d = ib.get_multidimensional_index(i);
+	  placed = placed && uint(a[0]) == uint(ni[c]) + j && uint(a[1]) == uint(mi[c]) && uint(b[0]) == uint(a[0]) && uint(b[1]) == uint(a[1])
+		&& uint(d[0]) == uint(a[0]) && uint(d[1]) == uint(a[1]);
+	}
   }
   // Results in other places: nothing below reads or stores them, and every value goes through the reference's order.
   every = ALL != 0 || !simd_all(placed);
@@ -492,44 +492,44 @@ ushort where[MT * NT / (128 * SG)];
   if (!every) {
   _Pragma("clang loop unroll(disable)")
   for (int g = 0; g < K / 64; ++g) {
-    auto ls = L.template slice<64, MT>(g * 64, 0); auto ys = Y.template slice<64, NT>(g * 64, 0);
-    #if !SINGLE
-    auto hs = H.template slice<64, MT>(g * 64, 0);
-    op.run(hs, ys, ih);
-    #endif
-    op.run(ls, ys, il);
-    _Pragma("clang loop unroll(full)")
-    for (uint16_t c = 0; c < C / 4; ++c) {
-      const uint n = n0 + ni[c], at = ((n >> 5u) * uint(K / 64) + uint(g)) * 64u + (n & 31u);
-      const float4 sv = float4(*(const device bfloat4*)(pairs + at)), bv = float4(*(const device bfloat4*)(pairs + at + 32u));
-      const float2 gx = ((const device float2*)grp)[(m0 + mi[c]) * uint(K / 64) + uint(g)];
-      // sum x (s q + b) = s sum x (q - 128) + (b + 128 s) sum x
-      const float4 bp = fma(sv, 128.0f, bv);
-      #if SINGLE
-      const float4 dg = float4(il[4 * c], il[4 * c + 1], il[4 * c + 2], il[4 * c + 3]);
-      #else
-      const float4 dg = fma(float4(int4(ih[4 * c], ih[4 * c + 1], ih[4 * c + 2], ih[4 * c + 3])), gx.y, float4(il[4 * c], il[4 * c + 1], il[4 * c + 2], il[4 * c + 3]));
-      #endif
-      const float4 t = fma(dg, sv, gx.x * bp);
-      tot[c] += t;
-      float4 size = fma(abs(t), 5.0f, abs(tot[c]));
-      #if SINGLE
-      size += gx.y * abs(sv);   // what the product itself can lose, from the rows pass
-      #endif
-      run[c] += LARGEST(size);
-    }
+	auto ls = L.template slice<64, MT>(g * 64, 0); auto ys = Y.template slice<64, NT>(g * 64, 0);
+	#if !SINGLE
+	auto hs = H.template slice<64, MT>(g * 64, 0);
+	op.run(hs, ys, ih);
+	#endif
+	op.run(ls, ys, il);
+	_Pragma("clang loop unroll(full)")
+	for (uint16_t c = 0; c < C / 4; ++c) {
+	  const uint n = n0 + ni[c], at = ((n >> 5u) * uint(K / 64) + uint(g)) * 64u + (n & 31u);
+	  const float4 sv = float4(*(const device bfloat4*)(pairs + at)), bv = float4(*(const device bfloat4*)(pairs + at + 32u));
+	  const float2 gx = ((const device float2*)grp)[(m0 + mi[c]) * uint(K / 64) + uint(g)];
+	  // sum x (s q + b) = s sum x (q - 128) + (b + 128 s) sum x
+	  const float4 bp = fma(sv, 128.0f, bv);
+	  #if SINGLE
+	  const float4 dg = float4(il[4 * c], il[4 * c + 1], il[4 * c + 2], il[4 * c + 3]);
+	  #else
+	  const float4 dg = fma(float4(int4(ih[4 * c], ih[4 * c + 1], ih[4 * c + 2], ih[4 * c + 3])), gx.y, float4(il[4 * c], il[4 * c + 1], il[4 * c + 2], il[4 * c + 3]));
+	  #endif
+	  const float4 t = fma(dg, sv, gx.x * bp);
+	  tot[c] += t;
+	  float4 size = fma(abs(t), 5.0f, abs(tot[c]));
+	  #if SINGLE
+	  size += gx.y * abs(sv);   // what the product itself can lose, from the rows pass
+	  #endif
+	  run[c] += LARGEST(size);
+	}
   }
   bop.run(ps, zs, ib);
   _Pragma("clang loop unroll(full)")
   for (uint16_t c = 0; c < C / 4; ++c) {
-    const float4 d = ((1.0f + 0x1p-6f) * 0x1p-24f) * (run[c] + abs(tot[c]) + float4(ib[4 * c], ib[4 * c + 1], ib[4 * c + 2], ib[4 * c + 3]));
-    // Only the gate of the bf16 value goes on. It never falls as its argument rises (checked for every bf16 number at load), so where
-    // both ends of the allowance have the same gate, the reference's value has that gate too.
-    const bfloat4 a = bfloat4(tot[c] - d), b = bfloat4(tot[c] + d), ga = up_gates(a, gate);
-    const bool4 one = a == b;
-    const bool4 same = (all(one) ? one : ga == up_gates(b, gate)) && isfinite(d) && isfinite(a) && isfinite(b) && abs(tot[c]) > 0x1p-60f;
-    *(threadgroup bfloat4*)(gates + uint(mi[c]) * uint(NT) + ni[c]) = ga;
-    marks |= m0 + mi[c] < from ? 0u : ((same.x ? 0u : 1u) | (same.y ? 0u : 2u) | (same.z ? 0u : 4u) | (same.w ? 0u : 8u)) << (4u * c);
+	const float4 d = ((1.0f + 0x1p-6f) * 0x1p-24f) * (run[c] + abs(tot[c]) + float4(ib[4 * c], ib[4 * c + 1], ib[4 * c + 2], ib[4 * c + 3]));
+	// Only the gate of the bf16 value goes on. It never falls as its argument rises (checked for every bf16 number at load), so where
+	// both ends of the allowance have the same gate, the reference's value has that gate too.
+	const bfloat4 a = bfloat4(tot[c] - d), b = bfloat4(tot[c] + d), ga = up_gates(a, gate);
+	const bool4 one = a == b;
+	const bool4 same = (all(one) ? one : ga == up_gates(b, gate)) && isfinite(d) && isfinite(a) && isfinite(b) && abs(tot[c]) > 0x1p-60f;
+	*(threadgroup bfloat4*)(gates + uint(mi[c]) * uint(NT) + ni[c]) = ga;
+	marks |= m0 + mi[c] < from ? 0u : ((same.x ? 0u : 1u) | (same.y ? 0u : 2u) | (same.z ? 0u : 4u) | (same.w ? 0u : 8u)) << (4u * c);
   }
   }
   _Pragma("clang loop unroll(full)")
@@ -553,19 +553,19 @@ for (uint k = sid * 4u; k < count; k += 4u * uint(SG)) {
   float acc[4]; ushort to[4];
   _Pragma("clang loop unroll(full)")
   for (uint i = 0; i < 4u; ++i) {
-    const uint at = min(k + i, count - 1u);
-    to[i] = every ? ushort(at) : open[at];
-    const uint m = m0 + to[i] / uint(NT), n = n0 + to[i] % uint(NT);
-    const uint4 xw = *(const device uint4*)(act + m * uint(K) + lane * 8u);
-    const float4 xa = float4(as_type<bfloat4>(xw.xy)), xc = float4(as_type<bfloat4>(xw.zw));
-    const uint2 ww = *(const device uint2*)(codes + n * uint(K) + lane * 8u) ^ 0x80808080u;
-    // Fused, as MLX's own sum is: from |x| of about 2^120 on x c alone can overflow, and a product rounded by itself gave NaN for its infinity.
-    const float4 ca = float4(as_type<uchar4>(ww.x)), cb = float4(as_type<uchar4>(ww.y));
-    float q = xa.x * ca.x; q = fma(xa.y, ca.y, q); q = fma(xa.z, ca.z, q); q = fma(xa.w, ca.w, q);
-    q = fma(xc.x, cb.x, q); q = fma(xc.y, cb.y, q); q = fma(xc.z, cb.z, q); q = fma(xc.w, cb.w, q);
-    float s = 0; s += xa.x; s += xa.y; s += xa.z; s += xa.w; s += xc.x; s += xc.y; s += xc.z; s += xc.w;
-    const uint c0 = ((n >> 5u) * uint(K / 64) + (lane >> 3u)) * 64u + (n & 31u);
-    acc[i] = 0.0f + fma(float(pairs[c0]), q, s * float(pairs[c0 + 32u]));
+	const uint at = min(k + i, count - 1u);
+	to[i] = every ? ushort(at) : open[at];
+	const uint m = m0 + to[i] / uint(NT), n = n0 + to[i] % uint(NT);
+	const uint4 xw = *(const device uint4*)(act + m * uint(K) + lane * 8u);
+	const float4 xa = float4(as_type<bfloat4>(xw.xy)), xc = float4(as_type<bfloat4>(xw.zw));
+	const uint2 ww = *(const device uint2*)(codes + n * uint(K) + lane * 8u) ^ 0x80808080u;
+	// Fused, as MLX's own sum is: from |x| of about 2^120 on x c alone can overflow, and a product rounded by itself gave NaN for its infinity.
+	const float4 ca = float4(as_type<uchar4>(ww.x)), cb = float4(as_type<uchar4>(ww.y));
+	float q = xa.x * ca.x; q = fma(xa.y, ca.y, q); q = fma(xa.z, ca.z, q); q = fma(xa.w, ca.w, q);
+	q = fma(xc.x, cb.x, q); q = fma(xc.y, cb.y, q); q = fma(xc.z, cb.z, q); q = fma(xc.w, cb.w, q);
+	float s = 0; s += xa.x; s += xa.y; s += xa.z; s += xa.w; s += xc.x; s += xc.y; s += xc.z; s += xc.w;
+	const uint c0 = ((n >> 5u) * uint(K / 64) + (lane >> 3u)) * 64u + (n & 31u);
+	acc[i] = 0.0f + fma(float(pairs[c0]), q, s * float(pairs[c0 + 32u]));
   }
   const bfloat value = bfloat(qwen4_lane_sum<4>(acc, lane));
   if (lane < 4u && k + lane < count) gates[to[lane]] = gate[as_type<ushort>(value)];
@@ -582,7 +582,7 @@ for (uint piece = me; piece < uint(MT * NT / 16); piece += 32u * uint(SG)) {
   bfloat4 g[4];
   _Pragma("clang loop unroll(full)")
   for (uint s = 0; s < 4u; ++s)
-    g[s] = *(const threadgroup bfloat4*)(gates + base + s * 8u) * *(const device bfloat4*)(normed + m * 8192u + s * 2048u + col) + bfloat(0);
+	g[s] = *(const threadgroup bfloat4*)(gates + base + s * 8u) * *(const device bfloat4*)(normed + m * 8192u + s * 2048u + col) + bfloat(0);
   *(device bfloat4*)(mixed + m * 2048u + col) = (g[3] + (g[2] + (g[1] + g[0]))) * bfloat(0.25f);
 }
 if (n0 == 0u) for (uint a = me; a < uint(MT * 4); a += 32u * uint(SG)) {
