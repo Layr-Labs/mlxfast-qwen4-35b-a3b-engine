@@ -5854,7 +5854,8 @@ else {
 				}
 				if let times = chainedTimes(arms.map(\.set), mixers: cold, inputs: mk(w, 2, 0x5748_5000)) {
 					let best = times.indices.min(by: { times[$0] < times[$1] }) ?? 0
-					let given = Qwen4ExpAccelUp.togetherForced ? arms.firstIndex { ($0.set.tiles?.tile.together ?? 1) > 1 } : nil
+					let given = Qwen4ExpAccelUp.togetherForced ? arms.firstIndex { ($0.set.tiles?.tile.together ?? 1) > 1 }
+						: Qwen4ExpAccelUp.pinned(w, among: arms.map { $0.set.tiles?.tile ?? .small })
 					let serves = given ?? (times[best] < 0.99 * times[0] ? best : 0)
 					chosen = arms[serves]
 					upForms = arms.compactMap(\.set.tiles)
@@ -6034,7 +6035,7 @@ else {
 					return set
 				}
 				if streams.count == cold.count, let times = chainedTimes(sets, mixers: cold, inputs: streams),
-					let best = times.indices.min(by: { times[$0] < times[$1] })
+					let best = Qwen4ExpAccelUp.pinned(w, among: upForms.map(\.tile)) ?? times.indices.min(by: { times[$0] < times[$1] })
 				{
 					var set = sets[best]
 					let other = upForms[best].tile != present, serves = !other || exact(set) != nil

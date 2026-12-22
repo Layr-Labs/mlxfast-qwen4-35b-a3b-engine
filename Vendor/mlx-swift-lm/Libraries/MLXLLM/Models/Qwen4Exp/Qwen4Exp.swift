@@ -7228,10 +7228,10 @@ enum Qwen4ExpCopyPrefix {
 	/// for the host there. 1: up to its DeltaNet output, which is shorter than that wait, so a wrong guess costs nothing but the
 	/// work; 2: all of it, 1.1 ms; 3: all of it, and also where the copy's sources name different windows behind the opening: the GPU
 	/// then takes the window that starts with the bonus it found itself; 0: nothing
-	/// (`DARKBLOOM_QWEN4_MTP_OPENING_LEAD_AHEAD`, default 0). 3 pays only where the bonus is among the windows' first tokens: a decode
+	/// (`DARKBLOOM_QWEN4_MTP_OPENING_LEAD_AHEAD`, default 4). 3 pays only where the bonus is among the windows' first tokens: a decode
 	/// then took 0.3 ms less, and one where the lead was dropped 0.6 ms more. 4: as 3, with a window for
 	/// every bonus the planner can go on with at this width (`windowsBehindOpening`), a run of the source left out included.
-	static let openingLeadAhead = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_OPENING_LEAD_AHEAD"].flatMap { Int($0) } ?? 0
+	static let openingLeadAhead = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_OPENING_LEAD_AHEAD"].flatMap { Int($0) } ?? 4
 	/// The most windows such a lead is built for.
 	static var openingLeadChoices: Int { openingLeadAnyBonus ? 16 : 4 }
 	static var openingLeadAnyBonus: Bool { openingLeadAhead == 4 }
