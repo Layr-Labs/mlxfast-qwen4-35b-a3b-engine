@@ -291,6 +291,37 @@ final class Qwen4ExpMTPContextCopy {
         return tokens[(at + 1)...(at + depth)].map(Int.init)
     }
 
+    /// The windows `continuationAfterOmission` names behind an opening whose `drafts` hold, before its bonus is known: `width`
+    /// source tokens from each of the `realignWindow` tokens on that follow the plain continuation, where that token as the bonus
+    /// would name its place. Read under that rule's own conditions, one opening earlier.
+    func windowsAfterOmission(drafts: [Int], width: Int, margin: Int) -> [[Int]] {
+        guard quiet == 0, width > Self.minimumCopy, margin >= 0,
+            Self.resumeEnabled, Self.generalResumeEnabled, Self.realignEnabled,
+            Self.realignLongEnabled, Self.localResume,
+            let anchor = lastLongAnchor, anchor.length == Self.maximumMatch,
+            anchor.targetEnd == tokens.count - 1, anchor.sourceEnd >= Self.maximumMatch - 1
+        else { return [] }
+        let first = anchor.sourceEnd + drafts.count + 1
+        let last = first + Self.realignWindow
+        guard last + width < anchor.targetEnd,
+            tokens[(anchor.sourceEnd + 1) ..< first].elementsEqual(drafts, by: { Int($0) == $1 })
+        else { return [] }
+        var source = anchor.sourceEnd
+        var target = anchor.targetEnd
+        while source >= 0, tokens[source] == tokens[target] {
+            source -= 1
+            target -= 1
+        }
+        guard anchor.targetEnd - target >= Self.realignLongMinMatch else { return [] }
+        let near = tokens[max(0, first - Self.realignWindow) ... last]
+        return ((first + 1) ... last).compactMap { at in
+            guard at + width + 1 + margin <= target,
+                near.lazy.filter({ $0 == self.tokens[at] }).count == 1
+            else { return nil }
+            return tokens[at ..< at + width].map(Int.init)
+        }
+    }
+
     /// Only a verbatim match ending at the current carry counts, never a resume's credit.
     func continuousSource(depth: Int) -> ArraySlice<Int32>? {
         guard let a = lastLongAnchor, a.targetEnd == tokens.count - 1,
