@@ -343,6 +343,7 @@ enum Qwen4ExpAccelQ8 {
     static func serve(
         _ q: QuantizedLinear, _ biases: MLXArray, _ x: MLXArray, k: Int, n: Int, beside: Beside?
     ) -> (MLXArray, [MLXArray])? {
+        if let beside, k == Qwen4ExpSettledQ8.query.k, n == Qwen4ExpSettledQ8.query.n, let y = Qwen4ExpSettledQ8.smallQuery(q, biases, x, beside: beside) { return y }
         if k == 4096, !(trialOut ?? lock.withLock { outServed.contains(x.dim(1)) }) { return nil }
         guard let (site, plan) = find(q, biases, x, k: k, n: n) else { return nil }
         guard let y = plan.together(x, site.table, beside) else { return nil }

@@ -1069,6 +1069,55 @@ enum Qwen4ExpWideGroupFront {
         report(rows, "bit-exact \(wins ? "selected" : "slower")")
     }
 
+    /// 48 factors for the tiles' allowance against 96, in the form that is likely to serve: four layers, bit for bit against `prior`, then raced.
+    /// Their tables are dropped again; `accelerate` makes and checks those of every layer.
+    private static func shortBound(_ all: [[MLXArray]], rows: Int, prior: Launches, tall: MLXArray, kinds: [(Route, Float)]) -> Bool {
+        guard Qwen4ExpAccelFront.shortBoundEnabled, all.count >= 4 else { return false }
+        let some = [0, all.count / 3, 2 * all.count / 3, all.count - 1].map { all[$0] }
+        var note = "error"
+        let won = (try? withError { fault -> Bool in
+            func plan(_ factors: Int) throws -> Qwen4ExpAccelFront.Plan? {
+                guard let tables = try Qwen4ExpAccelFront.Tables.make(some, factors: factors) else { return nil }
+                return Qwen4ExpAccelFront.makePlan(rows: rows, tables: tables, unified64: true) ?? Qwen4ExpAccelFront.makePlan(rows: rows, tables: tables)
+            }
+            var long = prior, short = prior
+            long.accel = try plan(96)
+            short.accel = try plan(48)
+            try fault.check()
+            guard let a = long.accel, let b = short.accel, a.unified == b.unified else { note = "no table"; return false }
+            for (i, bank) in some.enumerated() {
+                for (j, (route, scale)) in kinds.enumerated() {
+                    var x = frontInputs(bank, rows: rows, route: route, seed: 0x4746_6200 + 8 * i + j, scale: scale)
+                    if j == 1 { x[0] = contiguous((x[0].asType(.float32) * tall).asType(.bfloat16)) }
+                    guard let want = run(prior, x), let got = run(short, x), try Qwen4ExpExpertFront.matches(want, got) else { note = "differs"; return false }
+                }
+                try fault.check()
+            }
+            if Qwen4ExpAccelFront.shortBoundForced { note = "bit-exact on 4 layers, taken without a race"; return true }
+            let cases = some.enumerated().map { frontInputs($1, rows: rows, route: .uneven, seed: 0x4746_6900 + $0, scale: 0.25) }
+            let zero = MLXArray(Float(0)).asType(.bfloat16)
+            var last: MLXArray?, calls = 0
+            let won = try Qwen4ExpKernelChoice.preferAlternative(
+                "routed front bound 48 vs 96 \(rows)", outputs: 5, timeGraphConstruction: false, trials: 16, cutoff: 0.99
+            ) { alt, i in
+                var x = cases[(calls / 6 * 3 + i) % cases.count]
+                calls += 1
+                if i > 0, let last {
+                    x[0] = x[0] + last
+                    x[13] = x[13] + last
+                }
+                guard let out = run(alt ? short : long, x) else { return [] }
+                last = out[2][0, 0] * zero
+                return out
+            }
+            try fault.check()
+            note = "bit-exact on 4 layers, \(won ? "selected" : "slower")\(a.unified ? "" : ", separate tiles")"
+            return won
+        }) ?? false
+        report(rows, "bound of 48 factors: \(note)")
+        return won
+    }
+
     /// The matrix units for the busy experts. Every layer is compared with the front chosen so far, all outputs, bit for
     /// bit; then the two are raced on routes as uneven as a real window's. Anything else leaves the present front.
     private static func accelerate(
@@ -1080,7 +1129,13 @@ enum Qwen4ExpWideGroupFront {
         guard all.count == blocks.count else { return report(rows, "matrix units: banks unavailable") }
         var note = "error"
         let made = try? withError { fault -> Launches? in
-            if tables == nil { tables = try Qwen4ExpAccelFront.Tables.make(all) }
+            // A few large columns, as real activations have.
+            let tall: MLXArray = which(
+                MLXRandom.uniform(0.0 ..< 1.0, [1, 1, 2048], key: MLXRandom.key(0x4746_6000)) .< Float(0.004), Float(64), Float(1))
+            let kinds: [(Route, Float)] = [(.uneven, 0.25), (.uneven, 1), (.same, 4), (.mixed, 0.05)]
+            if tables == nil {
+                tables = try Qwen4ExpAccelFront.Tables.make(all, factors: shortBound(all, rows: rows, prior: prior, tall: tall, kinds: kinds) ? 48 : 96)
+            }
             try fault.check()
             guard let tables, let plan = Qwen4ExpAccelFront.makePlan(rows: rows, tables: tables) else {
                 note = "no table"; return nil
@@ -1088,10 +1143,6 @@ enum Qwen4ExpWideGroupFront {
             var candidate = prior
             candidate.accel = plan
             guard try matches(candidate, stock, banks, rows: rows) else { note = "differs"; return nil }
-            // A few large columns, as real activations have.
-            let tall: MLXArray = which(
-                MLXRandom.uniform(0.0 ..< 1.0, [1, 1, 2048], key: MLXRandom.key(0x4746_6000)) .< Float(0.004), Float(64), Float(1))
-            let kinds: [(Route, Float)] = [(.uneven, 0.25), (.uneven, 1), (.same, 4), (.mixed, 0.05)]
             for (i, bank) in all.enumerated() {
                 for (j, (route, scale)) in kinds.enumerated() {
                     var a = frontInputs(bank, rows: rows, route: route, seed: 0x4746_6100 + 8 * i + j, scale: scale)
@@ -1210,7 +1261,7 @@ enum Qwen4ExpWideGroupFront {
                     }
                 }
             }
-            note = "\(tags.joined(separator: "+")), bit-exact on \(all.count) layers, selected"
+            note = "\(tags.joined(separator: "+")), \(tables.factors) factors, bit-exact on \(all.count) layers, selected"
             return best
         }
         if let made { l = made }

@@ -1194,13 +1194,32 @@ enum CBv2MTPMarginalDepthPolicy {
     }
 }
 
+/// Head rounds take their second draft by the first draft's own probability alone, not also by the
+/// acceptance history (`CBv2MTPFixedDepthGate`), which held back to one draft many rounds whose first
+/// draft was near certain. The probability line moves from 0.6 to `line`. Copied rounds are not concerned:
+/// they are planned at the full depth either way. Drafts only: the target verifies every one, so committed
+/// tokens are unchanged. `DARKBLOOM_QWEN4_MTP_SECOND_BY_PROBABILITY=0/off/false/no`: history gate and 0.6
+/// as before. Also as before without the probability gate (`DARKBLOOM_QWEN4_MTP_WIDTH_GATE=0`). Read once.
+public enum CBv2SecondDraftByProbability {
+    public static let line: Float = 0.45
+    public static let enabled: Bool = !["DARKBLOOM_QWEN4_MTP_SECOND_BY_PROBABILITY", "DARKBLOOM_QWEN4_MTP_WIDTH_GATE"]
+        .contains { key in
+            let raw = ProcessInfo.processInfo.environment[key]?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return ["0", "false", "no", "off"].contains(raw ?? "")
+        }
+}
+
 /// Acceptance gate of a fixed draft depth: picks 1...cap by expected committed tokens per unit round cost.
 /// Drafts are only proposals; the target verifies each one, so committed tokens do not depend on the depth.
 struct CBv2MTPFixedDepthGate {
+    /// Set, `DARKBLOOM_CBV2_MTP_FIXED_DEPTH_GATE` decides; unset, on only when the second draft is not
+    /// taken by probability.
     static let enabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_FIXED_DEPTH_GATE"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "no", "off"].contains(raw ?? "")
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_FIXED_DEPTH_GATE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty
+        else { return !CBv2SecondDraftByProbability.enabled }
+        return !["0", "false", "no", "off"].contains(raw)
     }()
     /// Conditional acceptance each position starts from and drifts back to.
     static let prior = 0.9
