@@ -2314,7 +2314,9 @@ ensureRowContiguous: true)
         if (lane == 0u) {
           const float hnorm = metal::sqrt(hi_sq);
           // 2^-17 of `size` is 128 roundings in FP32; the exact row and the norm have at most 67 one after another.
-          // The scan's own sums and halves are paid for by the 2^-10 of `hnorm`.
+          // The scan's own sums and normal halves are paid for by the 2^-10 of `hnorm`. Subnormal halves of x lose a fixed amount
+          // instead: the 1e-5 in the terms and the scan's 2^-19 pay for it where a block's bound is at least 0.048 of its codes'
+          // norm. The smallest in this checkpoint is 0.127.
           const float bound = (metal::sqrt(rest) + hnorm * (0x1p-10f + 0x1p-19f)
               + metal::sqrt(size) * 0x1p-17f) * (1.0f + 0x1p-9f);
           // Never below a twelfth of the norm of the lanes' biases: the terms' `lost` rests on it.

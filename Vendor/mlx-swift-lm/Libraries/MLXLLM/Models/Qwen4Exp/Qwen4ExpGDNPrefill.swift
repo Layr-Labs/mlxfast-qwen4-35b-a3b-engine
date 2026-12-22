@@ -1454,13 +1454,11 @@ private struct PromptDelta {
         header: ilpHeader,
         ensureRowContiguous: true, mathMode: .safe)
 
-    /// From `133958f7` (akki-rock05): see COLUMNS in `mrSource`. `DARKBLOOM_QWEN4_GDN_PROMPT_COLUMNS=0`: no.
-    private static let columnsOn = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_PROMPT_COLUMNS")
     private static let mrKernel = MLXFast.metalKernel(
         name: "qwen4_gdn_prompt_xor_mr",
         inputNames: ["q", "k", "v", "g", "beta", "state_in"],
         outputNames: ["y", "state_out"], source: mrSource,
-        header: "#define COLUMNS \(columnsOn ? 1 : 0)\n" + ilpHeader,
+        header: ilpHeader,
         ensureRowContiguous: true, mathMode: .safe)
 
     // `ilpSource` with R value rows per lane: lane (lr, rg) of SIMD group y
@@ -1473,9 +1471,9 @@ private struct PromptDelta {
         const uint lane = thread_index_in_simdgroup;
         // ALTERNATE: the threadgroups of two SIMD groups at one z take different heads; for a fixed y this is a permutation of the 32 heads.
         const uint hv = thread_position_in_grid.z ^ (ALTERNATE ? thread_position_in_grid.y >> 1u : 0u);
-        // COLUMNS (akki-rock05, 133958f7): the four independent row groups of a SIMD group take every fourth lane. The three XOR
-        // distances scale by four, so each pair of the reduction is the same.
-        constexpr bool columns = COLUMNS && STEPS == 256 && R == 2;
+        // From `133958f7` (akki-rock05): at 256 steps the four independent row groups of a SIMD group take every fourth lane. The three XOR
+        // distances scale by four, so each pair of the reduction stays the same.
+        constexpr bool columns = STEPS == 256 && R == 2;
         constexpr ushort step = columns ? 4 : 1;
         const uint lr = columns ? (lane >> 2u) : (lane & 7u);
         const uint d = lr * 16u;
@@ -1497,8 +1495,8 @@ private struct PromptDelta {
             const float bt = beta[t * 32u + hv];
             float vt[R];
             if constexpr (columns) {
-                const float2 val = float2(*(const device vec<T,2>*)(v + t * 4096u + row0));
-                vt[0] = val.x; vt[1] = val.y;
+                const float2 both = float2(*(const device vec<T, 2>*)(v + t * 4096u + row0));
+                vt[0] = both.x; vt[1] = both.y;
             } else {
                 #pragma clang loop unroll(full)
                 for (int r = 0; r < R; ++r) vt[r] = float(v[t * 4096u + row0 + r]);
@@ -1530,8 +1528,7 @@ private struct PromptDelta {
                 }
             }
             if constexpr (columns) {
-                if (t != 0 && lr == 0)
-                    *(device vec<T,2>*)(y + (t-1)*4096u + row0) = vec<T,2>(T(pending[0]),T(pending[1]));
+                if (t != 0 && lr == 0) *(device vec<T, 2>*)(y + (t - 1) * 4096u + row0) = vec<T, 2>(T(pending[0]), T(pending[1]));
             }
             #pragma clang loop unroll(full)
             for (int r = 0; r < R; ++r) {

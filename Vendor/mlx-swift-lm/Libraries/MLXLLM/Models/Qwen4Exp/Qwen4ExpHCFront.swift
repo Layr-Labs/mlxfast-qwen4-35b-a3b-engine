@@ -88,10 +88,12 @@ enum Qwen4ExpHCFront {
     /// Four factors a group: the norm of w, a zero (the product takes whole sixteens), |b| and |b + 128 s|.
     private static let factors = 4 * groups
     /// From `fe3935ed` (akki-rock05): form `pieces` loads two groups at a time at 104 rows (`DARKBLOOM_QWEN4_HC_FRONT_PAIR_STEPS=0`: one), and
-    /// four SIMD groups close a row at 128 (`DARKBLOOM_QWEN4_HC_FRONT_CLOSE_FOUR=0`: eight). Form `runs` takes eight there, which is
-    /// 1.3 us a mixer faster. At 104 rows both forms take six with `halfLists`, else eight.
+    /// four SIMD groups close a row at 128 (`DARKBLOOM_QWEN4_HC_FRONT_CLOSE_FOUR=0`: eight). Form `runs` takes eight at both widths, which is
+    /// 1.3 us a mixer faster there.
     private static let pairSteps = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_PAIR_STEPS")
     private static let closeFour = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_CLOSE_FOUR")
+    /// From `305d5c6b` (dadon): a SIMD group for each of a token's four injection columns. `DARKBLOOM_QWEN4_HC_FRONT_SPLIT_INJECT=0`: one for all.
+    private static let splitInject = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_SPLIT_INJECT")
     /// From `aae7e4d9` (spariev): the norm of form `runs` with one owner for every octet of the bound. 256 threads do two of the old norm's groups
     /// each; with 512, both lanes of a pair build the same octet. It races with every tile group of the form.
     /// `DARKBLOOM_QWEN4_HC_RUNS_PAIRED_NORM=0` leaves it out.
@@ -246,7 +248,7 @@ enum Qwen4ExpHCFront {
         guard enabled, widths.contains(w), group.tm >= 1, group.tn >= 1, (n / tile.columns) % group.tn == 0,
             let text = Qwen4ExpHCFused.frontNormSource else { return nil }
         let split = tables.form == .pieces, blocks = (w + tile.rows - 1) / tile.rows, suffix = split ? "" : "_runs", sgs = group.sgs
-        let paired = pairSteps && w == 104, strips = split && closeFour && w == 128 ? 4 : (halfLists && w == 104 ? 6 : 8)
+        let paired = pairSteps && w == 104, strips = split && closeFour && w == 128 ? 4 : 8
         let one = pairedNorm && !split, threads = one ? 256 : 512
         let normKernel = MLXFast.metalKernel(
             name: "qwen4_hc_front_norm" + suffix + (one ? "_pair" : ""), inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv"],
@@ -283,18 +285,18 @@ enum Qwen4ExpHCFront {
                 outputShapes: [[w, pieces, 2, n]], outputDTypes: [.float32])
         }
         let inject = MLXFast.metalKernel(
-            name: "qwen4_hc_front_inject", inputNames: ["x", "inject_w", "inject_s", "inject_b"], outputNames: ["combined"],
-            source: "hc_lane_project<T, 4, 256, 4, 1>(x, inject_w, inject_s, inject_b, combined, combined, 0u, threadgroup_position_in_grid.y, thread_index_in_simdgroup);",
+            name: splitInject ? "qwen4_hc_front_inject_split" : "qwen4_hc_front_inject",
+            inputNames: ["x", "inject_w", "inject_s", "inject_b"], outputNames: ["combined"],
+            source: splitInject
+                ? "hc_lane_project<T, 4, 256, 1, 1>(x, inject_w, inject_s, inject_b, combined, combined, simdgroup_index_in_threadgroup, threadgroup_position_in_grid.y, thread_index_in_simdgroup);"
+                : "hc_lane_project<T, 4, 256, 4, 1>(x, inject_w, inject_s, inject_b, combined, combined, 0u, threadgroup_position_in_grid.y, thread_index_in_simdgroup);",
             header: "#include <metal_simdgroup_matrix>\n" + Qwen4ExpHCFused.frontLaneHeader, ensureRowContiguous: true
         ).prepare(
-            template: [("T", DType.bfloat16)], grid: (32, w, 1), threadGroup: (32, 1, 1), outputShapes: [[1, w, 260]], outputDTypes: [.bfloat16])
-        let runsLine: String = split ? "" : "#define HC_FRONT_RUNS \(runs)\n"
-        let listsLine: String = halfLists ? "#define HALF_LISTS 1\n" : ""
-        let closeHeader: String = "using namespace metal;\n" + Qwen4ExpAccelQ8.upLoss + runsLine + listsLine + layout + qwen4HCActHeader
+            template: [("T", DType.bfloat16)], grid: (splitInject ? 128 : 32, w, 1), threadGroup: (splitInject ? 128 : 32, 1, 1), outputShapes: [[1, w, 260]], outputDTypes: [.bfloat16])
         let close = MLXFast.metalKernel(
             name: "qwen4_hc_front_close" + suffix, inputNames: ["x", "w", "sc", "bi"] + (split ? ["parts"] : ["sums", "sizes", "bounds"]) + ["octets"],
             outputNames: ["rest", "up_grp", "up_lim", "up_oct"], source: closeSource,
-            header: closeHeader, ensureRowContiguous: true
+            header: "using namespace metal;\n" + Qwen4ExpAccelQ8.upLoss + (split ? "" : "#define HC_FRONT_RUNS \(runs)\n") + layout + qwen4HCActHeader, ensureRowContiguous: true
         ).prepare(
             template: [("K", k), ("N", n), ("W", w), ("STRIPS", strips)], grid: (32 * strips * w, 1, 1), threadGroup: (32 * strips, 1, 1),
             outputShapes: [[1, w, n], [w, 4, 2], [w, 16], [w, 36]], outputDTypes: [.bfloat16, .float32, .bfloat16, .float32])
@@ -743,9 +745,6 @@ enum Qwen4ExpHCFront {
 
     /// x bf16 [1, W, K], codes int8 [N, K], sc bi bf16 [N, G], parts, octets f32 [W, K / 8 + G] -> the activations, and what
     /// `Qwen4ExpAccelQ8.singleRowsLaunch` makes of them for K = 256. A row a threadgroup, four or eight SIMD groups, two open outputs at once each.
-    /// From `133958f7` (akki-rock05): the open outputs' list in two halves, one barrier for both, and six SIMD groups at 104 rows.
-    /// `DARKBLOOM_QWEN4_HC_HALF_LISTS=0`: no.
-    private static let halfLists = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_HALF_LISTS")
     private static let closeSource = """
         const uint lane = thread_index_in_simdgroup, sid = simdgroup_index_in_threadgroup, me = sid * 32u + lane, m = threadgroup_position_in_grid.x;
         constexpr uint P = uint(K / 256), SGS = uint(STRIPS), FOURS = uint(N) / 4u, G = uint(K / 64), TAKE = 2u;
@@ -800,9 +799,8 @@ enum Qwen4ExpHCFront {
           acts[me] = lo;
         }
         #endif
-        #ifdef HALF_LISTS
-        // Only two groups form outputs. Each fills its own half of the list before the other's count is known: one barrier less.
-        static_assert(FOURS == 64u && SGS >= 2u && N == 256, "two groups of 128 outputs");
+        // From `133958f7` (akki-rock05): two SIMD groups alone find outputs. Each fills its own half of the list before it knows the other's count.
+        static_assert(FOURS == 64 && SGS >= 2, "two halves");
         if (sid < 2u) {
           const uint mine = popcount(own), before = simd_prefix_exclusive_sum(mine), all4 = simd_sum(mine);
           if (lane == 0u) counts[sid] = all4;
@@ -810,26 +808,11 @@ enum Qwen4ExpHCFront {
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const uint left = counts[0], total = left + counts[1];
-        #define LISTED(j) list[(j) < left ? (j) : (j) + 128u - left]
-        #else
-        #define LISTED(j) list[j]
-        const uint mine = popcount(own), before = simd_prefix_exclusive_sum(mine), all4 = simd_sum(mine);
-        if (lane == 0u) counts[sid] = all4;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint base = 0u, total = 0u;
-        _Pragma("clang loop unroll(full)")
-        for (uint s = 0; s < SGS; ++s) { base += s < sid ? counts[s] : 0u; total += counts[s]; }
-        #endif
+        #define HCI(j) list[(j) < left ? (j) : (j) + 128u - left]
         if (total != 0u) {
-          #ifndef HALF_LISTS
-          for (uint at = base + before; own != 0u; own &= own - 1u) list[at++] = ushort(me * 4u + ctz(own));
-          #endif
           bool allowed = true;
           for (uint i = lane; i < G; i += 32u) allowed = allowed && octet[uint(K / 8) + i] >= 0x1p-93f;
           const bool fits = simd_all(allowed);
-          #ifndef HALF_LISTS
-          threadgroup_barrier(mem_flags::mem_threadgroup);
-          #endif
           threadgroup bfloat* act = (threadgroup bfloat*)acts;
           if (fits) {
             // As `Qwen4ExpAccelQ8.strideSource`: a code c is the half c 2^-24, exact, and the scale takes 2^24 back. No value here is subnormal.
@@ -837,7 +820,7 @@ enum Qwen4ExpHCFront {
             for (uint b0 = sid * TAKE; b0 < total; b0 += TAKE * SGS) {
               uint to[TAKE]; float sum[TAKE];
               _Pragma("clang loop unroll(full)")
-              for (uint r = 0; r < TAKE; ++r) { to[r] = uint(LISTED((b0 + r < total ? b0 + r : b0))); sum[r] = 0.0f; }
+              for (uint r = 0; r < TAKE; ++r) { to[r] = uint(HCI((b0 + r < total ? b0 + r : b0))); sum[r] = 0.0f; }
               _Pragma("clang loop unroll_count(4)")
               for (uint i = 0; i < P; ++i) {
                 const uint4 xw = xr[i * 32u + lane]; const bfloat4 a = as_type<bfloat4>(xw.xy), b = as_type<bfloat4>(xw.zw);
@@ -862,7 +845,7 @@ enum Qwen4ExpHCFront {
             }
           } else {
             for (uint b0 = sid; b0 < total; b0 += SGS) {
-              const uint to = uint(LISTED(b0)); float sum = 0.0f;
+              const uint to = uint(HCI(b0)); float sum = 0.0f;
               for (uint i = 0; i < P; ++i) {
                 const uint4 xw = xr[i * 32u + lane]; const float4 a = float4(as_type<bfloat4>(xw.xy)), b = float4(as_type<bfloat4>(xw.zw));
                 const uint2 ww = CODES(to * uint(K) + i * 256u + lane * 8u);

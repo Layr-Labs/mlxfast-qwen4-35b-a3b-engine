@@ -5422,7 +5422,7 @@ else {
     /// `DARKBLOOM_QWEN4_WIDE_HC_CHAINED=0`: the down launch stays with the set that won the race of whole sets.
     static let wideHCChained = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_HC_CHAINED")
 
-    /// Load only: microseconds a mixer for each set, the mean of the 4 fastest of 16 samples (from `f205f1dc`, bellum19). The GPU runs a sample at one of two speeds about
+    /// Load only: microseconds a mixer for each set, the fastest of 16 samples. The GPU runs a sample at one of two speeds about
     /// a fifth apart, whatever the set, and stays with one for a while: a median compares speeds and not sets. The order is alternated and
     /// starts at another set each time, so that no set keeps its neighbours. A sample is one evaluation of all mixers, each waiting for the one before (its input plus zero times one of that one's outputs), as a round runs them (after bdf51c17).
     private static func chainedTimes(
@@ -5456,7 +5456,7 @@ else {
                 let text = all.map { let s = $0.sorted(); return String(format: "%.1f/%.1f/%.1f/%.1f", s[0], s[4], s[8], s[15]) }.joined(separator: " ")
                 FileHandle.standardError.write(Data("[qwen4-chained] min/q1/median/max us: \(text)\n".utf8))
             }
-            return all.map { $0.sorted().prefix(4).reduce(0, +) / 4 }
+            return all.map { $0.min() ?? .infinity }
         }
     }
 
@@ -5888,7 +5888,7 @@ else {
                     else { continue }
                     var set = host
                     set.down = down
-                    if picked.set.down == nil && exact(set) == nil { continue }
+                    if exact(set) == nil { continue }
                     arms.append((name: name + "+up_tiles", set: set))
                 }
                 // The rescheduled small-tile downs race here as well, each checked whole on the set that serves now.
