@@ -156,6 +156,10 @@ enum Qwen4ExpKernelChoice {
         "expert front deduplicated vs folded rows=3": false,
         "expert front words vs folded rows=3": false,
         "expert front shuffled vs folded rows=3": false,
+        // For the two- and three-row folded lane kernel without a separate activation pass,
+        // the packed coefficients were about 13% slower at the median on the M5 Max.
+        "expert front sb20i vs dense rows=2 prep=none": false,
+        "expert front sb20i vs dense rows=3 prep=none": false,
         "expert front separate vs folded rows=4": true,
         "expert front deduplicated vs separate rows=4": false,
         "expert front words vs separate rows=4": false,

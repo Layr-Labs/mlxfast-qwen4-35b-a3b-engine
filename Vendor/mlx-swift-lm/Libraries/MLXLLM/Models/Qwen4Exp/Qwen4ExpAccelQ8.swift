@@ -419,6 +419,10 @@ enum Qwen4ExpAccelQ8 {
                     // Keep the two short products as a fallback. As in a3fb69dc the 16-row
                     // tile leaves only eight unused rows at width 104.
                     if single && (w != 104 && w != 128) { continue }
+                    // Two full row tiles at 128 with 16 outputs per lane. Preserve explicit overrides.
+                    if w != 128, ts == TileSpec(mt: 64, nt: 32, sg: 4),
+                        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_Q8_SINGLE_TILES"] == nil
+                    { continue }
                     if single && !(ts.map { singleTileChecked[$0] == true } ?? checkedSixteen) { continue }
                     guard let direct = makePlan(w: w, k: k, n: n, tile: ts, direct: true, single: single) else { continue }
                     let prior = winner
@@ -446,7 +450,9 @@ enum Qwen4ExpAccelQ8 {
                         }
                         return try Qwen4ExpKernelChoice.preferAlternative(
                             "wide Q8 direct \(w) \(k)x\(n) \(direct.label) vs \(prior.label)", outputs: 4 * plan.parts.count,
-                            timeGraphConstruction: false, trials: 16, cutoff: 0.97
+                            timeGraphConstruction: false, trials: 16,
+                            cutoff: single && w == 128 && k == 2048 && n == 12_352
+                                && ts == TileSpec(mt: 64, nt: 32, sg: 4) ? 0.98 : 0.97
                         ) { alt, t in
                             (0 ..< 4).flatMap { j in
                                 parts(alt ? direct : prior, (4 * t + j) % all.count, xs[j % 2])
@@ -580,7 +586,7 @@ enum Qwen4ExpAccelQ8 {
     /// More tiles for the single product, `MTxNTxSG` apart by commas, each checked at load as the 16-row one and raced against the
     /// winner so far: `DARKBLOOM_QWEN4_WIDE_Q8_SINGLE_TILES=0` keeps the 16x32 tile alone.
     static let singleTiles: [TileSpec] = {
-        let text = (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_Q8_SINGLE_TILES"] ?? "64x32x2,32x64x4").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let text = (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_Q8_SINGLE_TILES"] ?? "64x32x2,32x64x4,64x32x4").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !["0", "false", "off", "no", ""].contains(text) else { return [] }
         return text.split(separator: ",").compactMap { item -> TileSpec? in
             let f = item.split(separator: "x").compactMap { Int($0) }

@@ -5321,28 +5321,42 @@ else {
             }
             // The race above also times each set's own up launch, which the matrix units then replace, and one mixer an evaluation, which is
             // mostly the host's round trip. So the down launches race once more, as they serve: with that up, all mixers one after the other.
-            if wideHCChained, wideHCMode == "race", let picked = chosen, picked.set.tiles != nil, picked.set.down != nil {
+            // A scalar winner can use an up tile without providing the extra sums
+            // required by the fragment and deferred down projections. Build those
+            // alternatives on a checked summed set and keep the winner as control.
+            func chainBase(_ pick: WideSet) -> WideSet? {
+                if pick.down != nil { return pick }
+                guard w == 104 || w == 128, let tiles = pick.tiles,
+                    var host = passed.first(where: { $0.set.sums && $0.set.down != nil })?.set
+                else { return nil }
+                host.tiles = tiles
+                return exact(host) == nil ? nil : host
+            }
+            if wideHCChained, wideHCMode == "race", let picked = chosen,
+                let tiles = picked.set.tiles, let host = chainBase(picked.set)
+            {
                 var arms = [picked]
-                for name in ["both_fragments", "small_fragments"] {
+                for name in ["both_fragments", "small_fragments", "down_fragments"] {
                     guard let other = passed.first(where: { $0.name == name }), let down = other.set.down,
                         !arms.contains(where: { $0.set.down?.shape == down.shape })
                     else { continue }
-                    var set = picked.set
+                    var set = host
                     set.down = down
+                    if picked.set.down == nil && exact(set) == nil { continue }
                     arms.append((name: name + "+up_tiles", set: set))
                 }
                 if let matrix {
                     if w == 104 || w == 128, let down = WideDown.make(w, bank: matrix, tile: (1, 2)) {
-                        if down.agrees(banked, inputs: samples.map { $0.0 }, using: picked.set.proj) {
-                            var set = picked.set
+                        if down.agrees(banked, inputs: samples.map { $0.0 }, using: host.proj) {
+                            var set = host
                             set.down = down
                             if exact(set) != nil { arms.append((name: "down_1x2+up_tiles", set: set)) }
                         } else { report.append("down_1x2 mismatch") }
                     }
-                    for (p, q, parts) in WideLate.shapes[w] ?? [] {
+                    for (p, q, parts) in (WideLate.shapes[w] ?? []) where tiles.single {
                         let name = "late_\(p)x\(q)_\(parts)"
                         guard let late = WideLate.make(w, bank: matrix, p: p, q: q, parts: parts) else { report.append("\(name) not built"); continue }
-                        var set = picked.set
+                        var set = host
                         set.late = late
                         set.lateOnly = true
                         // Every mixer against the set that serves now, then the whole mixer against the 4-row reference as above.
