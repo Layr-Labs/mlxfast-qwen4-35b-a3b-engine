@@ -19,12 +19,20 @@ enum Qwen4ExpSettledQ8 {
     static let k = 4096, n = 2048, groups = 64  // groups of 64 columns
     static let widths = [104, 128]  // at 24 rows the present kernel is faster
     static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_GDN_OUT")
+    /// Also apply settled 4096 -> 2048 projection to the 10 full-attention output layers (`selfAttn.oProj`),
+    /// independently bit-checked and raced at load. `DARKBLOOM_QWEN4_SETTLED_QSA_OUT=0` keeps GDN output only.
+    static let qsaEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_QSA_OUT")
+    /// Self-race multi-SG shared-weight product tiles (`32x32x2`, `64x32x4`, `32x64x4`: lockstep L1 weight sharing,
+    /// zero cross-SG barrier, no bf16 raise inflation) against original `16x32`. `DARKBLOOM_QWEN4_SETTLED_SHARED_TILES=0` keeps `16x32`.
+    static let sharedTilesEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_SHARED_TILES")
+    static let sharedTileShapes: [(rowsSG: Int, colsSG: Int)] = [(2, 1), (4, 1), (2, 2)]
 
     // MARK: Launches of one width
 
     /// Rows, product with its bound, open outputs again.
     struct Plan {
         let w: Int
+        let label: String
         fileprivate let rows: Launch, product: Launch, again: Launch
 
         /// `bank`: weight, scales, biases. `tables`: as `makeTables` returns them.
@@ -43,7 +51,7 @@ enum Qwen4ExpSettledQ8 {
         let tiles = (w + 15) / 16, rows = tiles * 16
         let template = [("K", k), ("N", n), ("W", w)]
         return Plan(
-            w: w,
+            w: w, label: "16x32",
             rows: MLXFast.metalKernel(
                 name: "qwen4_settled_rows", inputNames: ["x"], outputNames: ["xp", "gx", "lim", "sp", "wild"], source: rowsSource,
                 header: "using namespace metal;\n", ensureRowContiguous: true
@@ -62,6 +70,23 @@ enum Qwen4ExpSettledQ8 {
                 source: againSource, header: "using namespace metal;\n", ensureRowContiguous: true
             ).prepare(
                 template: template, grid: (32 * 32, w, 1), threadGroup: (32, 8, 1), outputShapes: [[1, w, n]], outputDTypes: [.bfloat16]))
+    }
+
+    private static let sharedProductKernel = MLXFast.metalKernel(
+        name: "qwen4_settled_product_shared", inputNames: ["xp", "gx", "lim", "cs", "co", "caps"], outputNames: ["y", "opened"],
+        source: sharedProductSource, header: matrixHeader, ensureRowContiguous: true)
+
+    static func makeSharedPlan(w: Int, base: Plan, rowsSG: Int, colsSG: Int) -> Plan? {
+        guard rowsSG >= 1, colsSG >= 1, rowsSG * colsSG > 1, (n / 32) % colsSG == 0 else { return nil }
+        let tiles16 = (w + 15) / 16
+        let rowGroups = (tiles16 + rowsSG - 1) / rowsSG
+        let colGroups = (n / 32) / colsSG
+        let totalSG = rowsSG * colsSG
+        let prod = sharedProductKernel.prepare(
+            template: [("K", k), ("N", n), ("W", w), ("TILES16", tiles16), ("ROWS_SG", rowsSG), ("COLS_SG", colsSG)],
+            grid: (32 * totalSG * rowGroups, colGroups, 1), threadGroup: (32 * totalSG, 1, 1),
+            outputShapes: [[1, w, n], [w, n / 32]], outputDTypes: [.bfloat16, .uint32])
+        return Plan(w: w, label: "\(rowsSG * 16)x\(colsSG * 32)s\(totalSG)", rows: base.rows, product: prod, again: base.again)
     }
 
     // MARK: Tables, once a layer
@@ -84,10 +109,12 @@ enum Qwen4ExpSettledQ8 {
         let linear: QuantizedLinear  // held, so that its identity stays its own
         let key: Bank.Key
         let bank: [MLXArray], tables: [MLXArray]
+        let isQSA: Bool
     }
     private struct State {
         var layers = [ObjectIdentifier: Layer]()
-        var plans = [Int: Plan]()  // by width; absent: the present kernel serves
+        var gdnPlans = [Int: Plan]()  // by width; absent: the present kernel serves
+        var qsaPlans = [Int: Plan]()  // by width; absent: the present kernel serves
         var stream: StreamOrDevice?
     }
     private static let lock = NSLock()
@@ -100,71 +127,129 @@ enum Qwen4ExpSettledQ8 {
         guard k == Self.k, n == Self.n else { return nil }
         let w = x.dim(1)
         guard let (layer, plan) = lock.withLock({ () -> (Layer, Plan)? in
-            guard let plan = state.plans[w], let layer = state.layers[ObjectIdentifier(q)], state.stream == .default else { return nil }
+            guard state.stream == .default, let layer = state.layers[ObjectIdentifier(q)],
+                let plan = layer.isQSA ? state.qsaPlans[w] : state.gdnPlans[w] else { return nil }
             return (layer, plan)
         }) else { return nil }
         // As in `Qwen4ExpAccelQ8.find`: inside a compiled trace the parameters have no identity and the layer alone is trusted.
         if let id = Bank.key(q.weight, q.scales, biases), id != layer.key { return nil }
         guard let y = plan(x, [q.weight, q.scales, biases], layer.tables) else { return nil }
-        Qwen4ExpServedLog.note(.q8, "settled", (k, n, w))
+        Qwen4ExpServedLog.note(.q8, layer.isQSA ? "settled-qsa" : "settled", (k, n, w))
         return y
     }
 
     /// For `Qwen4ExpFirstUse`: every launch that serves, once.
     static func firstUse() -> [MLXArray] {
         let now = lock.withLock { state }
-        guard let layer = now.layers.values.first else { return [] }
-        return now.plans.values.compactMap { $0(MLXArray.zeros([1, $0.w, k], dtype: .bfloat16), layer.bank, layer.tables) }
+        var out = [MLXArray]()
+        for (isQSA, plans) in [(false, now.gdnPlans), (true, now.qsaPlans)] {
+            let family = now.layers.values.filter { $0.isQSA == isQSA }
+            guard !family.isEmpty else { continue }
+            for plan in plans.values {
+                let x = MLXRandom.normal([1, plan.w, k], key: MLXRandom.key(UInt64(0x5351_4000 + plan.w))).asType(.bfloat16)
+                var last: MLXArray?
+                for layer in family {
+                    if let y = plan(x, layer.bank, layer.tables) {
+                        eval(y)
+                        last = y
+                    }
+                }
+                if let last { out.append(last) }
+            }
+        }
+        return out
     }
 
     // MARK: Checks and choice, at load
 
-    /// After `prepareWideQ8` and `prepareParts`, which chooses between the other output kernels: every GDN layer against what
-    /// `applyWideQ8` serves now, then the time. All layers or none.
-    static func prepare(_ all: [Qwen4ExpDecoderLayer]) {
-        reset()
-        let widths = widths.filter { CBv2CopiedWide.widths.contains($0) }
-        guard enabled, !widths.isEmpty, Device.defaultDevice().deviceType == .gpu else { return }
-        let linears = all.compactMap { $0.linearAttn?.outProj }
+    private static func buildLayers(_ linears: [Linear], isQSA: Bool, launch: Launch) -> [Layer]? {
         let banks = linears.compactMap { linear in (linear as? QuantizedLinear).flatMap { q in checked(q).map { (q, $0) } } }
-        guard !banks.isEmpty, banks.count == linears.count else { return say("a layer has another shape or range") }
+        guard !banks.isEmpty, banks.count == linears.count else { return nil }
         let cap = min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory))
-        guard Memory.activeMemory + (banks.count + 4) * tableBytes <= cap / 10 * 8 else { return say("no room") }
-
+        guard Memory.activeMemory + (banks.count + 4) * tableBytes <= cap / 10 * 8 else { return nil }
         let made = try? withError { fault -> [Layer] in
-            let launch = makeTables()
             var layers = [Layer]()
             for (q, bank) in banks {
                 let tables = launch(bank)
                 guard tables.count == 3, let key = Bank.key(bank[0], bank[1], bank[2]) else { return [] }
                 try checkedEval(tables)
-                layers.append(Layer(linear: q, key: key, bank: bank, tables: tables))
+                layers.append(Layer(linear: q, key: key, bank: bank, tables: tables, isQSA: isQSA))
             }
             try fault.check()
             return layers
         }
-        guard let layers = made, layers.count == banks.count else { return say("no tables") }
+        guard let layers = made, layers.count == banks.count else { return nil }
+        return layers
+    }
 
-        var plans = [Int: Plan]()
+    /// After `prepareWideQ8` and `prepareParts`, which chooses between the other output kernels: every GDN output layer
+    /// (and, independently, every QSA output layer) against what `applyWideQ8` serves now, then the time. All layers of a family or none.
+    static func prepare(_ all: [Qwen4ExpDecoderLayer]) {
+        reset()
+        let widths = widths.filter { CBv2CopiedWide.widths.contains($0) }
+        guard enabled, !widths.isEmpty, Device.defaultDevice().deviceType == .gpu else { return }
+        let tableLaunch = makeTables()
+        let gdnLinears = all.compactMap { $0.linearAttn?.outProj }
+        guard let gdnLayers = buildLayers(gdnLinears, isQSA: false, launch: tableLaunch) else {
+            return say("GDN out: a layer has another shape, range, or no room")
+        }
+        let qsaLinears = qsaEnabled ? all.compactMap { $0.selfAttn?.oProj } : []
+        let qsaLayers = qsaLinears.isEmpty ? [] : (buildLayers(qsaLinears, isQSA: true, launch: tableLaunch) ?? [])
+
+        var gdnPlans = [Int: Plan]()
+        var qsaPlans = [Int: Plan]()
         for w in widths {
-            let plan = makePlan(w: w)
+            let basePlan = makePlan(w: w)
+            var bestPlan = basePlan
             var differs: String?
-            let faster = try? withError { fault -> Bool in
-                differs = try difference(plan, layers)
+            let baseExact = (try? withError { fault -> Bool in
+                differs = try difference(basePlan, gdnLayers, tag: "GDN")
                 try fault.check()
-                guard differs == nil else { return false }
-                let faster = try race(plan, layers)
-                try fault.check()
-                return faster
+                return differs == nil
+            }) ?? false
+            if baseExact, sharedTilesEnabled {
+                for (rowsSG, colsSG) in sharedTileShapes {
+                    guard let cand = makeSharedPlan(w: w, base: basePlan, rowsSG: rowsSG, colsSG: colsSG) else { continue }
+                    let won = (try? withError { fault -> Bool in
+                        guard try difference(cand, gdnLayers, tag: "GDN \(cand.label)") == nil else { return false }
+                        try fault.check()
+                        let faster = try racePlans(cand, vs: bestPlan, layers: gdnLayers, tag: "GDN")
+                        try fault.check()
+                        return faster
+                    }) ?? false
+                    if won { bestPlan = cand }
+                }
             }
-            if faster == true { plans[w] = plan }
-            say("W=\(w): " + (faster == nil ? "a launch failed" : differs ?? "bit-exact on \(layers.count) layers") + (faster == true ? ", serves" : ", present kernel stays"))
+            let faster: Bool? = baseExact ? (try? withError { fault -> Bool in
+                let won = try race(bestPlan, gdnLayers, tag: "GDN")
+                try fault.check()
+                return won
+            }) : false
+            if faster == true { gdnPlans[w] = bestPlan }
+            say("GDN W=\(w) \(bestPlan.label): " + (faster == nil ? "a launch failed" : differs ?? "bit-exact on \(gdnLayers.count) layers") + (faster == true ? ", serves" : ", present kernel stays"))
+
+            if !qsaLayers.isEmpty {
+                var qDiffers: String?
+                let qFaster = try? withError { fault -> Bool in
+                    qDiffers = try difference(bestPlan, qsaLayers, tag: "QSA")
+                    try fault.check()
+                    guard qDiffers == nil else { return false }
+                    let faster = try race(bestPlan, qsaLayers, tag: "QSA")
+                    try fault.check()
+                    return faster
+                }
+                if qFaster == true { qsaPlans[w] = bestPlan }
+                say("QSA W=\(w) \(bestPlan.label): " + (qFaster == nil ? "a launch failed" : qDiffers ?? "bit-exact on \(qsaLayers.count) layers") + (qFaster == true ? ", serves" : ", present kernel stays"))
+            }
         }
-        guard !plans.isEmpty else { return }
+        guard !gdnPlans.isEmpty || !qsaPlans.isEmpty else { return }
+        let activeLayers = (gdnPlans.isEmpty ? [] : gdnLayers) + (qsaPlans.isEmpty ? [] : qsaLayers)
         lock.withLock {
-            state = State(layers: Dictionary(uniqueKeysWithValues: layers.map { (ObjectIdentifier($0.linear), $0) }), plans: plans, stream: .default)
+            state = State(
+                layers: Dictionary(uniqueKeysWithValues: activeLayers.map { (ObjectIdentifier($0.linear), $0) }),
+                gdnPlans: gdnPlans, qsaPlans: qsaPlans, stream: .default)
         }
-        say("tables \(layers.count * tableBytes >> 20) MiB")
+        say("tables \(activeLayers.count * tableBytes >> 20) MiB (\(activeLayers.count) layers)")
     }
 
     private static func present(_ layer: Layer, _ x: MLXArray, _ sums: MLXArray) -> MLXArray? {
@@ -172,7 +257,7 @@ enum Qwen4ExpSettledQ8 {
     }
 
     /// What differs, on every layer and every kind of `probes`; nil: nothing.
-    private static func difference(_ plan: Plan, _ layers: [Layer]) throws -> String? {
+    private static func difference(_ plan: Plan, _ layers: [Layer], tag: String = "GDN") throws -> String? {
         let kinds = probes(w: plan.w), sums = kinds.map { octetSums($0.x) }
         try checkedEval(kinds.map(\.x) + sums)
         for (i, layer) in layers.enumerated() {
@@ -182,21 +267,43 @@ enum Qwen4ExpSettledQ8 {
                 equal.append(alike(now, next))
             }
             try checkedEval(equal)
-            if let j = equal.firstIndex(where: { !$0.item(Bool.self) }) { return "GDN layer \(i) differs on \(kinds[j].name)" }
+            if let j = equal.firstIndex(where: { !$0.item(Bool.self) }) { return "\(tag) layer \(i) differs on \(kinds[j].name)" }
         }
         return nil
     }
 
+    /// Chained head-to-head race between two settled tile plans on the same real layers.
+    private static func racePlans(_ candidate: Plan, vs prior: Plan, layers: [Layer], tag: String) throws -> Bool {
+        let xs = (0 ..< 2).map { i -> MLXArray in
+            let v: MLXArray = MLXRandom.normal([1, candidate.w, k], key: MLXRandom.key(UInt64(0x5351_2000 + candidate.w * 4 + i))) * Float(0.25)
+            return contiguous(v.asType(.bfloat16))
+        }
+        let zero = MLXArray(Float(0)).asType(.bfloat16)
+        try checkedEval(xs + [zero])
+        return try Qwen4ExpKernelChoice.preferAlternative(
+            "settled \(tag) \(candidate.w) \(candidate.label) vs \(prior.label)", outputs: 5, trials: 12, cutoff: 0.985
+        ) { alt, t in
+            var out = [MLXArray]()
+            let chosen = alt ? candidate : prior
+            for j in 0 ..< 5 {
+                let layer = layers[(5 * t + j) % layers.count], x = out.last.map { xs[j % 2] + $0[0, 0, 0] * zero } ?? xs[j % 2]
+                guard let y = chosen(x, layer.bank, layer.tables) else { return [] }
+                out.append(y)
+            }
+            return out
+        }
+    }
+
     /// Each projection reads the output of the one before, as in a round, where it is alone between barriers. Plain normal values
     /// leave 8 % of the outputs open, real inputs 7 to 16 % (median 10 %).
-    private static func race(_ plan: Plan, _ layers: [Layer]) throws -> Bool {
+    private static func race(_ plan: Plan, _ layers: [Layer], tag: String = "GDN") throws -> Bool {
         let xs = (0 ..< 2).map { i -> MLXArray in
             let v: MLXArray = MLXRandom.normal([1, plan.w, k], key: MLXRandom.key(UInt64(0x5351_0000 + plan.w * 4 + i))) * Float(0.25)
             return contiguous(v.asType(.bfloat16))
         }
         let sums = xs.map(octetSums), zero = MLXArray(Float(0)).asType(.bfloat16)
         try checkedEval(xs + sums + [zero])
-        return try Qwen4ExpKernelChoice.preferAlternative("settled GDN out \(plan.w)", outputs: 5, trials: 12, cutoff: 0.97) { settled, t in
+        return try Qwen4ExpKernelChoice.preferAlternative("settled \(tag) out \(plan.w)", outputs: 5, trials: 12, cutoff: 0.97) { settled, t in
             var out = [MLXArray]()
             for j in 0 ..< 5 {
                 let layer = layers[(5 * t + j) % layers.count], x = out.last.map { xs[j % 2] + $0[0, 0, 0] * zero } ?? xs[j % 2]
@@ -494,6 +601,124 @@ enum Qwen4ExpSettledQ8 {
             const uint all = simd_or(bits[j]);
             if (lane == j && mt * 16u + j < uint(W)) opened[(mt * 16u + j) * uint(N / 32) + nt] = all;
           }
+        }
+        """
+
+    /// Multi-SG lockstep shared-weight product: `ROWS_SG * COLS_SG` SIMD groups per threadgroup, each running the exact
+    /// 16x32 single-SG `matmul2d` over all four tree nodes `p = 0..3` in exact `(p0 + p1) + (p2 + p3)` order. All `ROWS_SG`
+    /// SIMD groups read the same `cs`/`co`/`caps` weight block at the same cycle from L1 cache, with zero cross-SG barriers
+    /// and full FP32 `run` accumulation (no bf16 `raise` inflation).
+    private static let sharedProductSource = """
+        const uint lane = thread_index_in_simdgroup, own = simdgroup_index_in_threadgroup;
+        const uint r_sg = own % uint(ROWS_SG), c_sg = own / uint(ROWS_SG);
+        const uint mt = threadgroup_position_in_grid.x * uint(ROWS_SG) + r_sg;
+        const uint nt = threadgroup_position_in_grid.y * uint(COLS_SG) + c_sg;
+        if (mt >= uint(TILES16)) return;
+        constexpr uint C = 4u, G = uint(K / 64), LS = 3u * G / 4u;
+        constexpr uint SG = uint(ROWS_SG * COLS_SG);
+        constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
+        matmul2d<desc, execution_simdgroup> op;
+        using AT = tensor<device bfloat, extents<int32_t, 32, 16>, tensor_inline>;
+        using YT = tensor<device int8_t, extents<int32_t, 32, 32>, tensor_inline>;
+        auto d = op.template get_destination_cooperative_tensor<AT, YT, float>();
+        #define FOUR(from) float4(from[uint16_t(4 * c)], from[uint16_t(4 * c + 1)], from[uint16_t(4 * c + 2)], from[uint16_t(4 * c + 3)])
+        #define EACH _Pragma("clang loop unroll(full)") for (uint c = 0; c < C; ++c)
+        ushort ni[C], mi[C];
+        float4 run[C], v[C];
+        threadgroup float4 hold_[SG * 2u * C * 32u];
+        threadgroup float4* hold0 = hold_ + (own * 2u) * (C * 32u) + lane;
+        threadgroup float4* hold1 = hold_ + (own * 2u + 1u) * (C * 32u) + lane;
+        EACH {
+          const auto at = d.get_multidimensional_index(uint16_t(4 * c));
+          ni[c] = ushort(at[0]);
+          mi[c] = ushort(at[1]);
+          run[c] = 0.0f;
+        }
+        _Pragma("clang loop unroll(disable)")
+        for (uint p = 0; p < 4u; ++p) {
+          float4 tot[C];
+          float most[C];
+          EACH { tot[c] = 0.0f; most[c] = 0.0f; }
+          _Pragma("clang loop unroll(disable)")
+          for (uint i = 0; i < G / 4u; ++i) {
+            const uint g = 4u * i + p, xb = mt * G + g, wb = nt * G + g;
+            #define RUN(h) { \\
+              AT as(const_cast<device bfloat*>(xp) + xb * 1024u + (h) * 512u, extents<int32_t, 32, 16>()); \\
+              YT ys(const_cast<device int8_t*>(cs) + wb * 2048u + (h) * 1024u, extents<int32_t, 32, 32>()); \\
+              op.run(as, ys, d); }
+            RUN(0u)
+            float4 s[2], bp[2];
+            float gm[2];
+            _Pragma("clang loop unroll(full)")
+            for (uint h = 0; h < 2u; ++h) {
+              const device bfloat* cf = co + wb * 64u + ni[2u * h];
+              s[h] = float4(*(const device bfloat4*)cf);
+              bp[h] = fma(s[h], 128.0f, float4(*(const device bfloat4*)(cf + 32)));
+              gm[h] = gx[xb * 16u + mi[h]];
+            }
+            EACH tot[c] = fma(FOUR(d), s[c >> 1u], tot[c]);
+            RUN(1u)
+            EACH {
+              tot[c] = fma(gm[c & 1u], bp[c >> 1u], fma(FOUR(d), s[c >> 1u], tot[c]));
+              const float4 z = fabs(tot[c]);
+              most[c] = fma(max(max(z.x, z.y), max(z.z, z.w)), 3.0f, most[c]);
+            }
+          }
+          {
+            using LT = tensor<device bfloat, extents<int32_t, int(LS), 16>, tensor_inline>;
+            using ZT = tensor<device bfloat, extents<int32_t, int(LS), 32>, tensor_inline>;
+            LT l0(const_cast<device bfloat*>(lim) + (mt * 4u + p) * 16u * LS, extents<int32_t, int(LS), 16>());
+            ZT z0(const_cast<device bfloat*>(caps) + (nt * 4u + p) * 32u * LS, extents<int32_t, int(LS), 32>());
+            constexpr auto small = matmul2d_descriptor(16, 32, int(LS), false, true, false, matmul2d_descriptor::mode::multiply);
+            matmul2d<small, execution_simdgroup> bop;
+            auto e = bop.template get_destination_cooperative_tensor<LT, ZT, float>();
+            bop.run(l0, z0, e);
+            EACH {
+              bool alike = ni[c] == ni[c & 2u] && mi[c] == mi[c & 1u];
+              _Pragma("clang loop unroll(full)")
+              for (uint16_t j = 0; j < 4; ++j) {
+                const auto to = e.get_multidimensional_index(uint16_t(4 * c + j)), at = d.get_multidimensional_index(uint16_t(4 * c + j));
+                alike = alike && uint(to[0]) == ni[c] + j && uint(to[1]) == mi[c] && uint(at[0]) == ni[c] + j && uint(at[1]) == mi[c];
+              }
+              run[c] += most[c];
+              run[c] += (alike ? 0.0f : INFINITY) + fabs(tot[c]) + FOUR(e);
+            }
+          }
+          if (p == 0u) {
+            EACH hold0[c * 32u] = tot[c];
+          } else if (p == 1u) {
+            EACH {
+              const float4 l = hold0[c * 32u] + tot[c];
+              run[c] += 2.0f * fabs(l);
+              hold0[c * 32u] = l;
+            }
+          } else if (p == 2u) {
+            EACH hold1[c * 32u] = tot[c];
+          } else {
+            EACH {
+              const float4 r = hold1[c * 32u] + tot[c];
+              run[c] += 2.0f * fabs(r);
+              v[c] = hold0[c * 32u] + r;
+            }
+          }
+        }
+        uint bits[16];
+        _Pragma("clang loop unroll(full)")
+        for (uint j = 0; j < 16u; ++j) bits[j] = 0u;
+        EACH {
+          const uint row = mt * 16u + mi[c], n0 = nt * 32u + ni[c];
+          if (row < uint(W)) *(device bfloat4*)(y + row * uint(N) + n0) = bfloat4(v[c]);
+          const float4 D = (run[c] + 3.0f * fabs(v[c])) * (0x1p-24f * (1.0f + 0x1p-6f));
+          const bool4 same = (as_type<ushort4>(bfloat4(v[c] - D)) == as_type<ushort4>(bfloat4(v[c] + D))) && D > 0x1p-100f && D < INFINITY;
+          const uint4 bit = select(uint4(1u, 2u, 4u, 8u), uint4(0u), same);
+          const uint four = (bit.x | bit.y | bit.z | bit.w) << ni[c];
+          _Pragma("clang loop unroll(full)")
+          for (uint j = 0; j < 16u; ++j) bits[j] |= j == mi[c] ? four : 0u;
+        }
+        _Pragma("clang loop unroll(full)")
+        for (uint j = 0; j < 16u; ++j) {
+          const uint all = simd_or(bits[j]);
+          if (lane == j && mt * 16u + j < uint(W)) opened[(mt * 16u + j) * uint(N / 32) + nt] = all;
         }
         """
 
