@@ -97,6 +97,10 @@ enum Qwen4ExpSettledQ8 {
 
     private static let absorbEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_OUT_ABSORB")
     private static let smallAbsorbEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_OUT_ABSORB_24")
+    /// Monotone bfloat16 sigmoid absorption for the gate half (`o >= 4096`) of `SettledQ8.query`.
+    /// `DARKBLOOM_QWEN4_QUERY_GATE_ABSORB=0` disables.
+    private static let queryGateAbsorbEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_QUERY_GATE_ABSORB")
+    private static let queryGateAbsorbSpans = [256, 512]
     /// How many outputs share a list when most of the open ones are absorbed. They race.
     private static let absorbSpans = [512, 256]
 
@@ -189,7 +193,7 @@ enum Qwen4ExpSettledQ8 {
     }
 
     /// `absorb`: the outputs that share a list, for a plan that serves a `Sink`. At 24 rows there are no lists.
-    static func makePlan(_ shape: Shape, w: Int, absorb: Int? = nil) -> Plan {
+    static func makePlan(_ shape: Shape, w: Int, absorb: Int? = nil, gateAbsorb: Int? = nil) -> Plan {
         let (k, n, groups) = (shape.k, shape.n, shape.groups), bound = [("JOIN", shape.join)], tiles = shape.tiles[w] ?? 2
         let one = w == small, block = one ? w : 16, blocks = (w + block - 1) / block, rows = blocks * block
         let plain = "using namespace metal;\n", columns = "#define COLUMN(o) \(shape.column)\n"
@@ -206,18 +210,22 @@ enum Qwen4ExpSettledQ8 {
             product: one ? MLXFast.metalKernel(
                 name: "qwen4_settled_whole" + (absorb == nil ? "" : "_absorb"),
                 inputNames: ["xp", "gx", "lim", "cs", "co", "caps", "sp", "wild"] + (absorb == nil ? [] : ["hyper", "inject"]), outputNames: ["y"],
-                source: wholeSource, header: matrixHeader + (absorb == nil ? "" : absorbedSource) + columns + "#define ABSORB \(absorb == nil ? 0 : 1)\n", ensureRowContiguous: true
+                source: wholeSource, header: matrixHeader + (absorb == nil ? "" : absorbedSource) + columns + "#define ABSORB \(absorb == nil ? 0 : 1)\n#define GATE_ABSORB 0\n", ensureRowContiguous: true
             ).prepare(
                 template: template + bound, grid: (128, n / 16, 1), threadGroup: (128, 1, 1),
                 outputShapes: [[1, w, n]], outputDTypes: [.bfloat16]) : MLXFast.metalKernel(
-                name: "qwen4_settled_product" + (absorb == nil ? "" : "_absorb"),
+                name: "qwen4_settled_product" + (absorb != nil ? "_absorb" : (gateAbsorb != nil ? "_gate_absorb" : "")),
                 inputNames: ["xp", "gx", "lim", "cs", "co", "caps"] + (absorb == nil ? [] : ["hyper", "inject"]), outputNames: ["y", "opened"],
-                source: productSource, header: matrixHeader + (absorb == nil ? "" : absorbedSource) + "#define ABSORB \(absorb == nil ? 0 : 1)\n",
+                source: productSource,
+                header: matrixHeader
+                    + (absorb == nil ? "" : absorbedSource)
+                    + (gateAbsorb == nil ? "" : gateAbsorbedSource)
+                    + "#define ABSORB \(absorb == nil ? 0 : 1)\n#define GATE_ABSORB \(gateAbsorb == nil ? 0 : 1)\n",
                 ensureRowContiguous: true
             ).prepare(
                 template: template + bound + [("TILES", tiles)], grid: (32 * blocks, n / 32, 1), threadGroup: (32 * tiles, 1, 1),
                 outputShapes: [[1, w, n], [w, n / 32]], outputDTypes: [.bfloat16, .uint32]),
-            again: (one ? [] : Array(zip(shape.passes, absorb.map { [$0] } ?? shape.lists))).map { words, span in
+            again: (one ? [] : Array(zip(shape.passes, (absorb ?? gateAbsorb).map { [$0] } ?? shape.lists))).map { words, span in
                 let scan: Bool = turns && scanLists
                 var listLines: String = "#define TURNS \(turns ? 1 : 0)\n"
                 if scan { listLines += "#define SCAN_LISTS 1\n" }
@@ -427,6 +435,21 @@ enum Qwen4ExpSettledQ8 {
             if faster == true { plans[w] = plan }
             say("W=\(w): " + (differs == "" ? "bit-exact on \(layers.count) layers" : differs ?? "a launch failed")
                 + (faster == true ? ", serves" : ", present kernel stays"))
+            if faster == true, shape.name == query.name, queryGateAbsorbEnabled, shape.lists[0] > 0 {
+                var gatePlan: Plan? = nil, gateLists = 0
+                for span in queryGateAbsorbSpans {
+                    let next = makePlan(shape, w: w, gateAbsorb: span)
+                    var wrong = attempt { try queryGateDiffers(next, plan, Array(layers.prefix(2))) ?? "" }
+                    guard wrong == "" else { say("W=\(w), gate-absorbing in \(span): " + (wrong ?? "a launch failed")); break }
+                    guard attempt({ try queryGateRace(next, against: gatePlan ?? plan, layers: layers) }) == true else { continue }
+                    wrong = attempt { try queryGateDiffers(next, plan, layers) ?? "" }
+                    if wrong == "" { (gatePlan, gateLists) = (next, span) } else { say("W=\(w), gate-absorbing in \(span): " + (wrong ?? "a launch failed")) }
+                }
+                if let gatePlan {
+                    plans[w] = gatePlan
+                    say("W=\(w): query gate sigmoid bit-exact on \(layers.count) layers, serves in lists of \(gateLists)")
+                }
+            }
             guard faster == true, shape.name == output.name, absorbEnabled, shape.lists[0] > 0 else { continue }
             // The same product, and less of it formed again: two layers' check, the race, then the check on all of them.
             var lists = 0
@@ -496,6 +519,54 @@ enum Qwen4ExpSettledQ8 {
             if let j = equal.firstIndex(where: { !$0.item(Bool.self) }) { return "projection \(i) differs on \(names[j])" }
         }
         return nil
+    }
+
+    /// Verifies that `plan` matches `exact` bit-for-bit on the query half (`0..<4096`) and matches `sigmoid(exact)`
+    /// bit-for-bit on the gate half (`4096..<8192`) across all `layers` and `probes`, while absorbing at least one open gate bit.
+    private static func queryGateDiffers(_ plan: Plan, _ exact: Plan, _ layers: [Layer]) throws -> String? {
+        let kinds = probes(w: plan.w, plan.shape)
+        try checkedEval(kinds.map(\.x))
+        var skipped = false
+        for (i, layer) in layers.enumerated() {
+            var equal = [MLXArray](), moved = [MLXArray]()
+            for kind in kinds {
+                let want = outputs(exact, kind.x, layer), got = outputs(plan, kind.x, layer)
+                guard want.count >= 2, got.count == want.count else { return "no output" }
+                equal.append(alike(want[0], got[0]))
+                equal.append(alike(sigmoid(want[1]), sigmoid(got[1])))
+                for j in 2 ..< want.count { equal.append(alike(want[j], got[j])) }
+                moved.append((got[1].view(dtype: .uint16) .!= want[1].view(dtype: .uint16)).any())
+            }
+            try checkedEval(equal + moved)
+            if equal.contains(where: { !$0.item(Bool.self) }) {
+                return "query or sigmoid(gate) of projection \(i) differs"
+            }
+            skipped = skipped || moved.contains { $0.item(Bool.self) }
+        }
+        return skipped ? nil : "nothing absorbed"
+    }
+
+    private static func queryGateRace(_ plan: Plan, against other: Plan, layers: [Layer]) throws -> Bool {
+        let shape = plan.shape, zero = MLXArray(Float(0)).asType(.bfloat16)
+        let xs = (0 ..< 2).map { i -> MLXArray in
+            let v: MLXArray = MLXRandom.normal([1, plan.w, shape.k], key: MLXRandom.key(UInt64(0x5351_E000 + plan.w * 4 + i))) * Float(0.25)
+            return contiguous(v.asType(.bfloat16))
+        }
+        try checkedEval(xs + [zero])
+        return try Qwen4ExpKernelChoice.preferAlternative(
+            "settled \(shape.name) \(plan.w) gate-absorbing", outputs: 10, trials: 12, cutoff: 0.985
+        ) { alt, t in
+            var out = [MLXArray](), last: MLXArray?
+            for j in 0 ..< 5 {
+                let layer = layers[(5 * t + j) % layers.count]
+                let x = last.map { xs[j % 2] + $0[0, 0, 0] * zero } ?? xs[j % 2]
+                let y = outputs(alt ? plan : other, x, layer)
+                guard let end = y.last else { return [] }
+                last = depends(input: end, dependencies: Array(y.dropLast()))
+                out += [y[0], last!]
+            }
+            return out
+        }
     }
 
     /// Whether `plan` is faster than what serves now. Each projection reads the output of the one before, as in a
@@ -776,6 +847,26 @@ enum Qwen4ExpSettledQ8 {
 
     /// Which of four outputs with the bounds `lo` and `hi` leave the residual alone: both ends give the same bits in all four streams. Every step
     /// of the injection is monotone, so the exact value gives those bits too. `h`, `g`: the row's residual at these outputs, its gates.
+    private static let gateAbsorbedSource = """
+        struct Qwen4GateSigmoid {
+          template <typename U>
+          U operator()(U x) const thread {
+            auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
+            return (x < 0) ? y : 1 - y;
+          }
+        };
+        static inline bool4 gate_absorbed(bfloat4 lo, bfloat4 hi) {
+          const Qwen4GateSigmoid sig;
+          bool4 ok = isfinite(float4(lo)) && isfinite(float4(hi)) && (lo <= hi);
+          _Pragma("clang loop unroll(full)")
+          for (uint k = 0; k < 4u; ++k) {
+            const bfloat sl = sig(lo[k]), sh = sig(hi[k]);
+            ok[k] = ok[k] && (as_type<ushort>(sl) == as_type<ushort>(sh))
+                && isfinite(float(sl)) && (float(sl) != 0.0f);
+          }
+          return ok;
+        }
+        """
     private static let absorbedSource = """
         inline bool4 absorbed(bfloat4 lo, bfloat4 hi, const device bfloat* h, const device bfloat* g) {
           bool4 same = isfinite(lo) && isfinite(hi);
@@ -903,6 +994,9 @@ enum Qwen4ExpSettledQ8 {
           const uint in = min(row, uint(W) - 1u);
           if (!all(same)) same = same || (bounded && absorbed(lo, hi, hyper + in * uint(4 * N) + n0, inject + in * 4u));
           if (row < uint(W)) *(device bfloat4*)(y + row * uint(N) + n0) = lo;
+          #elif GATE_ABSORB
+          if (n0 >= 4096u && !all(same)) same = same || (bounded && gate_absorbed(lo, hi));
+          if (row < uint(W)) *(device bfloat4*)(y + row * uint(N) + n0) = (n0 >= 4096u) ? lo : bfloat4(v);
           #else
           if (row < uint(W)) *(device bfloat4*)(y + row * uint(N) + n0) = bfloat4(v);
           #endif
