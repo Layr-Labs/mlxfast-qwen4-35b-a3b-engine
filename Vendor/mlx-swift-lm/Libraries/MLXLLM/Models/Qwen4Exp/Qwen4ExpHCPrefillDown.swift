@@ -376,20 +376,27 @@ enum Qwen4ExpHCPrefillDown {
 						}
 					}
 					if siluOK {
-						let baseP = runJoint(xs[3].reshaped([512, 8192]), down: dB, inject: iB, rows: 512, mode: pickMode)[0]
-						try checkedEval(baseP)
-						var cP: [MLXArray] = []
-						for idx in 0 ..< 32 {
-							let pC = baseP + MLXArray(Float(idx) * 0.001)
-							try checkedEval(pC); cP.append(pC)
+						let raceVecSilu = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_VEC_SILU"]?
+							.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "race"
+						if !raceVecSilu {
+							pickVecSilu = true
+							notes.append("silu4=pinned")
+						} else {
+							let baseP = runJoint(xs[3].reshaped([512, 8192]), down: dB, inject: iB, rows: 512, mode: pickMode)[0]
+							try checkedEval(baseP)
+							var cP: [MLXArray] = []
+							for idx in 0 ..< 32 {
+								let pC = baseP + MLXArray(Float(idx) * 0.001)
+								try checkedEval(pC); cP.append(pC)
+							}
+							let r = try Qwen4ExpHCPrefillNax.coldRace(pairs: 10, warmup: 2, cutoff: 0.985) { alt in
+								var outs: [MLXArray] = []
+								for p in cP { outs.append(contentsOf: runSumSilu(p, rows: 512, vecSilu: alt)) }
+								return outs
+							}
+							notes.append(String(format: "silu4=%.4f", r.ratio))
+							if r.won { pickVecSilu = true }
 						}
-						let r = try Qwen4ExpHCPrefillNax.coldRace(pairs: 10, warmup: 2, cutoff: 0.985) { alt in
-							var outs: [MLXArray] = []
-							for p in cP { outs.append(contentsOf: runSumSilu(p, rows: 512, vecSilu: alt)) }
-							return outs
-						}
-						notes.append(String(format: "silu4=%.4f", r.ratio))
-						if r.won { pickVecSilu = true }
 					}
 					raceInfo = notes.joined(separator: ", ")
 				}

@@ -37,7 +37,7 @@ enum Qwen4ExpAccelUp {
 
 	static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_ACCEL") && Qwen4ExpAccelQ8.enabled && !Qwen4ExpAccelQ8.three
 	static let singleEnabled = enabled && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SINGLE_DOT_UP")
-	static let widths: Set<Int> = [32, 104, 128]
+	static let widths: Set<Int> = [32, 64, 96, 104, 128]
 	private static let k = 256, n = 8192
 	private static let oneSize = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_ONE_SIZE")
 
@@ -69,7 +69,7 @@ enum Qwen4ExpAccelUp {
 	/// Its choice for `w` rows first.
 	static func togetherTiles(_ w: Int) -> [Tile] {
 		guard !["0", "false", "off", "no"].contains(togetherMode) else { return [] }
-		return ([104: [7, 2], 128: [4, 2]][w] ?? []).map { Tile(rows: 16, columns: 32, groups: 1, together: $0) }
+		return ([32: [2], 64: [4, 2], 96: [6, 3, 2], 104: [7, 2], 128: [4, 2]][w] ?? []).map { Tile(rows: 16, columns: 32, groups: 1, together: $0) }
 	}
 
 	static func say(_ text: String) {

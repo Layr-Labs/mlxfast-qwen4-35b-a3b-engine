@@ -113,7 +113,7 @@ enum Qwen4ExpHCFront {
 	private static let runsGroup = TileGroup(tm: 4, tn: 1)
 	static let runsGroups: [TileGroup] =
 		[runsGroup] + (Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_2D")
-			? [TileGroup(tm: 2, tn: 2), TileGroup(tm: 4, tn: 2), TileGroup(tm: 2, tn: 4)] : [])
+			? [TileGroup(tm: 2, tn: 2), TileGroup(tm: 1, tn: 4), TileGroup(tm: 4, tn: 2), TileGroup(tm: 2, tn: 4)] : [])
 	/// Four SIMD groups a row for the injection, one a stream, from `305d5c6b` (dadon) by way of `32cabb39`.
 	/// `DARKBLOOM_QWEN4_HC_FRONT_SPLIT_INJECT=0`: one for all four.
 	private static let splitInject = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_SPLIT_INJECT")
@@ -186,7 +186,7 @@ enum Qwen4ExpHCFront {
 		let width: Int
 		let group: TileGroup
 		fileprivate let norm: Launch, plain: Launch  // with and without a pending branch
-		fileprivate let product: Launch, probe: Launch?, inject: Launch, close: Launch
+		fileprivate let product: Launch, probe: Launch?, inject: Launch?, close: Launch
 		fileprivate let tables: Tables
 		fileprivate let pairedNorm: Bool, details: Set<Detail>
 		var form: Form { tables.form }
@@ -211,17 +211,27 @@ enum Qwen4ExpHCFront {
 			else { return nil }
 			let x = (residual ? norm : plain)(a)  // hidden, normed, group sums and losses, row factors, octet sums
 			guard x.count == 5 else { return nil }
-			// `Qwen4ExpLaunchOrder.inject`: the injection's launch. 0: beside the closing; 1: beside the product, behind it; 2: beside the product, before it.
-			let order = Qwen4ExpLaunchOrder.inject
-			let ahead = order == 2 ? inject([x[1]] + injection) : []
-			var p = product([ahead.isEmpty ? x[1] : depends(input: x[1], dependencies: ahead), x[2], x[3]] + t)
-			let i = ahead.isEmpty ? inject([order == 1 ? depends(input: x[1], dependencies: [p[0]]) : x[1]] + injection) : ahead
-			guard p.count == (form == .pieces ? 1 : 3), i.count == 1 else { return nil }
-			if order == 1 { p = depends(inputs: p, dependencies: i) }
-			let r = close([x[1], form == .pieces ? t[0] : down[0], down[1], down[2]] + p + [x[4]])
+			let combined: MLXArray
+			let prodParts: [MLXArray]
+			if let inject {
+				let order = Qwen4ExpLaunchOrder.inject
+				let ahead = order == 2 ? inject([x[1]] + injection) : []
+				var p = product([ahead.isEmpty ? x[1] : depends(input: x[1], dependencies: ahead), x[2], x[3]] + t)
+				let i = ahead.isEmpty ? inject([order == 1 ? depends(input: x[1], dependencies: [p[0]]) : x[1]] + injection) : ahead
+				guard p.count == (form == .pieces ? 1 : 3), i.count == 1 else { return nil }
+				if order == 1 { p = depends(inputs: p, dependencies: i) }
+				prodParts = p
+				combined = i[0]
+			} else {
+				let p = product([x[1], x[2], x[3]] + t + injection)
+				guard p.count == 4 else { return nil }
+				prodParts = Array(p[0 ..< 3])
+				combined = p[3]
+			}
+			let r = close([x[1], form == .pieces ? t[0] : down[0], down[1], down[2]] + prodParts + [x[4]])
 			guard r.count == 4 else { return nil }
 			Qwen4ExpServedLog.note(.hcDown, "matrix units \(label), closed by rows", (k, n, width))
-			return (x[0], x[1], i[0], r)
+			return (x[0], x[1], combined, r)
 		}
 
 		/// Load only. Whether the product places its sums and the allowance alike, and stores every output once: each result carries its place.
@@ -265,8 +275,10 @@ enum Qwen4ExpHCFront {
 				MLXArray(x, [1, w, k]).asType(.bfloat16), MLXArray.zeros([blocks * tile.rows, groups], dtype: .float32),
 				MLXArray.ones([blocks * tile.rows, sets * groups], dtype: .bfloat16), MLXArray(codes, [n, k]), contiguous(pair),
 				MLXArray.ones([n, sets * groups], dtype: .bfloat16),
+				MLXArray.zeros([4, k / 4], dtype: .uint32), MLXArray.zeros([4, groups], dtype: .bfloat16),
+				MLXArray.zeros([4, groups], dtype: .bfloat16),
 			])
-			guard y.count == 3 else { return false }
+			guard y.count == 4 else { return false }
 			try checkedEval(y)
 			let v = y[0].asArray(Float.self), size = y[1].asArray(Float.self), bound = y[2].asArray(Float.self)
 			guard v.count == w * tasks * n, size.count == v.count / 4, bound.count == w * n, bound.allSatisfy({ $0 == Float(sets * groups) }) else { return false }
@@ -307,15 +319,24 @@ enum Qwen4ExpHCFront {
 		}
 		func product(probe: Bool) -> Launch {
 			guard split else {
+				let sgx = group.tn == 1 ? blocks : sgs * ((blocks + group.tm - 1) / group.tm)
+				let ny = n / tile.columns / group.tn
+				let sgsPerSlice = sgx * ny
+				let injectSlices = (4 * w + sgsPerSlice - 1) / sgsPerSlice
+				let laneHdr = Qwen4ExpHCFused.frontLaneHeader.replacingOccurrences(of: "unroll_count(4)", with: "unroll_count(8)")
 				return MLXFast.metalKernel(
-					name: "qwen4_hc_front_product_runs", inputNames: ["x", "grp", "lim", "codes", "co", "cl"], outputNames: ["sums", "sizes", "bounds"],
-					source: runsProductSource, header: matrixHeader, ensureRowContiguous: true
+					name: "qwen4_hc_front_product_runs",
+					inputNames: ["x", "grp", "lim", "codes", "co", "cl", "inject_w", "inject_s", "inject_b"],
+					outputNames: ["sums", "sizes", "bounds", "combined"],
+					source: runsProductSource,
+					header: matrixHeader + "#include <metal_simdgroup_matrix>\n" + laneHdr,
+					ensureRowContiguous: true
 				).prepare(
-					template: [("K", k), ("N", n), ("W", w), ("RUNS", runs), ("TOGETHER", group.tm), ("BESIDE", group.tn), ("BLOCKS", blocks)],
-					// With tiles beside each other every threadgroup is whole, and the SIMD groups below the last tile return at once.
-					grid: (32 * (group.tn == 1 ? blocks : sgs * ((blocks + group.tm - 1) / group.tm)), n / tile.columns / group.tn, 4 * runs + 1),
+					template: [("K", k), ("N", n), ("W", w), ("RUNS", runs), ("TOGETHER", group.tm), ("BESIDE", group.tn), ("BLOCKS", blocks), ("SGX", sgx), ("SGS_SLICE", sgsPerSlice)],
+					grid: (32 * sgx, ny, 4 * runs + 1 + injectSlices),
 					threadGroup: (32 * sgs, 1, 1),
-					outputShapes: [[w * 4 * runs, n], [w * 4 * runs, n / 4], [w, n]], outputDTypes: [.float32, .float32, .float32])
+					outputShapes: [[w * 4 * runs, n], [w * 4 * runs, n / 4], [w, n], [1, w, 260]],
+					outputDTypes: [.float32, .float32, .float32, .bfloat16])
 			}
 			return MLXFast.metalKernel(
 				name: "qwen4_hc_front_product" + (paired ? "_pair" : "") + (probe ? "_probe" : ""), inputNames: ["x", "grp", "lim", "w", "co", "cl"], outputNames: ["parts"],
@@ -333,13 +354,13 @@ enum Qwen4ExpHCFront {
 			? "hc_lane_project<T, 4, 256, 1, 1>(x, inject_w, inject_s, inject_b, combined, combined, simdgroup_index_in_threadgroup, threadgroup_position_in_grid.y, thread_index_in_simdgroup);"
 			: "hc_lane_project<T, 4, 256, 4, 1>(x, inject_w, inject_s, inject_b, combined, combined, 0u, threadgroup_position_in_grid.y, thread_index_in_simdgroup);"
 		let injectHeader: String = "#include <metal_simdgroup_matrix>\n" + Qwen4ExpHCFused.frontLaneHeader
-		let inject = MLXFast.metalKernel(
+		let inject: Launch? = split ? MLXFast.metalKernel(
 			name: injectName,
 			inputNames: ["x", "inject_w", "inject_s", "inject_b"], outputNames: ["combined"],
 			source: injectSource, header: injectHeader, ensureRowContiguous: true
 		).prepare(
 			template: [("T", DType.bfloat16)], grid: (injectLanes, w, 1), threadGroup: (injectLanes, 1, 1),
-			outputShapes: [[1, w, 260]], outputDTypes: [.bfloat16])
+			outputShapes: [[1, w, 260]], outputDTypes: [.bfloat16]) : nil
 		let close = MLXFast.metalKernel(
 			name: "qwen4_hc_front_close" + suffix + (halves ? "_halves" : ""), inputNames: ["x", "w", "sc", "bi"] + (split ? ["parts"] : ["sums", "sizes", "bounds"]) + ["octets"],
 			outputNames: ["rest", "up_grp", "up_lim", "up_oct"], source: closeSource,
@@ -726,6 +747,13 @@ constexpr uint C = 4u, G = uint(K / 64), LS = 3u * G / 4u, TASKS = 4u * uint(RUN
 // A SIMD group forms a tile, a threadgroup neighbouring ones. The last tile of 104 rows starts early and leaves the rows before `first` to its neighbour.
 const uint sid = simdgroup_index_in_threadgroup;
 const uint tile = threadgroup_position_in_grid.x * uint(TOGETHER) + sid % uint(TOGETHER), task = threadgroup_position_in_grid.z;
+if (task > TASKS) {
+  const uint job = (task - TASKS - 1u) * uint(SGS_SLICE) + threadgroup_position_in_grid.y * uint(SGX) + (thread_position_in_grid.x >> 5u);
+  if (job < 4u * uint(W)) {
+    hc_lane_project<bfloat, 4, 256, 1, 1>(x, inject_w, inject_s, inject_b, combined, combined, job & 3u, job >> 2u, thread_index_in_simdgroup);
+  }
+  return;
+}
 const uint nt = threadgroup_position_in_grid.y * uint(BESIDE) + sid / uint(TOGETHER);
 if (tile >= uint(BLOCKS)) return;
 const uint first = tile * 16u, m0 = min(first, uint(W) - 16u);

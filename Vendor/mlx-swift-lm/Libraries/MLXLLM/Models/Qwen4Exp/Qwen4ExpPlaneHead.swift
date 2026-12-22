@@ -3987,7 +3987,7 @@ return inputs
 private static func prepareI8(
 	_ wide: Wide, rows: Int, sources: [MLXArray], probes8: [MLXArray], limit: Int, releaseIfEmpty: Bool = true
 ) {
-let allowedWidth = rows == 104 || rows == 128 || (i8SmallEnabled && (rows == 24 || rows == 32))
+let allowedWidth = rows >= 64 || (i8SmallEnabled && (rows == 24 || rows == 32))
 guard i8Enabled, allowedWidth, sources.count == 3, Self.tiles % 16 == 0, (limit + 63) / 64 <= Self.tiles / 16,
 let i8TermsKernel, let i8RescueKernel else { return }
 let tables: [MLXArray]? = i8Lock.withLock { i8Tables } ?? (try? withError { error -> [MLXArray]? in

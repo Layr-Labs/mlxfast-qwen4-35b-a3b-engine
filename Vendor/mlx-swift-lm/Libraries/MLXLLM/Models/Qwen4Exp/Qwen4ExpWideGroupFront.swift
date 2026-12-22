@@ -51,7 +51,7 @@ enum Qwen4ExpWideGroupFront {
 		rawValue: (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_SHARED_PLACE"] ?? "").lowercased())
 	/// The product is nearly all arithmetic. As the last launch it runs by itself once the packets have stopped reading; as the first
 	/// it takes about 20 us less a layer at 104 and at 128 rows. `DARKBLOOM_QWEN4_FRONT_SHARED_FIRST=0`: the last, as before.
-	private static let sharedFirstRows: Set<Int> = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FRONT_SHARED_FIRST") ? [104, 128] : []
+	private static let sharedFirstRows: Set<Int> = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FRONT_SHARED_FIRST") ? [64, 96, 104, 128] : []
 	static func sharedPlace(rows: Int) -> SharedPlace { sharedPlaceSet ?? (sharedFirstRows.contains(rows) ? .first : .tiles) }
 	/// The replay's front: the settled product behind the routed experts, its rows still beside the route. `DARKBLOOM_QWEN4_REPLAY_SHARED_LAST=0`: before them.
 	private static let replaySharedLast = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_SHARED_LAST")
@@ -513,7 +513,7 @@ sums8[s8i + 1u] = s8_1;
 			rows: rows, packetBand: packetBand)
 		plan.bandRun = bandRun
 		guard !fraction || tiledRows, (!tiledRows || vectorPairs),
-			!vectorPairs || ((rows == 24 || rows >= 96) && tiled && coefficients != nil),
+			!vectorPairs || ((rows == 24 || rows == 32 || rows >= 64) && tiled && coefficients != nil),
 			vectorShape.map({ vectorPairs && rows >= 96 && $0.jobs % $0.band == 0
 				&& $0.sg > 0 && 256 % $0.sg == 0 }) ?? true
 		else { return nil }
@@ -1029,7 +1029,7 @@ const float sc = coeff.x, bi = coeff.y;
 			}) ?? false
 			if faster { l = trial }
 		}
-		let wins = (try? withError { _ in
+		var wins = (try? withError { _ in
 			try Qwen4ExpKernelChoice.preferAlternative(
 				rows <= 32 && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_COMPACT")
 					? "compact grouped vs stock front \(rows)" : "wide grouped vs stock front \(rows)", outputs: 5,
@@ -1040,7 +1040,8 @@ const float sc = coeff.x, bi = coeff.y;
 			}
 		}) ?? false
 		let opening = rows == 24 && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_COMPACT")
-		if wins, opening || rows >= 96,
+		let compact32 = rows == 32 && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_COMPACT")
+		if (wins || compact32), opening || compact32 || rows >= 64,
 			Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_PAIRED_AFFINE")
 		{
 			var scratch: Coefficients?
@@ -1202,6 +1203,17 @@ const float sc = coeff.x, bi = coeff.y;
 				report(rows, "vector E \(form) \(take ? "selected" : "kept incumbent")\(held ? " (held)" : "")")
 				if take, !rowsForm { readByWords(&l, blocks, rows: rows, shared: shared, bank: pair.bank, shape: shape) }
 			}
+		}
+		if !wins, (opening || compact32), l.paired != nil {
+			wins = (try? withError { _ in
+				try Qwen4ExpKernelChoice.preferAlternative(
+					"compact paired grouped vs stock front \(rows)", outputs: 5,
+					timeGraphConstruction: false, trials: 14, cutoff: 0.985
+				) { alt, i in
+					let y: [MLXArray]? = alt ? run(l, cases[i]) : stock(cases[i])
+					return y ?? []
+				}
+			}) ?? false
 		}
 		if wins { accelerate(&l, blocks, rows: rows, banks: banks, tables: &accelTables, stock: stock) }
 		if wins { lock.withLock { selected[rows] = l } }
@@ -1589,13 +1601,49 @@ const float sc = coeff.x, bi = coeff.y;
 	/// filled beforehand: `tellingInputs` against the present front, the packets alone and the stock front, and one of 36 pairs of route and size against
 	/// the present and the stock front. Then the race, one run behind the other as in a round. True if it serves. `stock`: the layer's number, x and the
 	/// router's logits.
+	static func stripSupersededAccelCaps(_ blocks: [Qwen35SparseMoeBlock]) {
+		let freedCount = lock.withLock { () -> Int in
+			guard Qwen4ExpReplayFront.widths.allSatisfy({ selected[$0]?.replay != nil }) else { return 0 }
+			var keptKeys = Set<Qwen4ExpWideWindow.MatrixBank.Key>()
+			for w in Qwen4ExpReplayFront.widths {
+				if let without = selected[w]?.replay?.without {
+					for block in blocks where without.contains(ObjectIdentifier(block)) {
+						if let a = bankInputs(block), a.count == 12,
+							let id = Qwen4ExpWideWindow.MatrixBank.key(a[9], a[10], a[11])
+						{
+							keptKeys.insert(id)
+						}
+					}
+				}
+			}
+			var count = 0
+			for w in Qwen4ExpReplayFront.widths {
+				if keptKeys.isEmpty { selected[w]?.accel = nil }
+				if let c = selected[w]?.replay?.banks.tables.stripCaps(keeping: keptKeys), c > count { count = c }
+			}
+			return count
+		}
+		if freedCount > 0 {
+			Memory.clearCache()
+			FileHandle.standardError.write(Data("[qwen4-wide-grouped-front] stripped \(freedCount * 48) MiB unused front caps after replay selection (active=\(Memory.activeMemory >> 20) MiB)\n".utf8))
+		}
+	}
+
 	static func serveReplay(
 		_ blocks: [Qwen35SparseMoeBlock], rows: Int, panels: [Qwen4ExpPrefillMoEAhead.Panel?],
+		coefTables: inout Qwen4ExpAccelFront.Tables?,
 		stock: (_ layer: Int, _ x: MLXArray, _ logits: MLXArray) -> [MLXArray]?
 	) -> Bool {
 		guard Qwen4ExpReplayFront.enabled, Qwen4ExpReplayFront.widths.contains(rows), let prior = served(rows: rows) else { return false }
 		let start = Date(), all = blocks.compactMap { bankInputs($0) }
-		guard let tables = prior.accel?.tables, prior.matrix != nil, !sharedLate, !all.isEmpty, all.count == blocks.count else {
+		if prior.accel == nil, coefTables == nil, !all.isEmpty, all.count == blocks.count, panels.count == all.count, panels.allSatisfy({ $0 != nil }) {
+			coefTables = try? withError { fault in
+				let t = try Qwen4ExpAccelFront.Tables.make(all, coefOnly: true)
+				try fault.check()
+				return t
+			}
+		}
+		guard let tables = prior.accel?.tables ?? coefTables, prior.matrix != nil, !sharedLate, !all.isEmpty, all.count == blocks.count else {
 			report(rows, "replay front: off, the present front has no tiles or no shared product")
 			return false
 		}

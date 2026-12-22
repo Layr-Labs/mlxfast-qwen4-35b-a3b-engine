@@ -33,8 +33,8 @@ enum Qwen4ExpSettledGateUp {
 		return enabled && [16, 24].contains(rows) ? [24: rows] : [:]
 	}()
 	/// The units round to nearest, in this product's shape too.
-	static let nearest = Qwen4ExpAccelQ8.nearest32 && Qwen4ExpAccelQ8.checkNearest(16, 16, 32)
-	static let nearest24 = nearest && Qwen4ExpAccelQ8.checkNearest(24, 16, 32)
+	static let nearest = Qwen4ExpAccelQ8.nearest32 && Qwen4ExpAccelQ8.checkNearest(16, 32, 32)
+	static let nearest24 = nearest && Qwen4ExpAccelQ8.checkNearest(24, 32, 32)
 
 	struct Plan {
 		let w: Int
@@ -88,7 +88,7 @@ enum Qwen4ExpSettledGateUp {
 				ensureRowContiguous: true
 			).prepare(
 				template: [("K", k), ("N", n), ("W", tile), ("ROWS", w), ("PACKS", packs)],
-				grid: (128 * across, n / 16 + (w + 4 * across - 1) / (4 * across), 1), threadGroup: (128, 1, 1),
+				grid: (128 * across, n / 32 + (w + 4 * across - 1) / (4 * across), 1), threadGroup: (128, 1, 1),
 				outputShapes: [[1, w, 512], [1, w, 1]], outputDTypes: [.bfloat16, .bfloat16]),
 			tables: tables)
 	}
@@ -307,8 +307,8 @@ if (lane == 0u) wild[m * uint(K / 256) + i] = odd ? 1 : 0;
 
 	static let productSource = #"""
 // Threadgroups past the last tile form the shared expert's gate logits as they are formed now, a row a SIMD group.
-if (threadgroup_position_in_grid.y >= uint(N) / 16u) {
-  const uint token = ((threadgroup_position_in_grid.y - uint(N) / 16u) * ((uint(ROWS) + uint(W) - 1u) / uint(W)) + threadgroup_position_in_grid.x) * 4u + simdgroup_index_in_threadgroup;
+if (threadgroup_position_in_grid.y >= uint(N) / 32u) {
+  const uint token = ((threadgroup_position_in_grid.y - uint(N) / 32u) * ((uint(ROWS) + uint(W) - 1u) / uint(W)) + threadgroup_position_in_grid.x) * 4u + simdgroup_index_in_threadgroup;
   if (token < uint(ROWS)) {
     float logit[4] = {};
     qwen4_qmv_rows<bfloat, 8, 64, PACKS, 2048, 1>(x + token * 2048u, w_l, s_l, b_l, 0, thread_index_in_simdgroup, logit);
@@ -324,12 +324,12 @@ auto lim=lim0+r0*128u;
 auto sp=sp0+r0*256u;
 auto wild=wild0+r0*8u;
 const uint lane = thread_index_in_simdgroup, p = simdgroup_index_in_threadgroup, nt = threadgroup_position_in_grid.y;
-constexpr uint C = uint(W) / 8u, G = uint(K / 64), LS = G, P = uint(K / 256), Words = uint(W) / 2u;
-const uint block = nt >> 1u, j0 = (nt & 1u) * 16u;
-constexpr auto desc = matmul2d_descriptor(W, 16, 32, false, true, false, matmul2d_descriptor::mode::multiply);
+constexpr uint C = uint(W) / 4u, G = uint(K / 64), LS = G, P = uint(K / 256), Words = uint(W);
+const uint block = nt;
+constexpr auto desc = matmul2d_descriptor(W, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
 matmul2d<desc, execution_simdgroup> op;
 using AT = tensor<device bfloat, extents<int32_t, 32, W>, tensor_inline>;
-using YT = tensor<device int8_t, extents<int32_t, 32, 16>, tensor_inline>;
+using YT = tensor<device int8_t, extents<int32_t, 32, 32>, tensor_inline>;
 auto d = op.template get_destination_cooperative_tensor<AT, YT, float>();
 #define FOUR(from) float4(from[uint16_t(4 * c)], from[uint16_t(4 * c + 1)], from[uint16_t(4 * c + 2)], from[uint16_t(4 * c + 3)])
 #define ALL _Pragma("clang loop unroll(full)")
@@ -349,13 +349,13 @@ for (uint i = 0; i < G / 4u; ++i) {
   const uint g = 4u * i + p, wb = block * G + g;
   #define RUN(h) { \
     AT as(const_cast<device bfloat*>(xp) + g * uint(64 * W) + (h) * uint(32 * W), extents<int32_t, 32, W>()); \
-    YT ys(const_cast<device int8_t*>(cs) + wb * 2048u + (h) * 1024u + j0 * 32u, extents<int32_t, 32, 16>()); \
+    YT ys(const_cast<device int8_t*>(cs) + wb * 2048u + (h) * 1024u, extents<int32_t, 32, 32>()); \
     op.run(as, ys, d); }
   RUN(0u)
   float4 s[C], bp[C];
   float gm[C];
   EACH {
-    const device bfloat* cf = co + wb * 64u + j0 + ni[c];
+    const device bfloat* cf = co + wb * 64u + ni[c];
     s[c] = float4(*(const device bfloat4*)cf);
     bp[c] = fma(s[c], 128.0f, float4(*(const device bfloat4*)(cf + 32)));
     gm[c] = gx[g * uint(W) + mi[c]];
@@ -371,10 +371,10 @@ for (uint i = 0; i < G / 4u; ++i) {
 {
   // this node's part of row factors x column factors
   using LT = tensor<device bfloat, extents<int32_t, int(LS), W>, tensor_inline>;
-  using ZT = tensor<device bfloat, extents<int32_t, int(LS), 16>, tensor_inline>;
+  using ZT = tensor<device bfloat, extents<int32_t, int(LS), 32>, tensor_inline>;
   LT l0(const_cast<device bfloat*>(lim) + p * uint(W) * LS, extents<int32_t, int(LS), W>());
-  ZT z0(const_cast<device bfloat*>(caps) + (block * 4u + p) * 32u * LS + j0 * LS, extents<int32_t, int(LS), 16>());
-  constexpr auto small = matmul2d_descriptor(W, 16, int(LS), false, true, false, matmul2d_descriptor::mode::multiply);
+  ZT z0(const_cast<device bfloat*>(caps) + (block * 4u + p) * 32u * LS, extents<int32_t, int(LS), 32>());
+  constexpr auto small = matmul2d_descriptor(W, 32, int(LS), false, true, false, matmul2d_descriptor::mode::multiply);
   matmul2d<small, execution_simdgroup> bop;
   auto e = bop.template get_destination_cooperative_tensor<LT, ZT, float>();
   bop.run(l0, z0, e);
@@ -391,7 +391,7 @@ for (uint i = 0; i < G / 4u; ++i) {
 // The first SIMD group adds the nodes as the engine does and marks the open outputs: bit 16 m + n of the tile.
 threadgroup float4 value[4 * C * 32], size[4 * C * 32];
 threadgroup uint marked[Words];
-threadgroup bfloat4 formed[4 * uint(W)];
+threadgroup bfloat4 formed[8 * uint(W)];
 EACH {
   value[(p * C + c) * 32u + lane] = tot[c];
   size[(p * C + c) * 32u + lane] = run[c];
@@ -404,11 +404,11 @@ if (p == 0u) {
     #define NODE(of, q) of[((q) * C + c) * 32u + lane]
     const float4 l = tot[c] + NODE(value, 1u), h = NODE(value, 2u) + NODE(value, 3u), v = l + h;
     const float4 all = run[c] + NODE(size, 1u) + NODE(size, 2u) + NODE(size, 3u) + 2.0f * (fabs(l) + fabs(h));
-    formed[uint(mi[c]) * 4u + ni[c] / 4u] = bfloat4(v);
+    formed[uint(mi[c]) * 8u + ni[c] / 4u] = bfloat4(v);
     const float4 D = (all + 3.0f * fabs(v)) * (0x1p-24f * (1.0f + 0x1p-6f));
     const bool4 same = (as_type<ushort4>(bfloat4(v - D)) == as_type<ushort4>(bfloat4(v + D))) && D > 0x1p-100f && D < INFINITY;
     const uint4 bit = select(uint4(1u, 2u, 4u, 8u), uint4(0u), same);
-    const uint at = uint(mi[c]) * 16u + ni[c], four = (bit.x | bit.y | bit.z | bit.w) << (at & 31u);
+    const uint at = uint(mi[c]) * 32u + ni[c], four = (bit.x | bit.y | bit.z | bit.w) << (at & 31u);
     ALL for (uint j = 0; j < Words; ++j) bits[j] |= j == (at >> 5u) ? four : 0u;
   }
   ALL for (uint j = 0; j < Words; ++j) {
@@ -420,11 +420,11 @@ threadgroup_barrier(mem_flags::mem_threadgroup);
 uint turn = 0u;
 const uint half_block = ((lane >> 2u) & 1u) * 32u, column = (lane & 3u) * 8u;
 _Pragma("clang loop unroll(disable)")
-for(uint word=0;word<Words && r0+2u*word<uint(ROWS);++word){
+for(uint word=0;word<Words && r0+word<uint(ROWS);++word){
   uint wordBits=simd_broadcast_first(marked[word]);
   _Pragma("clang loop unroll(disable)")
   while(wordBits!=0u) {
-    const uint at = word * 32u + ctz(wordBits), m = at >> 4u, n = at & 15u;
+    const uint at = word * 32u + ctz(wordBits), m = at >> 5u, n = at & 31u;
     wordBits &= wordBits - 1u;
     if ((turn++ & 3u) != p) continue;
     // a value outside 2^-93 ... 2^60: codes are then read as they are
@@ -434,10 +434,10 @@ for(uint word=0;word<Words && r0+2u*word<uint(ROWS);++word){
     float s1[P], b1[P], sm[P], sum = 0.0f;
     ALL for (uint i = 0; i < P; ++i) {
       const uint g = 4u * i + (lane >> 3u), wb = block * G + g;
-      ww[i] = *(const device uint2*)(cs + (wb * 64u + half_block + j0 + n) * 32u + column) ^ 0x80808080u;
+      ww[i] = *(const device uint2*)(cs + (wb * 64u + half_block + n) * 32u + column) ^ 0x80808080u;
       xw[i] = *(const device uint4*)(xp + (g * uint(2 * W) + (half_block >> 5u) * uint(W) + m) * 32u + column);
-      s1[i] = float(co[wb * 64u + j0 + n]);
-      b1[i] = float(co[wb * 64u + 32u + j0 + n]);
+      s1[i] = float(co[wb * 64u + n]);
+      b1[i] = float(co[wb * 64u + 32u + n]);
       sm[i] = sp[m * uint(K / 8) + i * 32u + lane];
     }
     #define FORM(STEP) ALL for (uint i = 0; i < P; ++i) { \
@@ -460,17 +460,17 @@ for(uint word=0;word<Words && r0+2u*word<uint(ROWS);++word){
       sum += fma(s1[a], r, sm[i] * b1[a]);
     if (!odd) FORM(SMALL) else FORM(PLAIN)
     ALL for (ushort j = 1; j < 32; j *= 2) sum += simd_shuffle_xor(sum, j);
-    if (lane == 0u) ((threadgroup bfloat*)formed)[m * 16u + n] = bfloat(sum);
+    if (lane == 0u) ((threadgroup bfloat*)formed)[m * 32u + n] = bfloat(sum);
   }
 }
 // Both factors of every activation are settled or formed again by now.
 threadgroup_barrier(mem_flags::mem_threadgroup);
-for (uint me = p * 32u + lane; me < 8u * uint(W); me += 128u) {
-  const uint m = me >> 3u, c = me & 7u;
+for (uint me = p * 32u + lane; me < 16u * uint(W); me += 128u) {
+  const uint m = me >> 4u, c = me & 15u, j = c & 7u;
   if (r0 + m >= uint(ROWS)) break;
-  const threadgroup bfloat* both = (const threadgroup bfloat*)formed + m * 16u;
-  const bfloat gate = both[c], open = bfloat(Qwen4SharedSigmoid()(gate)), half_way = gate * open;
-  act[(r0 + m) * 512u + nt * 8u + c] = half_way * both[8u + c];
+  const threadgroup bfloat* both = (const threadgroup bfloat*)formed + m * 32u + (c & 8u) * 2u;
+  const bfloat gate = both[j], open = bfloat(Qwen4SharedSigmoid()(gate)), half_way = gate * open;
+  act[(r0 + m) * 512u + nt * 16u + c] = half_way * both[8u + j];
 }
 """#
 }

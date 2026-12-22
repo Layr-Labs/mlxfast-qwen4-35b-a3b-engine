@@ -5924,6 +5924,8 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
 		Qwen4ExpWideWindow.prepareWideQ8(model.layers)
 		Qwen4ExpGDNWideSplit.prepareParts(model.layers.compactMap(\.linearAttn))
 		Qwen4ExpSettledQ8.prepare(model.layers)
+		Qwen4ExpGDNWideSplit.prepareOutRows(model.layers.compactMap(\.linearAttn))
+		Qwen4ExpAccelQ8.releaseSuperseded()
 		Qwen4ExpHCPrefillNax.preCheckStaged(model.layers.first?.attnHyperConnection)
 		Qwen4ExpHCPrefillNax.preCheckLate(model.layers.first?.attnHyperConnection)
 		Qwen4ExpHCPrefillNax.prepareResident(model.layers)

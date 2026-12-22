@@ -80,7 +80,7 @@ enum Qwen4ExpAccelTail {
 		static func make(_ banks: [[MLXArray]], brief: Bool = false) throws -> Tables? {
 			let cap = min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory)), each = 256 * 2048 * 8 * 4
 			guard !banks.isEmpty, banks.count <= 64, Device.defaultDevice().deviceType == .gpu,
-				Memory.activeMemory + (banks.count + 2) * each + min(25 << 30, cap / 3) < cap,
+				Memory.activeMemory + (banks.count + 2) * each + min(14 << 30, cap / 4) < cap,
 				let columnsPerLane = try vectorWidth()
 			else { return nil }
 			var entries = [ObjectIdentifier: Entry]()

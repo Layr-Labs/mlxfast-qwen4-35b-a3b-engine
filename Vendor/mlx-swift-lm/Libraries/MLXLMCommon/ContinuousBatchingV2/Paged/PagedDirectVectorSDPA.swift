@@ -1639,7 +1639,7 @@ inline float qk_probe_w(uint v, uint h, uint j) {
 	private static let settledMode: String =
 		(ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_SDPA_SETTLED_VALUES"] ?? "")
 		.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-	private static let settledWidths: Set<Int> = ["0", "false", "off", "no"].contains(settledMode) ? [] : [104, 128]
+	private static let settledWidths: Set<Int> = ["0", "false", "off", "no"].contains(settledMode) ? [] : [24, 32, 64, 96, 104, 128]
 
 	/// Load only: whether the units round each addition of the value product to nearest. The bound charges 2^-24 of the sum for each of a
 	/// block's 32 additions, which holds then in any order; units that cut off could lose twice that. This measures it, on the same tile and types.

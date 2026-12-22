@@ -185,6 +185,7 @@ enum Qwen4ExpSettledQ8 {
 		/// For a caller under `gateOnly` alone: the query and the gate's sigmoid are exact, the gate is not.
 		let gates: Bool
 		let rows: Launch, product: Launch
+		let steps: Int
 		/// `Shape.lists` as this plan has them.
 		let lists: [Int]
 		fileprivate let again: [Launch]
@@ -197,10 +198,10 @@ enum Qwen4ExpSettledQ8 {
 
 		/// What the passes read: v and the open outputs, rows out of range, octet sums. `beside`: as in `Qwen4ExpAccelQ8.Plan.together`.
 		private func start(
-			_ x: MLXArray, _ bank: [MLXArray], _ tables: [MLXArray], _ beside: Beside? = nil, sink: Sink? = nil, keys: Keys? = nil
+			_ x: MLXArray, _ bank: [MLXArray], _ tables: [MLXArray], _ beside: Beside? = nil, sink: Sink? = nil, keys: Keys? = nil, made: [MLXArray] = []
 		) -> (read: [MLXArray], beside: [MLXArray])? {
 			guard absorbing == (sink != nil), sink?.fits(w) ?? true, x.dtype == .bfloat16, x.shape == [1, w, shape.k], bank.count == 3, tables.count == 3 else { return nil }
-			var r = rows([x])  // blocks, group sums, row factors, octet sums, rows out of range
+			var r = made.isEmpty ? rows([x]) : made  // blocks, group sums, row factors, octet sums, rows out of range
 			guard r.count == 5 else { return nil }
 			let first = keys == nil ? beside?.first(x) ?? [] : []
 			if !first.isEmpty { r = depends(inputs: r, dependencies: first) }
@@ -229,9 +230,9 @@ enum Qwen4ExpSettledQ8 {
 		}
 
 		/// The whole projection in one array. `bank`: weight, scales, biases. `tables`: as `makeTables` returns them.
-		func callAsFunction(_ x: MLXArray, _ bank: [MLXArray], _ tables: [MLXArray], _ sink: Sink? = nil) -> MLXArray? {
+		func callAsFunction(_ x: MLXArray, _ bank: [MLXArray], _ tables: [MLXArray], _ sink: Sink? = nil, made: [MLXArray] = []) -> MLXArray? {
 			if again.isEmpty { return whole(x, tables, sink: sink)?.y }
-			guard again.count == 1, let p = start(x, bank, tables, sink: sink)?.read else { return nil }
+			guard again.count == 1, let p = start(x, bank, tables, sink: sink, made: made)?.read else { return nil }
 			return pass(0, p, x, bank, tables)
 		}
 
@@ -409,6 +410,7 @@ enum Qwen4ExpSettledQ8 {
 				outputShapes: [[rows * k], [rows * groups], [rows * shape.factors], [w, k / 8], [rows, k / 256]],
 				outputDTypes: [.bfloat16, .float32, .bfloat16, .float32, .uint8]),
 			product: one ? whole(0 ..< n / 32) : product(words[0]),
+			steps: made.steps,
 			lists: lists,
 			again: (one ? [] : Array(zip(shape.passes, lists))).map { words, span in
 				let all = split ? words : 0 ..< n / 32      // what its product makes
@@ -488,17 +490,17 @@ enum Qwen4ExpSettledQ8 {
 	}
 
 	/// An output projection, or the input or the query at 24 rows. nil: the caller's present kernel serves.
-	static func serve(_ q: QuantizedLinear, _ biases: MLXArray, _ x: MLXArray, k: Int, n: Int) -> MLXArray? {
+	static func serve(_ q: QuantizedLinear, _ biases: MLXArray, _ x: MLXArray, k: Int, n: Int, made: [MLXArray] = []) -> MLXArray? {
 		guard let shape = [output, input, query].first(where: { $0.k == k && $0.n == n }),
 			shape.name != query.name || x.dim(1) == small else { return nil }
 		if shape.name == output.name, let sink, let (layer, plan) = find(shape, q, biases, x.dim(1), absorbing: true),
-			let y = plan(x, [q.weight, q.scales, biases], layer.tables, sink)
+			let y = plan(x, [q.weight, q.scales, biases], layer.tables, sink, made: made)
 		{
 			Qwen4ExpServedLog.note(.q8, "settled, absorbed", (k, n, x.dim(1)))
 			return y
 		}
 		let found = shape.name == query.name ? findQuery(q, biases, x.dim(1)) : find(shape, q, biases, x.dim(1))
-		guard let (layer, plan) = found, !plan.inParts, let y = plan(x, [q.weight, q.scales, biases], layer.tables) else { return nil }
+		guard let (layer, plan) = found, !plan.inParts, let y = plan(x, [q.weight, q.scales, biases], layer.tables, made: shape.name == output.name ? made : []) else { return nil }
 		Qwen4ExpServedLog.note(.q8, plan.gates ? "settled, gates absorbed" : "settled", (k, n, x.dim(1)))
 		return y
 	}
@@ -684,6 +686,24 @@ enum Qwen4ExpSettledQ8 {
 	}
 
 	/// The input projection at one width back to `Qwen4ExpAccelQ8.apart`. True if that changed anything.
+	static func servesAll(_ shape: Shape, widths ws: [Int]) -> Bool {
+		lock.withLock {
+			guard let s = states[shape.name] else { return false }
+			return ws.allSatisfy { s.plans[$0] != nil }
+		}
+	}
+
+	static func outputRows(_ w: Int) -> (launch: Launch, template: [(String, any KernelTemplateArg)], grid: (Int, Int, Int), shapes: [[Int]], types: [DType], full: Bool)? {
+		guard w != small, let state = lock.withLock({ states[output.name] }), let plan = state.plans[w], !plan.again.isEmpty else { return nil }
+		let full = plan.fed?.full == true
+		if let absPlan = state.absorbing[w], (absPlan.fed?.full == true) != full { return nil }
+		let k = output.k, rows = (w + 15) / 16 * 16
+		return (
+			plan.rows, [("K", k), ("W", w), ("R", 16), ("STEPS", plan.steps), ("JOIN", output.join)], (k / 8, rows, 1),
+			[[rows * k], [rows * output.groups], [rows * output.factors], [w, k / 8], [rows, k / 256]], [.bfloat16, .float32, .bfloat16, .float32, .uint8], full)
+	}
+	static let load = "const uint4 raw = m < uint(W) ? *(const device uint4*)(x + m * uint(K) + j * 8u) : uint4(0u);"
+
 	static func dropInput(_ w: Int) -> Bool {
 		lock.withLock {
 			guard states[input.name]?.plans.removeValue(forKey: w) != nil else { return false }
@@ -1120,7 +1140,7 @@ to[3u * Kind] = UP16(shifted);
 """
 
 	/// One thread takes eight neighbouring values of x, a SIMD group four groups of 64.
-	private static let rowsSource = """
+	static let rowsSource = """
 const uint lane = thread_index_in_simdgroup;
 const uint j = thread_position_in_grid.x, m = thread_position_in_grid.y, i = j >> 5u, g = j >> 3u, o = j & 7u;
 constexpr uint G = uint(K / 64), Kind = G / uint(JOIN);

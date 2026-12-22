@@ -78,29 +78,49 @@ enum Qwen4ExpAccelFront {
 	/// One layer's immutable tables, made once at load.
 	struct Table {
 		let coef: MLXArray  // [256][N / 32][K / 64][32 scales, 32 biases], 16 bits each
-		let caps: MLXArray  // [256][N][96] bf16, rounded up
+		var caps: MLXArray  // [256][N][96] bf16, rounded up (empty on layers served by ReplayFront)
 	}
 
 	struct Tables {
+		final class Box: @unchecked Sendable {
+			var entries: [Qwen4ExpWideWindow.MatrixBank.Key: Table]
+			init(_ entries: [Qwen4ExpWideWindow.MatrixBank.Key: Table]) { self.entries = entries }
+		}
 		let columnsPerLane: Int
 		let columnsPerLane64: Int?
 		private let stream: StreamOrDevice
 		private let snapshots: [MLXArray]  // held, so that an identity stays its own
-		private let entries: [Qwen4ExpWideWindow.MatrixBank.Key: Table]
+		private let box: Box
+
+		var hasCaps: Bool { !box.entries.isEmpty && box.entries.values.allSatisfy { $0.caps.size > 0 } }
+
+		func stripCaps(keeping keptKeys: Set<Qwen4ExpWideWindow.MatrixBank.Key> = []) -> Int {
+			var freed = 0
+			for key in Array(box.entries.keys) where !keptKeys.contains(key) {
+				if let c = box.entries[key]?.caps, c.size > 0 {
+					box.entries[key]?.caps = MLXArray()
+					freed += 1
+				}
+			}
+			return freed
+		}
 
 		func lookup(_ w: MLXArray, _ s: MLXArray, _ b: MLXArray) -> Table? {
 			guard stream == .default, let id = Qwen4ExpWideWindow.MatrixBank.key(w, s, b) else { return nil }
-			return entries[id]
+			return box.entries[id]
 		}
 
 		/// nil when a layer's coefficients are outside the range the allowance was derived for, or without room.
-		static func make(_ banks: [[MLXArray]]) throws -> Tables? {
-			let cap = min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory)), each = 256 * 1024 * (64 + 96) * 2
+		static func make(_ banks: [[MLXArray]], coefOnly: Bool = false) throws -> Tables? {
+			let cap = min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory))
+			let headroom = min(14 << 30, cap / 4)
+			let fullEach = 256 * 1024 * (64 + 96) * 2, coefEach = 256 * 1024 * 64 * 2
+			let buildCaps = !coefOnly && (Memory.activeMemory + (banks.count + 2) * fullEach + headroom < cap)
 			guard !banks.isEmpty, banks.count <= 64, Device.defaultDevice().deviceType == .gpu,
-				Memory.activeMemory + (banks.count + 2) * each + min(25 << 30, cap / 3) < cap,
+				buildCaps || (coefOnly && Memory.activeMemory + (banks.count + 2) * coefEach + headroom < cap),
 				let columnsPerLane = try vectorWidth(nt: 32)
 			else { return nil }
-			let columnsPerLane64 = unified64Enabled ? (try? vectorWidth(nt: 64, groups: 4)) : nil
+			let columnsPerLane64 = buildCaps && unified64Enabled ? (try? vectorWidth(nt: 64, groups: 4)) : nil
 			var entries = [Qwen4ExpWideWindow.MatrixBank.Key: Table](), snapshots = [MLXArray]()
 			for bank in banks {
 				guard bank.count == 12 else { return nil }
@@ -115,16 +135,16 @@ enum Qwen4ExpAccelFront {
 				}
 				let inside = within(s) .&& within(b), out = columns([w, s, b])
 				guard out.count == 2 else { return nil }
-				try checkedEval(out + [inside])
+				try checkedEval(buildCaps ? (out + [inside]) : [out[0], inside])
 				guard inside.item(Bool.self) else { return nil }
 				for source in [w, s, b] {
 					var context = mlx_array_new()
 					guard mlx_array_set(&context, source.ctx) == 0 else { mlx_array_free(context); return nil }
 					snapshots.append(MLXArray(context))
 				}
-				entries[id] = Table(coef: out[0], caps: out[1])
+				entries[id] = Table(coef: out[0], caps: buildCaps ? out[1] : MLXArray())
 			}
-			return Tables(columnsPerLane: columnsPerLane, columnsPerLane64: columnsPerLane64, stream: .default, snapshots: snapshots, entries: entries)
+			return Tables(columnsPerLane: columnsPerLane, columnsPerLane64: columnsPerLane64, stream: .default, snapshots: snapshots, box: Box(entries))
 		}
 	}
 
@@ -151,7 +171,10 @@ enum Qwen4ExpAccelFront {
 		/// How many joined tiles of 64 columns the launch has room for.
 		var joined64: Int?
 
-		func table(_ w: MLXArray, _ s: MLXArray, _ b: MLXArray) -> Table? { bound ?? tables.lookup(w, s, b) }
+		func table(_ w: MLXArray, _ s: MLXArray, _ b: MLXArray) -> Table? {
+			guard let t = bound ?? tables.lookup(w, s, b), t.caps.size > 0 else { return nil }
+			return t
+		}
 
 		func routed(_ ids: MLXArray) -> Routed? { Qwen4ExpAccelFront.routed(route, ids) }
 
@@ -212,7 +235,7 @@ enum Qwen4ExpAccelFront {
 	}
 
 	static func makePlan(rows w: Int, tables: Tables, cut: Cut = frontCut, unified64: Bool = false, columns nt: Int = 64) -> Plan? {
-		guard enabled, widths.contains(w), cut.valid else { return nil }
+		guard enabled, tables.hasCaps, widths.contains(w), cut.valid else { return nil }
 		let s = 8 * w
 		let prepLaunch = rowsKernel.prepare(
 			grid: (128 * w, 1, 1), threadGroup: (128, 1, 1),

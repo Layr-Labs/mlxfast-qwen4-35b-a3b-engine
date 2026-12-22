@@ -773,12 +773,103 @@ enum Qwen4ExpGDNWideSplit {
 		if let apart, apart.place == 2 { own = apart.lateZ?([state[0]]) }
 		// z's recompute right behind the recurrence's launch and in its group: only the norm reads either.
 		let gated = own ?? two?.lateZ?([state[0]]) ?? z
-		let out = n([state[0], gated, gdn.norm.weight, ResidualRMSNorm.Constants.shared.epsilon(gdn.norm.eps)])
+		let read = [state[0], gated, gdn.norm.weight, ResidualRMSNorm.Constants.shared.epsilon(gdn.norm.eps)]
+		var out = two == nil ? [] : lock.withLock { withRows[qkv.dim(1)] }?(read) ?? [], outRows = [MLXArray]()
+		if out.count == 6 { (out, outRows) = ([out[0], out[4]], Array(out[1...])) } else { out = n(read) }
 		let history = p.finalOnly
 			? Qwen4ExpGDNDeferred.ConvReplay(previous: convState, projected: two?.qk ?? qkv, rest: two?.v) : nil
 		return (.init(normed: out[0], storedConv: rows[0], stateFinal: state[1], tape: rows[1],
-					  tapeGB: rows[2], replayConv: history), out[1])
+					  tapeGB: rows[2], replayConv: history, outRows: outRows), out[1])
 	}
+
+	nonisolated(unsafe) private static var withRows = [Int: Launch]()
+
+	static func prepareOutRows(_ layers: [Qwen35GatedDeltaNet]) {
+		lock.withLock { withRows.removeAll() }
+		let parts = Qwen4ExpSettledQ8.rowsSource.components(separatedBy: Qwen4ExpSettledQ8.load)
+		guard Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_NORM_ROWS"), !layers.isEmpty, parts.count == 2,
+			layers.allSatisfy({ $0.numVHeads == 32 && $0.norm.weight.shape == [128] && $0.norm.weight.dtype == .bfloat16 }) else { return }
+		for w in Qwen4ExpSettledQ8.widths where covers(w) {
+			guard let own = Qwen4ExpSettledQ8.outputRows(w), let n = lock.withLock({ launches[w] })?.2 else { continue }
+			let trial = MLXFast.metalKernel(
+				name: "qwen4_gdn_wide_norm_rows" + (own.full ? "_64" : ""), inputNames: ["yr", "zg", "nw", "eps"], outputNames: ["y", "xp", "gx", "lim", "sp", "wild"],
+				source: parts[0] + normRowsSource + parts[1], header: header + "\nusing namespace metal;\n" + (own.full ? "#define FULL 1\n" : ""), ensureRowContiguous: true
+			).prepare(
+				template: own.template, grid: own.grid, threadGroup: (256, 1, 1), outputShapes: [[1, w, 32, 128]] + own.shapes, outputDTypes: [.bfloat16] + own.types)
+			func alike(_ a: MLXArray, _ b: MLXArray) -> MLXArray {
+				guard a.shape == b.shape, a.dtype == b.dtype else { return MLXArray(false) }
+				return ((a.dtype == .bfloat16 ? a.view(dtype: .uint16) .== b.view(dtype: .uint16) : a .== b) .|| (a .!= a .&& b .!= b)).all()
+			}
+			func two(_ a: [MLXArray]) -> [MLXArray] {
+				let y = n(a)
+				return y.count == 2 ? [y[0]] + own.launch([y[0].reshaped([1, w, 4096])]) : []
+			}
+			var note = "a launch failed"
+			let won = (try? withError { fault -> Bool in
+				let kinds = Qwen4ExpSettledQ8.probes(w: w, Qwen4ExpSettledQ8.output).map(\.x)
+				try checkedEval(kinds)
+				func read(_ gdn: Qwen35GatedDeltaNet, _ i: Int, _ j: Int) -> [MLXArray] {
+					[kinds[i].reshaped([1, w, 32, 128]), kinds[j].reshaped([1, w, 32, 128]), gdn.norm.weight,
+					 ResidualRMSNorm.Constants.shared.epsilon(gdn.norm.eps)]
+				}
+				for (i, gdn) in layers.enumerated() {
+					var equal = [MLXArray]()
+					for j in kinds.indices {
+						for a in [read(gdn, j, 0), read(gdn, 0, j)] {
+							let want = two(a), got = trial(a)
+							guard want.count == 6, got.count == 6 else { return false }
+							equal += zip(want, got).enumerated().map { i, pair in
+								i == 3 ? alike(pair.0[0 ..< w * Qwen4ExpSettledQ8.output.factors], pair.1[0 ..< w * Qwen4ExpSettledQ8.output.factors]) : alike(pair.0, pair.1)
+							}
+						}
+					}
+					try checkedEval(equal)
+					try fault.check()
+					guard equal.allSatisfy({ $0.item(Bool.self) }) else { note = "layer \(i) differs"; return false }
+				}
+				note = "bit-exact on \(layers.count) layers"
+				let zero = MLXArray(Float(0)).asType(.bfloat16)
+				let faster = try Qwen4ExpKernelChoice.preferAlternative("gdn norm with rows \(w)", outputs: 16, trials: 16, cutoff: 0.97) { one, t in
+					var out = [MLXArray]()
+					for j in 0 ..< 8 {
+						var a = read(layers[(8 * t + j) % layers.count], 0, 0)
+						if let last = out.last { a[0] = a[0] + last[0] * zero }
+						let y = one ? trial(a) : two(a)
+						guard y.count == 6 else { return [] }
+						out += [y[0], y[1]]
+					}
+					return out
+				}
+				try fault.check()
+				return faster
+			}) ?? false
+			if won { lock.withLock { withRows[w] = trial } }
+			Qwen4ExpWideWindows.report("gdn norm with rows \(w)", note + (won ? ", serves" : ", two launches stay"))
+		}
+	}
+
+	private static let normRowsSource = """
+		uint4 raw = uint4(0u);
+		if (m < uint(W)) {
+		  const uint c0 = (j & 15u) * 8u;
+		  const device bfloat4* yv = (const device bfloat4*)(yr + m * uint(K) + j * 8u);
+		  const device bfloat4* zv = (const device bfloat4*)(zg + m * uint(K) + j * 8u);
+		  const device bfloat4* nv = (const device bfloat4*)(nw + c0);
+		  const float4 y0 = float4(yv[0]), y1 = float4(yv[1]);
+		  float acc = (((y0.x * y0.x + y0.y * y0.y) + y0.z * y0.z) + y0.w * y0.w) + (((y1.x * y1.x + y1.y * y1.y) + y1.z * y1.z) + y1.w * y1.w);
+		  _Pragma("clang loop unroll(full)")
+		  for (ushort s = 1; s < 16; s *= 2) acc += simd_shuffle_xor(acc, s);
+		  const float inv_mean = metal::precise::rsqrt(acc / 128 + eps[0]);
+		  bfloat4 r0, r1;
+		  _Pragma("clang loop unroll(full)")
+		  for (int q = 0; q < 4; ++q) {
+		    r0[q] = bfloat(Qwen4StepSigmoid()(float(zv[0][q])) * float(bfloat(nv[0][q] * bfloat(y0[q] * inv_mean))));
+		    r1[q] = bfloat(Qwen4StepSigmoid()(float(zv[1][q])) * float(bfloat(nv[1][q] * bfloat(y1[q] * inv_mean))));
+		  }
+		  raw = uint4(as_type<uint2>(r0), as_type<uint2>(r1));
+		  *(device uint4*)(y + m * uint(K) + j * 8u) = raw;
+		}
+		"""
 
 	private static let producerSource = """
 constexpr int HK = 16, HV = 32, C = 8192;

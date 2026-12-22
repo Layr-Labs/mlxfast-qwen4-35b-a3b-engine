@@ -202,6 +202,14 @@ final class Qwen4ExpMTPContextCopy {
 			if q == span.end || q >= tail || q + 1 < Self.maximumMatch { continue }
 			if tokens[(q + 1 - Self.maximumMatch)...q].elementsEqual(tokens[(tail + 1 - Self.maximumMatch)...tail]) { return nil }
 		}
+		// Learn a local replacement only from two earlier changes in this
+		// request. The first and last tokens of each edit must differ,
+		// so neither edit can slide into its matching neighbours.
+		if (depth == 127 || depth == 128), destination - source >= depth + run + 2 * side,
+			let proposal = replacement(source, destination, start, side, min(start + span.left - margin, destination - margin), depth)
+		{
+			return proposal
+		}
 		var distance = 0
 		for d in 2 ... min(16, source - side) {
 			guard tokens[(source - d - side)..<(source - d)].elementsEqual(tokens[(destination - side)..<destination]) else { continue }
@@ -247,6 +255,52 @@ final class Qwen4ExpMTPContextCopy {
 			}
 		}
 		return skipped ? out : nil
+	}
+
+	private func replacement(_ s: Int, _ t: Int, _ start: Int, _ side: Int, _ limit: Int, _ depth: Int) -> [Int]? {
+		var old = 0, new = 0
+		for i in 1 ... min(8, s - side) {
+			for j in 1 ... 8 {
+				if tokens[s - i] == tokens[t - j] { continue }
+				if !tokens[(s - i - side)..<(s - i)].elementsEqual(tokens[(t - j - side)..<(t - j)]) { continue }
+				if old != 0 { return nil }
+				old = i
+				new = j
+			}
+		}
+		guard old >= 2, old == new else { return nil }
+		let before = tokens[(s - old)..<s], after = tokens[(t - new)..<t]
+		guard !after.contains(before[before.startIndex]) else { return nil }
+		for i in 1 ..< old where before.prefix(i).elementsEqual(before.suffix(i)) { return nil }
+		func sourceAt(_ x: Int) -> Bool {
+			tokens[x] == before.first && tokens[x..<(x + old)].elementsEqual(before)
+		}
+		var l = s - old, r = t - new
+		while l > 0 && tokens[l - 1] == tokens[r - 1] { l -= 1; r -= 1 }
+		guard l >= side + old, s - old - l >= side, sourceAt(l - old),
+			tokens[(r - new)..<r].elementsEqual(after),
+			tokens[(l - old - side)..<(l - old)].elementsEqual(tokens[(r - new - side)..<(r - new)])
+		else { return nil }
+		for i in (l - old - side)..<(s - old) where i != l - old && sourceAt(i) { return nil }
+		for i in s ..< start where sourceAt(i) { return nil }
+		let bound = min(limit, r - new - side)
+		guard start + depth + old - new <= bound else { return nil }
+		var changed = false, cursor = start
+		var proposal = [Int]()
+		proposal.reserveCapacity(depth)
+		while proposal.count < depth {
+			guard cursor < bound else { return nil }
+			if cursor <= bound - old && sourceAt(cursor) {
+				guard !changed, proposal.count >= side + (depth == 128 ? 1 : 0), proposal.count + new + side <= depth else { return nil }
+				proposal.append(contentsOf: after.map(Int.init))
+				cursor += old
+				changed = true
+			} else {
+				proposal.append(Int(tokens[cursor]))
+				cursor += 1
+			}
+		}
+		return changed ? proposal : nil
 	}
 
 	/// After a long verbatim copy, an edit can skip a short run in
@@ -456,9 +510,17 @@ final class Qwen4ExpMTPContextCopy {
 		guard drafts.count >= 6,
 			let matches = index[Self.key(Int32(drafts[0]), Int32(drafts[1]), Int32(drafts[2]))], matches.count >= 3
 		else { return false }
-		return matches.count > Self.candidates || matches.lazy.map(Int.init).filter { end in
-			end + 3 < self.tokens.count && (1 ... 3).allSatisfy { Int(self.tokens[end + $0]) == drafts[2 + $0] }
-		}.count >= 3
+		if matches.count > Self.candidates { return true }
+		var found = 0
+		for raw in matches {
+			let end = Int(raw)
+			if end + 3 < tokens.count, Int(tokens[end + 1]) == drafts[3],
+				Int(tokens[end + 2]) == drafts[4], Int(tokens[end + 3]) == drafts[5] {
+				found += 1
+				if found == 3 { return true }
+			}
+		}
+		return false
 	}
 
 	/// Every window of `width` tokens the planner can go on with behind an opening whose `drafts` all hold, one for each bonus that

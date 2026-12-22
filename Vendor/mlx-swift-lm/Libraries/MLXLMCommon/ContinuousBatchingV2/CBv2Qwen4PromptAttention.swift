@@ -23,6 +23,7 @@ public enum CBv2Qwen4PromptAttention {
 	}()
 	private static let lock = NSLock()
 	nonisolated(unsafe) private static var chosen = false
+	nonisolated(unsafe) private static var selectedR = 16
 	public static var isServed: Bool { lock.withLock { chosen } }
 
 	/// `queries` `[1, 16, 512, 256]`, `keys` and `values` `[1, 2, 512, 256]`, `gate` `[1, 512, 16, 256]` -> `[1, 16, 512, 256]`, gated with a
@@ -32,14 +33,14 @@ public enum CBv2Qwen4PromptAttention {
 			keys.shape == [1, keyHeads, rows, headDim], values.shape == keys.shape, gate == nil || gate!.shape == [1, rows, heads, headDim],
 			queries.dtype == .bfloat16, keys.dtype == .bfloat16, values.dtype == .bfloat16, gate == nil || gate!.dtype == .bfloat16
 		else { return nil }
-		return launch(queries, keys, values, gate)
-	}
+		return launch(queries, keys, values, gate, r: lock.withLock { selectedR })
+		}
 
-	private static func launch(_ q: MLXArray, _ k: MLXArray, _ v: MLXArray, _ gate: MLXArray?) -> MLXArray {
-		kernel(
-			[q, k, v, gate ?? q],
-			template: [("T", DType.bfloat16), ("L", rows), ("HQ", heads), ("HK", keyHeads), ("R", 16), ("SG", 4), ("ORDER", 1), ("GATE", gate == nil ? 0 : 1)],
-			grid: (heads * rows / 16 * 128, 1, 1), threadGroup: (128, 1, 1), outputShapes: [[1, rows, heads, headDim]],
+		private static func launch(_ q: MLXArray, _ k: MLXArray, _ v: MLXArray, _ gate: MLXArray?, r: Int = 16) -> MLXArray {
+			kernel(
+				[q, k, v, gate ?? q],
+				template: [("T", DType.bfloat16), ("L", rows), ("HQ", heads), ("HK", keyHeads), ("R", r), ("SG", 4), ("ORDER", 1), ("GATE", gate == nil ? 0 : 1)],
+				grid: (heads * rows / r * 128, 1, 1), threadGroup: (128, 1, 1), outputShapes: [[1, rows, heads, headDim]],
 			outputDTypes: [.bfloat16])[0].transposed(0, 2, 1, 3)
 	}
 
@@ -59,7 +60,7 @@ public enum CBv2Qwen4PromptAttention {
 	/// At load: random inputs in the engine's own views, small and large, with and without the gate, against the blocks; then a race of
 	/// three layers, each waiting for the one before it.
 	public static func prepare(heads: Int, kvHeads: Int) {
-		lock.withLock { chosen = false }
+		lock.withLock { chosen = false; selectedR = 16 }
 		guard enabled, heads == Self.heads, kvHeads == keyHeads, CBv2Qwen4CausalSoftmax.isVerified, Device.defaultDevice().deviceType == .gpu
 		else { return }
 		let start = DispatchTime.now().uptimeNanoseconds
@@ -104,12 +105,53 @@ public enum CBv2Qwen4PromptAttention {
 			let ratio = ratios.sorted()[ratios.count / 2]
 			return (ratio <= 0.97, ratio)
 		}
+		var r32Note = ""
+		if result?.won == true,
+			Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PROMPT_ATTENTION_R32"] != "0"
+		{
+			let r32 = try? withError { fault -> (won: Bool, ratio: Double) in
+				for (i, size) in [Float(0.25), 1, 1, 2, 6].enumerated() {
+					let x = inputs(UInt64(i), size)
+					for gate in [x[3], nil] {
+						let a = launch(x[0], x[1], x[2], gate, r: 32), b = blocks(x[0], x[1], x[2], gate)
+						let equal = arrayEqual(contiguous(a).view(dtype: .uint16), contiguous(b).view(dtype: .uint16))
+						try checkedEval(equal)
+						guard equal.item(Bool.self) else { return (false, 1) }
+					}
+				}
+				try fault.check()
+				let sets = (0 ..< 3).map { inputs(UInt64(20 + $0), 1) }, zero = MLXArray(Float(0)).asType(.bfloat16)
+				try checkedEval(sets.flatMap { $0 } + [zero])
+				func pass(_ use32: Bool) throws -> UInt64 {
+					var last = sets[0][0]
+					for x in sets { last = x[0] + launch(last, x[1], x[2], x[3], r: use32 ? 32 : 16) * zero }
+					let t = DispatchTime.now().uptimeNanoseconds
+					try checkedEval(last)
+					return DispatchTime.now().uptimeNanoseconds - t
+				}
+				var ratios = [Double]()
+				for i in 0 ..< 12 {
+					let use32 = i % 2 == 0, a = try pass(use32), b = try pass(!use32)
+					if i >= 2 { ratios.append(use32 ? Double(a) / Double(b) : Double(b) / Double(a)) }
+				}
+				try fault.check()
+				let ratio = ratios.sorted()[ratios.count / 2]
+				return (ratio <= 0.985, ratio)
+			}
+			if let r32 {
+				r32Note = String(format: ", R=32 vs R=16 %.4f (%@)", r32.ratio, r32.won ? "R=32" : "R=16")
+				if r32.won { lock.withLock { selectedR = 32 } }
+			} else {
+				r32Note = ", R=32 skipped"
+			}
+		}
 		lock.withLock { chosen = result?.won == true }
 		FileHandle.standardError.write(
 			Data(
 				String(
-					format: "[qwen4-prompt-attention] %d of %d probes same bits, one launch against the blocks %.4f: %@, %.0f ms\n", same, probes,
+					format: "[qwen4-prompt-attention] %d of %d probes same bits, one launch against the blocks %.4f: %@%@, %.0f ms\n", same, probes,
 					result?.ratio ?? 0, result == nil ? "launch error, blocks kept" : (isServed ? "served" : "blocks kept"),
+					r32Note,
 					Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
 				).utf8))
 	}

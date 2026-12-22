@@ -262,6 +262,7 @@ enum Qwen4ExpGDNDeferred {
 		var pairBase: (base: MLXArray, tape8: MLXArray, tapeGB8: MLXArray)? = nil
 
 		var replayConv: ConvReplay? = nil
+		var outRows = [MLXArray]()
 		var outputs: [MLXArray] { [normed, convStack, stateFinal, tape, tapeGB] }
 	}
 
@@ -1953,7 +1954,7 @@ extension Qwen35GatedDeltaNet {
 		// wideStep has already checked these groups of eight values against
 		// referenceLaneSums when qualifying this width.
 		if let wideSums, S >= 24, B == 1, Qwen4ExpWideWindow.rows >= 16,
-			let y = Qwen4ExpWideWindow.applyWideQ8(outProj, projectionOutInput, plain: true, sums: wideSums)
+			let y = Qwen4ExpWideWindow.applyWideQ8(outProj, projectionOutInput, plain: true, sums: wideSums, made: fused.outRows)
 		{ return y }
 		return Qwen4ExpAffineQMM.apply(outProj, projectionOutInput, tile: qwen4Tile ? true : nil)
 	}

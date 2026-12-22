@@ -4357,7 +4357,7 @@ for (int half_idx = 0; half_idx < 2; ++half_idx) {
 		/// The extra down launches offered beside the chosen set's own, per width:
 		/// (p, q, s) = p x q output tiles of 8 x 8, s threadgroups per tile.
 		static let offeredShapes: [Int: [(Int, Int, Int)]] = [
-			24: [(3, 1, 1)], 104: [(1, 2, 4), (1, 2, 1)], 128: [(1, 2, 8), (1, 2, 1)],
+			24: [(3, 1, 1)], 64: [(1, 2, 4), (1, 2, 1)], 96: [(1, 2, 4), (1, 2, 1)], 104: [(1, 2, 4), (1, 2, 1)], 128: [(1, 2, 8), (1, 2, 1)],
 		]
 		/// The injection rows' loop unrolled by four: the same statements in the same order.
 		private static let unrolledHeader = "#include <metal_simdgroup_matrix>\n#define HC_DOWN_FRAGMENTS 1\n"
@@ -4858,7 +4858,7 @@ if ((lane&1u)==0u) mixed[row*2048u+col]=(peer.y+(peer.x+(b+a)))*T(0.25f);
 	/// `DARKBLOOM_QWEN4_HC_SMALL_FRAGMENTS=0` drops the extra `small_fragments` candidate; the
 	/// original fragment candidates are built either way.
 	static let smallFragmentsEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_SMALL_FRAGMENTS")
-	static let smallFragmentWidths: Set<Int> = [24, 104, 128]
+	static let smallFragmentWidths: Set<Int> = [24, 64, 96, 104, 128]
 	/// `DARKBLOOM_QWEN4_HC_DOWN_TUNED=0` drops the extra `small_fragments_tuned` candidate: the
 	/// small-tile set with its down launch rescheduled (output panels first at 104 rows, the K
 	/// loop unrolled by two at 128). Same arithmetic in the same order.
@@ -5869,7 +5869,7 @@ else {
 			// alternatives on a checked summed set and keep the winner as control.
 			func chainBase(_ pick: WideSet) -> WideSet? {
 				if pick.down != nil { return pick }
-				guard w == 104 || w == 128, let tiles = pick.tiles,
+				guard [64, 96, 104, 128].contains(w), let tiles = pick.tiles,
 					var host = passed.first(where: { $0.set.sums && $0.set.down != nil })?.set
 				else { return nil }
 				host.tiles = tiles
@@ -5901,7 +5901,7 @@ else {
 					if exact(set) != nil { arms.append((name: name + "+up_tiles", set: set)) } else { report.append("\(name)+up_tiles mismatch") }
 				}
 				if let matrix {
-					if w == 104 || w == 128, let down = WideDown.make(w, bank: matrix, tile: (1, 2)) {
+					if [64, 96, 104, 128].contains(w), let down = WideDown.make(w, bank: matrix, tile: (1, 2)) {
 						if down.agrees(banked, inputs: samples.map { $0.0 }, using: host.proj) {
 							var set = host
 							set.down = down

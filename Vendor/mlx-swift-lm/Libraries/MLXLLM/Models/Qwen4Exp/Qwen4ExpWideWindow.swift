@@ -1403,13 +1403,13 @@ if (lane < uint(TOKENS) * R && rr >= r0) y[(t0 + lane / R) * uint(N) + rr] = T(v
 
 	/// `packed`: x in the fragment layout, already made for the KVI (`widePacked`).
 	static func applyWideQ8(
-		_ linear: Linear, _ x: MLXArray, plain: Bool, sums: MLXArray? = nil, packed: [MLXArray]? = nil
+		_ linear: Linear, _ x: MLXArray, plain: Bool, sums: MLXArray? = nil, packed: [MLXArray]? = nil, made: [MLXArray] = []
 	) -> MLXArray? {
 		let w = x.dim(1)
 		guard plain, w >= 24, w % 8 == 0, x.dtype == .bfloat16,
 			let (q, qb, k, n) = asQ8(linear) else { return nil }
 		// Chosen last, against whatever the rest of this function serves.
-		if let y = Qwen4ExpSettledQ8.serve(q, qb, x, k: k, n: n) { return y }
+		if let y = Qwen4ExpSettledQ8.serve(q, qb, x, k: k, n: n, made: made) { return y }
 		if let y = Qwen4ExpAccelQ8.serve(q, qb, x, k: k, n: n) { return y }
 		// A checked fragment plan serves first (`prepareDirectFragments`);
 		// any miss falls through to the projection it was checked against.

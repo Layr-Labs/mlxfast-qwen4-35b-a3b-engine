@@ -1163,6 +1163,7 @@ extension Qwen4ExpPairExperts {
 		var gateUpCoefficients: Qwen4ExpWideGroupFront.Coefficients?
 		var rowTiles: Qwen4ExpWideGroupFront.RowTiles?
 		var accelTables: Qwen4ExpAccelFront.Tables?
+		var coefTables: Qwen4ExpAccelFront.Tables?
 		var accelTailTables: Qwen4ExpAccelTail.Tables?
 		var settledGateUpTables: Qwen4ExpSettledGateUp.Table?
 		var packedDown: Qwen4ExpWideGroupTail.DownPairs?
@@ -1316,20 +1317,24 @@ extension Qwen4ExpPairExperts {
 							}
 							return sf(a)
 						})
-					if let route = Qwen4ExpWideGroupFront.served(rows: rows)?.accel?.route {
-						// The tail's cut: the front's own launch when the two are the same.
-						let own = Qwen4ExpAccelFront.tailCut == Qwen4ExpAccelFront.frontCut
-							? nil : Qwen4ExpAccelFront.routeLaunch(rows: rows, Qwen4ExpAccelFront.tailCut)
-						Qwen4ExpWideGroupTail.accelerate(experts, rows: rows, cut: own ?? route, tables: &accelTailTables)
+					let hasFrontAccel = Qwen4ExpWideGroupFront.served(rows: rows)?.accel != nil
+					if Qwen4ExpAccelFront.widths.contains(rows), Qwen4ExpWideGroupFront.served(rows: rows) != nil {
+						let frontRoute = Qwen4ExpWideGroupFront.served(rows: rows)?.accel?.route
+						let tailRoute = Qwen4ExpAccelFront.routeLaunch(rows: rows, Qwen4ExpAccelFront.tailCut)
+						let own: Launch? = (frontRoute == nil || Qwen4ExpAccelFront.tailCut != Qwen4ExpAccelFront.frontCut) ? tailRoute : nil
+						let cutRoute = own ?? frontRoute ?? tailRoute
+						Qwen4ExpWideGroupTail.accelerate(experts, rows: rows, cut: cutRoute, tables: &accelTailTables)
 						if Qwen4ExpWideGroupTail.served(rows: rows)?.accel != nil { Qwen4ExpWideGroupFront.setTailRoute(own, rows: rows) }
-						Qwen4ExpWideGroupTail.settle(experts, rows: rows, cut: own ?? route)
+						Qwen4ExpWideGroupTail.settle(experts, rows: rows, cut: cutRoute)
 						Qwen4ExpWideGroupFront.settleShared(experts, rows: rows, tables: &settledGateUpTables)
-						Qwen4ExpWideGroupFront.closeOnTiles(experts, rows: rows)
-						Qwen4ExpWideGroupFront.joinTailRows(experts, rows: rows)
+						if hasFrontAccel {
+							Qwen4ExpWideGroupFront.closeOnTiles(experts, rows: rows)
+							Qwen4ExpWideGroupFront.joinTailRows(experts, rows: rows)
+						}
 					}
 					// Last, on top of the front as it is: the routed experts in one launch. It goes again if a whole block differs, before what follows.
 					let replays = Qwen4ExpWideGroupFront.serveReplay(
-						experts, rows: rows, panels: model.layers.map { $0.promptPanels.up },
+						experts, rows: rows, panels: model.layers.map { $0.promptPanels.up }, coefTables: &coefTables,
 						stock: { i, x, logits in
 							ExpertBanks(experts[i]).flatMap {
 								runWideFront(sel.front, route: sel.route, sums: sel.sums, sharedFour: sel.sharedFour, banks: $0, x: x, logits: logits)
@@ -1384,6 +1389,9 @@ extension Qwen4ExpPairExperts {
 			}
 			report.append("\(rows) \(ok ? "bit-exact" : "off")")
 		}
+		Qwen4ExpWideGroupFront.stripSupersededAccelCaps(experts)
+		accelTables = nil
+		coefTables = nil
 		// Every served width must still hold all its traces: one lost here is rebuilt in the first timed round.
 		let traced = CBv2CopiedWide.widths.sorted().map { rows in
 			"\(rows) \(model.layers.filter { $0.wideExperts.traced(windows: rows / 4) }.count)/\(model.layers.count)"

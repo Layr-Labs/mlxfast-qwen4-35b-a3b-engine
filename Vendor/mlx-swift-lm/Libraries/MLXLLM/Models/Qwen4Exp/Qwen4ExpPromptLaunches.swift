@@ -581,16 +581,17 @@ enum Qwen4ExpPrefillShared {
         var downNote: String = "skipped"
         var downMismatch: Bool = false
         var downSample: [ResidentDownEntry] = []
-        for block in blocks {
-            let mlp = block.sharedExpert
-            if let entry = expandDown(mlp)
-            {
-                guard verifyDown(entry, probes: downProbes) else {
-                    downMismatch = true
-                    break
-                }
-                downSample.append(entry)
-            }
+        if Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SHARED_DOWN_RESIDENT"] == "1" {
+        	for block in blocks {
+        		let mlp = block.sharedExpert
+        		if let entry = expandDown(mlp) {
+        			guard verifyDown(entry, probes: downProbes) else {
+        				downMismatch = true
+        				break
+        			}
+        			downSample.append(entry)
+        		}
+        	}
         }
         if downMismatch { downSample = [] }
         if !downSample.isEmpty {

@@ -286,7 +286,7 @@ enum Qwen4ExpHCPrefillNax {
 		tokens: Int, hidden: Int
 	) -> [MLXArray] {
 		// Four 16-row tiles per group of four SIMD groups at 512 rows (`residentBanded`).
-		let band = tokens == 512 ? (upSquares ? residentSquares ?? residentBanded : residentBanded) : nil
+		let band = tokens.isMultiple(of: 64) ? (upSquares ? residentSquares ?? residentBanded : residentBanded) : nil
 		let groups = band == nil ? 1 : 4
 		let gridX: Int = (hidden / 16) * 32
 		let gridY: Int = (tokens + 15) / 16
@@ -405,33 +405,40 @@ enum Qwen4ExpHCPrefillNax {
 				return false
 			}
 
-			let p512 = probes[probes.count - 1]
-			let r = try minRace(pairs: 8, warmup: 2, cutoff: 0.99) { alt in
-				var outs: [MLXArray] = []
-				outs.reserveCapacity(raceBanks.count * 2)
-				for (up, wBF16) in raceBanks {
-					let pair: [MLXArray]
-					if alt {
-						pair = runDirectUp(
-							p512.act, wBF16: wBF16, normed: p512.normed, injectRaw: p512.raw,
-							tokens: 512, hidden: 2048)
-					} else {
-						pair = upTailOutputs(
-							p512.act, up: up, normed: p512.normed, injectRaw: p512.raw,
-							hidden: 2048)
+			let forcePin = raceBanks.count == banks.count
+				&& Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_RESIDENT_BANDS"]?
+					.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "race"
+			if forcePin {
+				raceSummary = "0-ulp verified across \(raceBanks.count) banks, pinned"
+			} else {
+				let p512 = probes[probes.count - 1]
+				let r = try minRace(pairs: 8, warmup: 2, cutoff: 0.99) { alt in
+					var outs: [MLXArray] = []
+					outs.reserveCapacity(raceBanks.count * 2)
+					for (up, wBF16) in raceBanks {
+						let pair: [MLXArray]
+						if alt {
+							pair = runDirectUp(
+								p512.act, wBF16: wBF16, normed: p512.normed, injectRaw: p512.raw,
+								tokens: 512, hidden: 2048)
+						} else {
+							pair = upTailOutputs(
+								p512.act, up: up, normed: p512.normed, injectRaw: p512.raw,
+								hidden: 2048)
+						}
+						guard pair.count == 2 else { throw ResidentRaceAbort() }
+						outs.append(contentsOf: pair)
 					}
-					guard pair.count == 2 else { throw ResidentRaceAbort() }
-					outs.append(contentsOf: pair)
+					try fault.check()
+					return outs
 				}
-				try fault.check()
-				return outs
+				let oldUs: Double = Double(r.minOldNs) / 1e3
+				let newUs: Double = Double(r.minNewNs) / 1e3
+				raceSummary = String(
+					format: "race min ratio=%.4f (old=%.0fus new=%.0fus across %d banks)",
+					r.ratio, oldUs, newUs, raceBanks.count)
+				guard r.won else { return false }
 			}
-			let oldUs: Double = Double(r.minOldNs) / 1e3
-			let newUs: Double = Double(r.minNewNs) / 1e3
-			raceSummary = String(
-				format: "race min ratio=%.4f (old=%.0fus new=%.0fus across %d banks)",
-				r.ratio, oldUs, newUs, raceBanks.count)
-			guard r.won else { return false }
 
 			for (up, wBF16) in raceBanks {
 				installed[ObjectIdentifier(up)] = ResidentUpEntry(bank: up, bf16: wBF16)

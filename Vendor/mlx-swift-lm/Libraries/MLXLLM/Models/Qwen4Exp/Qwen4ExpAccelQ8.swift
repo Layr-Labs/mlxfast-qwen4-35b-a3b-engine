@@ -331,6 +331,35 @@ enum Qwen4ExpAccelQ8 {
 	static func reset() {
 		lock.withLock { sites.removeAll(); plans.removeAll(); partsServed.removeAll(); outServed.removeAll(); queryTiles.removeAll() }
 	}
+
+	/// Releases duplicate Q8 banks superseded by `Qwen4ExpSettledQ8` so subsequent wide MoE NAX and Layer-0 tables fit cleanly.
+	static func releaseSuperseded() {
+		let cap = min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory))
+		let tight = cap <= (160 << 30) || Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_TIGHT_MEMORY"] == "1"
+		let dropOut = lock.withLock { outServed.isEmpty } || Qwen4ExpSettledQ8.servesAll(Qwen4ExpSettledQ8.output, widths: [104, 128])
+		let dropIn = tight && Qwen4ExpSettledQ8.servesAll(Qwen4ExpSettledQ8.input, widths: [24, 104, 128])
+		let dropQuery = tight && Qwen4ExpSettledQ8.servesAll(Qwen4ExpSettledQ8.query, widths: [24, 104, 128])
+		var droppedSites = 0
+		lock.withLock {
+			queryTiles.removeAll()
+			func evictShape(k: Int, n: Int) {
+				for key in Array(plans.keys) where key.count == 3 && key[1] == k && key[2] == n {
+					plans.removeValue(forKey: key)
+				}
+				for (id, site) in Array(sites) where site.linear.weight.shape == [n, k / 4] {
+					sites.removeValue(forKey: id)
+					droppedSites += 1
+				}
+			}
+			if dropOut { evictShape(k: 4096, n: 2048) }
+			if dropIn { evictShape(k: 2048, n: 12_352) }
+			if dropQuery { evictShape(k: 2048, n: 8192) }
+		}
+		if droppedSites > 0 {
+			Memory.clearCache()
+			FileHandle.standardError.write(Data("[qwen4-accel-q8] released \(droppedSites) superseded bank(s) (active=\(Memory.activeMemory >> 20) MiB)\n".utf8))
+		}
+	}
 	static func serveParts(_ widths: Set<Int>) { lock.withLock { partsServed = widths } }
 	static func plans(_ w: Int, k: Int, n: Int) -> Bool { lock.withLock { plans[[w, k, n]] != nil } }
 
