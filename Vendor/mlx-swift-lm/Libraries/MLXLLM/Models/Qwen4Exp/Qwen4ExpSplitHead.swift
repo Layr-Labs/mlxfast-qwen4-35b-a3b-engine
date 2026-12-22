@@ -19,8 +19,10 @@ import MLXNN
 /// The limits hold for any input and any stored rotation that passes the load
 /// check of its singular values. A row's bound adds, per 256 columns, the norm
 /// of what the codes leave out times the norm of the input there, and the
-/// measured norm of what the stored rotation itself leaves out. The basis only
-/// decides how many rows are listed. A non-finite input, or one whose squares
+/// measured norm of what the stored rotation itself leaves out. The head adds
+/// each half lane in bf16 before it multiplies by the lane's bias; what those
+/// sums lose is measured for every input and charged too (`laneCharge`). The
+/// basis only decides how many rows are listed. A non-finite input, or one whose squares
 /// underflow, lists every row.
 /// `DARKBLOOM_QWEN4_PLANE_HEAD_SPLIT=0` turns it off. `=race` also times it at
 /// load against the paired head, on probes whose noise has no preferred
@@ -37,6 +39,8 @@ private let seeds: Launch
 private let list: Launch
 private let refine: Launch
 private let merge: Launch
+/// The fixed term of the limits that serves, and what this head needs of it.
+private let fixedTerm: String
 private var small: [Int: Extra] = [:]
 private var wide32: Extra? = nil
 private struct Extra {
@@ -202,6 +206,13 @@ private static let n = Qwen4ExpPlaneHead.n
 private static let fp4Columns = 1_024
 private static let workers = 2_048
 private static let chunk = 15_520
+/// The exact score takes the sum of each lane of x from the head, rounded in bf16; the scan reads x itself.
+/// The two differ by the sum over the 256 lanes of bias * ld, ld = the head's lane sum less the true one, at
+/// most |the row's biases| |ld|. The pack keeps a row's first bound at or above |biases| / laneCharge, and the
+/// terms add laneCharge |ld| / |x| to the norm that bound is multiplied by, so their product covers it in every
+/// scan. That block is fp4: what `refine` takes back (`rs`) belongs to the two-bit blocks and never touches it.
+private static let laneCharge: Float = 32
+private static let laneDefine = "\n#define LANE_CHARGE float(\(laneCharge))\n"
 /// `[2048, 2048]` float16, strongest direction first. Read from weights only:
 /// `D (sum_e E_e E_e^T) D`, `E_e` the experts' output projections and `D`
 /// the RMS gain of the final hyper-connection norm.
@@ -282,7 +293,7 @@ return Array(
 (alternative ? head.run(a, b, sources, seedTokens: none) : current(a, b)).prefix(4))
 }
 try error.check()
-verdict = "\(probes.count)/\(probes.count) probes ok, selected=\(faster ? "yes" : "no")"
+verdict = "\(probes.count)/\(probes.count) probes ok, selected=\(faster ? "yes" : "no"), \(head.fixedTerm)"
 return faster ? head : nil
 }
 let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
@@ -317,20 +328,41 @@ eval(total)
 }
 let mean = total / Float(limit)
 let meanNorm = sqrt((mean * mean).sum())
+// Every bound of a row adds a fixed share of its reach for roundings in float32. In units of 2^-24 of the
+// reach, counted one after another, they need at most
+//   67   for the exact score, its dequantized row and the norm,
+//   141  for the error of `lost` below if every step of its 2048-long sums were cut off (measured; 2.2 with
+//        rounding to nearest),
+//   43   times the norm of |R| times |turned row| / reach for the rotated input, which is 43 deep.
+// The norm of |R| is at most the root of its largest row sum times its largest column sum. 2^-15 is 512 units and
+// this checkpoint needs 475. A head or rotation that needs more gets 2^-12, one that needs more than that is not
+// served. The scan's own sums and halves are not in here: the pack's 2^-10 pays for them.
+let sizes = abs(rot)
+let spread = sqrt(sizes.sum(axis: 1).max() * sizes.sum(axis: 0).max())
 var parts = [[MLXArray]]()
+/// Packs all rows with `fixed` and returns the units they need, or nil on error.
+func pack(_ fixed: Float) -> Float? {
+parts = []
+var ratios = [MLXArray]()
 for first in starts {
 let w = rows(first) - mean
 let turned = matmul(w, rot.transposed())
 let lost = w - matmul(turned, rot)
 let part = first ..< first + w.dim(0)
 let reach = 63 * abs(sources[1][part].asType(.float32)) + abs(sources[2][part].asType(.float32))
+let size = sqrt(64 * (reach * reach).sum(axis: 1))
+// Rows at or above the limit are never listed; their scales may be 0.
+let ratio = (sqrt((turned * turned).sum(axis: 1)) / size)[0 ..< min(w.dim(0), max(limit - first, 1))].max()
 // What every bound of a row adds: the part of the row the stored rotation
-// misses, the rounding of the rotated input and of the exact score, the mean's dot.
+// misses (measured), the fixed term above and the mean's dot.
 let extra =
-(sqrt((lost * lost).sum(axis: 1)) + sqrt(64 * (reach * reach).sum(axis: 1)) * 0x1p-12
+(sqrt((lost * lost).sum(axis: 1)) + size * fixed
 + meanNorm * 0x1p-16) * (1 + 0x1p-5)
+// The norm of the biases of a row's 256 lanes: each of its 32 biases serves eight lanes.
+let laneBias = sources[2][part].asType(.float32)
+let least = sqrt(8 * (laneBias * laneBias).sum(axis: 1)) * ((1 + 0x1p-9) / Self.laneCharge)
 let packed = Self.packKernel(
-[turned, extra], template: [("K4", k4), ("K2", k2)],
+[turned, extra, least], template: [("K4", k4), ("K2", k2)],
 grid: (32, 8, w.dim(0)), threadGroup: (32, 8, 1),
 outputShapes: [
 [w.dim(0), k4 / 2], [w.dim(0), k2 / 4], [w.dim(0), k2 / 4], [w.dim(0), 2],
@@ -338,8 +370,18 @@ outputShapes: [
 ],
 outputDTypes: [.uint8, .uint8, .uint8, .float16, .float16, .float16])
 guard packed.count == 6 else { return nil }
-eval(packed)
+eval(packed + [ratio])
 parts.append(packed)
+ratios.append(ratio)
+}
+return ((208 + 43 * spread * stacked(ratios).max()) * (1 + 0x1p-8)).item(Float.self)
+}
+guard let need = pack(0x1p-15) else { return nil }
+if need <= 512 {
+fixedTerm = "fixed term 2^-15 (needs \(Int(need.rounded(.up))) of 512)"
+} else {
+guard need <= 4096, pack(0x1p-12) != nil else { return nil }
+fixedTerm = "fixed term 2^-12 (needs \(Int(need.rounded(.up))) of 4096)"
 }
 self.bank = (0 ..< 6).map { i in contiguous(concatenated(parts.map { $0[i] })) }
 self.rotation = rotation
@@ -409,27 +451,31 @@ if (t >= uint(TC)) {
 if (block == 0u && lane < 24u) mt[lane] = 0.0f;
 return;
 }
-threadgroup float parts[8], extra[8], tops[8], inverse[1];
+threadgroup float parts[8], extra[8], tops[8], lost[8], inverse[1], charge[1];
 const device T* v = x + at;
 device float* p = terms + (t * 8u + block) * 288u;
 const float4 va = float4(v[0], v[1], v[2], v[3]), vb = float4(v[4], v[5], v[6], v[7]);
 ((device float4*)p)[2u * lane] = va;
 ((device float4*)p)[2u * lane + 1u] = vb;
-p[256u + lane] = plane_lane_sum(v);
+const float lsum = plane_lane_sum(v);
+p[256u + lane] = lsum;
+const float off = lsum - ((va.x + va.y + va.z + va.w) + (vb.x + vb.y + vb.z + vb.w));
+const float gone = simd_sum(off * off);
 const device float4* m = (const device float4*)(mean + block * 256u + lane * 8u);
 const float part = simd_sum(dot(va, va) + dot(vb, vb));
 const float mid = simd_sum(dot(va, m[0]) + dot(vb, m[1]));
 const float4 big = metal::max(metal::abs(va), metal::abs(vb));
 const float top = simd_max(metal::max(metal::max(big.x, big.y), metal::max(big.z, big.w)));
-if (lane == 0u) { parts[block] = part; extra[block] = mid; tops[block] = top; }
+if (lane == 0u) { parts[block] = part; extra[block] = mid; tops[block] = top; lost[block] = gone; }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 if (lane == 0u && block == 0u) {
-float total = 0.0f, dotted = 0.0f, peak = 0.0f;
-for (uint k = 0; k < 8u; ++k) { total += parts[k]; dotted += extra[k]; peak = metal::max(peak, tops[k]); }
+float total = 0.0f, dotted = 0.0f, peak = 0.0f, missed = 0.0f;
+for (uint k = 0; k < 8u; ++k) { total += parts[k]; dotted += extra[k]; peak = metal::max(peak, tops[k]); missed += lost[k]; }
 const float norm = metal::sqrt(total) * (1.0f + 0x1p-10f);
 const bool ok = isfinite(norm) && norm < 1.0e15f && (total >= 0x1p-80f || peak == 0.0f);
 const float safe = ok ? metal::max(norm, 1.0e-15f) : INFINITY;
 inverse[0] = ok && total > 0.0f ? 1.0f / safe : 0.0f;
+charge[0] = LANE_CHARGE * metal::sqrt(missed) * (1.0f + 0x1p-10f) * inverse[0];
 mt[8] = safe; mt[9] = ok ? dotted * inverse[0] : 0.0f;
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -444,6 +490,7 @@ threadgroup_barrier(mem_flags::mem_threadgroup);
 if (lane == 0u) {
 const bool ok = inverse[0] > 0.0f || parts[block] == 0.0f;
 mt[block] = ok ? metal::sqrt(metal::max(size, 0.0f)) * (1.0f + 0x1p-10f) + 0x1p-10f : 1.0f;
+if (block == 0u && ok) mt[0] += charge[0];
 extra[block] = block >= uint(K4 / 256) ? sum : 0.0f;
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -452,7 +499,7 @@ float total = 0.0f; for (uint k = 0; k < 8u; ++k) total += extra[k];
 mt[16] = 1.5f * total;
 }
 """,
-header: Qwen4ExpPlaneHead.headerV3, ensureRowContiguous: true)
+header: Qwen4ExpPlaneHead.headerV3 + laneDefine, ensureRowContiguous: true)
 private static let scanGenKernel = MLXFast.metalKernel(
 name: "qwen4_split_head_scan_gen", inputNames: ["scan_x", "meta", "w4", "w2", "sc", "bounds"],
 outputNames: ["limits", "part_best"],
@@ -626,7 +673,7 @@ source: rotateSource, header: Qwen4ExpPlaneHead.headerV3, ensureRowContiguous: t
 private static let termsKernel = MLXFast.metalKernel(
 name: "qwen4_split_head_terms", inputNames: ["a", "b", "y", "mean"],
 outputNames: ["terms", "scan_x", "meta"],
-source: termsSource, header: Qwen4ExpPlaneHead.headerV3, ensureRowContiguous: true)
+source: termsSource, header: Qwen4ExpPlaneHead.headerV3 + laneDefine, ensureRowContiguous: true)
 private static let scanKernel = MLXFast.metalKernel(
 name: "qwen4_split_head_scan", inputNames: ["scan_x", "meta", "w4", "w2", "sc", "bounds"],
 outputNames: ["limits", "part_best"],
@@ -648,7 +695,7 @@ outputNames: ["state"],
 source: refineSource, header: Qwen4ExpPlaneHead.headerV3, ensureRowContiguous: true,
 atomicOutputs: true)
 private static let packKernel = MLXFast.metalKernel(
-name: "qwen4_split_head_pack", inputNames: ["wr", "extra"],
+name: "qwen4_split_head_pack", inputNames: ["wr", "extra", "least"],
 outputNames: ["w4", "w2", "r2", "sc", "bounds", "rs"],
 source: packSource, header: Qwen4ExpPlaneHead.headerV3 + "\n" + packHelpers, ensureRowContiguous: true)
 /// One row of the rotation times the eight inputs.
@@ -674,7 +721,7 @@ if (lane == 0u) y[t * 2048u + row] = v;
     private static let termsSource = """
 const uint t = threadgroup_position_in_grid.y;
 const uint lane = thread_index_in_simdgroup, block = simdgroup_index_in_threadgroup;
-threadgroup float parts[8], extra[8], tops[8], inverse[1];
+threadgroup float parts[8], extra[8], tops[8], lost[8], inverse[1], charge[1];
 const uint at = (t * 8u + block) * 256u + lane * 8u;
 const device T* v = (t < 4u ? a : b) + ((t & 3u) * 8u + block) * 256u + lane * 8u;
 device float* p = terms + (t * 8u + block) * 288u;
@@ -682,26 +729,31 @@ device float* mt = meta + t * 24u;
 const float4 va = float4(v[0], v[1], v[2], v[3]), vb = float4(v[4], v[5], v[6], v[7]);
 ((device float4*)p)[2u * lane] = va;
 ((device float4*)p)[2u * lane + 1u] = vb;
-p[256u + lane] = plane_lane_sum(v);
+const float lsum = plane_lane_sum(v);
+p[256u + lane] = lsum;
+const float off = lsum - ((va.x + va.y + va.z + va.w) + (vb.x + vb.y + vb.z + vb.w));
+const float gone = simd_sum(off * off);
 const device float4* m = (const device float4*)(mean + block * 256u + lane * 8u);
 const float part = simd_sum(dot(va, va) + dot(vb, vb));
 const float mid = simd_sum(dot(va, m[0]) + dot(vb, m[1]));
 const float4 big = metal::max(metal::abs(va), metal::abs(vb));
 const float top = simd_max(metal::max(metal::max(big.x, big.y), metal::max(big.z, big.w)));
-if (lane == 0u) { parts[block] = part; extra[block] = mid; tops[block] = top; }
+if (lane == 0u) { parts[block] = part; extra[block] = mid; tops[block] = top; lost[block] = gone; }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 if (lane == 0u && block == 0u) {
-float total = 0.0f, dotted = 0.0f, peak = 0.0f;
+float total = 0.0f, dotted = 0.0f, peak = 0.0f, missed = 0.0f;
 for (uint k = 0; k < 8; ++k) {
 total += parts[k];
 dotted += extra[k];
 peak = metal::max(peak, tops[k]);
+missed += lost[k];
 }
 const float norm = metal::sqrt(total) * (1.0f + 0x1p-10f);
 // A non-zero input whose squares underflow has no usable norm: every row is scored.
 const bool ok = isfinite(norm) && norm < 1.0e15f && (total >= 0x1p-80f || peak == 0.0f);
 const float safe = ok ? metal::max(norm, 1.0e-15f) : INFINITY;
 inverse[0] = ok && total > 0.0f ? 1.0f / safe : 0.0f;
+charge[0] = LANE_CHARGE * metal::sqrt(missed) * (1.0f + 0x1p-10f) * inverse[0];
 mt[8] = safe;
 mt[9] = ok ? dotted * inverse[0] : 0.0f;
 }
@@ -718,6 +770,7 @@ if (lane == 0u) {
 const bool ok = inverse[0] > 0.0f || parts[block] == 0.0f;
 // The 2^-10 also covers the scan input's halves that round as subnormals.
 mt[block] = ok ? metal::sqrt(metal::max(size, 0.0f)) * (1.0f + 0x1p-10f) + 0x1p-10f : 1.0f;
+if (block == 0u && ok) mt[0] += charge[0];
 extra[block] = block >= uint(K4 / 256) ? sum : 0.0f;
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -974,8 +1027,9 @@ raw += size * size;
 }
 // 2^-10 of the codes' norm covers the half-precision input and the matmul.
 const float slack = 0x1p-10f * a * metal::sqrt(simd_sum(raw));
-const half first = plane_half_up(
-(metal::sqrt(simd_sum(rest)) + slack + extra[row]) * (1.0f + 0x1p-9f));
+float bound = (metal::sqrt(simd_sum(rest)) + slack + extra[row]) * (1.0f + 0x1p-9f);
+if (band == 0u) bound = metal::max(bound, least[row]);  // the terms' charge for the lane sums rests on it
+const half first = plane_half_up(bound);
 if (lane == 0u) {
 bounds[row * 8u + band] = first;
 if (band == 0u || band == B4) sc[row * 2u + part] = half(a);

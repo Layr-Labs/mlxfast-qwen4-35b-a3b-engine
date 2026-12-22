@@ -422,12 +422,12 @@ struct AheadLoader {
   }
 };
 
-template <typename T, bool EPI, int N_C, int K_C, int BN, int AHEAD, bool EARLY, short kF, bool BYTES = false, bool PANEL = false, bool SB20 = false, bool FRACTION = false>
+template <typename T, bool EPI, int N_C, int K_C, int BN, int AHEAD, bool EARLY, short kF, bool BYTES = false, bool PANEL = false, bool SB20 = false, bool FRACTION = false, bool kOne = false>
 METAL_FUNC void ahead_loop(
     const device T* x, const thread uint (*x_off)[2],
     const thread AheadLoader<T, EPI, N_C, K_C, BN, PANEL, SB20>& loader,
     device T* y, const int row_start, const int rows, const int col_block,
-    const uint sgid, const uint lane, const device uint* meta = nullptr) {
+    const uint sgid, const uint lane, const device uint* meta = nullptr, const uint one_off = 0) {
   const uint lut = SB20 ? meta[lane] : 0u;
   constexpr int K_it = K_C / kBK;
   constexpr bool kSplitFetch = (AHEAD > 1);
@@ -450,6 +450,9 @@ METAL_FUNC void ahead_loop(
     if constexpr (kF > 3) c3[e] = 0.0f;
   }
 
+  float acc = 0.0f;
+  const bool high = lane & 8u, odd = lane & 1u;
+
   WeightSlot<T> q[AHEAD];
   STEEL_PRAGMA_UNROLL for (short i = 0; i < AHEAD; i++) {
     if (i < K_it) loader.fetch(q[i], i);
@@ -470,7 +473,7 @@ METAL_FUNC void ahead_loop(
     auto run_sub = [&](uint4 w4, int k_base, short sub) {
       const int k = k_base + int(sub) * 16;
       vec<T, 4> a00, a01, a10, a11;
-      if constexpr (EARLY) {
+      if constexpr (EARLY && kF > 0) {
         a00 = *(const device vec<T, 4>*)(x + x_off[0][0] + k);
         a01 = *(const device vec<T, 4>*)(x + x_off[0][1] + k);
         if constexpr (kF > 1) {
@@ -520,12 +523,29 @@ METAL_FUNC void ahead_loop(
           ct_b[p * 8 + 7] = static_cast<T>(s1 * float(n3.y) + b1);
         }
       }
-      if constexpr (!EARLY) {
-        a00 = *(const device vec<T, 4>*)(x + x_off[0][0] + k);
-        a01 = *(const device vec<T, 4>*)(x + x_off[0][1] + k);
+      if constexpr (kF > 0) {
+        if constexpr (!EARLY) {
+          a00 = *(const device vec<T, 4>*)(x + x_off[0][0] + k);
+          a01 = *(const device vec<T, 4>*)(x + x_off[0][1] + k);
+        }
+        STEEL_PRAGMA_UNROLL for (short c = 0; c < 4; c++) { ct_a[c] = a00[c]; ct_a[4 + c] = a01[c]; }
+        op.run(ct_a, ct_b, c0);
       }
-      STEEL_PRAGMA_UNROLL for (short c = 0; c < 4; c++) { ct_a[c] = a00[c]; ct_a[4 + c] = a01[c]; }
-      op.run(ct_a, ct_b, c0);
+      // One row without the matrix unit but with its sums: for g = 0 ..< 4,
+      // acc += (p[2g] + p[2g+1]) + (p[2g+8] + p[2g+9]), each rounded to FP32.
+      if constexpr (kOne) {
+        const float4 xv = float4(*(const device vec<T, 4>*)(x + one_off + k));
+        float4 s0, s1;
+        STEEL_PRAGMA_UNROLL for (short i = 0; i < 4; i++) {
+          s0[i] = fma(xv[1], float(ct_b[4 * i + 1]), xv[0] * float(ct_b[4 * i]));
+          s1[i] = fma(xv[3], float(ct_b[4 * i + 3]), xv[2] * float(ct_b[4 * i + 2]));
+        }
+        const float4 lo = float4(s0.xy, s1.xy), hi = float4(s0.zw, s1.zw);
+        const float4 t = select(lo, hi, high) + simd_shuffle_xor(select(hi, lo, high), 8);
+        const float2 mine = select(t.xz, t.yw, odd), other = simd_shuffle_xor(select(t.yw, t.xz, odd), 1);
+        const float2 first = select(mine, other, odd), second = select(other, mine, odd);
+        acc = (((acc + first.x) + first.y) + second.x) + second.y;
+      }
       if constexpr (kF > 1) {
         if constexpr (!EARLY) {
           a10 = *(const device vec<T, 4>*)(x + x_off[1][0] + k);
@@ -562,9 +582,21 @@ METAL_FUNC void ahead_loop(
     }
   }
 
+  if constexpr (kOne) {
+    const uint col = (odd ? 8u : 0u) + ((lane >> 1u) & 3u) + ((lane >> 2u) & 4u);
+    const size_t at = size_t(row_start + kF * 16);
+    if constexpr (EPI) {
+      const T g = static_cast<T>(acc), u = static_cast<T>(simd_shuffle_xor(acc, 8));
+      if (!high) y[at * size_t(N_C / 2) + col_block * (BN / 2) + 16 * sgid + col] = Qwen4NAXMultiply()(Qwen4NAXMultiply()(g, Qwen4NAXSigmoid()(g)), u);
+    } else {
+      y[at * size_t(N_C) + col_block * BN + kSN * sgid + col + (high ? 16u : 0u)] = static_cast<T>(acc);
+    }
+    if constexpr (kF == 0) return;
+  }
+  constexpr short kT = kF > 0 ? kF : 1;
   if constexpr (EPI) {
     constexpr int NO = N_C / 2;
-    NAXTile<T, kF, 1> act;
+    NAXTile<T, kT, 1> act;
     STEEL_PRAGMA_UNROLL for (short e = 0; e < 8; e++) {
       const T g = static_cast<T>(c0[e]), u = static_cast<T>(c0[8 + e]);
       act.frag_at(0, 0)[e] = Qwen4NAXMultiply()(Qwen4NAXMultiply()(g, Qwen4NAXSigmoid()(g)), u);
@@ -590,7 +622,7 @@ METAL_FUNC void ahead_loop(
     device T* yb = y + size_t(row_start) * size_t(NO) + col_block * (BN / 2) + 16 * sgid;
     if (rows >= kF * 16) act.store(yb, NO); else act.store_safe(yb, NO, short2(16, short(rows)));
   } else {
-    NAXTile<float, kF, 2> D;
+    NAXTile<float, kT, 2> D;
     STEEL_PRAGMA_UNROLL for (short e = 0; e < 8; e++) {
       D.frag_at(0, 0)[e] = c0[e]; D.frag_at(0, 1)[e] = c0[8 + e];
       if constexpr (kF > 1) { D.frag_at(1, 0)[e] = c1[e]; D.frag_at(1, 1)[e] = c1[8 + e]; }
@@ -602,7 +634,7 @@ METAL_FUNC void ahead_loop(
   }
 }
 
-template <typename T, bool ROW_MAP, bool EPI, int N_C, int K_C, int BN, int AHEAD, bool EARLY, int GX, bool PANEL = false, bool BYTES = false, bool SB20 = false, bool MERGE = false, bool FRACTION = false>
+template <typename T, bool ROW_MAP, bool EPI, int N_C, int K_C, int BN, int AHEAD, bool EARLY, int GX, bool PANEL = false, bool BYTES = false, bool SB20 = false, bool MERGE = false, bool FRACTION = false, bool ONE = false>
 METAL_FUNC void run_tile(
     const device T* x, const device uint32_t* w, const device T* scales,
     const device T* biases, const device uint32_t* tiles, const uint32_t tc,
@@ -670,6 +702,26 @@ METAL_FUNC void run_tile(
     }
     if (m_frags == 4) {
       ahead_loop<T, EPI, N_C, K_C, BN, AHEAD, EARLY, 4, BYTES, PANEL, SB20, FRACTION>(x, x_off, loader, y, row_start, rows, col_block, sgid, lane, meta);
+      return;
+    }
+  }
+  if constexpr (ONE && !MERGE) {
+    // Only for rows whose values are 0 or 2^-50 ... 2^50 in size. With the weights 0 or 2^-48 ... 2^44 (checked at load) every product is a
+    // multiple of 2^-112, and so is every sum: nothing is subnormal, which the unit keeps and the cores flush, and nothing overflows.
+    const int sr = row_start + rows - 1;
+    const uint base = (ROW_MAP ? row_map[sr] : uint(sr)) * uint(K_C), one_off = base + uint(sc.x);
+    bool plain = (rows & 15) == 1;
+    if (plain) {
+      ushort4 out = 0;
+      for (uint i = lane * 4; i < uint(K_C); i += 128) {
+        const ushort4 v = as_type<ushort4>(*(const device vec<T, 4>*)(x + base + i)) & 0x7fff;
+        out |= select(ushort4(0), ushort4(1), ushort4(v - 0x2680) > ushort4(0x3200) && v != 0);
+      }
+      plain = simd_all(all(out == 0));
+    }
+    if (plain) {
+      if (rows == 1) ahead_loop<T, EPI, N_C, K_C, BN, AHEAD, EARLY, 0, BYTES, PANEL, SB20, FRACTION, true>(x, x_off, loader, y, row_start, 1, col_block, sgid, lane, meta, one_off);
+      else ahead_loop<T, EPI, N_C, K_C, BN, AHEAD, EARLY, 1, BYTES, PANEL, SB20, FRACTION, true>(x, x_off, loader, y, row_start, 16, col_block, sgid, lane, meta, one_off);
       return;
     }
   }
@@ -1318,7 +1370,7 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
         inputNames: ["x", "panels", "tiles", "tile_count", "row_map"], outputNames: ["y"],
         source: """
             \(panelOrder)
-            qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTES, false, false, FRACTION>(
+            qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTES, false, false, FRACTION, ONE_ROW>(
                 x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y,
                 tg, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
             """,
@@ -1390,13 +1442,14 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
         var fractional = false
         var tilesFirst = false  // one line instead of strips of `gx` tiles
         var tilePairs = false
+        var oneRow = false  // an expert's last row, when it is alone in its 16-row step, on the normal cores
 
         var sb20: Bool { meta != nil }
         var label: String {
             let s = sb20 ? "-s20" : (pairedK ? "-k2" : "")
             return bn256
                 ? "bn256-gx\(gx)-b\(bytePairs ? 1 : 0)\(s)"
-                : "bn64-gx\(gx)-a\(ahead)-b\(bytePairs ? 1 : 0)\(s)\(merged ? "-m64" : "")\(fractional ? "-frac" : "")\(tilePairs ? "-tf2" : (tilesFirst ? "-tf" : ""))"
+                : "bn64-gx\(gx)-a\(ahead)-b\(bytePairs ? 1 : 0)\(s)\(merged ? "-m64" : "")\(fractional ? "-frac" : "")\(tilePairs ? "-tf2" : (tilesFirst ? "-tf" : ""))\(oneRow ? "-one" : "")"
         }
 
         func project(_ x: MLXArray, _ sorted: Qwen4ExpPrefillMoE.Sorted, _ rowMap: MLXArray?)
@@ -1426,7 +1479,7 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                 template: [
                     ("T", DType.bfloat16), ("ROW_MAP", rowMap != nil), ("EPI", gateUp),
                     ("N_C", n), ("K_C", k), ("AHEAD", ahead), ("GX", gx), ("BYTES", bytePairs),
-                    ("FRACTION", fractional), ("TILES_FIRST", tilesFirst), ("TILE_PAIRS", tilePairs),
+                    ("FRACTION", fractional), ("TILES_FIRST", tilesFirst), ("TILE_PAIRS", tilePairs), ("ONE_ROW", oneRow),
                 ],
                 grid: (gx * 32, groups * 2, 1), threadGroup: (32, 2, 1),
                 outputShapes: outShape, outputDTypes: [.bfloat16])[0]
@@ -1483,8 +1536,12 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
     /// The panel launch that serves, once more with its threadgroups in one line, tiles first, when that wins on the route shaped like a prompt's.
     /// `DARKBLOOM_QWEN4_PFMOE_TILES_FIRST=0`: the strips stay.
     private static let tilesFirstEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_TILES_FIRST")
-    /// The same line with two neighbouring output blocks of each tile in turn, when that wins a race. `DARKBLOOM_QWEN4_PFMOE_TILE_PAIRS=0`: no.
-    private static let tilePairsEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_TILE_PAIRS")
+    /// The same line with two neighbouring output blocks of each tile in turn: for the down projection, once its bits match. Its race at load
+    /// was a draw (0.98 to 1.02), but alternating prompt by prompt inside one load the whole prompt pass is 0.055 ms shorter with it (57 pairs,
+    /// standard error 0.008), and 0.052 ms longer with it in gate/up. `DARKBLOOM_QWEN4_PFMOE_TILE_PAIRS=0`: no; `race`: as the race says, both.
+    private static let tilePairsMode =
+        (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PFMOE_TILE_PAIRS"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    private static let tilePairsEnabled = !["0", "false", "off", "no"].contains(tilePairsMode)
     // As in 89f2fb2b, keep the unit-stride gate/up grid once verified.
     // The second (two-column) traversal must still win on its own.
     private static let holdRow = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_TILES_FIRST_EVEN")
@@ -1609,6 +1666,10 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                     log("panels \(trial.label) gateUp=true bit-exact, tiles first")
                     return trial
                 }
+                if !gateUp && holdRow && tilePairsMode != "race" {
+                    log("panels \(trial.label) gateUp=false bit-exact, " + (trial.tilePairs ? "pairs of tiles" : "tiles first"))
+                    return trial
+                }
                 let r = try coldRace(pairs: 24, cutoff: 0.99) { useAlt in
                     promptLike.map { (useAlt ? trial : current).project($0.x, $0.sorted, $0.rowMap) }
                 }
@@ -1618,7 +1679,7 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
             var row = winner
             row.tilesFirst = true
             let current = try compete(winner, row)
-            guard tilePairsEnabled else { return current }
+            guard tilePairsEnabled, !gateUp || !holdRow || tilePairsMode == "race" else { return current }
             var paired = row
             paired.tilePairs = true
             return (try? withError { try compete(current, paired) }) ?? current
@@ -1923,5 +1984,78 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
             }
             log("panels \(winner.label) gateUp=\(gateUp) installed=\(installed)")
         }
+        serveOneRow(layers, probes)
+    }
+
+    /// Gate/up: an expert's last row, when it is alone in its 16-row step (29 of 359 steps a layer on real prompts), on the normal cores, which wait for the
+    /// matrix unit there. Its sums are the unit's own, term by term. That order was measured, Apple documents none, so every layer's bank is compared with
+    /// the launch that serves: every expert with 1 row and with 17, on plain rows, on rows with exponents 2^-20 to 2^20 and on rows with values so small
+    /// that the launch must leave them to the matrix unit. One bit anywhere and no layer uses it. `DARKBLOOM_QWEN4_PFMOE_ONE_ROW=0`: no; `force`: without the race.
+    private static let oneRowMode =
+        (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PFMOE_ONE_ROW"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+    private static func serveOneRow(_ layers: [Qwen4ExpDecoderLayer], _ probes: [RaceProbe]) {
+        guard !["0", "false", "off", "no"].contains(oneRowMode),
+            let prompt = probes.first(where: { $0.gateUp && $0.promptLike }), prompt.x.shape == [512, 2048], prompt.sorted.tileRows == 32
+        else { return }
+        let start = DispatchTime.now().uptimeNanoseconds, panels = layers.compactMap { $0.promptPanels.up }
+        guard let first = panels.first, panels.allSatisfy({ $0.label == first.label && !$0.sb20 && !$0.merged && !$0.pairedK && !$0.bn256 }) else { return }
+        func alone(_ panel: Panel) -> Panel {
+            var p = panel
+            p.oneRow = true
+            return p
+        }
+        func say(_ text: String) {
+            log("one row alone on the normal cores, \(first.label): \(text), \((DispatchTime.now().uptimeNanoseconds - start) / 1_000_000) ms")
+        }
+        do {
+            let serves = try withError { fault -> Bool in
+                let spread = (prompt.x.asType(.float32) * MLXArray((0 ..< 2048).map { Float(sign: .plus, exponent: $0 * 37 % 41 - 20, significand: 1) })).asType(.bfloat16)
+                let tiny = (spread.asType(.float32) * MLXArray((0 ..< 2048).map { $0 % 7 == 3 ? Float(0x1p-110) : 1 })).asType(.bfloat16)
+                // Scales and biases 0 or 2^-40 ... 2^40, by their bits: a weight, scale * code + bias, is then 0 or 2^-48 ... 2^44.
+                let sizes = panels.flatMap { [$0.bank.scales, $0.bank.biases] }.map { part -> MLXArray in
+                    let bits = part.view(dtype: .uint16).asType(.int32) & 0x7fff
+                    return all((bits .== 0) .|| ((bits .>= 0x2b80) .&& (bits .<= 0x5380)))
+                }
+                try checkedEval([spread, tiny] + sizes)
+                guard sizes.allSatisfy({ $0.item(Bool.self) }) else {
+                    say("scales out of range, off")
+                    return false
+                }
+                for turn in 0 ..< 4 {
+                    // Quarters of the experts with 1, 1, 17 and 45 rows; every quarter takes every part.
+                    var flat = [UInt32](repeating: 0, count: 4096), i = 0
+                    for e in 0 ..< 256 {
+                        for _ in 0 ..< [1, 1, 17, 45][(e / 64 + turn) % 4] {
+                            flat[i % 512 * 8 + i / 512] = UInt32(e)
+                            i += 1
+                        }
+                    }
+                    let ids = MLXArray(flat), order = argSort(ids)
+                    guard let sorted = Qwen4ExpPrefillMoE.sort(
+                        flat: ids, tileRows: 32, reference: { (ids[order], argSort(order), order.floorDivide(8).asType(.uint32)) })
+                    else { return false }
+                    for x in [prompt.x, spread, tiny] {
+                        for (n, panel) in panels.enumerated() {
+                            let want = panel.project(x, sorted, sorted.rowMap), got = alone(panel).project(x, sorted, sorted.rowMap)
+                            try checkedEval(want, got)
+                            try fault.check()
+                            guard Qwen4ExpPrefillMoE.sameBits(want, got) else {
+                                say("layer \(n) differs, off")
+                                return false
+                            }
+                        }
+                    }
+                }
+                let r = try coldRace(pairs: 40, cutoff: 0.998) { alternate in
+                    [(alternate ? alone(first) : first).project(prompt.x, prompt.sorted, prompt.rowMap)]
+                }
+                try fault.check()
+                let on = r.won || oneRowMode == "force"
+                say(String(format: "same bits in %d layers on 12 routes, ratio %.4f, ", panels.count, r.ratio) + (on ? "serves" : "stays out"))
+                return on
+            }
+            if serves { for layer in layers { layer.promptPanels.up?.oneRow = true } }
+        } catch { say("failed, off") }
     }
 }
