@@ -53,15 +53,9 @@ enum Qwen4ExpLaunchOrder {
 	private static func read(_ name: String, _ standard: Int) -> Int {
 		Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_ORDER_" + name].flatMap { Int($0) } ?? standard
 	}
-	/// `DARKBLOOM_QWEN4_ORDER_ROUTER=1...3`: what the routed front needs of `x` alone runs beside the router, not beside the route.
-	/// 2 inside one load against 0: 0.072 +- 0.025 ms less with 24 and 104 rows, no change at 128; 1 loses.
-	static let router = read("ROUTER", 2)
 	/// `DARKBLOOM_QWEN4_ORDER_INJECT=1, 2`: the mixer's injection beside its product, not beside its closing.
 	/// Both lose: 0.11 to 0.18 ms.
 	static let inject = read("INJECT", 0)
-	/// `DARKBLOOM_QWEN4_ORDER_SHARED_DOWN=1`: the shared expert's down projection ahead of the routed experts'.
-	/// Inside one load: 0.165 +- 0.018 ms less with 24 and 104 rows, 0.201 +- 0.027 at 128.
-	static let sharedDown = read("SHARED_DOWN", 1)
 	/// `DARKBLOOM_QWEN4_ORDER_KEYS=1`: the attention's keys ahead of its query.
 	static let keys = read("KEYS", 0)
 }
@@ -115,7 +109,7 @@ enum Qwen4ExpHCFront {
 	private static let runsGroup = TileGroup(tm: 4, tn: 1)
 	static let runsGroups: [TileGroup] =
 		[runsGroup] + (Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_2D")
-			? [TileGroup(tm: 2, tn: 2), TileGroup(tm: 4, tn: 2), TileGroup(tm: 2, tn: 4)] : [])
+			? [TileGroup(tm: 2, tn: 2), TileGroup(tm: 4, tn: 2), TileGroup(tm: 2, tn: 4), TileGroup(tm: 1, tn: 2), TileGroup(tm: 1, tn: 4)] : [])
 	/// Four SIMD groups a row for the injection, one a stream, from `305d5c6b` (dadon) by way of `32cabb39`.
 	/// `DARKBLOOM_QWEN4_HC_FRONT_SPLIT_INJECT=0`: one for all four.
 	private static let splitInject = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_SPLIT_INJECT")

@@ -48,14 +48,14 @@ enum Qwen4ExpSettledRouter {
 		return plan(x, linear.weight, site.caps)
 	}
 
-	private static func makePlan(_ w: Int) -> Plan {
+	private static func makePlan(_ w: Int, parts: Int = 8) -> Plan {
 		Plan(
 			product: MLXFast.metalKernel(
 				name: "qwen4_settled_router", inputNames: ["w", "caps", "x"], outputNames: ["y"], source: source,
 				header: Qwen4ExpSettledQ8.matrixHeader, ensureRowContiguous: true
 			).prepare(
-				template: [("K", k), ("N", n), ("W", w), ("PARTS", 8)], grid: (32 * 8 * ((w + 15) / 16), n / 32, 1),
-				threadGroup: (32 * 8, 1, 1), outputShapes: [[w, n]], outputDTypes: [.bfloat16]))
+				template: [("K", k), ("N", n), ("W", w), ("PARTS", parts)], grid: (32 * parts * ((w + 15) / 16), n / 32, 1),
+				threadGroup: (32 * parts, 1, 1), outputShapes: [[w, n]], outputDTypes: [.bfloat16]))
 	}
 
 	/// Every layer against the launch that serves now, on every kind of `Qwen4ExpSettledQ8.probes`, then the time of the two.
@@ -133,8 +133,47 @@ enum Qwen4ExpSettledRouter {
 				try fault.check()
 				return faster
 			}) ?? false
-			if won { kept[w] = plan }
-			say("W=\(w): " + note + (won ? ", serves" : ", present launch stays"))
+			if won {
+				var best = plan, tag = "PARTS=8"
+				if Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_ROUTER_PARTS4") {
+					let p4 = makePlan(w, parts: 4)
+					let ok4 = (try? withError { fault -> Bool in
+						let kinds = Qwen4ExpSettledQ8.probes(w: w, shape)
+						try checkedEval(kinds.map(\.x))
+						for site in own {
+							var eq = [MLXArray]()
+							for kind in kinds {
+								guard let a = plan(kind.x, site.linear.weight, site.caps), let b = p4(kind.x, site.linear.weight, site.caps) else { return false }
+								eq.append(Qwen4ExpSettledQ8.alike(a, b))
+							}
+							try checkedEval(eq); try fault.check()
+							if eq.contains(where: { !$0.item(Bool.self) }) { return false }
+						}
+						let zero = MLXArray(Float(0)).asType(.bfloat16), noise: MLXArray = kinds[0].x[0].asType(.float32)
+						let order = MLXArray((0 ..< w).map { Int32($0 * 37 % n) })
+						let xs = own.map { site -> MLXArray in
+							let rows: MLXArray = site.linear.weight[order].asType(.float32), size: MLXArray = sqrt(rows.square().mean(axis: -1, keepDims: true))
+							return contiguous((rows / size * Float(0.25) + noise).asType(.bfloat16).reshaped([1, w, k]))
+						}
+						try checkedEval(xs)
+						let f4 = try Qwen4ExpKernelChoice.preferAlternative("settled router \(w) parts4", outputs: 8, trials: 16, cutoff: 0.985) { alt, t in
+							var out = [MLXArray]()
+							for j in 0 ..< 8 {
+								let i = (8 * t + j) % own.count, site = own[i], from: MLXArray = out.last.map { xs[i] + $0.reshaped([-1])[0] * zero } ?? xs[i]
+								guard let y = (alt ? p4 : plan)(from, site.linear.weight, site.caps) else { return [] }
+								out.append(y)
+							}
+							return out
+						}
+						try fault.check(); return f4
+					}) ?? false
+					if ok4 { best = p4; tag = "PARTS=4" }
+				}
+				kept[w] = best
+				say("W=\(w): " + note + ", serves (\(tag))")
+			} else {
+				say("W=\(w): " + note + ", present launch stays")
+			}
 		}
 		guard !kept.isEmpty else { return }
 		lock.withLock {
@@ -166,7 +205,7 @@ caps[(n >> 5u) * 256u + i * 32u + (n & 31u)] = as_type<bfloat>(ushort((as_type<u
 #define EACH ALL for (uint c = 0; c < 4u; ++c)
 const uint lane = thread_index_in_simdgroup, p = simdgroup_index_in_threadgroup, mt = threadgroup_position_in_grid.x, nt = threadgroup_position_in_grid.y;
 constexpr uint Runs = uint(K / 32 / PARTS);
-// The last tile ends with the last row: at 104 rows it shares eight with the tile before, and both write the same scores.
+// The last tile ends with the last row: at 104 rows it shares eight with the tile before, which writes them.
 const uint top = min(mt * 16u, uint(W) - 16u);
 constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
 matmul2d<desc, execution_simdgroup> op;
@@ -212,14 +251,13 @@ EACH if (c == p) {
   D = (D + 3.0f * fabs(v)) * (0x1p-24f * (1.0f + 0x1p-10f));
   const bool4 same = (as_type<ushort4>(bfloat4(v - D)) == as_type<ushort4>(bfloat4(v + D))) && D > 0x1p-100f && D < INFINITY;
   const uint row = top + mi[c], n0 = nt * 32u + ni[c];
-  if (row < uint(W)) {
+  if (row >= mt * 16u) {
     *(device bfloat4*)(y + row * uint(N) + n0) = bfloat4(v);
     const uint4 bit = select(uint4(1u, 2u, 4u, 8u), uint4(0u), same);
     left |= (bit.x | bit.y | bit.z | bit.w) << (4u * c);
   }
 }
-// The open ones in the engine's order, one after the other. Another lane has written each of them already.
-simdgroup_barrier(mem_flags::mem_device);
+// The open ones in the engine's order, one after the other.
 while (true) {
   const uint first = simd_min(left != 0u ? lane : 32u);
   if (first == 32u) break;
@@ -234,7 +272,7 @@ while (true) {
     s += l.x * r.x; s += l.y * r.y; s += l.z * r.z; s += l.w * r.w;
   }
   ALL for (ushort j = 16; j > 0; j >>= 1) s += simd_shuffle_xor(s, j);
-  if (lane == 0u) y[(which >> 16u) * uint(N) + (which & 0xffffu)] = bfloat(s);
+  if (lane == first) y[(which >> 16u) * uint(N) + (which & 0xffffu)] = bfloat(s);  // the lane that wrote it above: no barrier needed
 }
 """
 }

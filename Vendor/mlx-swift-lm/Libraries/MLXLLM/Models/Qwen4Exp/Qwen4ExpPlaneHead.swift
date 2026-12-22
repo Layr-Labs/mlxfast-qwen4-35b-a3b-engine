@@ -4304,7 +4304,7 @@ auto state = states + plane * 41u;
 }
 /// Packs the four-bit head once; it stays only with the widths that serve from it.
 private static func prepareI4(_ wides: [Int: Wide], sources: [MLXArray], probes8: [MLXArray], limit: Int) {
-let widths = [24, 32].filter { wides[$0] != nil }
+let widths = (Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HEAD_INT4_WIDE") ? [24, 32, 104, 128] : [24, 32]).filter { wides[$0] != nil }
 guard i4Enabled, !widths.isEmpty, sources.count == 3, Self.tiles % 16 == 0, (limit + 63) / 64 <= Self.tiles / 16 else { return }
 let tables: [MLXArray]? = (try? withError { error -> [MLXArray]? in
 guard Memory.activeMemory + Self.n * 1024 + (16 << 30)
@@ -4417,7 +4417,7 @@ Qwen4ExpWideWindows.report(label, faster ? "bit-exact, used" : "bit-exact, slowe
 extension Qwen4ExpPlaneHead {
 static let turnedEnabled = i8Enabled && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HEAD_TURNED")
 /// Places in the list, positions the table takes.
-private static let turnedPlaces = 1 << 18, turnedSlots = 8
+private static let turnedPlaces = 1 << 19, turnedSlots = 8
 private struct Turned {
 let rows: Int
 /// Mean of the head's rows, the basis and its factors, the turned head, its factors, its norms by tile.
@@ -5095,9 +5095,39 @@ try error.check()
 return r
 }) ?? false
 if faster {
-i8Lock.withLock { turnedScreens[rows] = screen }
-i8Drop(rows)
+var best = screen, bestTag = "sg8"
+if Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HEAD_TURNED_MULTI_SG") {
+for (tag, scanSG, turnSG, refSG) in [("sg4", 4, 4, 4), ("scan4", 4, 8, 8)] {
+let alt = Turned(
+rows: rows, mean: made[0], basis: made[1], rho: made[2], codes: made[3], alpha: made[4], norms: made[5],
+terms: screen.terms,
+turn: turnSG == 8 ? screen.turn : turnedTurnKernel.prepare(template: [("WD", rows), ("SG", turnSG), ("RB", 64)], grid: (32 * turnSG, 1, 32), threadGroup: (32 * turnSG, 1, 1), outputShapes: [[rows, 2048]], outputDTypes: [.float32]),
+lead: screen.lead,
+scan: turnedScanKernel.prepare(template: [("LIMIT", limit), ("N_ROWS", Self.n), ("WD", rows), ("SG", scanSG), ("PLACES", turnedPlaces)], grid: (32 * scanSG, 1, (limit + 63) / 64), threadGroup: (32 * scanSG, 1, 1), outputShapes: [[256 + 2 * turnedPlaces + turnedSlots * Self.n / 2]], outputDTypes: [.uint32], initValue: 0),
+bar: screen.bar,
+refine: refSG == 8 ? screen.refine : turnedRefineKernel.prepare(template: [("T", DType.bfloat16), ("LIMIT", limit), ("N_ROWS", Self.n), ("WD", rows), ("SG", refSG), ("PLACES", turnedPlaces), ("SLOTS", turnedSlots)], grid: (32 * refSG * ((limit + 255) / 256), 1, 1), threadGroup: (32 * refSG, 1, 1), outputShapes: [[planes, 41]], outputDTypes: [.uint32], initValue: 0),
+merge: wide.merge)
+let ok = (try? withError { error -> Bool in
+for v in timed.prefix(2) {
+let a = best.run(v.x, sources, seedTokens: v.hint), b = alt.run(v.x, sources, seedTokens: v.hint)
+guard a.count == 3, b.count == 3 else { return false }
+try error.check()
+guard try Qwen4ExpWideWindows.bitEqual([a[0], a[1]], [b[0], b[1]]) else { return false }
 }
-Qwen4ExpWideWindows.report(label, (faster ? "bit-exact, serves at \(rows) rows" : "bit-exact, slower, off") + ", listed \(counts)")
+let w = try Qwen4ExpKernelChoice.preferAlternative("\(label) \(tag) vs \(bestTag)", outputs: 2, trials: 12, cutoff: 0.985) { useAlt, i in
+let v = timed[i % timed.count]
+return Array((useAlt ? alt : best).run(v.x, sources, seedTokens: v.hint).prefix(2))
+}
+try error.check(); return w
+}) ?? false
+if ok { best = alt; bestTag = tag }
+}
+}
+i8Lock.withLock { turnedScreens[rows] = best }
+i8Drop(rows)
+Qwen4ExpWideWindows.report(label, "bit-exact, serves at \(rows) rows (\(bestTag)), listed \(counts)")
+} else {
+Qwen4ExpWideWindows.report(label, "bit-exact, slower, off, listed \(counts)")
+}
 }
 }
