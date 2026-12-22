@@ -1132,6 +1132,9 @@ private struct PromptDelta {
 
     private typealias Launch = MLXFast.MLXFastKernel.Launch
     private static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_PROMPT_XOR")
+    // The first half of the recurrence can overlap a second projection.
+    // Timing the recurrence alone misses the benefit of leaving room for it.
+    private static let preferTwoRows = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_HALF_TWO_ROWS")
     private static let ilpEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_PROMPT_ILP")
     /// Two value rows per lane (`mrSource`): one k/q load and widening serves
     /// both rows. Kill: DARKBLOOM_QWEN4_GDN_PROMPT_MR=0.
@@ -1244,7 +1247,7 @@ private struct PromptDelta {
             if mrEnabled {
                 for (tag, keepZero, tgY) in [
                     ("mr2-k0-tg4", true, 4),
-                    ("mr2-n0-tg4", false, 4),
+                    (t == 256 ? "mr2-n0-tg2" : "mr2-n0-tg4", false, t == 256 ? 2 : 4),
                     ("mr2-n0-tg8", false, 8),
                 ] {
                     candidates.append((tag, {
@@ -1258,6 +1261,21 @@ private struct PromptDelta {
                             outputDTypes: [.bfloat16, .float32])
                     }))
                 }
+            }
+            // Share four iterations of the loop body, with a single row
+            // per lane. Test after the alternatives that share K and Q.
+            if ilpEnabled {
+                candidates.append(("ilp4-n0-tg4", {
+                    stripKernel.prepare(
+                        template: [("T", DType.bfloat16), ("STEPS", t), ("KEEP_ZERO", false)],
+                        grid: (32, 32, 32), threadGroup: (32, 4, 1),
+                        outputShapes: [[1, t, 32, 128], [1, 32, 128, 128]],
+                        outputDTypes: [.bfloat16, .float32])
+                }))
+            }
+            if preferTwoRows, t == 256, let i = candidates.firstIndex(where: { $0.0 == "mr2-n0-tg2" }) {
+                let last = candidates.remove(at: i)
+                candidates.append(last)
             }
             for cand in candidates {
                 let lanes = cand.label
@@ -1277,7 +1295,8 @@ private struct PromptDelta {
                                 return nil
                             }
                         }
-                        let pinned = lanes == "ilp-n0-tg32" && tg32Mode == "1"
+                        let pinned = (lanes == "ilp-n0-tg32" && tg32Mode == "1")
+                            || (preferTwoRows && t == 256 && lanes == "mr2-n0-tg2" && tg32Mode != "1")
                         if pinned {
                             let msg = "T=\(t) lanes=\(lanes) bit-exact, pinned over \(prior)"
                             FileHandle.standardError.write(Data("[qwen4-gdn-prompt-xor] \(msg)\n".utf8))
@@ -1370,6 +1389,13 @@ private struct PromptDelta {
         header: ilpHeader,
         ensureRowContiguous: true, mathMode: .safe)
 
+    private static let stripKernel = MLXFast.metalKernel(
+        name: "qwen4_gdn_prompt_xor_strip",
+        inputNames: ["q", "k", "v", "g", "beta", "state_in"],
+        outputNames: ["y", "state_out"], source: ilpSource.replacingOccurrences(of: "unroll_count(8)", with: "unroll_count(4)"),
+        header: ilpHeader,
+        ensureRowContiguous: true, mathMode: .safe)
+
     private static let mrKernel = MLXFast.metalKernel(
         name: "qwen4_gdn_prompt_xor_mr",
         inputNames: ["q", "k", "v", "g", "beta", "state_in"],
@@ -1385,7 +1411,10 @@ private struct PromptDelta {
         static_assert(STEPS == 256 || STEPS == 512, "prompt geometry");
         static_assert(R == 2 || R == 4, "rows per lane");
         const uint lane = thread_index_in_simdgroup;
-        const uint hv = thread_position_in_grid.z;
+        // Within each pair of height groups the same two SIMD groups
+        // still share a head. XOR is self-inverse at each fixed y.
+        const uint hv = thread_position_in_grid.z ^
+            (STEPS == 256 ? (thread_position_in_grid.y >> 1u) : 0u);
         const uint lr = lane & 7u;
         const uint d = lr * 16u;
         const uint row0 = hv * 128u + (thread_position_in_grid.y * 4u + (lane >> 3)) * R;

@@ -133,11 +133,11 @@ enum Qwen4ExpPrefillDense {
             let small = smallInputGroups && kind == .gdnIn && rows <= 8 * sm
             let sg = kind.k == 2048 && !small ? 4 : 2
             if rows % (sm * sg) == 0 {
-                if qsaBandsEnabled, kind == .qsaQ || kind == .qsaO {
+                if qsaBandsEnabled, kind == .qsaO {
                     return directBanded(
                         [x, expanded], template: [
                             ("T", x.dtype), ("K", kind.k), ("N", kind.n),
-                            ("SM", sm), ("SN", 32), ("SG", sg), ("BAND", kind == .qsaQ ? 2 : 4),
+                            ("SM", sm), ("SN", 32), ("SG", sg), ("BAND", 8),
                         ], grid: (32 * sg * (kind.n / 32), rows / (sm * sg), 1),
                         threadGroup: (32 * sg, 1, 1), outputShapes: [[rows, kind.n]],
                         outputDTypes: [x.dtype])[0]

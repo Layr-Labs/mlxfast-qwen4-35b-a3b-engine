@@ -153,7 +153,7 @@ enum Qwen4ExpPromptExpertForms {
         header: MiMoV26NAXMetalSources.mlxHeader + "\n"
             + Qwen4ExpPrefillMoENax.tileHeader(
                 "qwen4_forms", bm: 32, bn: 64, bk: 64, wm: 1, registers: true)
-            + header,
+            + header + "\n",
         ensureRowContiguous: true)
 
     private static let source = """

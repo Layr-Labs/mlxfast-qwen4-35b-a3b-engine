@@ -385,6 +385,10 @@ guard let wide = bank.wide[width] else { return nil }
 if let w32 = bank.split?.runWide32(mixed, bank.sources, seedTokens: Route.normalizedSeeds(seedTokens, rows: width)) {
 return (w32[0], w32[1], nil)
 }
+if width == 104 || width == 128, let i8 = i8Screen(width) {
+let out = i8.run(mixed, bank.sources, seedTokens: seedTokens)
+if out.count == 3 { return (out[0], out[1], out[2]) }
+}
 guard let screen = wide.screen(mixed, launch: wide.runScan) else { return nil }
 let out = wide.run(screen, bank.sources, seedTokens: seedTokens)
 guard out.count == 3 else { return nil }
@@ -424,6 +428,7 @@ _ linear: Linear, limit: Int, splitBasis: () -> MLXArray? = { nil },
 full: @escaping (MLXArray) -> MLXArray
 ) {
 lock.withLock { checked = nil }
+Self.i8Reset()
 guard Self.enabled, Device.defaultDevice().deviceType == .gpu,
 let head = linear as? QuantizedLinear,
 ObjectIdentifier(type(of: head)) == ObjectIdentifier(QuantizedLinear.self),
@@ -877,317 +882,317 @@ source: mergeSource, ensureRowContiguous: true)
 // (scale, bias) and one float4 of limits. Lower region: eight blocks of 32
 // ushort4, two bits a weight.
     static let packSource = """
-        constexpr uint TILES = 62080;
-        const uint lane = thread_position_in_threadgroup.x;
-        const uint block = thread_position_in_threadgroup.y;
-        const uint tile = threadgroup_position_in_grid.z;
-        threadgroup float4 parts[8];
-        threadgroup float4 sizes[8];
-        device uint* upper = bank + tile * 1168;
-        device uint* lower = bank + TILES * 1168 + tile * 512;
-        const device ushort* src = (const device ushort*)w
-            + tile * 4 * 768 + block * 96 + lane * 3;
-        uint4 high = uint4(0);
-        ushort4 low = ushort4(0);
-        float4 rest = float4(0.0f);
-        float4 size = float4(0.0f);
-        for (uint r = 0; r < 4; ++r) {
-          const device ushort* v = src + r * 768;
-          const ulong bits = ulong(v[0]) | (ulong(v[1]) << 16) | (ulong(v[2]) << 32);
-          const uint index = (tile * 4 + r) * 32 + block * 4 + lane / 8;
-          const float s = metal::abs(float(scales[index]));
-          const float b = metal::abs(float(biases[index]));
-          for (uint i = 0; i < 8; ++i) {
-            const uint q = uint(bits >> (6 * i)) & 63u;
-            high[r] |= (q >> 2) << (8 * (i % 4) + 4 * (i / 4));
-            low[r] |= ushort((q & 3u) << (2 * i));
-            // 1/64 of 1.5 covers the rounding of the lane sum in bf16.
-            const float d = s * (metal::abs(float(q & 3u) - 1.5f) + 0.0234375f);
-            rest[r] += d * d;
-            const float a = 63.0f * s + b;
-            size[r] += a * a;
-          }
-        }
-        ((device uint4*)(upper + block * 128))[lane] = high;
-        ((device ushort4*)(lower + block * 64))[lane] = low;
-        if (lane < 16) {
-          const uint index = (tile * 4 + lane % 4) * 32 + block * 4 + lane / 4;
-          upper[1024 + block * 16 + lane] = as_type<uint>(ushort2(
-              as_type<ushort>(scales[index]), as_type<ushort>(biases[index])));
-        }
-        if (lane < 12 && block == 0) upper[1156 + lane] = 0;
-        rest = simd_sum(rest);
-        size = simd_sum(size);
-        if (lane == 0) {
-          parts[block] = rest;
-          sizes[block] = size;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (lane == 0 && block == 0) {
-          for (uint k = 1; k < 8; ++k) {
-            rest += parts[k];
-            size += sizes[k];
-          }
-          // 2^-15 of the term sizes is over four times the rounding error of
-          // both fp32 sums; the last factor covers this arithmetic itself.
-          const float4 limit =
-              (metal::sqrt(rest) + metal::sqrt(size) * 0x1p-15f) * (1.0f + 0x1p-10f);
-          *(device float4*)(upper + 1152) = limit;
-        }
-        """
+constexpr uint TILES = 62080;
+const uint lane = thread_position_in_threadgroup.x;
+const uint block = thread_position_in_threadgroup.y;
+const uint tile = threadgroup_position_in_grid.z;
+threadgroup float4 parts[8];
+threadgroup float4 sizes[8];
+device uint* upper = bank + tile * 1168;
+device uint* lower = bank + TILES * 1168 + tile * 512;
+const device ushort* src = (const device ushort*)w
+    + tile * 4 * 768 + block * 96 + lane * 3;
+uint4 high = uint4(0);
+ushort4 low = ushort4(0);
+float4 rest = float4(0.0f);
+float4 size = float4(0.0f);
+for (uint r = 0; r < 4; ++r) {
+  const device ushort* v = src + r * 768;
+  const ulong bits = ulong(v[0]) | (ulong(v[1]) << 16) | (ulong(v[2]) << 32);
+  const uint index = (tile * 4 + r) * 32 + block * 4 + lane / 8;
+  const float s = metal::abs(float(scales[index]));
+  const float b = metal::abs(float(biases[index]));
+  for (uint i = 0; i < 8; ++i) {
+    const uint q = uint(bits >> (6 * i)) & 63u;
+    high[r] |= (q >> 2) << (8 * (i % 4) + 4 * (i / 4));
+    low[r] |= ushort((q & 3u) << (2 * i));
+    // 1/64 of 1.5 covers the rounding of the lane sum in bf16.
+    const float d = s * (metal::abs(float(q & 3u) - 1.5f) + 0.0234375f);
+    rest[r] += d * d;
+    const float a = 63.0f * s + b;
+    size[r] += a * a;
+  }
+}
+((device uint4*)(upper + block * 128))[lane] = high;
+((device ushort4*)(lower + block * 64))[lane] = low;
+if (lane < 16) {
+  const uint index = (tile * 4 + lane % 4) * 32 + block * 4 + lane / 4;
+  upper[1024 + block * 16 + lane] = as_type<uint>(ushort2(
+      as_type<ushort>(scales[index]), as_type<ushort>(biases[index])));
+}
+if (lane < 12 && block == 0) upper[1156 + lane] = 0;
+rest = simd_sum(rest);
+size = simd_sum(size);
+if (lane == 0) {
+  parts[block] = rest;
+  sizes[block] = size;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (lane == 0 && block == 0) {
+  for (uint k = 1; k < 8; ++k) {
+    rest += parts[k];
+    size += sizes[k];
+  }
+  // 2^-15 of the term sizes is over four times the rounding error of
+  // both fp32 sums; the last factor covers this arithmetic itself.
+  const float4 limit =
+      (metal::sqrt(rest) + metal::sqrt(size) * 0x1p-15f) * (1.0f + 0x1p-10f);
+  *(device float4*)(upper + 1152) = limit;
+}
+"""
 // `plane_lane_sum` and `plane_dot` are the packed head's `load_head_input`
 // sum and `head_dot` (MLX, Copyright © 2023 Apple Inc., MIT).
     static let header = """
-        using namespace metal;
+using namespace metal;
 
-        template <typename T>
-        inline float plane_lane_sum(const device T* x) {
-            float sum = 0.0f;
-            for (int i = 0; i < 8; i += 4) {
-                sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
-            }
-            return sum;
+template <typename T>
+inline float plane_lane_sum(const device T* x) {
+    float sum = 0.0f;
+    for (int i = 0; i < 8; i += 4) {
+        sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
+    }
+    return sum;
+}
+
+inline void plane_scale(thread float* xt) {
+    for (int i = 0; i < 8; i += 4) {
+        xt[i + 1] = xt[i + 1] / 64.0f;
+        xt[i + 2] = xt[i + 2] / 16.0f;
+        xt[i + 3] = xt[i + 3] / 4.0f;
+    }
+}
+
+// The twelve fragments of eight 6-bit weights, from the two planes.
+inline void plane_fragments(uint high, ushort low, thread float* wf) {
+    for (int i = 0; i < 2; ++i) {
+        uint q[4];
+        for (int j = 0; j < 4; ++j) {
+            q[j] = (((high >> (8 * j + 4 * i)) & 15u) << 2)
+                | ((uint(low) >> (2 * j + 8 * i)) & 3u);
         }
+        thread float* w6 = wf + 6 * i;
+        w6[0] = q[0];
+        w6[1] = (q[1] & 3u) << 6;
+        w6[2] = q[1] >> 2;
+        w6[3] = (q[2] & 15u) << 4;
+        w6[4] = q[2] >> 4;
+        w6[5] = q[3] << 2;
+    }
+}
 
-        inline void plane_scale(thread float* xt) {
-            for (int i = 0; i < 8; i += 4) {
-                xt[i + 1] = xt[i + 1] / 64.0f;
-                xt[i + 2] = xt[i + 2] / 16.0f;
-                xt[i + 3] = xt[i + 3] / 4.0f;
-            }
-        }
+inline float plane_dot(const thread float* wf, const thread float* xt,
+                       float scale, float bias, float sum) {
+    float accum = 0.0f;
+    for (int i = 0; i < 2; ++i) {
+        const thread float* x4 = xt + 4 * i;
+        const thread float* w6 = wf + 6 * i;
+        accum += w6[0] * x4[0];
+        accum += w6[1] * x4[1];
+        accum += w6[2] * (x4[1] * 256.0f);
+        accum += w6[3] * x4[2];
+        accum += w6[4] * (x4[2] * 256.0f);
+        accum += w6[5] * x4[3];
+    }
+    return scale * accum + sum * bias;
+}
 
-        // The twelve fragments of eight 6-bit weights, from the two planes.
-        inline void plane_fragments(uint high, ushort low, thread float* wf) {
-            for (int i = 0; i < 2; ++i) {
-                uint q[4];
-                for (int j = 0; j < 4; ++j) {
-                    q[j] = (((high >> (8 * j + 4 * i)) & 15u) << 2)
-                        | ((uint(low) >> (2 * j + 8 * i)) & 3u);
-                }
-                thread float* w6 = wf + 6 * i;
-                w6[0] = q[0];
-                w6[1] = (q[1] & 3u) << 6;
-                w6[2] = q[1] >> 2;
-                w6[3] = (q[2] & 15u) << 4;
-                w6[4] = q[2] >> 4;
-                w6[5] = q[3] << 2;
-            }
-        }
-
-        inline float plane_dot(const thread float* wf, const thread float* xt,
-                               float scale, float bias, float sum) {
-            float accum = 0.0f;
-            for (int i = 0; i < 2; ++i) {
-                const thread float* x4 = xt + 4 * i;
-                const thread float* w6 = wf + 6 * i;
-                accum += w6[0] * x4[0];
-                accum += w6[1] * x4[1];
-                accum += w6[2] * (x4[1] * 256.0f);
-                accum += w6[3] * x4[2];
-                accum += w6[4] * (x4[2] * 256.0f);
-                accum += w6[5] * x4[3];
-            }
-            return scale * accum + sum * bias;
-        }
-
-        // The packed head's partial sums of one lane for the four rows of a
-        // tile and the window positions in `open`.
-        template <typename T, int TC, int TILES>
-        inline void plane_exact(const device uint* bank, const device float* terms, uint tile,
-                                uint open, uint lane, thread float (&result)[TC][4]) {
-            const device uint* upper = bank + tile * 1168;
-            const device uint* lower = bank + uint(TILES) * 1168 + tile * 512;
-            const device uint4* factors = (const device uint4*)(upper + 1024);
-            for (uint k = 0; k < 8; ++k) {
-                const uint4 codes = ((const device uint4*)(upper + k * 128))[lane];
-                const ushort4 rest = ((const device ushort4*)(lower + k * 64))[lane];
-                const uint4 f = factors[k * 4 + lane / 8];
-                float wf[4][12];
-                for (int r = 0; r < 4; ++r) plane_fragments(codes[r], rest[r], wf[r]);
-                for (int t = 0; t < TC; ++t) {
-                    if ((open & (1u << t)) == 0) continue;
-                    const device float* p = terms + (uint(t) * 8 + k) * 288;
-                    float xt[8];
-                    for (uint i = 0; i < 8; ++i) xt[i] = p[8 * lane + i];
-                    plane_scale(xt);
-                    const float sum = p[256 + lane];
-                    for (int r = 0; r < 4; ++r) {
-                        const ushort2 pair = as_type<ushort2>(f[r]);
-                        result[t][r] += plane_dot(wf[r], xt, float(as_type<T>(pair.x)),
-                                                  float(as_type<T>(pair.y)), sum);
-                    }
-                }
+// The packed head's partial sums of one lane for the four rows of a
+// tile and the window positions in `open`.
+template <typename T, int TC, int TILES>
+inline void plane_exact(const device uint* bank, const device float* terms, uint tile,
+                        uint open, uint lane, thread float (&result)[TC][4]) {
+    const device uint* upper = bank + tile * 1168;
+    const device uint* lower = bank + uint(TILES) * 1168 + tile * 512;
+    const device uint4* factors = (const device uint4*)(upper + 1024);
+    for (uint k = 0; k < 8; ++k) {
+        const uint4 codes = ((const device uint4*)(upper + k * 128))[lane];
+        const ushort4 rest = ((const device ushort4*)(lower + k * 64))[lane];
+        const uint4 f = factors[k * 4 + lane / 8];
+        float wf[4][12];
+        for (int r = 0; r < 4; ++r) plane_fragments(codes[r], rest[r], wf[r]);
+        for (int t = 0; t < TC; ++t) {
+            if ((open & (1u << t)) == 0) continue;
+            const device float* p = terms + (uint(t) * 8 + k) * 288;
+            float xt[8];
+            for (uint i = 0; i < 8; ++i) xt[i] = p[8 * lane + i];
+            plane_scale(xt);
+            const float sum = p[256 + lane];
+            for (int r = 0; r < 4; ++r) {
+                const ushort2 pair = as_type<ushort2>(f[r]);
+                result[t][r] += plane_dot(wf[r], xt, float(as_type<T>(pair.x)),
+                                          float(as_type<T>(pair.y)), sum);
             }
         }
+    }
+}
 
-        // Order of bf16 values as integers; -0 equals +0, NaN is above all.
-        inline uint plane_key(bfloat v) {
-            ushort u = as_type<ushort>(v);
-            if ((u & 0x7fff) > 0x7f80) return 0xffffu;
-            if ((u & 0x7fff) == 0) u = 0;
-            return (u & 0x8000) ? uint(ushort(~u)) : uint(u) | 0x8000u;
-        }
-        inline bool plane_finite(bfloat v) {
-            return (as_type<ushort>(v) & 0x7f80) != 0x7f80;
-        }
-        """
+// Order of bf16 values as integers; -0 equals +0, NaN is above all.
+inline uint plane_key(bfloat v) {
+    ushort u = as_type<ushort>(v);
+    if ((u & 0x7fff) > 0x7f80) return 0xffffu;
+    if ((u & 0x7fff) == 0) u = 0;
+    return (u & 0x8000) ? uint(ushort(~u)) : uint(u) | 0x8000u;
+}
+inline bool plane_finite(bfloat v) {
+    return (as_type<ushort>(v) & 0x7f80) != 0x7f80;
+}
+"""
     static let termsSource = """
-        const uint t = threadgroup_position_in_grid.y;
-        const uint lane = thread_index_in_simdgroup;
-        const uint block = simdgroup_index_in_threadgroup;
-        threadgroup float parts[8];
-        const device T* v = x + (t * 8 + block) * 256 + lane * 8;
-        device float* p = terms + (t * 8 + block) * 288;
-        const float4 a = float4(v[0], v[1], v[2], v[3]);
-        const float4 b = float4(v[4], v[5], v[6], v[7]);
-        ((device float4*)p)[2 * lane] = a;
-        ((device float4*)p)[2 * lane + 1] = b;
-        p[256 + lane] = plane_lane_sum(v);
-        const float part = simd_sum(dot(a, a) + dot(b, b));
-        if (lane == 0) parts[block] = part;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (lane == 0 && block == 0) {
-          float total = part;
-          for (uint k = 1; k < 8; ++k) total += parts[k];
-          const float norm = metal::sqrt(total) * (1.0f + 0x1p-10f);
-          // Huge, infinite or NaN: no row may be dropped. Tiny: squares may
-          // have been flushed, so keep a floor far below any useful norm.
-          norms[t] = norm < 1.0e15f ? metal::max(norm, 1.0e-15f) : INFINITY;
-        }
-        """
+const uint t = threadgroup_position_in_grid.y;
+const uint lane = thread_index_in_simdgroup;
+const uint block = simdgroup_index_in_threadgroup;
+threadgroup float parts[8];
+const device T* v = x + (t * 8 + block) * 256 + lane * 8;
+device float* p = terms + (t * 8 + block) * 288;
+const float4 a = float4(v[0], v[1], v[2], v[3]);
+const float4 b = float4(v[4], v[5], v[6], v[7]);
+((device float4*)p)[2 * lane] = a;
+((device float4*)p)[2 * lane + 1] = b;
+p[256 + lane] = plane_lane_sum(v);
+const float part = simd_sum(dot(a, a) + dot(b, b));
+if (lane == 0) parts[block] = part;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (lane == 0 && block == 0) {
+  float total = part;
+  for (uint k = 1; k < 8; ++k) total += parts[k];
+  const float norm = metal::sqrt(total) * (1.0f + 0x1p-10f);
+  // Huge, infinite or NaN: no row may be dropped. Tiny: squares may
+  // have been flushed, so keep a floor far below any useful norm.
+  norms[t] = norm < 1.0e15f ? metal::max(norm, 1.0e-15f) : INFINITY;
+}
+"""
 /// The best exact logit of the four rows with the highest limit.
     static let seedSource = """
-        const uint t = threadgroup_position_in_grid.z;
-        const uint lane = thread_index_in_simdgroup;
-        const uint tile = 65535u - (best[t] & 65535u);
-        uint key = 0;
-        if (tile * 4 < uint(LIMIT)) {
-          float result[TC][4] = {};
-          plane_exact<T, TC, TILES>(bank, terms, tile, 1u << t, lane, result);
-          const int ids = metal::min(4, LIMIT - int(tile) * 4);
-          for (int r = 0; r < ids; ++r) {
-            const T value = T(simd_sum(result[t][r]));
-            if (plane_finite(value)) key = metal::max(key, plane_key(value));
-          }
-        }
-        if (lane == 0) seeds[t] = key;
-        """
+const uint t = threadgroup_position_in_grid.z;
+const uint lane = thread_index_in_simdgroup;
+const uint tile = 65535u - (best[t] & 65535u);
+uint key = 0;
+if (tile * 4 < uint(LIMIT)) {
+  float result[TC][4] = {};
+  plane_exact<T, TC, TILES>(bank, terms, tile, 1u << t, lane, result);
+  const int ids = metal::min(4, LIMIT - int(tile) * 4);
+  for (int r = 0; r < ids; ++r) {
+    const T value = T(simd_sum(result[t][r]));
+    if (plane_finite(value)) key = metal::max(key, plane_key(value));
+  }
+}
+if (lane == 0) seeds[t] = key;
+"""
 // limits: the highest limit of each tile, as an ordered bf16 key.
     static let scanSource = """
-        const uint tile = threadgroup_position_in_grid.z * 2 + simdgroup_index_in_threadgroup;
-        const uint lane = thread_index_in_simdgroup;
-        const device uint* upper = bank + tile * 1168;
-        const device uint4* factors = (const device uint4*)(upper + 1024);
-        float4 partial[TC];
-        _Pragma("clang loop unroll(full)")
-        for (int t = 0; t < TC; ++t) partial[t] = float4(0.0f);
-        for (uint k = 0; k < 8; ++k) {
-          const uint4 codes = ((const device uint4*)(upper + k * 128))[lane];
-          const uint4 f = factors[k * 4 + lane / 8];
-          float4 a[TC], b[TC];
-          float sums[TC];
-          _Pragma("clang loop unroll(full)")
-          for (int t = 0; t < TC; ++t) {
-            const device float* p = terms + (uint(t) * 8 + k) * 288;
-            a[t] = ((const device float4*)p)[2 * lane];
-            b[t] = ((const device float4*)p)[2 * lane + 1];
-            sums[t] = p[256 + lane];
-          }
-          _Pragma("clang loop unroll(full)")
-          for (int r = 0; r < 4; ++r) {
-            const uchar4 c = as_type<uchar4>(codes[r]);
-            const float4 lo = float4(c & uchar4(15));
-            const float4 hi = float4(c >> uchar4(4));
-            const ushort2 pair = as_type<ushort2>(f[r]);
-            const float s = float(as_type<T>(pair.x));
-            const float s4 = 4.0f * s;
-            const float mid = float(as_type<T>(pair.y)) + 1.5f * s;
-            _Pragma("clang loop unroll(full)")
-            for (int t = 0; t < TC; ++t) {
-              partial[t][r] += s4 * (dot(lo, a[t]) + dot(hi, b[t])) + mid * sums[t];
-            }
-          }
-        }
-        const float4 reach = *(const device float4*)(upper + 1152);
-        const int ids = metal::min(4, LIMIT - int(tile) * 4);
-        _Pragma("clang loop unroll(full)")
-        for (int t = 0; t < TC; ++t) {
-          const float4 top = simd_sum(partial[t]) + reach * norms[t];
-          if (lane != 0) continue;
-          uint most = 0;
-          _Pragma("clang loop unroll(full)")
-          for (int r = 0; r < 4; ++r) {
-            if (r < ids) most = metal::max(most, plane_key(bfloat(top[r])));
-          }
-          limits[tile * TC + t] = ushort(most);
-        }
-        """
+const uint tile = threadgroup_position_in_grid.z * 2 + simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const device uint* upper = bank + tile * 1168;
+const device uint4* factors = (const device uint4*)(upper + 1024);
+float4 partial[TC];
+_Pragma("clang loop unroll(full)")
+for (int t = 0; t < TC; ++t) partial[t] = float4(0.0f);
+for (uint k = 0; k < 8; ++k) {
+  const uint4 codes = ((const device uint4*)(upper + k * 128))[lane];
+  const uint4 f = factors[k * 4 + lane / 8];
+  float4 a[TC], b[TC];
+  float sums[TC];
+  _Pragma("clang loop unroll(full)")
+  for (int t = 0; t < TC; ++t) {
+    const device float* p = terms + (uint(t) * 8 + k) * 288;
+    a[t] = ((const device float4*)p)[2 * lane];
+    b[t] = ((const device float4*)p)[2 * lane + 1];
+    sums[t] = p[256 + lane];
+  }
+  _Pragma("clang loop unroll(full)")
+  for (int r = 0; r < 4; ++r) {
+    const uchar4 c = as_type<uchar4>(codes[r]);
+    const float4 lo = float4(c & uchar4(15));
+    const float4 hi = float4(c >> uchar4(4));
+    const ushort2 pair = as_type<ushort2>(f[r]);
+    const float s = float(as_type<T>(pair.x));
+    const float s4 = 4.0f * s;
+    const float mid = float(as_type<T>(pair.y)) + 1.5f * s;
+    _Pragma("clang loop unroll(full)")
+    for (int t = 0; t < TC; ++t) {
+      partial[t][r] += s4 * (dot(lo, a[t]) + dot(hi, b[t])) + mid * sums[t];
+    }
+  }
+}
+const float4 reach = *(const device float4*)(upper + 1152);
+const int ids = metal::min(4, LIMIT - int(tile) * 4);
+_Pragma("clang loop unroll(full)")
+for (int t = 0; t < TC; ++t) {
+  const float4 top = simd_sum(partial[t]) + reach * norms[t];
+  if (lane != 0) continue;
+  uint most = 0;
+  _Pragma("clang loop unroll(full)")
+  for (int r = 0; r < 4; ++r) {
+    if (r < ids) most = metal::max(most, plane_key(bfloat(top[r])));
+  }
+  limits[tile * TC + t] = ushort(most);
+}
+"""
 /// The tile with the highest limit, the lowest one on a tie.
     static let topSource = """
-        const uint lane = thread_index_in_simdgroup;
-        const uint tile = threadgroup_position_in_grid.z * 32 + lane;
-        for (int t = 0; t < TC; ++t) {
-          const uint word = simd_max(tile * 4 < uint(LIMIT)
-              ? (uint(limits[tile * TC + t]) << 16) | (65535u - tile) : 0u);
-          if (lane == 0) atomic_fetch_max_explicit(&best[t], word, memory_order_relaxed);
-        }
-        """
+const uint lane = thread_index_in_simdgroup;
+const uint tile = threadgroup_position_in_grid.z * 32 + lane;
+for (int t = 0; t < TC; ++t) {
+  const uint word = simd_max(tile * 4 < uint(LIMIT)
+      ? (uint(limits[tile * TC + t]) << 16) | (65535u - tile) : 0u);
+  if (lane == 0) atomic_fetch_max_explicit(&best[t], word, memory_order_relaxed);
+}
+"""
 // state: [TC][4] best (key << 16 | inverted low id) per 65,536 ids, [TC]
 // non-finite flags, [1] tiles scored exactly.
     static let rescueSource = """
-        const uint lane = thread_index_in_simdgroup;
-        const uint first = threadgroup_position_in_grid.z * 32;
-        uint wanted = 0;
-        if ((first + lane) * 4 < uint(LIMIT)) {
-          for (int t = 0; t < TC; ++t) {
-            if (uint(limits[(first + lane) * TC + t]) >= seeds[t]) wanted |= 1u << t;
-          }
-        }
-        uint hits = simd_or(wanted != 0 ? 1u << lane : 0u);
-        if (hits == 0) return;
-        if (lane == 0) {
-          atomic_fetch_add_explicit(&state[TC * 5], popcount(hits), memory_order_relaxed);
-        }
-        while (hits != 0) {
-          const uint at = ctz(hits);
-          hits &= hits - 1;
-          const uint tile = first + at;
-          const uint open = simd_shuffle(wanted, ushort(at));
-          float result[TC][4] = {};
-          plane_exact<T, TC, TILES>(bank, terms, tile, open, lane, result);
-          const int ids = metal::min(4, LIMIT - int(tile) * 4);
-          for (int t = 0; t < TC; ++t) {
-            if ((open & (1u << t)) == 0) continue;
-            for (int r = 0; r < ids; ++r) {
-              const T value = T(simd_sum(result[t][r]));
-              if (lane != 0) continue;
-              if (!plane_finite(value)) {
-                atomic_store_explicit(&state[TC * 4 + t], 1u, memory_order_relaxed);
-                continue;
-              }
-              const uint id = tile * 4 + uint(r);
-              const uint key = plane_key(value);
-              if (key < seeds[t]) continue;
-              atomic_fetch_max_explicit(&state[t * 4 + id / 65536u],
-                  (key << 16) | (65535u - id % 65536u), memory_order_relaxed);
-            }
-          }
-        }
-        """
+const uint lane = thread_index_in_simdgroup;
+const uint first = threadgroup_position_in_grid.z * 32;
+uint wanted = 0;
+if ((first + lane) * 4 < uint(LIMIT)) {
+  for (int t = 0; t < TC; ++t) {
+    if (uint(limits[(first + lane) * TC + t]) >= seeds[t]) wanted |= 1u << t;
+  }
+}
+uint hits = simd_or(wanted != 0 ? 1u << lane : 0u);
+if (hits == 0) return;
+if (lane == 0) {
+  atomic_fetch_add_explicit(&state[TC * 5], popcount(hits), memory_order_relaxed);
+}
+while (hits != 0) {
+  const uint at = ctz(hits);
+  hits &= hits - 1;
+  const uint tile = first + at;
+  const uint open = simd_shuffle(wanted, ushort(at));
+  float result[TC][4] = {};
+  plane_exact<T, TC, TILES>(bank, terms, tile, open, lane, result);
+  const int ids = metal::min(4, LIMIT - int(tile) * 4);
+  for (int t = 0; t < TC; ++t) {
+    if ((open & (1u << t)) == 0) continue;
+    for (int r = 0; r < ids; ++r) {
+      const T value = T(simd_sum(result[t][r]));
+      if (lane != 0) continue;
+      if (!plane_finite(value)) {
+        atomic_store_explicit(&state[TC * 4 + t], 1u, memory_order_relaxed);
+        continue;
+      }
+      const uint id = tile * 4 + uint(r);
+      const uint key = plane_key(value);
+      if (key < seeds[t]) continue;
+      atomic_fetch_max_explicit(&state[t * 4 + id / 65536u],
+          (key << 16) | (65535u - id % 65536u), memory_order_relaxed);
+    }
+  }
+}
+"""
     static let mergeSource = """
-        const uint t = thread_position_in_grid.x;
-        uint best = 0, id = 0;
-        for (uint s = 0; s < 4; ++s) {
-          const uint word = state[t * 4 + s];
-          if ((word >> 16) > best) {
-            best = word >> 16;
-            id = s * 65536u + (65535u - (word & 65535u));
-          }
-        }
-        tokens[t] = int(id);
-        flags[t] = int(state[TC * 4 + t]);
-        """
+const uint t = thread_position_in_grid.x;
+uint best = 0, id = 0;
+for (uint s = 0; s < 4; ++s) {
+  const uint word = state[t * 4 + s];
+  if ((word >> 16) > best) {
+    best = word >> 16;
+    id = s * 65536u + (65535u - (word & 65535u));
+  }
+}
+tokens[t] = int(id);
+flags[t] = int(state[TC * 4 + t]);
+"""
 // MARK: Three upper bits. `top` and `merge` are shared.
 private static let pack3 = MLXFast.metalKernel(
 name: "qwen4_plane_head_pack3",
@@ -1211,260 +1216,260 @@ inputNames: ["terms", "limits", "seeds", "bank"], outputNames: ["state"],
 source: rescueSource3, header: header3, ensureRowContiguous: true, atomicOutputs: true)
 private static let header3 = header + "\n" + splitHeader
     static let splitHeader = """
-        inline uint4 plane_unpack3(const device uint* p) {
-            const uint3 w = uint3(p[0], p[1], p[2]);
-            return uint4(w, (w.x >> 24) | ((w.y >> 24) << 8) | ((w.z >> 24) << 16));
-        }
+inline uint4 plane_unpack3(const device uint* p) {
+    const uint3 w = uint3(p[0], p[1], p[2]);
+    return uint4(w, (w.x >> 24) | ((w.y >> 24) << 8) | ((w.z >> 24) << 16));
+}
 
-        // `plane_fragments` for three upper and three lower bits.
-        inline void plane_fragments3(uint high, uint low, thread float* wf) {
-            for (int i = 0; i < 2; ++i) {
-                uint q[4];
-                for (int j = 0; j < 4; ++j) {
-                    const int at = 3 * (j + 4 * i);
-                    q[j] = (((high >> at) & 7u) << 3) | ((low >> at) & 7u);
-                }
-                thread float* w6 = wf + 6 * i;
-                w6[0] = q[0];
-                w6[1] = (q[1] & 3u) << 6;
-                w6[2] = q[1] >> 2;
-                w6[3] = (q[2] & 15u) << 4;
-                w6[4] = q[2] >> 4;
-                w6[5] = q[3] << 2;
+// `plane_fragments` for three upper and three lower bits.
+inline void plane_fragments3(uint high, uint low, thread float* wf) {
+    for (int i = 0; i < 2; ++i) {
+        uint q[4];
+        for (int j = 0; j < 4; ++j) {
+            const int at = 3 * (j + 4 * i);
+            q[j] = (((high >> at) & 7u) << 3) | ((low >> at) & 7u);
+        }
+        thread float* w6 = wf + 6 * i;
+        w6[0] = q[0];
+        w6[1] = (q[1] & 3u) << 6;
+        w6[2] = q[1] >> 2;
+        w6[3] = (q[2] & 15u) << 4;
+        w6[4] = q[2] >> 4;
+        w6[5] = q[3] << 2;
+    }
+}
+
+template <typename T, int TC, int TILES>
+inline void plane_exact3(const device uint* bank, const device float* terms, uint tile,
+                        uint open, uint lane, thread float (&result)[TC][4]) {
+    const device uint* upper = bank + tile * 912;
+    const device uint* lower = bank + uint(TILES) * 912 + tile * 768;
+    const device uint4* factors = (const device uint4*)(upper + 768);
+    for (uint k = 0; k < 8; ++k) {
+        const uint4 codes = plane_unpack3(upper + k * 96 + lane * 3);
+        const uint4 rest = plane_unpack3(lower + k * 96 + lane * 3);
+        const uint4 f = factors[k * 4 + lane / 8];
+        float wf[4][12];
+        for (int r = 0; r < 4; ++r) plane_fragments3(codes[r], rest[r], wf[r]);
+        for (int t = 0; t < TC; ++t) {
+            if ((open & (1u << t)) == 0) continue;
+            const device float* p = terms + (uint(t) * 8 + k) * 288;
+            float xt[8];
+            for (uint i = 0; i < 8; ++i) xt[i] = p[8 * lane + i];
+            plane_scale(xt);
+            const float sum = p[256 + lane];
+            for (int r = 0; r < 4; ++r) {
+                const ushort2 pair = as_type<ushort2>(f[r]);
+                result[t][r] += plane_dot(wf[r], xt, float(as_type<T>(pair.x)),
+                                          float(as_type<T>(pair.y)), sum);
             }
         }
-
-        template <typename T, int TC, int TILES>
-        inline void plane_exact3(const device uint* bank, const device float* terms, uint tile,
-                                uint open, uint lane, thread float (&result)[TC][4]) {
-            const device uint* upper = bank + tile * 912;
-            const device uint* lower = bank + uint(TILES) * 912 + tile * 768;
-            const device uint4* factors = (const device uint4*)(upper + 768);
-            for (uint k = 0; k < 8; ++k) {
-                const uint4 codes = plane_unpack3(upper + k * 96 + lane * 3);
-                const uint4 rest = plane_unpack3(lower + k * 96 + lane * 3);
-                const uint4 f = factors[k * 4 + lane / 8];
-                float wf[4][12];
-                for (int r = 0; r < 4; ++r) plane_fragments3(codes[r], rest[r], wf[r]);
-                for (int t = 0; t < TC; ++t) {
-                    if ((open & (1u << t)) == 0) continue;
-                    const device float* p = terms + (uint(t) * 8 + k) * 288;
-                    float xt[8];
-                    for (uint i = 0; i < 8; ++i) xt[i] = p[8 * lane + i];
-                    plane_scale(xt);
-                    const float sum = p[256 + lane];
-                    for (int r = 0; r < 4; ++r) {
-                        const ushort2 pair = as_type<ushort2>(f[r]);
-                        result[t][r] += plane_dot(wf[r], xt, float(as_type<T>(pair.x)),
-                                                  float(as_type<T>(pair.y)), sum);
-                    }
-                }
-            }
-        }
-        """
+    }
+}
+"""
 // Upper and lower region alike: eight blocks of 32 x 3 uints, 24 bits a row.
     static let packSource3 = """
-        constexpr uint TILES = 62080;
-        const uint lane = thread_position_in_threadgroup.x;
-        const uint block = thread_position_in_threadgroup.y;
-        const uint tile = threadgroup_position_in_grid.z;
-        threadgroup float4 parts[8];
-        threadgroup float4 sizes[8];
-        device uint* upper = bank + tile * 912;
-        device uint* lower = bank + TILES * 912 + tile * 768;
-        const device ushort* src = (const device ushort*)w
-            + tile * 4 * 768 + block * 96 + lane * 3;
-        uint4 high = uint4(0), low = uint4(0);
-        float4 rest = float4(0.0f);
-        float4 size = float4(0.0f);
-        for (uint r = 0; r < 4; ++r) {
-          const device ushort* v = src + r * 768;
-          const ulong bits = ulong(v[0]) | (ulong(v[1]) << 16) | (ulong(v[2]) << 32);
-          const uint index = (tile * 4 + r) * 32 + block * 4 + lane / 8;
-          const float s = metal::abs(float(scales[index]));
-          const float b = metal::abs(float(biases[index]));
-          for (uint i = 0; i < 8; ++i) {
-            const uint q = uint(bits >> (6 * i)) & 63u;
-            high[r] |= (q >> 3) << (3 * i);
-            low[r] |= (q & 7u) << (3 * i);
-            // 1/64 of 3.5 covers the rounding of the lane sum in bf16.
-            const float d = s * (metal::abs(float(q & 7u) - 3.5f) + 0.0546875f);
-            rest[r] += d * d;
-            const float a = 63.0f * s + b;
-            size[r] += a * a;
-          }
-        }
-        // Rows 0...2 in the low 24 bits of three uints, row 3 in their top bytes.
-        for (uint i = 0; i < 3; ++i) {
-          upper[block * 96 + lane * 3 + i] = high[i] | (((high.w >> (8 * i)) & 255u) << 24);
-          lower[block * 96 + lane * 3 + i] = low[i] | (((low.w >> (8 * i)) & 255u) << 24);
-        }
-        if (lane < 16) {
-          const uint index = (tile * 4 + lane % 4) * 32 + block * 4 + lane / 4;
-          upper[768 + block * 16 + lane] = as_type<uint>(ushort2(
-              as_type<ushort>(scales[index]), as_type<ushort>(biases[index])));
-        }
-        if (lane < 12 && block == 0) upper[900 + lane] = 0;
-        rest = simd_sum(rest);
-        size = simd_sum(size);
-        if (lane == 0) {
-          parts[block] = rest;
-          sizes[block] = size;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (lane == 0 && block == 0) {
-          for (uint k = 1; k < 8; ++k) {
-            rest += parts[k];
-            size += sizes[k];
-          }
-          // 2^-15 of the term sizes is over four times the rounding error of
-          // both fp32 sums; the last factor covers this arithmetic itself.
-          const float4 limit =
-              (metal::sqrt(rest) + metal::sqrt(size) * 0x1p-15f) * (1.0f + 0x1p-10f);
-          *(device float4*)(upper + 896) = limit;
-        }
-        """
+constexpr uint TILES = 62080;
+const uint lane = thread_position_in_threadgroup.x;
+const uint block = thread_position_in_threadgroup.y;
+const uint tile = threadgroup_position_in_grid.z;
+threadgroup float4 parts[8];
+threadgroup float4 sizes[8];
+device uint* upper = bank + tile * 912;
+device uint* lower = bank + TILES * 912 + tile * 768;
+const device ushort* src = (const device ushort*)w
+    + tile * 4 * 768 + block * 96 + lane * 3;
+uint4 high = uint4(0), low = uint4(0);
+float4 rest = float4(0.0f);
+float4 size = float4(0.0f);
+for (uint r = 0; r < 4; ++r) {
+  const device ushort* v = src + r * 768;
+  const ulong bits = ulong(v[0]) | (ulong(v[1]) << 16) | (ulong(v[2]) << 32);
+  const uint index = (tile * 4 + r) * 32 + block * 4 + lane / 8;
+  const float s = metal::abs(float(scales[index]));
+  const float b = metal::abs(float(biases[index]));
+  for (uint i = 0; i < 8; ++i) {
+    const uint q = uint(bits >> (6 * i)) & 63u;
+    high[r] |= (q >> 3) << (3 * i);
+    low[r] |= (q & 7u) << (3 * i);
+    // 1/64 of 3.5 covers the rounding of the lane sum in bf16.
+    const float d = s * (metal::abs(float(q & 7u) - 3.5f) + 0.0546875f);
+    rest[r] += d * d;
+    const float a = 63.0f * s + b;
+    size[r] += a * a;
+  }
+}
+// Rows 0...2 in the low 24 bits of three uints, row 3 in their top bytes.
+for (uint i = 0; i < 3; ++i) {
+  upper[block * 96 + lane * 3 + i] = high[i] | (((high.w >> (8 * i)) & 255u) << 24);
+  lower[block * 96 + lane * 3 + i] = low[i] | (((low.w >> (8 * i)) & 255u) << 24);
+}
+if (lane < 16) {
+  const uint index = (tile * 4 + lane % 4) * 32 + block * 4 + lane / 4;
+  upper[768 + block * 16 + lane] = as_type<uint>(ushort2(
+      as_type<ushort>(scales[index]), as_type<ushort>(biases[index])));
+}
+if (lane < 12 && block == 0) upper[900 + lane] = 0;
+rest = simd_sum(rest);
+size = simd_sum(size);
+if (lane == 0) {
+  parts[block] = rest;
+  sizes[block] = size;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (lane == 0 && block == 0) {
+  for (uint k = 1; k < 8; ++k) {
+    rest += parts[k];
+    size += sizes[k];
+  }
+  // 2^-15 of the term sizes is over four times the rounding error of
+  // both fp32 sums; the last factor covers this arithmetic itself.
+  const float4 limit =
+      (metal::sqrt(rest) + metal::sqrt(size) * 0x1p-15f) * (1.0f + 0x1p-10f);
+  *(device float4*)(upper + 896) = limit;
+}
+"""
     static let termsSource3 = """
-        const uint t = threadgroup_position_in_grid.y;
-        const uint lane = thread_index_in_simdgroup;
-        const uint block = simdgroup_index_in_threadgroup;
-        threadgroup float parts[8];
-        const device T* v = x + (t * 8 + block) * 256 + lane * 8;
-        device float* p = terms + (t * 8 + block) * 288;
-        const float4 a = float4(v[0], v[1], v[2], v[3]);
-        const float4 b = float4(v[4], v[5], v[6], v[7]);
-        ((device float4*)p)[2 * lane] = a;
-        ((device float4*)p)[2 * lane + 1] = b;
-        p[256 + lane] = plane_lane_sum(v);
-        const float part = simd_sum(dot(a, a) + dot(b, b));
-        if (lane == 0) parts[block] = part;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (lane == 0 && block == 0) {
-          float total = part;
-          for (uint k = 1; k < 8; ++k) total += parts[k];
-          const float norm = metal::sqrt(total) * (1.0f + 0x1p-10f);
-          // Huge, infinite or NaN: no row may be dropped. Tiny: squares may
-          // have been flushed, so keep a floor far below any useful norm.
-          norms[t] = norm < 1.0e15f ? metal::max(norm, 1.0e-15f) : INFINITY;
-        }
-        // The same for the 3-bit scan: element i of eight divided by 8^i, exactly.
-        device float4* scaled = (device float4*)(terms + ((TC + t) * 8 + block) * 288);
-        scaled[2 * lane] = a * float4(1.0f, 0x1p-3f, 0x1p-6f, 0x1p-9f);
-        scaled[2 * lane + 1] = b * float4(0x1p-12f, 0x1p-15f, 0x1p-18f, 0x1p-21f);
-        terms[((TC + t) * 8 + block) * 288 + 256 + lane] = p[256 + lane];
-        """
+const uint t = threadgroup_position_in_grid.y;
+const uint lane = thread_index_in_simdgroup;
+const uint block = simdgroup_index_in_threadgroup;
+threadgroup float parts[8];
+const device T* v = x + (t * 8 + block) * 256 + lane * 8;
+device float* p = terms + (t * 8 + block) * 288;
+const float4 a = float4(v[0], v[1], v[2], v[3]);
+const float4 b = float4(v[4], v[5], v[6], v[7]);
+((device float4*)p)[2 * lane] = a;
+((device float4*)p)[2 * lane + 1] = b;
+p[256 + lane] = plane_lane_sum(v);
+const float part = simd_sum(dot(a, a) + dot(b, b));
+if (lane == 0) parts[block] = part;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (lane == 0 && block == 0) {
+  float total = part;
+  for (uint k = 1; k < 8; ++k) total += parts[k];
+  const float norm = metal::sqrt(total) * (1.0f + 0x1p-10f);
+  // Huge, infinite or NaN: no row may be dropped. Tiny: squares may
+  // have been flushed, so keep a floor far below any useful norm.
+  norms[t] = norm < 1.0e15f ? metal::max(norm, 1.0e-15f) : INFINITY;
+}
+// The same for the 3-bit scan: element i of eight divided by 8^i, exactly.
+device float4* scaled = (device float4*)(terms + ((TC + t) * 8 + block) * 288);
+scaled[2 * lane] = a * float4(1.0f, 0x1p-3f, 0x1p-6f, 0x1p-9f);
+scaled[2 * lane + 1] = b * float4(0x1p-12f, 0x1p-15f, 0x1p-18f, 0x1p-21f);
+terms[((TC + t) * 8 + block) * 288 + 256 + lane] = p[256 + lane];
+"""
 // guess: the highest partial logit of each tile, as a key.
     static let scanSource3 = """
-        const uint tile = threadgroup_position_in_grid.z * 2 + simdgroup_index_in_threadgroup;
-        const uint lane = thread_index_in_simdgroup;
-        const device uint* upper = bank + tile * 912;
-        const device uint4* factors = (const device uint4*)(upper + 768);
-        float4 partial[TC];
-        _Pragma("clang loop unroll(full)")
-        for (int t = 0; t < TC; ++t) partial[t] = float4(0.0f);
-        for (uint k = 0; k < 8; ++k) {
-          const uint4 codes = plane_unpack3(upper + k * 96 + lane * 3);
-          const uint4 f = factors[k * 4 + lane / 8];
-          float4 a[TC], b[TC];
-          float sums[TC];
-          _Pragma("clang loop unroll(full)")
-          for (int t = 0; t < TC; ++t) {
-            const device float* p = terms + (uint(TC + t) * 8 + k) * 288;
-            a[t] = ((const device float4*)p)[2 * lane];
-            b[t] = ((const device float4*)p)[2 * lane + 1];
-            sums[t] = p[256 + lane];
-          }
-          _Pragma("clang loop unroll(full)")
-          for (int r = 0; r < 4; ++r) {
-            // Each field keeps its place: `terms` holds x divided by its power of 8.
-            const float4 lo = float4(codes[r] & uint4(7u, 56u, 448u, 3584u));
-            const float4 hi = float4(codes[r] & uint4(28672u, 229376u, 1835008u, 14680064u));
-            const ushort2 pair = as_type<ushort2>(f[r]);
-            const float s = float(as_type<T>(pair.x));
-            const float s8 = 8.0f * s;
-            const float mid = float(as_type<T>(pair.y)) + 3.5f * s;
-            _Pragma("clang loop unroll(full)")
-            for (int t = 0; t < TC; ++t) {
-              partial[t][r] += s8 * (dot(lo, a[t]) + dot(hi, b[t])) + mid * sums[t];
-            }
-          }
-        }
-        const float4 reach = *(const device float4*)(upper + 896);
-        const int ids = metal::min(4, LIMIT - int(tile) * 4);
-        _Pragma("clang loop unroll(full)")
-        for (int t = 0; t < TC; ++t) {
-          const float4 sums = simd_sum(partial[t]);
-          const float4 top = sums + reach * norms[t];
-          if (lane != 0) continue;
-          uint most = 0, likely = 0;
-          _Pragma("clang loop unroll(full)")
-          for (int r = 0; r < 4; ++r) {
-            if (r < ids) {
-              most = metal::max(most, plane_key(bfloat(top[r])));
-              likely = metal::max(likely, plane_key(bfloat(sums[r])));
-            }
-          }
-          limits[tile * TC + t] = ushort(most);
-          guess[tile * TC + t] = ushort(likely);
-        }
-        """
+const uint tile = threadgroup_position_in_grid.z * 2 + simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const device uint* upper = bank + tile * 912;
+const device uint4* factors = (const device uint4*)(upper + 768);
+float4 partial[TC];
+_Pragma("clang loop unroll(full)")
+for (int t = 0; t < TC; ++t) partial[t] = float4(0.0f);
+for (uint k = 0; k < 8; ++k) {
+  const uint4 codes = plane_unpack3(upper + k * 96 + lane * 3);
+  const uint4 f = factors[k * 4 + lane / 8];
+  float4 a[TC], b[TC];
+  float sums[TC];
+  _Pragma("clang loop unroll(full)")
+  for (int t = 0; t < TC; ++t) {
+    const device float* p = terms + (uint(TC + t) * 8 + k) * 288;
+    a[t] = ((const device float4*)p)[2 * lane];
+    b[t] = ((const device float4*)p)[2 * lane + 1];
+    sums[t] = p[256 + lane];
+  }
+  _Pragma("clang loop unroll(full)")
+  for (int r = 0; r < 4; ++r) {
+    // Each field keeps its place: `terms` holds x divided by its power of 8.
+    const float4 lo = float4(codes[r] & uint4(7u, 56u, 448u, 3584u));
+    const float4 hi = float4(codes[r] & uint4(28672u, 229376u, 1835008u, 14680064u));
+    const ushort2 pair = as_type<ushort2>(f[r]);
+    const float s = float(as_type<T>(pair.x));
+    const float s8 = 8.0f * s;
+    const float mid = float(as_type<T>(pair.y)) + 3.5f * s;
+    _Pragma("clang loop unroll(full)")
+    for (int t = 0; t < TC; ++t) {
+      partial[t][r] += s8 * (dot(lo, a[t]) + dot(hi, b[t])) + mid * sums[t];
+    }
+  }
+}
+const float4 reach = *(const device float4*)(upper + 896);
+const int ids = metal::min(4, LIMIT - int(tile) * 4);
+_Pragma("clang loop unroll(full)")
+for (int t = 0; t < TC; ++t) {
+  const float4 sums = simd_sum(partial[t]);
+  const float4 top = sums + reach * norms[t];
+  if (lane != 0) continue;
+  uint most = 0, likely = 0;
+  _Pragma("clang loop unroll(full)")
+  for (int r = 0; r < 4; ++r) {
+    if (r < ids) {
+      most = metal::max(most, plane_key(bfloat(top[r])));
+      likely = metal::max(likely, plane_key(bfloat(sums[r])));
+    }
+  }
+  limits[tile * TC + t] = ushort(most);
+  guess[tile * TC + t] = ushort(likely);
+}
+"""
     static let seedSource3 = """
-        const uint t = threadgroup_position_in_grid.z;
-        const uint lane = thread_index_in_simdgroup;
-        const uint tile = 65535u - (best[t] & 65535u);
-        uint key = 0;
-        if (tile * 4 < uint(LIMIT)) {
-          float result[TC][4] = {};
-          plane_exact3<T, TC, TILES>(bank, terms, tile, 1u << t, lane, result);
-          const int ids = metal::min(4, LIMIT - int(tile) * 4);
-          for (int r = 0; r < ids; ++r) {
-            const T value = T(simd_sum(result[t][r]));
-            if (plane_finite(value)) key = metal::max(key, plane_key(value));
-          }
-        }
-        if (lane == 0) seeds[t] = key;
-        """
+const uint t = threadgroup_position_in_grid.z;
+const uint lane = thread_index_in_simdgroup;
+const uint tile = 65535u - (best[t] & 65535u);
+uint key = 0;
+if (tile * 4 < uint(LIMIT)) {
+  float result[TC][4] = {};
+  plane_exact3<T, TC, TILES>(bank, terms, tile, 1u << t, lane, result);
+  const int ids = metal::min(4, LIMIT - int(tile) * 4);
+  for (int r = 0; r < ids; ++r) {
+    const T value = T(simd_sum(result[t][r]));
+    if (plane_finite(value)) key = metal::max(key, plane_key(value));
+  }
+}
+if (lane == 0) seeds[t] = key;
+"""
     static let rescueSource3 = """
-        const uint lane = thread_index_in_simdgroup;
-        const uint first = threadgroup_position_in_grid.z;
-        uint wanted = 0;
-        const uint mine = first + lane * uint(GROUPS);
-        if (lane < uint(SPAN) && mine * 4 < uint(LIMIT)) {
-          for (int t = 0; t < TC; ++t) {
-            if (uint(limits[mine * TC + t]) >= seeds[t]) wanted |= 1u << t;
-          }
-        }
-        uint hits = simd_or(wanted != 0 ? 1u << lane : 0u);
-        if (hits == 0) return;
-        if (lane == 0) {
-          atomic_fetch_add_explicit(&state[TC * 5], popcount(hits), memory_order_relaxed);
-        }
-        while (hits != 0) {
-          const uint at = ctz(hits);
-          hits &= hits - 1;
-          const uint tile = first + at * uint(GROUPS);
-          const uint open = simd_shuffle(wanted, ushort(at));
-          float result[TC][4] = {};
-          plane_exact3<T, TC, TILES>(bank, terms, tile, open, lane, result);
-          const int ids = metal::min(4, LIMIT - int(tile) * 4);
-          for (int t = 0; t < TC; ++t) {
-            if ((open & (1u << t)) == 0) continue;
-            for (int r = 0; r < ids; ++r) {
-              const T value = T(simd_sum(result[t][r]));
-              if (lane != 0) continue;
-              if (!plane_finite(value)) {
-                atomic_store_explicit(&state[TC * 4 + t], 1u, memory_order_relaxed);
-                continue;
-              }
-              const uint id = tile * 4 + uint(r);
-              const uint key = plane_key(value);
-              if (key < seeds[t]) continue;
-              atomic_fetch_max_explicit(&state[t * 4 + id / 65536u],
-                  (key << 16) | (65535u - id % 65536u), memory_order_relaxed);
-            }
-          }
-        }
-        """
+const uint lane = thread_index_in_simdgroup;
+const uint first = threadgroup_position_in_grid.z;
+uint wanted = 0;
+const uint mine = first + lane * uint(GROUPS);
+if (lane < uint(SPAN) && mine * 4 < uint(LIMIT)) {
+  for (int t = 0; t < TC; ++t) {
+    if (uint(limits[mine * TC + t]) >= seeds[t]) wanted |= 1u << t;
+  }
+}
+uint hits = simd_or(wanted != 0 ? 1u << lane : 0u);
+if (hits == 0) return;
+if (lane == 0) {
+  atomic_fetch_add_explicit(&state[TC * 5], popcount(hits), memory_order_relaxed);
+}
+while (hits != 0) {
+  const uint at = ctz(hits);
+  hits &= hits - 1;
+  const uint tile = first + at * uint(GROUPS);
+  const uint open = simd_shuffle(wanted, ushort(at));
+  float result[TC][4] = {};
+  plane_exact3<T, TC, TILES>(bank, terms, tile, open, lane, result);
+  const int ids = metal::min(4, LIMIT - int(tile) * 4);
+  for (int t = 0; t < TC; ++t) {
+    if ((open & (1u << t)) == 0) continue;
+    for (int r = 0; r < ids; ++r) {
+      const T value = T(simd_sum(result[t][r]));
+      if (lane != 0) continue;
+      if (!plane_finite(value)) {
+        atomic_store_explicit(&state[TC * 4 + t], 1u, memory_order_relaxed);
+        continue;
+      }
+      const uint id = tile * 4 + uint(r);
+      const uint key = plane_key(value);
+      if (key < seeds[t]) continue;
+      atomic_fetch_max_explicit(&state[t * 4 + id / 65536u],
+          (key << 16) | (65535u - id % 65536u), memory_order_relaxed);
+    }
+  }
+}
+"""
 // MARK: V3 4-bit upper-only plane (no lower plane, 8-block CS, FP16 inner-dot, draft-seeded).
 static let headerV3 = header + "\n" + Qwen4ExpLaneSums.header + "\n" + v3Helpers + "\n"
 private static let headerV3F16 = headerV3 + v3F16Helpers + "\n"
@@ -1557,294 +1562,294 @@ outputNames: ["seeds"],
 source: $0, header: headerV3, ensureRowContiguous: true)
 }
     private static let v3Helpers = """
-        inline half plane_half_up(float v) {
-            if (!(v > 0.0f)) return half(0.0h);
-            if (v >= 65504.0f || !isfinite(v)) return half(INFINITY);
-            half h = half(v);
-            if (float(h) < v) h = as_type<half>(ushort(as_type<ushort>(h) + 1u));
-            return h;
-        }
+inline half plane_half_up(float v) {
+    if (!(v > 0.0f)) return half(0.0h);
+    if (v >= 65504.0f || !isfinite(v)) return half(INFINITY);
+    half h = half(v);
+    if (float(h) < v) h = as_type<half>(ushort(as_type<ushort>(h) + 1u));
+    return h;
+}
 
-        // Four six-bit codes occupy three bytes. plane_dot uses each
-        // byte fragment at its stored offset, so extract them in place.
-        inline void plane_fragments_raw(const device ushort* v, thread float* wf) {
-            const device uchar* bytes = (const device uchar*)v;
-            _Pragma("clang loop unroll(full)")
-            for (uint i = 0; i < 2; ++i) {
-                const uint a = bytes[3*i], b = bytes[3*i+1], c = bytes[3*i+2];
-                wf[6*i]     = float(a & 63u);
-                wf[6*i + 1] = float(a & 192u);
-                wf[6*i + 2] = float(b & 15u);
-                wf[6*i + 3] = float(b & 240u);
-                wf[6*i + 4] = float(c & 3u);
-                wf[6*i + 5] = float(c & 252u);
+// Four six-bit codes occupy three bytes. plane_dot uses each
+// byte fragment at its stored offset, so extract them in place.
+inline void plane_fragments_raw(const device ushort* v, thread float* wf) {
+    const device uchar* bytes = (const device uchar*)v;
+    _Pragma("clang loop unroll(full)")
+    for (uint i = 0; i < 2; ++i) {
+        const uint a = bytes[3*i], b = bytes[3*i+1], c = bytes[3*i+2];
+        wf[6*i]     = float(a & 63u);
+        wf[6*i + 1] = float(a & 192u);
+        wf[6*i + 2] = float(b & 15u);
+        wf[6*i + 3] = float(b & 240u);
+        wf[6*i + 4] = float(c & 3u);
+        wf[6*i + 5] = float(c & 252u);
+    }
+}
+
+// Single-token 4-row exact 6-bit tile evaluation (0 B register spill in seed).
+template <typename T>
+inline void plane_exact_tile_1t_raw(
+    const device uint* w, const device T* scales, const device T* biases,
+    const device float* terms, uint tile, uint t, uint lane,
+    thread float (&result)[4]
+) {
+    const device ushort* base_w = (const device ushort*)w + tile * 4u * 768u + lane * 3u;
+    for (uint k = 0; k < 8; ++k) {
+        const device float* p = terms + (t * 8u + k) * 288u;
+        float xt[8];
+        for (uint i = 0; i < 8; ++i) xt[i] = p[8u * lane + i];
+        plane_scale(xt);
+        const float sum = p[256u + lane];
+        const device ushort* src = base_w + k * 96u;
+        for (uint r = 0; r < 4; ++r) {
+            const device ushort* v = src + r * 768u;
+            float wf[12];
+            plane_fragments_raw(v, wf);
+            const uint idx = (tile * 4u + r) * 32u + k * 4u + lane / 8u;
+            result[r] += plane_dot(wf, xt, float(scales[idx]), float(biases[idx]), sum);
+        }
+    }
+}
+
+// Single-row exact 6-bit logit for draft token seeding directly from checkpoint.
+template <typename T>
+inline float plane_exact_row_raw(
+    const device uint* w, const device T* scales, const device T* biases,
+    const device float* terms, uint row_id, uint t, uint lane
+) {
+    const device ushort* base_w = (const device ushort*)w + row_id * 768u + lane * 3u;
+    float acc = 0.0f;
+    for (uint k = 0; k < 8; ++k) {
+        const device ushort* v = base_w + k * 96u;
+        float wf[12];
+        plane_fragments_raw(v, wf);
+        const uint idx = row_id * 32u + k * 4u + lane / 8u;
+        const device float* p = terms + (t * 8u + k) * 288u;
+        float xt[8];
+        for (uint i = 0; i < 8; ++i) xt[i] = p[8u * lane + i];
+        plane_scale(xt);
+        acc += plane_dot(wf, xt, float(scales[idx]), float(biases[idx]), p[256u + lane]);
+    }
+    return simd_sum(acc);
+}
+
+// Exact 6-bit packed-head partials directly from checkpoint weights (zero lower plane).
+template <typename T, int TC>
+inline void plane_exact_raw(
+    const device uint* w, const device T* scales, const device T* biases,
+    const device float* terms, uint tile, uint open, uint lane,
+    thread float (&result)[TC][4]
+) {
+    const device ushort* base_w = (const device ushort*)w + tile * 4u * 768u + lane * 3u;
+    for (uint k = 0; k < 8; ++k) {
+        const device ushort* src = base_w + k * 96u;
+        float wf[4][12], sc[4], bi[4];
+        for (uint r = 0; r < 4; ++r) {
+            const device ushort* v = src + r * 768u;
+            plane_fragments_raw(v, wf[r]);
+            const uint idx = (tile * 4u + r) * 32u + k * 4u + lane / 8u;
+            sc[r] = float(scales[idx]);
+            bi[r] = float(biases[idx]);
+        }
+        for (int t = 0; t < TC; ++t) {
+            if ((open & (1u << t)) == 0) continue;
+            const device float* p = terms + (uint(t) * 8u + k) * 288u;
+            float xt[8];
+            for (uint i = 0; i < 8; ++i) xt[i] = p[8u * lane + i];
+            plane_scale(xt);
+            const float sum = p[256u + lane];
+            for (int r = 0; r < 4; ++r) {
+                result[t][r] += plane_dot(wf[r], xt, sc[r], bi[r], sum);
             }
         }
-
-        // Single-token 4-row exact 6-bit tile evaluation (0 B register spill in seed).
-        template <typename T>
-        inline void plane_exact_tile_1t_raw(
-            const device uint* w, const device T* scales, const device T* biases,
-            const device float* terms, uint tile, uint t, uint lane,
-            thread float (&result)[4]
-        ) {
-            const device ushort* base_w = (const device ushort*)w + tile * 4u * 768u + lane * 3u;
-            for (uint k = 0; k < 8; ++k) {
-                const device float* p = terms + (t * 8u + k) * 288u;
-                float xt[8];
-                for (uint i = 0; i < 8; ++i) xt[i] = p[8u * lane + i];
-                plane_scale(xt);
-                const float sum = p[256u + lane];
-                const device ushort* src = base_w + k * 96u;
-                for (uint r = 0; r < 4; ++r) {
-                    const device ushort* v = src + r * 768u;
-                    float wf[12];
-                    plane_fragments_raw(v, wf);
-                    const uint idx = (tile * 4u + r) * 32u + k * 4u + lane / 8u;
-                    result[r] += plane_dot(wf, xt, float(scales[idx]), float(biases[idx]), sum);
-                }
-            }
-        }
-
-        // Single-row exact 6-bit logit for draft token seeding directly from checkpoint.
-        template <typename T>
-        inline float plane_exact_row_raw(
-            const device uint* w, const device T* scales, const device T* biases,
-            const device float* terms, uint row_id, uint t, uint lane
-        ) {
-            const device ushort* base_w = (const device ushort*)w + row_id * 768u + lane * 3u;
-            float acc = 0.0f;
-            for (uint k = 0; k < 8; ++k) {
-                const device ushort* v = base_w + k * 96u;
-                float wf[12];
-                plane_fragments_raw(v, wf);
-                const uint idx = row_id * 32u + k * 4u + lane / 8u;
-                const device float* p = terms + (t * 8u + k) * 288u;
-                float xt[8];
-                for (uint i = 0; i < 8; ++i) xt[i] = p[8u * lane + i];
-                plane_scale(xt);
-                acc += plane_dot(wf, xt, float(scales[idx]), float(biases[idx]), p[256u + lane]);
-            }
-            return simd_sum(acc);
-        }
-
-        // Exact 6-bit packed-head partials directly from checkpoint weights (zero lower plane).
-        template <typename T, int TC>
-        inline void plane_exact_raw(
-            const device uint* w, const device T* scales, const device T* biases,
-            const device float* terms, uint tile, uint open, uint lane,
-            thread float (&result)[TC][4]
-        ) {
-            const device ushort* base_w = (const device ushort*)w + tile * 4u * 768u + lane * 3u;
-            for (uint k = 0; k < 8; ++k) {
-                const device ushort* src = base_w + k * 96u;
-                float wf[4][12], sc[4], bi[4];
-                for (uint r = 0; r < 4; ++r) {
-                    const device ushort* v = src + r * 768u;
-                    plane_fragments_raw(v, wf[r]);
-                    const uint idx = (tile * 4u + r) * 32u + k * 4u + lane / 8u;
-                    sc[r] = float(scales[idx]);
-                    bi[r] = float(biases[idx]);
-                }
-                for (int t = 0; t < TC; ++t) {
-                    if ((open & (1u << t)) == 0) continue;
-                    const device float* p = terms + (uint(t) * 8u + k) * 288u;
-                    float xt[8];
-                    for (uint i = 0; i < 8; ++i) xt[i] = p[8u * lane + i];
-                    plane_scale(xt);
-                    const float sum = p[256u + lane];
-                    for (int r = 0; r < 4; ++r) {
-                        result[t][r] += plane_dot(wf[r], xt, sc[r], bi[r], sum);
-                    }
-                }
-            }
-        }
-        """
+    }
+}
+"""
 /// 16-bit exact factor codec (`s == bf16(-b / n)`, `n in [29, 60]`).
     private static let v3F16Helpers = """
-        constant float kPlaneRcp[32] = {
-          1.f/29.f,1.f/30.f,1.f/31.f,1.f/32.f,1.f/33.f,1.f/34.f,1.f/35.f,1.f/36.f,
-          1.f/37.f,1.f/38.f,1.f/39.f,1.f/40.f,1.f/41.f,1.f/42.f,1.f/43.f,1.f/44.f,
-          1.f/45.f,1.f/46.f,1.f/47.f,1.f/48.f,1.f/49.f,1.f/50.f,1.f/51.f,1.f/52.f,
-          1.f/53.f,1.f/54.f,1.f/55.f,1.f/56.f,1.f/57.f,1.f/58.f,1.f/59.f,1.f/60.f
-        };
-        inline half2 plane_decode_f16(ushort code) {
-          const ushort bu = (code & 0x8000u) | (ushort((code >> 5u) & 0x03ffu) + ushort(118u << 7u));
-          const float b = as_type<float>(uint(bu) << 16u);
-          const float s = float(bfloat(-b * kPlaneRcp[code & 31u]));
-          return half2(half(4.0f * s), half(b + 1.5f * s));
-        }
-        """
+constant float kPlaneRcp[32] = {
+  1.f/29.f,1.f/30.f,1.f/31.f,1.f/32.f,1.f/33.f,1.f/34.f,1.f/35.f,1.f/36.f,
+  1.f/37.f,1.f/38.f,1.f/39.f,1.f/40.f,1.f/41.f,1.f/42.f,1.f/43.f,1.f/44.f,
+  1.f/45.f,1.f/46.f,1.f/47.f,1.f/48.f,1.f/49.f,1.f/50.f,1.f/51.f,1.f/52.f,
+  1.f/53.f,1.f/54.f,1.f/55.f,1.f/56.f,1.f/57.f,1.f/58.f,1.f/59.f,1.f/60.f
+};
+inline half2 plane_decode_f16(ushort code) {
+  const ushort bu = (code & 0x8000u) | (ushort((code >> 5u) & 0x03ffu) + ushort(118u << 7u));
+  const float b = as_type<float>(uint(bu) << 16u);
+  const float s = float(bfloat(-b * kPlaneRcp[code & 31u]));
+  return half2(half(4.0f * s), half(b + 1.5f * s));
+}
+"""
 private static func makePackV3Source(f16Factors: Bool) -> String {
 let strideU = f16Factors ? "1104u" : "1168u"
 let reachOff = f16Factors ? "1088u" : "1152u"
 let badDecl = f16Factors ? "threadgroup uint tg_bad[8];" : ""
         let factorStore = f16Factors ? """
-            uint bad = 0u;
-            if (lane < 16u) {
-              const uint idx = (tile * 4u + lane % 4u) * 32u + block * 4u + lane / 4u;
-              const bfloat sb = scales[idx], bb = biases[idx];
-              const float s = float(sb), b = float(bb);
-              const half h_s4 = half(4.0f * s), h_mid = half(b + 1.5f * s);
-              const ushort bu = as_type<ushort>(bb);
-              const uint bexp = (uint(bu) >> 7u) & 0xffu;
-              ushort code = 0u; bool exact = false;
-              if (bexp >= 118u && bexp <= 125u && isfinite(s) && s != 0.0f && isfinite(h_s4) && isfinite(h_mid)
-                  && (!FP16 || metal::abs(float(h_s4)) <= 0.03125f)) {
-                const int nc = int(metal::rint(-b / s));
-                const ushort base_code = (bu & 0x8000u) | ushort((bexp - 118u) << 12u) | ushort((bu & 0x7fu) << 5u);
-                const uint want_bits = as_type<uint>(half2(h_s4, h_mid));
-                for (int d = 0; d < 3; ++d) {
-                  const int cand = nc + (d == 0 ? 0 : (d == 1 ? -1 : 1));
-                  if (cand < 29 || cand > 60) continue;
-                  const ushort tc = base_code | ushort(cand - 29);
-                  if (as_type<uint>(plane_decode_f16(tc)) == want_bits) { code = tc; exact = true; break; }
-                }
-              }
-              ((device ushort*)(upper + 1024u))[block * 16u + lane] = code;
-              if (!exact) bad = 1u;
-            }
-            bad = simd_sum(bad);
-            if (lane == 0u) tg_bad[block] = bad;
-            """ : """
-            if (lane < 16u) {
-              const uint idx = (tile * 4u + lane % 4u) * 32u + block * 4u + lane / 4u;
-              const float s = float(scales[idx]), b = float(biases[idx]);
-              upper[1024u + block * 16u + lane] = as_type<uint>(half2(half(4.0f * s), half(b + 1.5f * s)));
-            }
-            """
+uint bad = 0u;
+if (lane < 16u) {
+  const uint idx = (tile * 4u + lane % 4u) * 32u + block * 4u + lane / 4u;
+  const bfloat sb = scales[idx], bb = biases[idx];
+  const float s = float(sb), b = float(bb);
+  const half h_s4 = half(4.0f * s), h_mid = half(b + 1.5f * s);
+  const ushort bu = as_type<ushort>(bb);
+  const uint bexp = (uint(bu) >> 7u) & 0xffu;
+  ushort code = 0u; bool exact = false;
+  if (bexp >= 118u && bexp <= 125u && isfinite(s) && s != 0.0f && isfinite(h_s4) && isfinite(h_mid)
+      && (!FP16 || metal::abs(float(h_s4)) <= 0.03125f)) {
+    const int nc = int(metal::rint(-b / s));
+    const ushort base_code = (bu & 0x8000u) | ushort((bexp - 118u) << 12u) | ushort((bu & 0x7fu) << 5u);
+    const uint want_bits = as_type<uint>(half2(h_s4, h_mid));
+    for (int d = 0; d < 3; ++d) {
+      const int cand = nc + (d == 0 ? 0 : (d == 1 ? -1 : 1));
+      if (cand < 29 || cand > 60) continue;
+      const ushort tc = base_code | ushort(cand - 29);
+      if (as_type<uint>(plane_decode_f16(tc)) == want_bits) { code = tc; exact = true; break; }
+    }
+  }
+  ((device ushort*)(upper + 1024u))[block * 16u + lane] = code;
+  if (!exact) bad = 1u;
+}
+bad = simd_sum(bad);
+if (lane == 0u) tg_bad[block] = bad;
+""" : """
+if (lane < 16u) {
+  const uint idx = (tile * 4u + lane % 4u) * 32u + block * 4u + lane / 4u;
+  const float s = float(scales[idx]), b = float(biases[idx]);
+  upper[1024u + block * 16u + lane] = as_type<uint>(half2(half(4.0f * s), half(b + 1.5f * s)));
+}
+"""
         let badEpilogue = f16Factors ? """
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (lane == 0u && block == 0u) {
-              uint tot = 0u; for (uint k = 0; k < 8u; ++k) tot += tg_bad[k];
-              tile_inexact[tile] = tot;
-            }
-            """ : ""
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (lane == 0u && block == 0u) {
+  uint tot = 0u; for (uint k = 0; k < 8u; ++k) tot += tg_bad[k];
+  tile_inexact[tile] = tot;
+}
+""" : ""
         return """
-        const uint lane = thread_position_in_threadgroup.x;
-        const uint block = thread_position_in_threadgroup.y;
-        const uint tile = threadgroup_position_in_grid.z;
-        \(badDecl)
-        device uint* upper = bank + tile * \(strideU);
-        const device ushort* src = (const device ushort*)w + tile * 4u * 768u + block * 96u + lane * 3u;
-        uint4 high = uint4(0);
-        float4 rest = float4(0.0f), hi_sq = float4(0.0f), size = float4(0.0f);
-        for (uint r = 0; r < 4; ++r) {
-          const device ushort* v = src + r * 768u;
-          const ulong bits = ulong(v[0]) | (ulong(v[1]) << 16) | (ulong(v[2]) << 32);
-          const uint idx = (tile * 4u + r) * 32u + block * 4u + lane / 8u;
-          const float s_raw = float(scales[idx]), b_raw = float(biases[idx]);
-          const half h_s4 = half(4.0f * s_raw), h_mid = half(b_raw + 1.5f * s_raw);
-          const float s4_h = float(h_s4), mid_h = float(h_mid);
-          if (!isfinite(h_s4) || !isfinite(h_mid) || (FP16 && metal::abs(s4_h) > 0.03125f)) rest[r] = INFINITY;
-          for (uint i = 0; i < 8; ++i) {
-            const uint q = uint(bits >> (6 * i)) & 63u, hi = q >> 2;
-            high[r] |= hi << (8 * (i % 4) + 4 * (i / 4));
-            const float d = metal::abs((float(q) * s_raw + b_raw) - (float(hi) * s4_h + mid_h))
-                + metal::abs(mid_h - b_raw) * 0.015625f;
-            rest[r] += d * d;
-            const float wh = metal::abs(float(hi) * s4_h);
-            hi_sq[r] += wh * wh;
-            const float a = 63.0f * metal::abs(s_raw) + metal::abs(b_raw);
-            size[r] += a * a;
-          }
-        }
-        ((device uint4*)(upper + block * 128u))[lane] = high;
-        \(factorStore)
-        rest = simd_sum(rest); hi_sq = simd_sum(hi_sq); size = simd_sum(size);
-        if (lane == 0u) {
-          const float hi_fac = FP16 ? 0x1.4p-8f : 0x1p-11f;
-          const float4 bound = (metal::sqrt(rest) + metal::sqrt(hi_sq) * hi_fac
-              + metal::sqrt(size) * 0x1p-14f) * (1.0f + 0x1p-9f);
-          half4 hb; for (uint r = 0; r < 4; ++r) hb[r] = plane_half_up(bound[r]);
-          ((device half4*)(upper + \(reachOff)))[block] = hb;
-        }
-        \(badEpilogue)
-        """
+const uint lane = thread_position_in_threadgroup.x;
+const uint block = thread_position_in_threadgroup.y;
+const uint tile = threadgroup_position_in_grid.z;
+\(badDecl)
+device uint* upper = bank + tile * \(strideU);
+const device ushort* src = (const device ushort*)w + tile * 4u * 768u + block * 96u + lane * 3u;
+uint4 high = uint4(0);
+float4 rest = float4(0.0f), hi_sq = float4(0.0f), size = float4(0.0f);
+for (uint r = 0; r < 4; ++r) {
+  const device ushort* v = src + r * 768u;
+  const ulong bits = ulong(v[0]) | (ulong(v[1]) << 16) | (ulong(v[2]) << 32);
+  const uint idx = (tile * 4u + r) * 32u + block * 4u + lane / 8u;
+  const float s_raw = float(scales[idx]), b_raw = float(biases[idx]);
+  const half h_s4 = half(4.0f * s_raw), h_mid = half(b_raw + 1.5f * s_raw);
+  const float s4_h = float(h_s4), mid_h = float(h_mid);
+  if (!isfinite(h_s4) || !isfinite(h_mid) || (FP16 && metal::abs(s4_h) > 0.03125f)) rest[r] = INFINITY;
+  for (uint i = 0; i < 8; ++i) {
+    const uint q = uint(bits >> (6 * i)) & 63u, hi = q >> 2;
+    high[r] |= hi << (8 * (i % 4) + 4 * (i / 4));
+    const float d = metal::abs((float(q) * s_raw + b_raw) - (float(hi) * s4_h + mid_h))
+        + metal::abs(mid_h - b_raw) * 0.015625f;
+    rest[r] += d * d;
+    const float wh = metal::abs(float(hi) * s4_h);
+    hi_sq[r] += wh * wh;
+    const float a = 63.0f * metal::abs(s_raw) + metal::abs(b_raw);
+    size[r] += a * a;
+  }
+}
+((device uint4*)(upper + block * 128u))[lane] = high;
+\(factorStore)
+rest = simd_sum(rest); hi_sq = simd_sum(hi_sq); size = simd_sum(size);
+if (lane == 0u) {
+  const float hi_fac = FP16 ? 0x1.4p-8f : 0x1p-11f;
+  const float4 bound = (metal::sqrt(rest) + metal::sqrt(hi_sq) * hi_fac
+      + metal::sqrt(size) * 0x1p-14f) * (1.0f + 0x1p-9f);
+  half4 hb; for (uint r = 0; r < 4; ++r) hb[r] = plane_half_up(bound[r]);
+  ((device half4*)(upper + \(reachOff)))[block] = hb;
+}
+\(badEpilogue)
+"""
 }
     private static let termsV3Source = """
-        const uint t = threadgroup_position_in_grid.y;
-        const uint lane = thread_index_in_simdgroup;
-        const uint block = simdgroup_index_in_threadgroup;
-        threadgroup float parts[8];
-        threadgroup float tg_inv[1];
-        const device T* v = x + (t * 8u + block) * 256u + lane * 8u;
-        device float* p = terms + (t * 8u + block) * 288u;
-        const float4 a = float4(v[0], v[1], v[2], v[3]);
-        const float4 b = float4(v[4], v[5], v[6], v[7]);
-        ((device float4*)p)[2u * lane] = a;
-        ((device float4*)p)[2u * lane + 1u] = b;
-        const float lsum = plane_lane_sum(v);
-        p[256u + lane] = lsum;
-        const float part = simd_sum(dot(a, a) + dot(b, b));
-        if (lane == 0u) parts[block] = part;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (lane == 0u && block == 0u) {
-          float tot = parts[0];
-          for (uint k = 1; k < 8; ++k) tot += parts[k];
-          const float norm = metal::sqrt(tot) * (1.0f + 0x1p-10f);
-          const bool ok = isfinite(norm) && norm < 1.0e15f && tot > 0.0f;
-          const float sn = ok ? metal::max(norm, 1.0e-15f) : INFINITY;
-          const float inv = ok ? (1.0f / sn) : 0.0f;
-          tg_inv[0] = inv;
-          for (uint k = 0; k < 8; ++k) {
-            meta[t * 16u + k] = ok ? (metal::sqrt(metal::max(parts[k], 0.0f)) * inv + 1.0e-5f) : 1.0f;
-          }
-          meta[t * 16u + 8u] = sn;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const float inv = tg_inv[0];
-        device half4* hx = (device half4*)(scan_x + (t * 8u + block) * 256u);
-        hx[2u * lane] = half4(a * inv);
-        hx[2u * lane + 1u] = half4(b * inv);
-        sums_hat[(t * 8u + block) * 32u + lane] = lsum * inv;
-        """
+const uint t = threadgroup_position_in_grid.y;
+const uint lane = thread_index_in_simdgroup;
+const uint block = simdgroup_index_in_threadgroup;
+threadgroup float parts[8];
+threadgroup float tg_inv[1];
+const device T* v = x + (t * 8u + block) * 256u + lane * 8u;
+device float* p = terms + (t * 8u + block) * 288u;
+const float4 a = float4(v[0], v[1], v[2], v[3]);
+const float4 b = float4(v[4], v[5], v[6], v[7]);
+((device float4*)p)[2u * lane] = a;
+((device float4*)p)[2u * lane + 1u] = b;
+const float lsum = plane_lane_sum(v);
+p[256u + lane] = lsum;
+const float part = simd_sum(dot(a, a) + dot(b, b));
+if (lane == 0u) parts[block] = part;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (lane == 0u && block == 0u) {
+  float tot = parts[0];
+  for (uint k = 1; k < 8; ++k) tot += parts[k];
+  const float norm = metal::sqrt(tot) * (1.0f + 0x1p-10f);
+  const bool ok = isfinite(norm) && norm < 1.0e15f && tot > 0.0f;
+  const float sn = ok ? metal::max(norm, 1.0e-15f) : INFINITY;
+  const float inv = ok ? (1.0f / sn) : 0.0f;
+  tg_inv[0] = inv;
+  for (uint k = 0; k < 8; ++k) {
+    meta[t * 16u + k] = ok ? (metal::sqrt(metal::max(parts[k], 0.0f)) * inv + 1.0e-5f) : 1.0f;
+  }
+  meta[t * 16u + 8u] = sn;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+const float inv = tg_inv[0];
+device half4* hx = (device half4*)(scan_x + (t * 8u + block) * 256u);
+hx[2u * lane] = half4(a * inv);
+hx[2u * lane + 1u] = half4(b * inv);
+sums_hat[(t * 8u + block) * 32u + lane] = lsum * inv;
+"""
 private static func makeScanV3Source(fp16: Bool, f16Factors: Bool) -> String {
 let unpack = fp16
             ? """
-              const uint cw = codes[r];
-              const half2 lo0 = as_type<half2>((cw & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
-              const half2 lo1 = as_type<half2>(((cw >> 8u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
-              const half2 hi0 = as_type<half2>(((cw >> 4u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
-              const half2 hi1 = as_type<half2>(((cw >> 12u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
-              const half4 lo(lo0.x, lo1.x, lo0.y, lo1.y);
-              const half4 hi(hi0.x, hi1.x, hi0.y, hi1.y);
-              """
+const uint cw = codes[r];
+const half2 lo0 = as_type<half2>((cw & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+const half2 lo1 = as_type<half2>(((cw >> 8u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+const half2 hi0 = as_type<half2>(((cw >> 4u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+const half2 hi1 = as_type<half2>(((cw >> 12u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+const half4 lo(lo0.x, lo1.x, lo0.y, lo1.y);
+const half4 hi(hi0.x, hi1.x, hi0.y, hi1.y);
+"""
             : """
-              const uint cw = codes[r];
-              const half2 lo0 = as_type<half2>((cw & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
-              const half2 lo1 = as_type<half2>(((cw >> 8u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
-              const half2 hi0 = as_type<half2>(((cw >> 4u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
-              const half2 hi1 = as_type<half2>(((cw >> 12u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
-              const float4 lo(float(lo0.x), float(lo1.x), float(lo0.y), float(lo1.y));
-              const float4 hi(float(hi0.x), float(hi1.x), float(hi0.y), float(hi1.y));
-              """
+const uint cw = codes[r];
+const half2 lo0 = as_type<half2>((cw & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+const half2 lo1 = as_type<half2>(((cw >> 8u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+const half2 hi0 = as_type<half2>(((cw >> 4u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+const half2 hi1 = as_type<half2>(((cw >> 12u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+const float4 lo(float(lo0.x), float(lo1.x), float(lo0.y), float(lo1.y));
+const float4 hi(float(hi0.x), float(hi1.x), float(hi0.y), float(hi1.y));
+"""
 let accum = fp16
             ? """
-              const half d8 = dot(lo, a[t]) + dot(hi, b[t]);
-              partial[t][r] = fma(s4, float(d8), fma(mid, sums[t], partial[t][r]));
-              """
+const half d8 = dot(lo, a[t]) + dot(hi, b[t]);
+partial[t][r] = fma(s4, float(d8), fma(mid, sums[t], partial[t][r]));
+"""
             : """
-              partial[t][r] += s4 * (dot(lo, float4(a[t])) + dot(hi, float4(b[t])))
-                  + mid * sums[t];
-              """
+partial[t][r] += s4 * (dot(lo, float4(a[t])) + dot(hi, float4(b[t])))
+    + mid * sums[t];
+"""
 // Additive subnormal slack: 8 blocks x 0x1p-15f = 0x1p-12f for FP16 inner-dot.
 let errInit = fp16 ? "0x1p-12f" : "0.0f"
 let tgFacDecl = f16Factors ? "threadgroup half2 tg_fac[4][128];" : ""
 let tileSetup = f16Factors
             ? """
-              const device uint* upper = bank + tile * 1104u;
-              const ushort4 c4 = ((const device ushort4*)(upper + 1024u))[lane];
-              tg_fac[sg][lane * 4u + 0u] = plane_decode_f16(c4.x);
-              tg_fac[sg][lane * 4u + 1u] = plane_decode_f16(c4.y);
-              tg_fac[sg][lane * 4u + 2u] = plane_decode_f16(c4.z);
-              tg_fac[sg][lane * 4u + 3u] = plane_decode_f16(c4.w);
-              simdgroup_barrier(mem_flags::mem_threadgroup);
-              """
+const device uint* upper = bank + tile * 1104u;
+const ushort4 c4 = ((const device ushort4*)(upper + 1024u))[lane];
+tg_fac[sg][lane * 4u + 0u] = plane_decode_f16(c4.x);
+tg_fac[sg][lane * 4u + 1u] = plane_decode_f16(c4.y);
+tg_fac[sg][lane * 4u + 2u] = plane_decode_f16(c4.z);
+tg_fac[sg][lane * 4u + 3u] = plane_decode_f16(c4.w);
+simdgroup_barrier(mem_flags::mem_threadgroup);
+"""
             : """
-              const device uint* upper = bank + tile * 1168u;
-              const device uint4* factors = (const device uint4*)(upper + 1024u);
-              """
+const device uint* upper = bank + tile * 1168u;
+const device uint4* factors = (const device uint4*)(upper + 1024u);
+"""
 let factorPrep = f16Factors
 ? "const uint fbase = k * 16u + (lane >> 3u) * 4u;"
 : "const uint4 f = factors[k * 4u + lane / 8u];"
@@ -1853,170 +1858,170 @@ let factorLoad = f16Factors
 : "const half2 sm = as_type<half2>(f[r]);"
 let reachOffset = f16Factors ? "1088u" : "1152u"
         return """
-            const uint lane = thread_index_in_simdgroup;
-            const uint sg = simdgroup_index_in_threadgroup;
-            const uint tg = threadgroup_position_in_grid.z;
-            const uint tile = tg * 4u + sg;
-            threadgroup uint tg_words[TC][4];
-            \(tgFacDecl)
-            if (tile * 4u < uint(LIMIT)) {
-              \(tileSetup)
-              float partial[TC][4];
-              _Pragma("clang loop unroll(full)")
-              for (int t = 0; t < TC; ++t) {
-                partial[t][0] = 0.0f; partial[t][1] = 0.0f;
-                partial[t][2] = 0.0f; partial[t][3] = 0.0f;
-              }
-              for (uint k = 0; k < 8; ++k) {
-                const uint4 codes = ((const device uint4*)(upper + k * 128u))[lane];
-                \(factorPrep)
-                half4 a[TC], b[TC];
-                float sums[TC];
-                _Pragma("clang loop unroll(full)")
-                for (int t = 0; t < TC; ++t) {
-                  const device half4* hx = (const device half4*)(scan_x + (uint(t) * 8u + k) * 256u);
-                  a[t] = hx[2u * lane];
-                  b[t] = hx[2u * lane + 1u];
-                  sums[t] = sums_hat[(uint(t) * 8u + k) * 32u + lane];
-                }
-                _Pragma("clang loop unroll(full)")
-                for (int r = 0; r < 4; ++r) {
-                  \(unpack)
-                  \(factorLoad)
-                  const float s4 = float(sm.x), mid = float(sm.y);
-                  _Pragma("clang loop unroll(full)")
-                  for (int t = 0; t < TC; ++t) {
-                    \(accum)
-                  }
-                }
-              }
-              const device half* reach_h = (const device half*)(upper + \(reachOffset));
-              const uint ids = uint(metal::min(4, LIMIT - int(tile) * 4));
-              constexpr int LS = (TC <= 2) ? 8 : 16;
-              float flat[LS];
-              _Pragma("clang loop unroll(full)")
-              for (int i = 0; i < LS; ++i) flat[i] = 0.0f;
-              _Pragma("clang loop unroll(full)")
-              for (int t = 0; t < TC; ++t) {
-                for (int r = 0; r < 4; ++r) flat[t * 4 + r] = partial[t][r];
-              }
-              const float val_hat = qwen4_lane_sum<LS>(flat, lane);
-              const uint t_me = lane >> 2u, r_me = lane & 3u;
-              uint key_r = 0u, seed_r = 0u;
-              if (lane < uint(TC * 4) && r_me < ids) {
-                const device float* mt = meta + t_me * 16u;
-                const float norm_t = mt[8u];
-                float top_r;
-                if (isfinite(norm_t)) {
-                  float err = \(errInit);
-                  _Pragma("clang loop unroll(full)")
-                  for (uint b = 0; b < 8; ++b) err += float(reach_h[b * 4u + r_me]) * mt[b];
-                  top_r = (val_hat + err) * norm_t;
-                  seed_r = plane_key(bfloat(val_hat * norm_t));
-                } else {
-                  top_r = INFINITY;
-                }
-                key_r = plane_key(bfloat(top_r));
-              }
-              key_r = metal::max(key_r, simd_shuffle_down(key_r, 2));
-              key_r = metal::max(key_r, simd_shuffle_down(key_r, 1));
-              seed_r = metal::max(seed_r, simd_shuffle_down(seed_r, 2));
-              seed_r = metal::max(seed_r, simd_shuffle_down(seed_r, 1));
-              if ((lane & 3u) == 0u && t_me < uint(TC)) {
-                limits[tile * uint(TC) + t_me] = ushort(key_r);
-                tg_words[t_me][sg] = (seed_r << 16) | (65535u - tile);
-              }
-            } else if (lane < uint(TC)) {
-              limits[tile * uint(TC) + lane] = 0;
-              tg_words[lane][sg] = 0u;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (sg == 0u && lane < uint(TC)) {
-              part_best[tg * uint(TC) + lane] = metal::max(
-                  metal::max(tg_words[lane][0], tg_words[lane][1]),
-                  metal::max(tg_words[lane][2], tg_words[lane][3]));
-            }
-            """
+const uint lane = thread_index_in_simdgroup;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint tg = threadgroup_position_in_grid.z;
+const uint tile = tg * 4u + sg;
+threadgroup uint tg_words[TC][4];
+\(tgFacDecl)
+if (tile * 4u < uint(LIMIT)) {
+  \(tileSetup)
+  float partial[TC][4];
+  _Pragma("clang loop unroll(full)")
+  for (int t = 0; t < TC; ++t) {
+    partial[t][0] = 0.0f; partial[t][1] = 0.0f;
+    partial[t][2] = 0.0f; partial[t][3] = 0.0f;
+  }
+  for (uint k = 0; k < 8; ++k) {
+    const uint4 codes = ((const device uint4*)(upper + k * 128u))[lane];
+    \(factorPrep)
+    half4 a[TC], b[TC];
+    float sums[TC];
+    _Pragma("clang loop unroll(full)")
+    for (int t = 0; t < TC; ++t) {
+      const device half4* hx = (const device half4*)(scan_x + (uint(t) * 8u + k) * 256u);
+      a[t] = hx[2u * lane];
+      b[t] = hx[2u * lane + 1u];
+      sums[t] = sums_hat[(uint(t) * 8u + k) * 32u + lane];
+    }
+    _Pragma("clang loop unroll(full)")
+    for (int r = 0; r < 4; ++r) {
+      \(unpack)
+      \(factorLoad)
+      const float s4 = float(sm.x), mid = float(sm.y);
+      _Pragma("clang loop unroll(full)")
+      for (int t = 0; t < TC; ++t) {
+        \(accum)
+      }
+    }
+  }
+  const device half* reach_h = (const device half*)(upper + \(reachOffset));
+  const uint ids = uint(metal::min(4, LIMIT - int(tile) * 4));
+  constexpr int LS = (TC <= 2) ? 8 : 16;
+  float flat[LS];
+  _Pragma("clang loop unroll(full)")
+  for (int i = 0; i < LS; ++i) flat[i] = 0.0f;
+  _Pragma("clang loop unroll(full)")
+  for (int t = 0; t < TC; ++t) {
+    for (int r = 0; r < 4; ++r) flat[t * 4 + r] = partial[t][r];
+  }
+  const float val_hat = qwen4_lane_sum<LS>(flat, lane);
+  const uint t_me = lane >> 2u, r_me = lane & 3u;
+  uint key_r = 0u, seed_r = 0u;
+  if (lane < uint(TC * 4) && r_me < ids) {
+    const device float* mt = meta + t_me * 16u;
+    const float norm_t = mt[8u];
+    float top_r;
+    if (isfinite(norm_t)) {
+      float err = \(errInit);
+      _Pragma("clang loop unroll(full)")
+      for (uint b = 0; b < 8; ++b) err += float(reach_h[b * 4u + r_me]) * mt[b];
+      top_r = (val_hat + err) * norm_t;
+      seed_r = plane_key(bfloat(val_hat * norm_t));
+    } else {
+      top_r = INFINITY;
+    }
+    key_r = plane_key(bfloat(top_r));
+  }
+  key_r = metal::max(key_r, simd_shuffle_down(key_r, 2));
+  key_r = metal::max(key_r, simd_shuffle_down(key_r, 1));
+  seed_r = metal::max(seed_r, simd_shuffle_down(seed_r, 2));
+  seed_r = metal::max(seed_r, simd_shuffle_down(seed_r, 1));
+  if ((lane & 3u) == 0u && t_me < uint(TC)) {
+    limits[tile * uint(TC) + t_me] = ushort(key_r);
+    tg_words[t_me][sg] = (seed_r << 16) | (65535u - tile);
+  }
+} else if (lane < uint(TC)) {
+  limits[tile * uint(TC) + lane] = 0;
+  tg_words[lane][sg] = 0u;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (sg == 0u && lane < uint(TC)) {
+  part_best[tg * uint(TC) + lane] = metal::max(
+      metal::max(tg_words[lane][0], tg_words[lane][1]),
+      metal::max(tg_words[lane][2], tg_words[lane][3]));
+}
+"""
 }
     private static let seedV3Source = """
-        const uint t = threadgroup_position_in_grid.z;
-        const uint tid_x = thread_position_in_threadgroup.x;
-        const uint sg = simdgroup_index_in_threadgroup;
-        const uint lane = thread_index_in_simdgroup;
-        threadgroup uint sg_best[8];
-        uint bw = 0u;
-        for (uint i = tid_x; i < uint(PART_COUNT); i += 256u) {
-          bw = metal::max(bw, part_best[i * uint(TC) + t]);
-        }
-        bw = simd_max(bw);
-        if (lane == 0u) sg_best[sg] = bw;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg != 0u) return;
-        const uint tw = simd_max(lane < 8u ? sg_best[lane] : 0u);
-        const uint tile = 65535u - (tw & 65535u);
-        uint key = 0u;
-        if (tile * 4u < uint(LIMIT)) {
-          float result[4] = {};
-          plane_exact_tile_1t_raw<T>(w, scales, biases, terms, tile, t, lane, result);
-          const float val = qwen4_lane_sum<4>(result, lane);
-          const int ids = metal::min(4, LIMIT - int(tile) * 4);
-          uint k_me = 0u;
-          if (int(lane) < ids) {
-            const T value = T(val);
-            if (plane_finite(value)) k_me = plane_key(value);
-          }
-          k_me = metal::max(k_me, simd_shuffle_down(k_me, 2));
-          k_me = metal::max(k_me, simd_shuffle_down(k_me, 1));
-          key = k_me;
-        }
-        const int draft_id = seed_tokens[t];
-        if (draft_id >= 0 && draft_id < LIMIT && (uint(draft_id) >> 2u) != tile) {
-          const float dval = plane_exact_row_raw<T>(w, scales, biases, terms, uint(draft_id), t, lane);
-          const T dv = T(dval);
-          if (plane_finite(dv)) key = metal::max(key, plane_key(dv));
-        }
-        if (lane == 0u) seeds[t] = key;
-        """
+const uint t = threadgroup_position_in_grid.z;
+const uint tid_x = thread_position_in_threadgroup.x;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+threadgroup uint sg_best[8];
+uint bw = 0u;
+for (uint i = tid_x; i < uint(PART_COUNT); i += 256u) {
+  bw = metal::max(bw, part_best[i * uint(TC) + t]);
+}
+bw = simd_max(bw);
+if (lane == 0u) sg_best[sg] = bw;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (sg != 0u) return;
+const uint tw = simd_max(lane < 8u ? sg_best[lane] : 0u);
+const uint tile = 65535u - (tw & 65535u);
+uint key = 0u;
+if (tile * 4u < uint(LIMIT)) {
+  float result[4] = {};
+  plane_exact_tile_1t_raw<T>(w, scales, biases, terms, tile, t, lane, result);
+  const float val = qwen4_lane_sum<4>(result, lane);
+  const int ids = metal::min(4, LIMIT - int(tile) * 4);
+  uint k_me = 0u;
+  if (int(lane) < ids) {
+    const T value = T(val);
+    if (plane_finite(value)) k_me = plane_key(value);
+  }
+  k_me = metal::max(k_me, simd_shuffle_down(k_me, 2));
+  k_me = metal::max(k_me, simd_shuffle_down(k_me, 1));
+  key = k_me;
+}
+const int draft_id = seed_tokens[t];
+if (draft_id >= 0 && draft_id < LIMIT && (uint(draft_id) >> 2u) != tile) {
+  const float dval = plane_exact_row_raw<T>(w, scales, biases, terms, uint(draft_id), t, lane);
+  const T dv = T(dval);
+  if (plane_finite(dv)) key = metal::max(key, plane_key(dv));
+}
+if (lane == 0u) seeds[t] = key;
+"""
     private static let rescueV3Source = """
-        const uint lane = thread_index_in_simdgroup;
-        const uint first = threadgroup_position_in_grid.z * 32u;
-        uint wanted = 0u;
-        if ((first + lane) * 4u < uint(LIMIT)) {
-          for (int t = 0; t < TC; ++t) {
-            if (uint(limits[(first + lane) * uint(TC) + uint(t)]) >= seeds[t]) wanted |= 1u << t;
-          }
-        }
-        uint hits = simd_or(wanted != 0u ? 1u << lane : 0u);
-        if (hits == 0u) return;
-        if (lane == 0u) {
-          atomic_fetch_add_explicit(&state[TC * 5], popcount(hits), memory_order_relaxed);
-        }
-        while (hits != 0u) {
-          const uint at = ctz(hits);
-          hits &= hits - 1u;
-          const uint tile = first + at;
-          const uint open = simd_shuffle(wanted, ushort(at));
-          float result[TC][4] = {};
-          plane_exact_raw<T, TC>(w, scales, biases, terms, tile, open, lane, result);
-          const int ids = metal::min(4, LIMIT - int(tile) * 4);
-          for (int t = 0; t < TC; ++t) {
-            if ((open & (1u << t)) == 0u) continue;
-            const float val = qwen4_lane_sum<4>(result[t], lane);
-            if (int(lane) < ids) {
-              const T value = T(val);
-              if (!plane_finite(value)) {
-                atomic_store_explicit(&state[TC * 4 + t], 1u, memory_order_relaxed);
-                continue;
-              }
-              const uint id = tile * 4u + lane;
-              const uint key = plane_key(value);
-              if (key < seeds[t]) continue;
-              atomic_fetch_max_explicit(&state[t * 4 + int(id >> 16)],
-                  (key << 16) | (65535u - (id & 65535u)), memory_order_relaxed);
-            }
-          }
-        }
-        """
+const uint lane = thread_index_in_simdgroup;
+const uint first = threadgroup_position_in_grid.z * 32u;
+uint wanted = 0u;
+if ((first + lane) * 4u < uint(LIMIT)) {
+  for (int t = 0; t < TC; ++t) {
+    if (uint(limits[(first + lane) * uint(TC) + uint(t)]) >= seeds[t]) wanted |= 1u << t;
+  }
+}
+uint hits = simd_or(wanted != 0u ? 1u << lane : 0u);
+if (hits == 0u) return;
+if (lane == 0u) {
+  atomic_fetch_add_explicit(&state[TC * 5], popcount(hits), memory_order_relaxed);
+}
+while (hits != 0u) {
+  const uint at = ctz(hits);
+  hits &= hits - 1u;
+  const uint tile = first + at;
+  const uint open = simd_shuffle(wanted, ushort(at));
+  float result[TC][4] = {};
+  plane_exact_raw<T, TC>(w, scales, biases, terms, tile, open, lane, result);
+  const int ids = metal::min(4, LIMIT - int(tile) * 4);
+  for (int t = 0; t < TC; ++t) {
+    if ((open & (1u << t)) == 0u) continue;
+    const float val = qwen4_lane_sum<4>(result[t], lane);
+    if (int(lane) < ids) {
+      const T value = T(val);
+      if (!plane_finite(value)) {
+        atomic_store_explicit(&state[TC * 4 + t], 1u, memory_order_relaxed);
+        continue;
+      }
+      const uint id = tile * 4u + lane;
+      const uint key = plane_key(value);
+      if (key < seeds[t]) continue;
+      atomic_fetch_max_explicit(&state[t * 4 + int(id >> 16)],
+          (key << 16) | (65535u - (id & 65535u)), memory_order_relaxed);
+    }
+  }
+}
+"""
 // MARK: Paired 8-row Metal 4.1 NAX fp4_e2m1 screening + exact 6-bit rescue
 private static func preparePair8(
 sources: [MLXArray], planes: MLXArray, route4: Route, limit: Int,
@@ -2176,22 +2181,22 @@ guard s.allSatisfy({ $0.isFinite && $0 >= 1 }) else { return ones }
 return MLXArray(s)
 }
     private static let fp4QuantHelper = """
-        inline uint fp4_quant_code(float v, thread float& qval) {
-            const uint sign = v < 0.0f ? 8u : 0u;
-            const float a = metal::abs(v);
-            uint c;
-            if (a < 0.25f)      { c = 0u; qval = 0.0f; }
-            else if (a < 0.75f) { c = 1u; qval = 0.5f; }
-            else if (a < 1.25f) { c = 2u; qval = 1.0f; }
-            else if (a < 1.75f) { c = 3u; qval = 1.5f; }
-            else if (a < 2.5f)  { c = 4u; qval = 2.0f; }
-            else if (a < 3.5f)  { c = 5u; qval = 3.0f; }
-            else if (a < 5.0f)  { c = 6u; qval = 4.0f; }
-            else                { c = 7u; qval = 6.0f; }
-            if (sign) qval = -qval;
-            return sign | c;
-        }
-        """
+inline uint fp4_quant_code(float v, thread float& qval) {
+    const uint sign = v < 0.0f ? 8u : 0u;
+    const float a = metal::abs(v);
+    uint c;
+    if (a < 0.25f)      { c = 0u; qval = 0.0f; }
+    else if (a < 0.75f) { c = 1u; qval = 0.5f; }
+    else if (a < 1.25f) { c = 2u; qval = 1.0f; }
+    else if (a < 1.75f) { c = 3u; qval = 1.5f; }
+    else if (a < 2.5f)  { c = 4u; qval = 2.0f; }
+    else if (a < 3.5f)  { c = 5u; qval = 3.0f; }
+    else if (a < 5.0f)  { c = 6u; qval = 4.0f; }
+    else                { c = 7u; qval = 6.0f; }
+    if (sign) qval = -qval;
+    return sign | c;
+}
+"""
 static let headerPair8NAX =
 "#include <metal_tensor>\n"
 + "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
@@ -2225,215 +2230,215 @@ outputNames: ["tokens_a", "flags_a", "tokens_b", "flags_b"],
 source: mergePair8Source,
 ensureRowContiguous: true)
     private static let packNAXFP4Source = """
-        const uint lane = thread_position_in_threadgroup.x;
-        const uint block = thread_position_in_threadgroup.y;
-        const uint row = threadgroup_position_in_grid.z;
-        threadgroup float tg_m[8], tg_wc[8], tg_cc[8], tg_sc[1], tg_best[1];
-        const device ushort* src = (const device ushort*)w + row * 768u + block * 96u + lane * 3u;
-        const ulong bits = ulong(src[0]) | (ulong(src[1]) << 16) | (ulong(src[2]) << 32);
-        const uint g = block * 4u + (lane >> 3u);
-        const uint idx = row * 32u + g;
-        const float s_raw = float(scales[idx]);
-        const float b_raw = float(biases[idx]);
-        const device float* csrc = col_s + block * 256u + lane * 8u;
-        float wx[8], cs[8], ux[8];
-        float lmax = 0.0f;
-        for (uint i = 0; i < 8; ++i) {
-          const uint q = uint(bits >> (6 * i)) & 63u;
-          wx[i] = float(q) * s_raw + b_raw;
-          cs[i] = csrc[i];
-          ux[i] = wx[i] / cs[i];
-          lmax = metal::max(lmax, metal::abs(ux[i]));
-        }
-        lmax = simd_max(lmax);
-        if (lane == 0u) tg_m[block] = lmax;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (lane == 0u && block == 0u) {
-          float am = tg_m[0];
-          for (uint k = 1; k < 8; ++k) am = metal::max(am, tg_m[k]);
-          tg_m[0] = am;
-          tg_sc[0] = am / 6.0f + 1.0e-12f;
-          tg_best[0] = -1.0f;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const float am = tg_m[0];
-        for (int pass = 0; pass < 11; ++pass) {
-          const float mult = (pass == 8) ? 1.00f : (0.38f + 0.0725f * float(pass));
-          const float inv_a = 1.0f / ((pass < 9) ? ((am * mult) / 6.0f + 1.0e-12f) : tg_sc[0]);
-          float wc = 0.0f, cc = 0.0f;
-          for (uint i = 0; i < 8; ++i) {
-            float qv;
-            fp4_quant_code(ux[i] * inv_a, qv);
-            const float cq = cs[i] * qv;
-            wc += wx[i] * cq;
-            cc += cq * cq;
-          }
-          wc = simd_sum(wc);
-          cc = simd_sum(cc);
-          if (lane == 0u) { tg_wc[block] = wc; tg_cc[block] = cc; }
-          threadgroup_barrier(mem_flags::mem_threadgroup);
-          if (lane == 0u && block == 0u) {
-            float swc = 0.0f, scc = 0.0f;
-            for (uint k = 0; k < 8; ++k) { swc += tg_wc[k]; scc += tg_cc[k]; }
-            if (scc > 0.0f && swc > 0.0f) {
-              const float a_opt = swc / scc;
-              const float score = swc * a_opt;
-              if (score > tg_best[0]) { tg_best[0] = score; tg_sc[0] = a_opt; }
-            }
-          }
-          threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        const float alpha = tg_sc[0];
-        const bool alpha_ok = isfinite(alpha) && alpha > 0.0f;
-        const float inv_a = alpha_ok ? (1.0f / alpha) : 0.0f;
-        float rest = alpha_ok ? 0.0f : INFINITY;
-        float hi_sq = 0.0f, size = 0.0f;
-        uint packed = 0u;
-        for (uint i = 0; i < 8; ++i) {
-          float qv;
-          const uint c = fp4_quant_code(ux[i] * inv_a, qv);
-          packed |= c << (4u * i);
-          const float w_ap = (qv * alpha) * cs[i];
-          const float d = metal::abs(wx[i] - w_ap);
-          rest += d * d;
-          hi_sq += w_ap * w_ap;
-          const float a = 63.0f * metal::abs(s_raw) + metal::abs(b_raw);
-          size += a * a;
-        }
-        ((device uint*)(w_out + row * 1024u + block * 128u))[lane] = packed;
-        if (lane == 0u && block == 0u) row_scale[row] = alpha;
-        rest = simd_sum(rest);
-        hi_sq = simd_sum(hi_sq);
-        size = simd_sum(size);
-        if (lane == 0u) {
-          const float hnorm = metal::sqrt(hi_sq);
-          const float bound = (metal::sqrt(rest) + hnorm * (0x1p-10f + 0x1p-19f)
-              + metal::sqrt(size) * 0x1p-12f) * (1.0f + 0x1p-9f);
-          bounds[row * 8u + block] = plane_half_up(bound);
-        }
-        """
+const uint lane = thread_position_in_threadgroup.x;
+const uint block = thread_position_in_threadgroup.y;
+const uint row = threadgroup_position_in_grid.z;
+threadgroup float tg_m[8], tg_wc[8], tg_cc[8], tg_sc[1], tg_best[1];
+const device ushort* src = (const device ushort*)w + row * 768u + block * 96u + lane * 3u;
+const ulong bits = ulong(src[0]) | (ulong(src[1]) << 16) | (ulong(src[2]) << 32);
+const uint g = block * 4u + (lane >> 3u);
+const uint idx = row * 32u + g;
+const float s_raw = float(scales[idx]);
+const float b_raw = float(biases[idx]);
+const device float* csrc = col_s + block * 256u + lane * 8u;
+float wx[8], cs[8], ux[8];
+float lmax = 0.0f;
+for (uint i = 0; i < 8; ++i) {
+  const uint q = uint(bits >> (6 * i)) & 63u;
+  wx[i] = float(q) * s_raw + b_raw;
+  cs[i] = csrc[i];
+  ux[i] = wx[i] / cs[i];
+  lmax = metal::max(lmax, metal::abs(ux[i]));
+}
+lmax = simd_max(lmax);
+if (lane == 0u) tg_m[block] = lmax;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (lane == 0u && block == 0u) {
+  float am = tg_m[0];
+  for (uint k = 1; k < 8; ++k) am = metal::max(am, tg_m[k]);
+  tg_m[0] = am;
+  tg_sc[0] = am / 6.0f + 1.0e-12f;
+  tg_best[0] = -1.0f;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+const float am = tg_m[0];
+for (int pass = 0; pass < 11; ++pass) {
+  const float mult = (pass == 8) ? 1.00f : (0.38f + 0.0725f * float(pass));
+  const float inv_a = 1.0f / ((pass < 9) ? ((am * mult) / 6.0f + 1.0e-12f) : tg_sc[0]);
+  float wc = 0.0f, cc = 0.0f;
+  for (uint i = 0; i < 8; ++i) {
+    float qv;
+    fp4_quant_code(ux[i] * inv_a, qv);
+    const float cq = cs[i] * qv;
+    wc += wx[i] * cq;
+    cc += cq * cq;
+  }
+  wc = simd_sum(wc);
+  cc = simd_sum(cc);
+  if (lane == 0u) { tg_wc[block] = wc; tg_cc[block] = cc; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (lane == 0u && block == 0u) {
+    float swc = 0.0f, scc = 0.0f;
+    for (uint k = 0; k < 8; ++k) { swc += tg_wc[k]; scc += tg_cc[k]; }
+    if (scc > 0.0f && swc > 0.0f) {
+      const float a_opt = swc / scc;
+      const float score = swc * a_opt;
+      if (score > tg_best[0]) { tg_best[0] = score; tg_sc[0] = a_opt; }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+const float alpha = tg_sc[0];
+const bool alpha_ok = isfinite(alpha) && alpha > 0.0f;
+const float inv_a = alpha_ok ? (1.0f / alpha) : 0.0f;
+float rest = alpha_ok ? 0.0f : INFINITY;
+float hi_sq = 0.0f, size = 0.0f;
+uint packed = 0u;
+for (uint i = 0; i < 8; ++i) {
+  float qv;
+  const uint c = fp4_quant_code(ux[i] * inv_a, qv);
+  packed |= c << (4u * i);
+  const float w_ap = (qv * alpha) * cs[i];
+  const float d = metal::abs(wx[i] - w_ap);
+  rest += d * d;
+  hi_sq += w_ap * w_ap;
+  const float a = 63.0f * metal::abs(s_raw) + metal::abs(b_raw);
+  size += a * a;
+}
+((device uint*)(w_out + row * 1024u + block * 128u))[lane] = packed;
+if (lane == 0u && block == 0u) row_scale[row] = alpha;
+rest = simd_sum(rest);
+hi_sq = simd_sum(hi_sq);
+size = simd_sum(size);
+if (lane == 0u) {
+  const float hnorm = metal::sqrt(hi_sq);
+  const float bound = (metal::sqrt(rest) + hnorm * (0x1p-10f + 0x1p-19f)
+      + metal::sqrt(size) * 0x1p-12f) * (1.0f + 0x1p-9f);
+  bounds[row * 8u + block] = plane_half_up(bound);
+}
+"""
     private static let termsPair8NAXSource = """
-        const uint t = threadgroup_position_in_grid.y;
-        const uint lane = thread_index_in_simdgroup;
-        const uint block = simdgroup_index_in_threadgroup;
-        threadgroup float parts[8];
-        threadgroup float tg_inv[1];
-        const device T* xsrc = (t < 4u) ? a : b;
-        const uint tl = t & 3u;
-        const device T* v = xsrc + (tl * 8u + block) * 256u + lane * 8u;
-        device float* p = terms + (t * 8u + block) * 288u;
-        const float4 va = float4(v[0], v[1], v[2], v[3]);
-        const float4 vb = float4(v[4], v[5], v[6], v[7]);
-        ((device float4*)p)[2u * lane] = va;
-        ((device float4*)p)[2u * lane + 1u] = vb;
-        const float lsum = plane_lane_sum(v);
-        p[256u + lane] = lsum;
-        const float part = simd_sum(dot(va, va) + dot(vb, vb));
-        if (lane == 0u) parts[block] = part;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (lane == 0u && block == 0u) {
-          float tot = parts[0];
-          for (uint k = 1; k < 8; ++k) tot += parts[k];
-          const float norm = metal::sqrt(tot) * (1.0f + 0x1p-10f);
-          const bool ok = isfinite(norm) && norm < 1.0e15f;
-          const float sn = ok ? metal::max(norm, 1.0e-15f) : INFINITY;
-          const float inv = (ok && tot > 0.0f) ? (1.0f / sn) : 0.0f;
-          tg_inv[0] = inv;
-          for (uint k = 0; k < 8; ++k) {
-            meta[t * 16u + k] = ok ? (metal::sqrt(metal::max(parts[k], 0.0f)) * inv + 1.0e-5f) : 1.0f;
-          }
-          meta[t * 16u + 8u] = sn;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const float inv = tg_inv[0];
-        device half4* hx = (device half4*)(scan_x + (t * 8u + block) * 256u);
-        const device float4* cs4 = (const device float4*)(col_s + block * 256u + lane * 8u);
-        hx[2u * lane] = half4((va * inv) * cs4[0]);
-        hx[2u * lane + 1u] = half4((vb * inv) * cs4[1]);
-        """
+const uint t = threadgroup_position_in_grid.y;
+const uint lane = thread_index_in_simdgroup;
+const uint block = simdgroup_index_in_threadgroup;
+threadgroup float parts[8];
+threadgroup float tg_inv[1];
+const device T* xsrc = (t < 4u) ? a : b;
+const uint tl = t & 3u;
+const device T* v = xsrc + (tl * 8u + block) * 256u + lane * 8u;
+device float* p = terms + (t * 8u + block) * 288u;
+const float4 va = float4(v[0], v[1], v[2], v[3]);
+const float4 vb = float4(v[4], v[5], v[6], v[7]);
+((device float4*)p)[2u * lane] = va;
+((device float4*)p)[2u * lane + 1u] = vb;
+const float lsum = plane_lane_sum(v);
+p[256u + lane] = lsum;
+const float part = simd_sum(dot(va, va) + dot(vb, vb));
+if (lane == 0u) parts[block] = part;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (lane == 0u && block == 0u) {
+  float tot = parts[0];
+  for (uint k = 1; k < 8; ++k) tot += parts[k];
+  const float norm = metal::sqrt(tot) * (1.0f + 0x1p-10f);
+  const bool ok = isfinite(norm) && norm < 1.0e15f;
+  const float sn = ok ? metal::max(norm, 1.0e-15f) : INFINITY;
+  const float inv = (ok && tot > 0.0f) ? (1.0f / sn) : 0.0f;
+  tg_inv[0] = inv;
+  for (uint k = 0; k < 8; ++k) {
+    meta[t * 16u + k] = ok ? (metal::sqrt(metal::max(parts[k], 0.0f)) * inv + 1.0e-5f) : 1.0f;
+  }
+  meta[t * 16u + 8u] = sn;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+const float inv = tg_inv[0];
+device half4* hx = (device half4*)(scan_x + (t * 8u + block) * 256u);
+const device float4* cs4 = (const device float4*)(col_s + block * 256u + lane * 8u);
+hx[2u * lane] = half4((va * inv) * cs4[0]);
+hx[2u * lane + 1u] = half4((vb * inv) * cs4[1]);
+"""
     private static let scanPair8NAXFP4Source = """
-        const uint tg = threadgroup_position_in_grid.z;
-        const uint row0 = tg * 64u;
-        constexpr auto desc = matmul2d_descriptor(
-            8, 64, static_cast<int>(dynamic_extent), false, true, false,
-            matmul2d_descriptor::mode::multiply);
-        matmul2d<desc, execution_simdgroups<4>> op;
-        tensor<device half, dextents<int32_t, 2>, tensor_inline> X(
-            const_cast<device half*>(scan_x), dextents<int32_t, 2>(2048, 8));
-        typedef extents<int32_t, 2048, dynamic_extent> wext;
-        tensor<device metal_fp4_e2m1_format, wext, tensor_inline> W(
-            const_cast<device uchar*>(w_nax), wext(N_ROWS));
-        auto mW = W.slice(0, int(row0));
-        auto acc = op.template get_destination_cooperative_tensor<decltype(X), decltype(mW), float>();
-        op.run(X, mW, acc);
-        threadgroup ushort tg_key[8][64];
-        threadgroup ushort tg_seed[8][64];
-        const uint tid = thread_position_in_threadgroup.x;
-        for (uint z = tid; z < 512u; z += 128u) {
-          tg_key[z >> 6u][z & 63u] = 0u;
-          tg_seed[z >> 6u][z & 63u] = 0u;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        _Pragma("clang loop unroll(full)")
-        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
-          if (acc.is_valid_element(i)) {
-            auto idx = acc.get_multidimensional_index(i);
-            const uint n = uint(idx[0]);
-            const uint m = uint(idx[1]);
-            if (m < 8u && (row0 + n) < uint(LIMIT)) {
-              const float rs = row_scale[row0 + n];
-              const float val_hat = acc[i] * rs;
-              const device float* mt = meta + m * 16u;
-              const float norm_t = mt[8u];
-              uint kr = 0u, sr = 0u;
-              if (isfinite(norm_t) && isfinite(rs) && isfinite(val_hat)) {
-                const device half4* bd4 = (const device half4*)(bounds + (row0 + n) * 8u);
-                const device float4* mt4 = (const device float4*)mt;
-                const float4 b0 = float4(bd4[0]), b1 = float4(bd4[1]);
-                const float4 m0 = mt4[0], m1 = mt4[1];
-                float err = 0x1p-19f;
-                err += b0[0] * m0[0]; err += b0[1] * m0[1]; err += b0[2] * m0[2]; err += b0[3] * m0[3];
-                err += b1[0] * m1[0]; err += b1[1] * m1[1]; err += b1[2] * m1[2]; err += b1[3] * m1[3];
-                kr = plane_key(bfloat((val_hat + err) * norm_t));
-                sr = plane_key(bfloat(val_hat * norm_t));
-              } else {
-                kr = 0xffffu;
-              }
-              tg_key[m][n] = ushort(kr);
-              tg_seed[m][n] = ushort(sr);
-            }
-          }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        {
-          const uint t = tid >> 4u;
-          const uint lt = tid & 15u;
-          const uint tile = (row0 >> 2u) + lt;
-          if (tile * 4u < uint(LIMIT)) {
-            const uint base_n = lt * 4u;
-            ushort k0 = metal::max(tg_key[t][base_n], tg_key[t][base_n + 1u]);
-            ushort k1 = metal::max(tg_key[t][base_n + 2u], tg_key[t][base_n + 3u]);
-            limits[tile * 8u + t] = metal::max(k0, k1);
-          } else {
-            limits[tile * 8u + t] = 0;
-          }
-        }
-        if (tid < 8u) {
-          const uint t = tid;
-          uint best_w = 0u;
-          for (uint lt = 0; lt < 16u; ++lt) {
-            const uint tile = (row0 >> 2u) + lt;
-            if (tile * 4u < uint(LIMIT)) {
-              const uint base_n = lt * 4u;
-              uint s0 = metal::max(uint(tg_seed[t][base_n]), uint(tg_seed[t][base_n + 1u]));
-              uint s1 = metal::max(uint(tg_seed[t][base_n + 2u]), uint(tg_seed[t][base_n + 3u]));
-              uint sm = metal::max(s0, s1);
-              best_w = metal::max(best_w, (sm << 16) | (65535u - tile));
-            }
-          }
-          part_best[tg * 8u + t] = best_w;
-        }
-        """
+const uint tg = threadgroup_position_in_grid.z;
+const uint row0 = tg * 64u;
+constexpr auto desc = matmul2d_descriptor(
+    8, 64, static_cast<int>(dynamic_extent), false, true, false,
+    matmul2d_descriptor::mode::multiply);
+matmul2d<desc, execution_simdgroups<4>> op;
+tensor<device half, dextents<int32_t, 2>, tensor_inline> X(
+    const_cast<device half*>(scan_x), dextents<int32_t, 2>(2048, 8));
+typedef extents<int32_t, 2048, dynamic_extent> wext;
+tensor<device metal_fp4_e2m1_format, wext, tensor_inline> W(
+    const_cast<device uchar*>(w_nax), wext(N_ROWS));
+auto mW = W.slice(0, int(row0));
+auto acc = op.template get_destination_cooperative_tensor<decltype(X), decltype(mW), float>();
+op.run(X, mW, acc);
+threadgroup ushort tg_key[8][64];
+threadgroup ushort tg_seed[8][64];
+const uint tid = thread_position_in_threadgroup.x;
+for (uint z = tid; z < 512u; z += 128u) {
+  tg_key[z >> 6u][z & 63u] = 0u;
+  tg_seed[z >> 6u][z & 63u] = 0u;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+_Pragma("clang loop unroll(full)")
+for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+  if (acc.is_valid_element(i)) {
+    auto idx = acc.get_multidimensional_index(i);
+    const uint n = uint(idx[0]);
+    const uint m = uint(idx[1]);
+    if (m < 8u && (row0 + n) < uint(LIMIT)) {
+      const float rs = row_scale[row0 + n];
+      const float val_hat = acc[i] * rs;
+      const device float* mt = meta + m * 16u;
+      const float norm_t = mt[8u];
+      uint kr = 0u, sr = 0u;
+      if (isfinite(norm_t) && isfinite(rs) && isfinite(val_hat)) {
+        const device half4* bd4 = (const device half4*)(bounds + (row0 + n) * 8u);
+        const device float4* mt4 = (const device float4*)mt;
+        const float4 b0 = float4(bd4[0]), b1 = float4(bd4[1]);
+        const float4 m0 = mt4[0], m1 = mt4[1];
+        float err = 0x1p-19f;
+        err += b0[0] * m0[0]; err += b0[1] * m0[1]; err += b0[2] * m0[2]; err += b0[3] * m0[3];
+        err += b1[0] * m1[0]; err += b1[1] * m1[1]; err += b1[2] * m1[2]; err += b1[3] * m1[3];
+        kr = plane_key(bfloat((val_hat + err) * norm_t));
+        sr = plane_key(bfloat(val_hat * norm_t));
+      } else {
+        kr = 0xffffu;
+      }
+      tg_key[m][n] = ushort(kr);
+      tg_seed[m][n] = ushort(sr);
+    }
+  }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+{
+  const uint t = tid >> 4u;
+  const uint lt = tid & 15u;
+  const uint tile = (row0 >> 2u) + lt;
+  if (tile * 4u < uint(LIMIT)) {
+    const uint base_n = lt * 4u;
+    ushort k0 = metal::max(tg_key[t][base_n], tg_key[t][base_n + 1u]);
+    ushort k1 = metal::max(tg_key[t][base_n + 2u], tg_key[t][base_n + 3u]);
+    limits[tile * 8u + t] = metal::max(k0, k1);
+  } else {
+    limits[tile * 8u + t] = 0;
+  }
+}
+if (tid < 8u) {
+  const uint t = tid;
+  uint best_w = 0u;
+  for (uint lt = 0; lt < 16u; ++lt) {
+    const uint tile = (row0 >> 2u) + lt;
+    if (tile * 4u < uint(LIMIT)) {
+      const uint base_n = lt * 4u;
+      uint s0 = metal::max(uint(tg_seed[t][base_n]), uint(tg_seed[t][base_n + 1u]));
+      uint s1 = metal::max(uint(tg_seed[t][base_n + 2u]), uint(tg_seed[t][base_n + 3u]));
+      uint sm = metal::max(s0, s1);
+      best_w = metal::max(best_w, (sm << 16) | (65535u - tile));
+    }
+  }
+  part_best[tg * 8u + t] = best_w;
+}
+"""
 private struct Wide {
 let pair8: Pair8
 let terms: MLXFast.MLXFastKernel.Launch
@@ -2473,33 +2478,33 @@ private static let wideTermsSource = Qwen4ExpWideWindows.edited(termsPair8NAXSou
 private static let fourSeedsKernel: MLXFast.MLXFastKernel? = {
 guard let suffix = seedV3Source.range(of: "const uint tile =") else { return nil }
 let start = """
-        const uint plane = threadgroup_position_in_grid.y;
-        auto terms = all_terms + plane * 8u * 8u * 288u;
-        auto part_best = best + plane * 8u * uint(PART_COUNT);
-        auto seed_tokens = hints + plane * 8u;
-        auto seeds = bars + plane * 8u;
-        const uint tid = thread_position_in_threadgroup.x;
-        const uint sg = simdgroup_index_in_threadgroup;
-        const uint lane = thread_index_in_simdgroup;
-        const uint first = threadgroup_position_in_grid.z * 4u;
-        threadgroup uint winners[4][8];
-        uint4 hi0 = 0u;
-        for (uint i = tid; i < uint(PART_COUNT); i += 256u) {
-          hi0 = metal::max(hi0, *(const device uint4*)(part_best + i * 8u + first + 0u));
-        }
-        const uint key0 = simd_max(hi0[0]);
-        if (lane == 0u) winners[0][sg] = key0;
-        const uint key1 = simd_max(hi0[1]);
-        if (lane == 0u) winners[1][sg] = key1;
-        const uint key2 = simd_max(hi0[2]);
-        if (lane == 0u) winners[2][sg] = key2;
-        const uint key3 = simd_max(hi0[3]);
-        if (lane == 0u) winners[3][sg] = key3;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg >= 4u) return;
-        const uint t = first + sg;
-        const uint tw = simd_max(lane < 8u ? winners[sg][lane] : 0u);
-        """
+const uint plane = threadgroup_position_in_grid.y;
+auto terms = all_terms + plane * 8u * 8u * 288u;
+auto part_best = best + plane * 8u * uint(PART_COUNT);
+auto seed_tokens = hints + plane * 8u;
+auto seeds = bars + plane * 8u;
+const uint tid = thread_position_in_threadgroup.x;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const uint first = threadgroup_position_in_grid.z * 4u;
+threadgroup uint winners[4][8];
+uint4 hi0 = 0u;
+for (uint i = tid; i < uint(PART_COUNT); i += 256u) {
+  hi0 = metal::max(hi0, *(const device uint4*)(part_best + i * 8u + first + 0u));
+}
+const uint key0 = simd_max(hi0[0]);
+if (lane == 0u) winners[0][sg] = key0;
+const uint key1 = simd_max(hi0[1]);
+if (lane == 0u) winners[1][sg] = key1;
+const uint key2 = simd_max(hi0[2]);
+if (lane == 0u) winners[2][sg] = key2;
+const uint key3 = simd_max(hi0[3]);
+if (lane == 0u) winners[3][sg] = key3;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (sg >= 4u) return;
+const uint t = first + sg;
+const uint tw = simd_max(lane < 8u ? winners[sg][lane] : 0u);
+"""
 return MLXFast.metalKernel(
 name: "qwen4_plane_seeds_four_positions",
 inputNames: ["all_terms", "best", "hints", "w", "scales", "biases"],
@@ -2514,13 +2519,13 @@ name: "qwen4_plane_seeds32",
 inputNames: ["all_terms", "best", "hints", "w", "scales", "biases"],
 outputNames: ["bars"],
             source: """
-                const uint plane = threadgroup_position_in_grid.y;
-                auto terms = all_terms + plane * 8u * 8u * 288u;
-                auto part_best = best + plane * 8u * uint(PART_COUNT);
-                auto seed_tokens = hints + plane * 8u;
-                auto seeds = bars + plane * 8u;
+const uint plane = threadgroup_position_in_grid.y;
+auto terms = all_terms + plane * 8u * 8u * 288u;
+auto part_best = best + plane * 8u * uint(PART_COUNT);
+auto seed_tokens = hints + plane * 8u;
+auto seeds = bars + plane * 8u;
 
-                """ + (seed ?? seedV3Source),
+""" + (seed ?? seedV3Source),
 header: headerV3, ensureRowContiguous: true)
 }()
 // Leave the previously checked single-SIMD and split implementations
@@ -2528,100 +2533,100 @@ header: headerV3, ensureRowContiguous: true)
 private static let useWidePairRescue = k2RescueSplit
     && ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_WIDE_PAIR_RESCUE"] != "0"
 private static let widePairRescueHeader = """
-        // One or two requested positions share four physical weight rows.
-        // Three bytes encode four 6-bit weights. Mask the six fragments of
-        // these same bytes directly, in the order consumed by plane_dot.
-        template <typename T, int B>
-        inline void plane_compact(const device uint* w, const device T* scales, const device T* biases,
-                                  const device float* terms, uint tile, uint a, uint b, uint lane,
-                                  thread float (&r0)[4], thread float (&r1)[4]) {
-          const device ushort* base = (const device ushort*)w + tile * 4u * 768u + lane * 3u;
-          for (uint k = 0; k < 8; ++k) {
-            const device float* x0 = terms + (a * 8u + k) * 288u;
-            const device float* x1 = terms + (b * 8u + k) * 288u;
-            float xt[8], yt[8];
-            _Pragma("clang loop unroll(full)") for (uint i = 0; i < 8; ++i) {
-              xt[i] = x0[8u * lane + i];
-              if constexpr (B == 2) yt[i] = x1[8u * lane + i];
-            }
-            plane_scale(xt);
-            if constexpr (B == 2) plane_scale(yt);
-            const float sum0 = x0[256u + lane];
-            const float sum1 = (B == 2) ? x1[256u + lane] : 0.0f;
-            _Pragma("clang loop unroll(full)") for (uint r = 0; r < 4; ++r) {
-              const device ushort* v = base + k * 96u + r * 768u;
-              float wf[12];
-              plane_fragments_raw(v, wf);
-              const uint ix = (tile * 4u + r) * 32u + k * 4u + lane / 8u;
-              const float scale = float(scales[ix]), bias = float(biases[ix]);
-              r0[r] += plane_dot(wf, xt, scale, bias, sum0);
-              if constexpr (B == 2) r1[r] += plane_dot(wf, yt, scale, bias, sum1);
-            }
-          }
-        }
-        template <typename T, int N>
-        inline void plane_compact_store(device atomic_uint* out, uint threshold, uint tile,
-                                        uint pos, uint lane, int count, thread float (&partial)[4]) {
-          const T value = T(qwen4_lane_sum<4>(partial, lane));
-          if (int(lane) < count) {
-            if (!plane_finite(value)) {
-              atomic_store_explicit(&out[4u * uint(N) + pos], 1u, memory_order_relaxed);
-            } else {
-              const uint key = plane_key(value);
-              if (key >= threshold) {
-                const uint id = tile * 4u + lane;
-                atomic_fetch_max_explicit(&out[pos * 4u + (id >> 16)], (key << 16) | (65535u - (id & 65535u)),
-                                          memory_order_relaxed);
-              }
-            }
-          }
-        }
-        """
+// One or two requested positions share four physical weight rows.
+// Three bytes encode four 6-bit weights. Mask the six fragments of
+// these same bytes directly, in the order consumed by plane_dot.
+template <typename T, int B>
+inline void plane_compact(const device uint* w, const device T* scales, const device T* biases,
+                          const device float* terms, uint tile, uint a, uint b, uint lane,
+                          thread float (&r0)[4], thread float (&r1)[4]) {
+  const device ushort* base = (const device ushort*)w + tile * 4u * 768u + lane * 3u;
+  for (uint k = 0; k < 8; ++k) {
+    const device float* x0 = terms + (a * 8u + k) * 288u;
+    const device float* x1 = terms + (b * 8u + k) * 288u;
+    float xt[8], yt[8];
+    _Pragma("clang loop unroll(full)") for (uint i = 0; i < 8; ++i) {
+      xt[i] = x0[8u * lane + i];
+      if constexpr (B == 2) yt[i] = x1[8u * lane + i];
+    }
+    plane_scale(xt);
+    if constexpr (B == 2) plane_scale(yt);
+    const float sum0 = x0[256u + lane];
+    const float sum1 = (B == 2) ? x1[256u + lane] : 0.0f;
+    _Pragma("clang loop unroll(full)") for (uint r = 0; r < 4; ++r) {
+      const device ushort* v = base + k * 96u + r * 768u;
+      float wf[12];
+      plane_fragments_raw(v, wf);
+      const uint ix = (tile * 4u + r) * 32u + k * 4u + lane / 8u;
+      const float scale = float(scales[ix]), bias = float(biases[ix]);
+      r0[r] += plane_dot(wf, xt, scale, bias, sum0);
+      if constexpr (B == 2) r1[r] += plane_dot(wf, yt, scale, bias, sum1);
+    }
+  }
+}
+template <typename T, int N>
+inline void plane_compact_store(device atomic_uint* out, uint threshold, uint tile,
+                                uint pos, uint lane, int count, thread float (&partial)[4]) {
+  const T value = T(qwen4_lane_sum<4>(partial, lane));
+  if (int(lane) < count) {
+    if (!plane_finite(value)) {
+      atomic_store_explicit(&out[4u * uint(N) + pos], 1u, memory_order_relaxed);
+    } else {
+      const uint key = plane_key(value);
+      if (key >= threshold) {
+        const uint id = tile * 4u + lane;
+        atomic_fetch_max_explicit(&out[pos * 4u + (id >> 16)], (key << 16) | (65535u - (id & 65535u)),
+                                  memory_order_relaxed);
+      }
+    }
+  }
+}
+"""
 private static let widePairRescueBody = """
-        static_assert(TC == 3 || TC == 4 || TC == 8, "Invalid number of rescue positions");
-        const uint lane = thread_index_in_simdgroup;
-        const uint k2_sg = simdgroup_index_in_threadgroup;
-        const uint first = threadgroup_position_in_grid.z * 32u;
-        uint wanted = 0u;
-        if ((first + lane) * 4u < uint(LIMIT)) {
-          for (int t = 0; t < TC; ++t) {
-            if (uint(limits[(first + lane) * uint(TC) + uint(t)]) >= seeds[t]) wanted |= 1u << t;
-          }
-        }
-        uint hits = simd_or(wanted != 0u ? 1u << lane : 0u);
-        if (hits == 0u) return;
-        if (lane == 0u && k2_sg == 0u) {
-          atomic_fetch_add_explicit(&state[TC * 5], popcount(hits), memory_order_relaxed);
-        }
-        // Two groups for 3/4 rows, four for 8 rows. A single group owns each
-        // tile and each pair is visited in ascending token order.
-        uint k2_rank = 0u;
-        while (hits != 0u) {
-          const uint at = ctz(hits);
-          hits &= hits - 1u;
-          if ((k2_rank++ & (TC == 8 ? 3u : 1u)) != k2_sg) continue;
-          const uint tile = first + at;
-          const uint open = simd_shuffle(wanted, ushort(at));
-          const int ids = metal::min(4, LIMIT - int(tile) * 4);
-          uint mask = open;
-          while (mask != 0u) {
-            const uint a = ctz(mask);
-            mask &= mask - 1u;
-            const uint b = mask != 0u ? ctz(mask) : a;
-            float u[4] = {}, v[4] = {};
-            if (mask == 0u) {
-              plane_compact<T, 1>(w, scales, biases, terms, tile, a, a, lane, u, v);
-            } else {
-              plane_compact<T, 2>(w, scales, biases, terms, tile, a, b, lane, u, v);
-            }
-            plane_compact_store<T, TC>(state, seeds[a], tile, a, lane, ids, u);
-            if (mask != 0u) {
-              plane_compact_store<T, TC>(state, seeds[b], tile, b, lane, ids, v);
-              mask &= mask - 1u;
-            }
-          }
-        }
-        """
+static_assert(TC == 3 || TC == 4 || TC == 8, "Invalid number of rescue positions");
+const uint lane = thread_index_in_simdgroup;
+const uint k2_sg = simdgroup_index_in_threadgroup;
+const uint first = threadgroup_position_in_grid.z * 32u;
+uint wanted = 0u;
+if ((first + lane) * 4u < uint(LIMIT)) {
+  for (int t = 0; t < TC; ++t) {
+    if (uint(limits[(first + lane) * uint(TC) + uint(t)]) >= seeds[t]) wanted |= 1u << t;
+  }
+}
+uint hits = simd_or(wanted != 0u ? 1u << lane : 0u);
+if (hits == 0u) return;
+if (lane == 0u && k2_sg == 0u) {
+  atomic_fetch_add_explicit(&state[TC * 5], popcount(hits), memory_order_relaxed);
+}
+// Two groups for 3/4 rows, four for 8 rows. A single group owns each
+// tile and each pair is visited in ascending token order.
+uint k2_rank = 0u;
+while (hits != 0u) {
+  const uint at = ctz(hits);
+  hits &= hits - 1u;
+  if ((k2_rank++ & (TC == 8 ? 3u : 1u)) != k2_sg) continue;
+  const uint tile = first + at;
+  const uint open = simd_shuffle(wanted, ushort(at));
+  const int ids = metal::min(4, LIMIT - int(tile) * 4);
+  uint mask = open;
+  while (mask != 0u) {
+    const uint a = ctz(mask);
+    mask &= mask - 1u;
+    const uint b = mask != 0u ? ctz(mask) : a;
+    float u[4] = {}, v[4] = {};
+    if (mask == 0u) {
+      plane_compact<T, 1>(w, scales, biases, terms, tile, a, a, lane, u, v);
+    } else {
+      plane_compact<T, 2>(w, scales, biases, terms, tile, a, b, lane, u, v);
+    }
+    plane_compact_store<T, TC>(state, seeds[a], tile, a, lane, ids, u);
+    if (mask != 0u) {
+      plane_compact_store<T, TC>(state, seeds[b], tile, b, lane, ids, v);
+      mask &= mask - 1u;
+    }
+  }
+}
+"""
 private static let useNarrowPairRescue = k2RescueSplit
     && ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_NARROW_PAIR_RESCUE"] != "0"
 
@@ -2642,13 +2647,13 @@ name: pair ? "qwen4_plane_rescue_pairs" : "qwen4_plane_rescue32",
 inputNames: ["all_terms", "bounds", "bars", "w", "scales", "biases"],
 outputNames: ["states"],
             source: """
-                const uint plane = threadgroup_position_in_grid.y;
-                auto terms = all_terms + plane * 8u * 8u * 288u;
-                auto limits = bounds + plane * 8u * uint(LT);
-                auto seeds = bars + plane * 8u;
-                auto state = states + plane * 41u;
+const uint plane = threadgroup_position_in_grid.y;
+auto terms = all_terms + plane * 8u * 8u * 288u;
+auto limits = bounds + plane * 8u * uint(LT);
+auto seeds = bars + plane * 8u;
+auto state = states + plane * 41u;
 
-                """ + body,
+""" + body,
 header: prelude, ensureRowContiguous: true, atomicOutputs: true)
 }()
 private static func wideSeedsRescueLaunches(rows: Int, limit: Int, pc: Int, limTiles: Int, grouped: Bool = false)
@@ -2683,19 +2688,19 @@ header: headerV3, ensureRowContiguous: true)
 let merge = MLXFast.metalKernel(
 name: "qwen4_plane_merge\(rows)", inputNames: ["states"], outputNames: ["tokens", "flags"],
             source: """
-                const uint i = thread_position_in_grid.x, t = i & 7u;
-                auto state = states + (i >> 3u) * 41u;
-                uint best = 0, id = 0;
-                for (uint s = 0; s < 4; ++s) {
-                  const uint word = state[t * 4u + s];
-                  if ((word >> 16) > best) {
-                    best = word >> 16;
-                    id = s * 65536u + (65535u - (word & 65535u));
-                  }
-                }
-                tokens[i] = int(id);
-                flags[i] = int(state[32u + t]);
-                """, ensureRowContiguous: true)
+const uint i = thread_position_in_grid.x, t = i & 7u;
+auto state = states + (i >> 3u) * 41u;
+uint best = 0, id = 0;
+for (uint s = 0; s < 4; ++s) {
+  const uint word = state[t * 4u + s];
+  if ((word >> 16) > best) {
+    best = word >> 16;
+    id = s * 65536u + (65535u - (word & 65535u));
+  }
+}
+tokens[i] = int(id);
+flags[i] = int(state[32u + t]);
+""", ensureRowContiguous: true)
 let sg4 = rows == 96 && wideSingleEnabled && compactScan96
 let sg8 = rows > 32 && wideSingleEnabled && !sg4, threads = sg8 ? 256 : 128
 let baseScan = (sg4 ? scanWideSG4Kernel : sg8 ? scanWideSG8Kernel : (rows == 96 ? scanWide96Kernel : scanWideNAXFP4Kernel)).prepare(
@@ -2730,7 +2735,11 @@ concatenated(probes8[(g * planes) ..< ((g + 1) * planes)], axis: 1)
 let current: Bank = { var b = bank; b.wide = wide; return b }()
 let faster = groups > 0 && ((try? withError { error -> Bool in
 let r = try Qwen4ExpKernelChoice.preferAlternative(
-"plane head wide \(rows) direct vs \(rows % 32 == 0 ? "32-row slices" : "chunks")", outputs: 2, trials: 12, cutoff: 0.985
+// With an INT8 screen installed the 104-row direct launch is another kernel: its own (unpinned) label, so the FP4
+// pin ("plane head wide 104 direct vs chunks": false) does not decide for it. 64/96/128 keep their pinned labels:
+// an INT8 screen is installed only where it beat that same direct launch.
+"plane head wide \(rows) direct\(rows % 32 != 0 && i8Screen(rows) != nil ? " i8" : "") vs \(rows % 32 == 0 ? "32-row slices" : "chunks")",
+outputs: 2, trials: 12, cutoff: 0.985
 ) { alt, i in
 guard let r = serveWide(current, inputs[i % groups], seedTokens: nil, direct: alt) else { return [] }
 return [r.tokens, r.nonFinite]
@@ -2738,10 +2747,10 @@ return [r.tokens, r.nonFinite]
 try error.check()
 return r
 }) ?? false)
-if !faster { wide[rows] = nil }
+if !faster { wide[rows] = nil; i8Drop(rows) }
 let scanTag = rows > 32 ? " scan=\(scanWideLabel(rows))" : ""
 Qwen4ExpWideWindows.report(
-"plane head wide \(rows) serve", faster ? "direct\(scanTag)" : "slices")
+"plane head wide \(rows) serve", faster ? "direct\(scanTag)\(i8Screen(rows) != nil ? " i8" : "")" : "slices")
 }
 return wide
 }
@@ -2809,6 +2818,9 @@ runSeeds: tuned.seeds, rescue: tuned.rescue, merge: wide.merge, rows: rows)
 } else {
 out[rows] = wide
 }
+if i8Enabled, rows == 104 || rows == 128, let served = out[rows] {
+prepareI8(served, rows: rows, sources: sources, probes8: probes8, limit: limit)
+}
 }
 let scanTag = rows > 32 ? " scan=\(scanWideLabel(rows))" : ""
 Qwen4ExpWideWindows.report(
@@ -2840,79 +2852,79 @@ head = head.replacingOccurrences(of: old, with: new)
 let epi: String
 if tileN == 64 && simdgroups == 4 {
             epi = """
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                {
-                  const uint t = tid >> 4u;
-                  const uint lt = tid & 15u;
-                  const uint tile = (row0 >> 2u) + lt;
-                  uint best_w = 0u;
-                  if (tile * 4u < uint(LIMIT)) {
-                    const uint base_n = lt * 4u;
-                    const ushort k0 = metal::max(tg_key[t][base_n], tg_key[t][base_n + 1u]);
-                    const ushort k1 = metal::max(tg_key[t][base_n + 2u], tg_key[t][base_n + 3u]);
-                    limits[tile * 8u + t] = metal::max(k0, k1);
-                    const uint s0 = metal::max(uint(tg_seed[t][base_n]), uint(tg_seed[t][base_n + 1u]));
-                    const uint s1 = metal::max(uint(tg_seed[t][base_n + 2u]), uint(tg_seed[t][base_n + 3u]));
-                    best_w = (metal::max(s0, s1) << 16) | (65535u - tile);
-                  } else {
-                    limits[tile * 8u + t] = 0;
-                  }
-                  best_w = metal::max(best_w, simd_shuffle_xor(best_w, 8));
-                  best_w = metal::max(best_w, simd_shuffle_xor(best_w, 4));
-                  best_w = metal::max(best_w, simd_shuffle_xor(best_w, 2));
-                  best_w = metal::max(best_w, simd_shuffle_xor(best_w, 1));
-                  if (lt == 0u) part_best[tg * 8u + t] = best_w;
-                }
-                """
+threadgroup_barrier(mem_flags::mem_threadgroup);
+{
+  const uint t = tid >> 4u;
+  const uint lt = tid & 15u;
+  const uint tile = (row0 >> 2u) + lt;
+  uint best_w = 0u;
+  if (tile * 4u < uint(LIMIT)) {
+    const uint base_n = lt * 4u;
+    const ushort k0 = metal::max(tg_key[t][base_n], tg_key[t][base_n + 1u]);
+    const ushort k1 = metal::max(tg_key[t][base_n + 2u], tg_key[t][base_n + 3u]);
+    limits[tile * 8u + t] = metal::max(k0, k1);
+    const uint s0 = metal::max(uint(tg_seed[t][base_n]), uint(tg_seed[t][base_n + 1u]));
+    const uint s1 = metal::max(uint(tg_seed[t][base_n + 2u]), uint(tg_seed[t][base_n + 3u]));
+    best_w = (metal::max(s0, s1) << 16) | (65535u - tile);
+  } else {
+    limits[tile * 8u + t] = 0;
+  }
+  best_w = metal::max(best_w, simd_shuffle_xor(best_w, 8));
+  best_w = metal::max(best_w, simd_shuffle_xor(best_w, 4));
+  best_w = metal::max(best_w, simd_shuffle_xor(best_w, 2));
+  best_w = metal::max(best_w, simd_shuffle_xor(best_w, 1));
+  if (lt == 0u) part_best[tg * 8u + t] = best_w;
+}
+"""
 } else if tileN == 128 && simdgroups == 8 {
             epi = """
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                {
-                  const uint t = tid >> 5u;
-                  const uint lt = tid & 31u;
-                  const uint tile = (row0 >> 2u) + lt;
-                  uint best_w = 0u;
-                  if (tile * 4u < uint(LIMIT)) {
-                    const uint base_n = lt * 4u;
-                    const ushort k0 = metal::max(tg_key[t][base_n], tg_key[t][base_n + 1u]);
-                    const ushort k1 = metal::max(tg_key[t][base_n + 2u], tg_key[t][base_n + 3u]);
-                    limits[tile * 8u + t] = metal::max(k0, k1);
-                    const uint s0 = metal::max(uint(tg_seed[t][base_n]), uint(tg_seed[t][base_n + 1u]));
-                    const uint s1 = metal::max(uint(tg_seed[t][base_n + 2u]), uint(tg_seed[t][base_n + 3u]));
-                    best_w = (metal::max(s0, s1) << 16) | (65535u - tile);
-                  } else {
-                    limits[tile * 8u + t] = 0;
-                  }
-                  best_w = simd_max(best_w);
-                  if (lt == 0u) part_best[tg * 8u + t] = best_w;
-                }
-                """
+threadgroup_barrier(mem_flags::mem_threadgroup);
+{
+  const uint t = tid >> 5u;
+  const uint lt = tid & 31u;
+  const uint tile = (row0 >> 2u) + lt;
+  uint best_w = 0u;
+  if (tile * 4u < uint(LIMIT)) {
+    const uint base_n = lt * 4u;
+    const ushort k0 = metal::max(tg_key[t][base_n], tg_key[t][base_n + 1u]);
+    const ushort k1 = metal::max(tg_key[t][base_n + 2u], tg_key[t][base_n + 3u]);
+    limits[tile * 8u + t] = metal::max(k0, k1);
+    const uint s0 = metal::max(uint(tg_seed[t][base_n]), uint(tg_seed[t][base_n + 1u]));
+    const uint s1 = metal::max(uint(tg_seed[t][base_n + 2u]), uint(tg_seed[t][base_n + 3u]));
+    best_w = (metal::max(s0, s1) << 16) | (65535u - tile);
+  } else {
+    limits[tile * 8u + t] = 0;
+  }
+  best_w = simd_max(best_w);
+  if (lt == 0u) part_best[tg * 8u + t] = best_w;
+}
+"""
 } else if tileN == 256 && simdgroups == 8 {
             epi = """
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                {
-                  const uint t = tid >> 5u;
-                  const uint lane = tid & 31u;
-                  uint best_w = 0u;
-                  for (uint h = 0u; h < 2u; ++h) {
-                    const uint lt = h * 32u + lane;
-                    const uint tile = (row0 >> 2u) + lt;
-                    if (tile * 4u < uint(LIMIT)) {
-                      const uint base_n = lt * 4u;
-                      const ushort k0 = metal::max(tg_key[t][base_n], tg_key[t][base_n + 1u]);
-                      const ushort k1 = metal::max(tg_key[t][base_n + 2u], tg_key[t][base_n + 3u]);
-                      limits[tile * 8u + t] = metal::max(k0, k1);
-                      const uint s0 = metal::max(uint(tg_seed[t][base_n]), uint(tg_seed[t][base_n + 1u]));
-                      const uint s1 = metal::max(uint(tg_seed[t][base_n + 2u]), uint(tg_seed[t][base_n + 3u]));
-                      best_w = metal::max(best_w, (metal::max(s0, s1) << 16) | (65535u - tile));
-                    } else {
-                      limits[tile * 8u + t] = 0;
-                    }
-                  }
-                  best_w = simd_max(best_w);
-                  if (lane == 0u) part_best[tg * 8u + t] = best_w;
-                }
-                """
+threadgroup_barrier(mem_flags::mem_threadgroup);
+{
+  const uint t = tid >> 5u;
+  const uint lane = tid & 31u;
+  uint best_w = 0u;
+  for (uint h = 0u; h < 2u; ++h) {
+    const uint lt = h * 32u + lane;
+    const uint tile = (row0 >> 2u) + lt;
+    if (tile * 4u < uint(LIMIT)) {
+      const uint base_n = lt * 4u;
+      const ushort k0 = metal::max(tg_key[t][base_n], tg_key[t][base_n + 1u]);
+      const ushort k1 = metal::max(tg_key[t][base_n + 2u], tg_key[t][base_n + 3u]);
+      limits[tile * 8u + t] = metal::max(k0, k1);
+      const uint s0 = metal::max(uint(tg_seed[t][base_n]), uint(tg_seed[t][base_n + 1u]));
+      const uint s1 = metal::max(uint(tg_seed[t][base_n + 2u]), uint(tg_seed[t][base_n + 3u]));
+      best_w = metal::max(best_w, (metal::max(s0, s1) << 16) | (65535u - tile));
+    } else {
+      limits[tile * 8u + t] = 0;
+    }
+  }
+  best_w = simd_max(best_w);
+  if (lane == 0u) part_best[tg * 8u + t] = best_w;
+}
+"""
 } else {
 return nil
 }
@@ -3042,32 +3054,32 @@ let tail = head.range(of: "{\n  const uint t = tid >> 4u;"),
 head.components(separatedBy: "{\n  const uint t = tid >> 4u;").count == 2
 else { return nil }
         return String(head[..<tail.lowerBound]) + """
-            for (uint t = tid >> 4u; t < uint(WD); t += 8u) {
-              const uint lt = tid & 15u;
-              const uint tile = (row0 >> 2u) + lt;
-              device ushort* lim = limits + ((t >> 3u) * uint(LT) + tile) * 8u + (t & 7u);
-              if (tile * 4u < uint(LIMIT)) {
-                const uint base_n = lt * 4u;
-                ushort k0 = metal::max(tg_key[t][base_n], tg_key[t][base_n + 1u]);
-                ushort k1 = metal::max(tg_key[t][base_n + 2u], tg_key[t][base_n + 3u]);
-                *lim = metal::max(k0, k1);
-              } else { *lim = 0; }
-            }
-            for (uint t = tid; t < uint(WD); t += 128u) {
-              uint best_w = 0u;
-              for (uint lt = 0; lt < 16u; ++lt) {
-                const uint tile = (row0 >> 2u) + lt;
-                if (tile * 4u < uint(LIMIT)) {
-                  const uint base_n = lt * 4u;
-                  uint s0 = metal::max(uint(tg_seed[t][base_n]), uint(tg_seed[t][base_n + 1u]));
-                  uint s1 = metal::max(uint(tg_seed[t][base_n + 2u]), uint(tg_seed[t][base_n + 3u]));
-                  uint sm = metal::max(s0, s1);
-                  best_w = metal::max(best_w, (sm << 16) | (65535u - tile));
-                }
-              }
-              part_best[((t >> 3u) * uint(PC) + tg) * 8u + (t & 7u)] = best_w;
-            }
-            """
+for (uint t = tid >> 4u; t < uint(WD); t += 8u) {
+  const uint lt = tid & 15u;
+  const uint tile = (row0 >> 2u) + lt;
+  device ushort* lim = limits + ((t >> 3u) * uint(LT) + tile) * 8u + (t & 7u);
+  if (tile * 4u < uint(LIMIT)) {
+    const uint base_n = lt * 4u;
+    ushort k0 = metal::max(tg_key[t][base_n], tg_key[t][base_n + 1u]);
+    ushort k1 = metal::max(tg_key[t][base_n + 2u], tg_key[t][base_n + 3u]);
+    *lim = metal::max(k0, k1);
+  } else { *lim = 0; }
+}
+for (uint t = tid; t < uint(WD); t += 128u) {
+  uint best_w = 0u;
+  for (uint lt = 0; lt < 16u; ++lt) {
+    const uint tile = (row0 >> 2u) + lt;
+    if (tile * 4u < uint(LIMIT)) {
+      const uint base_n = lt * 4u;
+      uint s0 = metal::max(uint(tg_seed[t][base_n]), uint(tg_seed[t][base_n + 1u]));
+      uint s1 = metal::max(uint(tg_seed[t][base_n + 2u]), uint(tg_seed[t][base_n + 3u]));
+      uint sm = metal::max(s0, s1);
+      best_w = metal::max(best_w, (sm << 16) | (65535u - tile));
+    }
+  }
+  part_best[((t >> 3u) * uint(PC) + tg) * 8u + (t & 7u)] = best_w;
+}
+"""
 }()
 private static let scanWideNAXFP4Kernel = MLXFast.metalKernel(
 name: "qwen4_plane_head_scan_wide_nax_fp4",
@@ -3221,23 +3233,23 @@ let reduce = tileN == 64
 : "bw = simd_max(bw);"
 let tShift = tileN == 64 ? 4 : 5, ltMask = tileN / 4 - 1
         return head + """
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint z = tid; z < uint(WD * \(tileN / 4)); z += \(thr)u) {
-              const uint t = z >> \(tShift)u, lt = z & \(ltMask)u, tile = (row0 >> 2u) + lt;
-              device ushort* lim = limits + ((t >> 3u) * uint(LT) + tile) * 8u + (t & 7u);
-              uint bw = 0u;
-              if (tile * 4u < uint(LIMIT)) {
-                const uint bn = lt * 4u;
-                *lim = metal::max(metal::max(tg_key[t][bn], tg_key[t][bn + 1u]),
-                                  metal::max(tg_key[t][bn + 2u], tg_key[t][bn + 3u]));
-                const uint sm = metal::max(metal::max(uint(tg_seed[t][bn]), uint(tg_seed[t][bn + 1u])),
-                                           metal::max(uint(tg_seed[t][bn + 2u]), uint(tg_seed[t][bn + 3u])));
-                bw = (sm << 16) | (65535u - tile);
-              } else { *lim = 0; }
-              \(reduce)
-              if (lt == 0u) part_best[((t >> 3u) * uint(PC) + tg) * 8u + (t & 7u)] = bw;
-            }
-            """
+threadgroup_barrier(mem_flags::mem_threadgroup);
+for (uint z = tid; z < uint(WD * \(tileN / 4)); z += \(thr)u) {
+  const uint t = z >> \(tShift)u, lt = z & \(ltMask)u, tile = (row0 >> 2u) + lt;
+  device ushort* lim = limits + ((t >> 3u) * uint(LT) + tile) * 8u + (t & 7u);
+  uint bw = 0u;
+  if (tile * 4u < uint(LIMIT)) {
+    const uint bn = lt * 4u;
+    *lim = metal::max(metal::max(tg_key[t][bn], tg_key[t][bn + 1u]),
+                      metal::max(tg_key[t][bn + 2u], tg_key[t][bn + 3u]));
+    const uint sm = metal::max(metal::max(uint(tg_seed[t][bn]), uint(tg_seed[t][bn + 1u])),
+                               metal::max(uint(tg_seed[t][bn + 2u]), uint(tg_seed[t][bn + 3u])));
+    bw = (sm << 16) | (65535u - tile);
+  } else { *lim = 0; }
+  \(reduce)
+  if (lt == 0u) part_best[((t >> 3u) * uint(PC) + tg) * 8u + (t & 7u)] = bw;
+}
+"""
 }
 // At 24 or 32 positions the matrix is short. Offer twice as many
 // vocabulary rows per SIMD group. Both keep the existing four-row
@@ -3247,66 +3259,66 @@ let tShift = tileN == 64 ? 4 : 5, ltMask = tileN / 4 - 1
 // column. One thread reduces four keys after a single barrier. This
 // avoids the initialization barrier and atomic maxima of the 64-tile scan.
     private static let scanWide32Columns = """
-        const uint tg = threadgroup_position_in_grid.z, row0 = tg * 32u;
-        constexpr auto desc = matmul2d_descriptor(
-            WD, 32, static_cast<int>(dynamic_extent), false, true, false,
-            matmul2d_descriptor::mode::multiply);
-        matmul2d<desc, execution_simdgroups<4>> op;
-        tensor<device half, dextents<int32_t, 2>, tensor_inline> X(
-            const_cast<device half*>(scan_x), dextents<int32_t, 2>(2048, WD));
-        typedef extents<int32_t, 2048, dynamic_extent> wext;
-        tensor<device metal_fp4_e2m1_format, wext, tensor_inline> W(
-            const_cast<device uchar*>(w_nax), wext(N_ROWS));
-        auto mW = W.slice(0, int(row0));
-        auto acc = op.template get_destination_cooperative_tensor<decltype(X), decltype(mW), float>();
-        op.run(X, mW, acc);
-        threadgroup ushort2 keys[WD][32];
-        const uint tid = thread_position_in_threadgroup.x;
-        _Pragma("clang loop unroll(full)")
-        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
-          if (acc.is_valid_element(i)) {
-            auto idx = acc.get_multidimensional_index(i);
-            const uint n = uint(idx[0]), m = uint(idx[1]);
-            if (m < uint(WD) && (row0 + n) < uint(LIMIT)) {
-              const float rs = row_scale[row0 + n], val_hat = acc[i] * rs;
-              const device float* mt = meta + m * 16u;
-              const float norm_t = mt[8u];
-              uint kr = 0xffffu, sr = 0u;
-              if (isfinite(norm_t) && isfinite(rs) && isfinite(val_hat)) {
-                const device half4* bd4 = (const device half4*)(bounds + (row0 + n) * 8u);
-                const device float4* mt4 = (const device float4*)mt;
-                const float4 b0 = float4(bd4[0]), b1 = float4(bd4[1]), m0 = mt4[0], m1 = mt4[1];
-                float err = 0x1p-19f;
-                err += b0[0] * m0[0]; err += b0[1] * m0[1]; err += b0[2] * m0[2]; err += b0[3] * m0[3];
-                err += b1[0] * m1[0]; err += b1[1] * m1[1]; err += b1[2] * m1[2]; err += b1[3] * m1[3];
-                kr = plane_key(bfloat((val_hat + err) * norm_t));
-                sr = plane_key(bfloat(val_hat * norm_t));
-              }
-              keys[m][n] = ushort2(ushort(kr), ushort(sr));
-            } else if (m < uint(WD) && n < 32u) {
-              keys[m][n] = ushort2(0);
-            }
-          }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint t = tid >> 3u; t < uint(WD); t += 16u) {
-          const uint lt = tid & 7u, tile = (row0 >> 2u) + lt;
-          device ushort* lim = limits + ((t >> 3u) * uint(LT) + tile) * 8u + (t & 7u);
-          uint best_w = 0u;
-          if (tile * 4u < uint(LIMIT)) {
-            const uint base = lt * 4u;
-            const ushort2 ka = metal::max(keys[t][base], keys[t][base + 1u]);
-            const ushort2 kb = metal::max(keys[t][base + 2u], keys[t][base + 3u]);
-            const ushort2 winner = metal::max(ka, kb);
-            *lim = winner.x;
-            best_w = (uint(winner.y) << 16) | (65535u - tile);
-          } else { *lim = 0; }
-          best_w = metal::max(best_w, simd_shuffle_xor(best_w, 4));
-          best_w = metal::max(best_w, simd_shuffle_xor(best_w, 2));
-          best_w = metal::max(best_w, simd_shuffle_xor(best_w, 1));
-          if (lt == 0u) part_best[((t >> 3u) * uint(PC) + tg) * 8u + (t & 7u)] = best_w;
-        }
-        """
+const uint tg = threadgroup_position_in_grid.z, row0 = tg * 32u;
+constexpr auto desc = matmul2d_descriptor(
+    WD, 32, static_cast<int>(dynamic_extent), false, true, false,
+    matmul2d_descriptor::mode::multiply);
+matmul2d<desc, execution_simdgroups<4>> op;
+tensor<device half, dextents<int32_t, 2>, tensor_inline> X(
+    const_cast<device half*>(scan_x), dextents<int32_t, 2>(2048, WD));
+typedef extents<int32_t, 2048, dynamic_extent> wext;
+tensor<device metal_fp4_e2m1_format, wext, tensor_inline> W(
+    const_cast<device uchar*>(w_nax), wext(N_ROWS));
+auto mW = W.slice(0, int(row0));
+auto acc = op.template get_destination_cooperative_tensor<decltype(X), decltype(mW), float>();
+op.run(X, mW, acc);
+threadgroup ushort2 keys[WD][32];
+const uint tid = thread_position_in_threadgroup.x;
+_Pragma("clang loop unroll(full)")
+for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+  if (acc.is_valid_element(i)) {
+    auto idx = acc.get_multidimensional_index(i);
+    const uint n = uint(idx[0]), m = uint(idx[1]);
+    if (m < uint(WD) && (row0 + n) < uint(LIMIT)) {
+      const float rs = row_scale[row0 + n], val_hat = acc[i] * rs;
+      const device float* mt = meta + m * 16u;
+      const float norm_t = mt[8u];
+      uint kr = 0xffffu, sr = 0u;
+      if (isfinite(norm_t) && isfinite(rs) && isfinite(val_hat)) {
+        const device half4* bd4 = (const device half4*)(bounds + (row0 + n) * 8u);
+        const device float4* mt4 = (const device float4*)mt;
+        const float4 b0 = float4(bd4[0]), b1 = float4(bd4[1]), m0 = mt4[0], m1 = mt4[1];
+        float err = 0x1p-19f;
+        err += b0[0] * m0[0]; err += b0[1] * m0[1]; err += b0[2] * m0[2]; err += b0[3] * m0[3];
+        err += b1[0] * m1[0]; err += b1[1] * m1[1]; err += b1[2] * m1[2]; err += b1[3] * m1[3];
+        kr = plane_key(bfloat((val_hat + err) * norm_t));
+        sr = plane_key(bfloat(val_hat * norm_t));
+      }
+      keys[m][n] = ushort2(ushort(kr), ushort(sr));
+    } else if (m < uint(WD) && n < 32u) {
+      keys[m][n] = ushort2(0);
+    }
+  }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+for (uint t = tid >> 3u; t < uint(WD); t += 16u) {
+  const uint lt = tid & 7u, tile = (row0 >> 2u) + lt;
+  device ushort* lim = limits + ((t >> 3u) * uint(LT) + tile) * 8u + (t & 7u);
+  uint best_w = 0u;
+  if (tile * 4u < uint(LIMIT)) {
+    const uint base = lt * 4u;
+    const ushort2 ka = metal::max(keys[t][base], keys[t][base + 1u]);
+    const ushort2 kb = metal::max(keys[t][base + 2u], keys[t][base + 3u]);
+    const ushort2 winner = metal::max(ka, kb);
+    *lim = winner.x;
+    best_w = (uint(winner.y) << 16) | (65535u - tile);
+  } else { *lim = 0; }
+  best_w = metal::max(best_w, simd_shuffle_xor(best_w, 4));
+  best_w = metal::max(best_w, simd_shuffle_xor(best_w, 2));
+  best_w = metal::max(best_w, simd_shuffle_xor(best_w, 1));
+  if (lt == 0u) part_best[((t >> 3u) * uint(PC) + tg) * 8u + (t & 7u)] = best_w;
+}
+"""
 // Sixteen vocabulary rows mean four adjacent quartets, hence four
 // cooperating lanes per token. The last two exchanges still select
 // the same first maximum. Keep the scan and its seed launch together
@@ -3476,21 +3488,422 @@ Qwen4ExpWideWindows.report("plane head wide \(wide.rows) scan", "winner=\(bestLa
 return bestLabel == initial ? nil : best
 }
     private static let mergePair8Source = """
-        const uint t = thread_position_in_grid.x;
-        uint best = 0, id = 0;
-        for (uint s = 0; s < 4; ++s) {
-          const uint word = state[t * 4 + s];
-          if ((word >> 16) > best) {
-            best = word >> 16;
-            id = s * 65536u + (65535u - (word & 65535u));
-          }
-        }
-        if (t < 4u) {
-          tokens_a[t] = int(id);
-          flags_a[t] = int(state[32u + t]);
-        } else {
-          tokens_b[t - 4u] = int(id);
-          flags_b[t - 4u] = int(state[32u + t]);
-        }
-        """
+const uint t = thread_position_in_grid.x;
+uint best = 0, id = 0;
+for (uint s = 0; s < 4; ++s) {
+  const uint word = state[t * 4 + s];
+  if ((word >> 16) > best) {
+    best = word >> 16;
+    id = s * 65536u + (65535u - (word & 65535u));
+  }
+}
+if (t < 4u) {
+  tokens_a[t] = int(id);
+  flags_a[t] = int(state[32u + t]);
+} else {
+  tokens_b[t - 4u] = int(id);
+  flags_b[t - 4u] = int(state[32u + t]);
+}
+"""
+}
+
+// MARK: INT8 x INT8 wide screen in eight column blocks
+// `DARKBLOOM_QWEN4_HEAD_INT8_SCREEN=1` on a machine with at least 96 GiB (`=force`: any machine, lab only; `=0`: off): W104 and W128
+// windows screen with INT8 x INT8 products of the head re-encoded per 4-row tile at load (+510.9 MB). The columns go through in eight blocks
+// of 256, each with its own scale per window row, so that a large channel costs precision in its own block only. Whole-number products
+// are exact in any order. A limit adds, block by block (Cauchy-Schwarz), what both re-encodings leave out, the FP32 combination, and the
+// rounding of the 6-bit head itself: the head adds each lane's inputs in bf16 before a bias is applied, and that rounding is measured
+// for every window and charged against the norm of the biases. The scan writes each tile's largest screened value and one limit per part
+// of 64 rows, from the largest norms in the part. The rescue opens the parts whose limit reaches the bar, tests their tiles one by one
+// with the tile's own norms, and scores the tiles that remain with the head's own arithmetic, so tokens and flags are the full head's.
+// Each width serves only after its tokens and flags equal the FP4 screen's on every probe and it wins a load race.
+extension Qwen4ExpPlaneHead {
+/// `DARKBLOOM_QWEN4_HEAD_INT8_SCREEN`, else `DARKBLOOM_QWEN4_PLANE_HEAD_I8`. `1`, `true`, `on`, `yes`: on, with at least 96 GiB;
+/// `force`: on any machine (lab); anything else: off. Neither set: `i8DefaultOn`, with at least 96 GiB.
+static let i8DefaultOn = true
+static let i8Mode: String = {
+    let read = { (k: String) in Qwen4ExpEnvironment.snapshot[k]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+    guard let v = read("DARKBLOOM_QWEN4_HEAD_INT8_SCREEN") ?? read("DARKBLOOM_QWEN4_PLANE_HEAD_I8") else { return i8DefaultOn ? "1" : "0" }
+    return ["1", "true", "on", "yes"].contains(v) ? "1" : (v == "force" ? v : "0")
+}()
+static let i8Enabled: Bool = i8Mode == "force"
+    || (i8Mode == "1" && ProcessInfo.processInfo.physicalMemory >= (96 << 30))
+private struct WideI8 {
+/// Codes, tile scales, limits of what each block of a tile's rows leaves out, norms of their codes or biases, and the largest of both
+/// norms in each part of 64 rows.
+let tables: [MLXArray]
+let terms: MLXFast.MLXFastKernel.Launch
+let scan: MLXFast.MLXFastKernel.Launch
+/// The seeds and merge behind this screen. The seeds read one winner a part, so they are launched for this scan's own parts of
+/// 64 rows, not for those of the FP4 tile that won at load.
+let tail: Wide
+/// Opens parts, then tiles, then scores them.
+let rescue: MLXFast.MLXFastKernel.Launch
+/// Tokens, flags and the merged state, as `Wide.run`; empty when a launch did not return all its outputs.
+func run(_ mixed: MLXArray, _ sources: [MLXArray], seedTokens: MLXArray?) -> [MLXArray] {
+guard tables.count == 5, sources.count == 3 else { return [] }
+let p = terms([mixed])  // terms, codes, meta, block scales, what the codes and the lane sums leave out
+guard p.count == 5 else { return [] }
+let r = scan([p[1], p[2], tables[0], tables[1], tables[4], p[3], p[4]])  // largest values, seed tiles, part limits
+guard r.count == 3 else { return [] }
+let hint = seedTokens.flatMap { $0.dtype == .int32 && $0.size == tail.rows ? $0.reshaped([tail.rows]) : nil }
+let ids = Route.normalizedSeeds(hint, rows: tail.rows)
+guard let bar = tail.runSeeds([p[0], r[1], ids] + sources).first,
+let state = rescue([p[0], r[0], r[2], bar, p[2], p[4], tables[2], tables[3]] + sources).first
+else { return [] }
+let out = tail.merge([state])
+return out.count == 2 ? [out[0], out[1], state] : []
+}
+}
+private static let i8Lock = NSLock()
+nonisolated(unsafe) private static var i8Screens: [Int: WideI8] = [:]
+nonisolated(unsafe) private static var i8Tables: [MLXArray]? = nil
+private static func i8Screen(_ width: Int) -> WideI8? { i8Lock.withLock { i8Screens[width] } }
+/// The screens belong to the head and limit they were packed from: a new `prepare` starts without them.
+private static func i8Reset() { i8Lock.withLock { i8Screens = [:]; i8Tables = nil } }
+/// A width that lost its direct race serves slices or chunks and never reads its INT8 screen: drop the screen, and
+/// the packed head (+510.9 MB) with the last one.
+private static func i8Drop(_ width: Int) {
+i8Lock.withLock { if i8Screens.removeValue(forKey: width) != nil, i8Screens.isEmpty { i8Tables = nil } }
+}
+private static let i8PackKernel = MLXFast.metalKernel(
+name: "qwen4_plane_head_i8_pack", inputNames: ["w", "scales", "biases"],
+outputNames: ["w8", "tile_alpha", "rb", "cn"], source: """
+const uint lane = thread_position_in_threadgroup.x;
+const uint block = thread_position_in_threadgroup.y & 7u, sub = thread_position_in_threadgroup.y >> 3u;  // 32 SIMD groups: 4 rows x 8 blocks
+const uint tile = threadgroup_position_in_grid.z, row = tile * 4u + sub;
+threadgroup float tg_m[32], tg_r[32], tg_c[32];
+const device ushort* src = (const device ushort*)w + row * 768u + block * 96u + lane * 3u;
+const ulong bits = ulong(src[0]) | (ulong(src[1]) << 16) | (ulong(src[2]) << 32);
+const uint idx = row * 32u + block * 4u + (lane >> 3u);
+const float s_raw = float(scales[idx]), b_raw = float(biases[idx]);
+float wx[8];
+float lmax = 0.0f;
+for (uint i = 0; i < 8; ++i) {
+  const uint q = uint(bits >> (6 * i)) & 63u;
+  wx[i] = float(q) * s_raw + b_raw;
+  lmax = metal::max(lmax, metal::abs(wx[i]));
+}
+lmax = simd_max(lmax);
+if (lane == 0u) tg_m[sub * 8u + block] = lmax;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+float am = tg_m[0];
+for (uint k = 1; k < 32; ++k) am = metal::max(am, tg_m[k]);
+const float alpha = am > 0.0f ? am / 127.0f : 1.0f;
+float rest = 0.0f, hi_sq = 0.0f, cc = 0.0f, size = 0.0f;
+const float bb = simd_sum(b_raw * b_raw);  // each bias times its lanes' sums: eight lanes a bias
+uint lo4 = 0u, hi4 = 0u;
+for (uint i = 0; i < 8; ++i) {
+  const float c = metal::clamp(metal::rint(wx[i] / alpha), -127.0f, 127.0f);
+  const float ap = alpha * c, d = wx[i] - ap;
+  rest += d * d;
+  hi_sq += ap * ap;
+  cc += c * c;
+  const float a2 = 63.0f * metal::abs(s_raw) + metal::abs(b_raw);
+  size += a2 * a2;
+  const uint byte = uint(int(c)) & 0xffu;
+  if (i < 4u) lo4 |= byte << (8u * i); else hi4 |= byte << (8u * (i - 4u));
+}
+*(device uint2*)(w8 + row * 2048u + block * 256u + lane * 8u) = uint2(lo4, hi4);
+if (lane == 0u && block == 0u && sub == 0u) tile_alpha[tile] = alpha;
+rest = simd_sum(rest);
+hi_sq = simd_sum(hi_sq);
+cc = simd_sum(cc);
+size = simd_sum(size);
+if (lane == 0u) {
+  const float hn = metal::sqrt(hi_sq);
+  tg_r[sub * 8u + block] = (metal::sqrt(rest) + hn * (0x1p-10f + 0x1p-19f) + metal::sqrt(size) * 0x1p-12f) * (1.0f + 0x1p-9f);
+  tg_c[sub * 8u + block] = metal::max(alpha * metal::sqrt(cc), metal::sqrt(bb)) * (1.0f + 0x1p-9f);
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (lane == 0u && sub == 0u) {
+  float r = tg_r[block], c = tg_c[block];
+  for (uint k = 1; k < 4; ++k) { r = metal::max(r, tg_r[k * 8u + block]); c = metal::max(c, tg_c[k * 8u + block]); }
+  rb[tile * 8u + block] = plane_half_up(r);
+  cn[tile * 8u + block] = plane_half_up(c);
+}
+""",
+header: headerV3, ensureRowContiguous: true)
+/// The largest `rb` and `cn` of each block over the 16 tiles of a part.
+private static let i8PartsKernel = MLXFast.metalKernel(
+name: "qwen4_plane_head_i8_parts", inputNames: ["rb", "cn"], outputNames: ["caps"], source: """
+const uint j = thread_position_in_grid.x, part = thread_position_in_grid.y;
+half most = 0.0h;
+for (uint i = 0; i < 16u; ++i) most = metal::max(most, j < 8u ? rb[(part * 16u + i) * 8u + j] : cn[(part * 16u + i) * 8u + j - 8u]);
+caps[part * 16u + j] = most;
+""",
+ensureRowContiguous: true)
+/// The FP4 screen's terms, with the window as INT8 codes in place of its FP16 copy. nil when that text has changed.
+/// `eps` holds, for each block, what the codes leave out plus the rounding of the head's bf16 lane sums (`lsum` against the FP32 sum).
+private static let i8TermsKernel: MLXFast.MLXFastKernel? = Qwen4ExpWideWindows.edited(termsPair8NAXSource, [
+("const device T* xsrc = (t < 4u) ? a : b;", "const device T* xsrc = x;"),
+("const uint tl = t & 3u;", "const uint tl = t;"),
+("device half4* hx = (device half4*)(scan_x + (t * 8u + block) * 256u);", ""),
+("const device float4* cs4 = (const device float4*)(col_s + block * 256u + lane * 8u);", ""),
+("hx[2u * lane] = half4((va * inv) * cs4[0]);", ""),
+("hx[2u * lane + 1u] = half4((vb * inv) * cs4[1]);", i8Codes),
+]).map {
+MLXFast.metalKernel(
+name: "qwen4_plane_terms_i8", inputNames: ["x"], outputNames: ["terms", "scan_x", "meta", "sx", "eps"],
+source: $0, header: headerV3, ensureRowContiguous: true)
+}
+private static let i8Codes = """
+const float4 a0=va*inv, a1=vb*inv;
+const float4 m=metal::max(abs(a0),abs(a1));
+const float hi=simd_max(max(max(m.x,m.y),max(m.z,m.w)));
+const float sig=hi>0.0f ? hi/127.0f : 1.0f;
+float4 q0=clamp(rint(a0/sig),-127.f,127.f), q1=clamp(rint(a1/sig),-127.f,127.f);
+if (!isfinite(hi) || !isfinite(inv) || sig==0.0f) { q0=float4(0); q1=float4(0); }
+device char4* dest=(device char4*)(scan_x+(8u*t+block)*256u+lane*8u);
+dest[0]=char4(q0); dest[1]=char4(q1);
+float4 e0=a0-sig*q0, e1=a1-sig*q1;
+const float ld=(lsum-((va.x+va.y+va.z+va.w)+(vb.x+vb.y+vb.z+vb.w)))*inv;
+const float err2=simd_sum(dot(e0,e0)+dot(e1,e1)), ld2=simd_sum(ld*ld);
+if (lane==0) {
+ sx[8u*t+block]=sig;
+ eps[8u*t+block]=(sqrt(err2)+sqrt(ld2))*(1.f+0x1p-9f)+1.e-7f;
+}
+"""
+private static let i8Keys = """
+// Upward: half(v) or the next half above it.
+inline half v4_up(float v) {
+  half h = half(v);
+  if (float(h) < v) h = as_type<half>(ushort(h < 0.0h ? as_type<ushort>(h) - 1 : (as_type<ushort>(h) & 0x7fffu) + 1));
+  return h;
+}
+// bf16 rounded up, as the ordered key of `plane_key`, and back.
+inline uint v4_key_up(float v) { const uint u = as_type<uint>(v); return plane_key(as_type<bfloat>(ushort((u & 0x80000000u) ? u >> 16u : (u + 0xffffu) >> 16u))); }
+inline float v4_value(uint key) { return float(as_type<bfloat>(ushort((key & 0x8000u) ? key ^ 0x8000u : ~key))); }
+
+"""
+// At 128 rows four SIMD groups can cover one part and all
+// positions without changing the tile seen by the paired rescue.
+private static func i8ScanKernel(_ groups: Int) -> MLXFast.MLXFastKernel {
+let unroll = groups == 4 ? "_Pragma(\"clang loop unroll_count(8)\")" : ""
+return MLXFast.metalKernel(
+name: "qwen4_plane_head_scan_wide_i8_\(groups)",
+inputNames: ["scan_x", "meta", "w_i8", "alpha", "caps", "sx", "eps"],
+outputNames: ["raw", "part_best", "plim"], source: """
+const uint tg = threadgroup_position_in_grid.z, row0 = tg * 64u;
+constexpr auto desc = matmul2d_descriptor(WD, 64, 256, false, true, false,
+    matmul2d_descriptor::mode::multiply);
+matmul2d<desc, execution_simdgroups<\(groups)>> op;
+typedef extents<int32_t, 2048, dynamic_extent> wext;
+tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> X(const_cast<device int8_t*>(scan_x), dextents<int32_t, 2>(2048, WD));
+tensor<device int8_t, wext, tensor_inline> W(const_cast<device int8_t*>(w_i8), wext(N_ROWS));
+auto mW0 = W.slice(0, int(row0));
+auto acc = op.template get_destination_cooperative_tensor<decltype(X), decltype(mW0), int>();
+constexpr uint CAP = ((uint(WD) + 31u) & ~31u) / \(groups / 2)u;
+constexpr uint C = CAP / 4u;
+// Four neighbouring rows of one tile for one window position sit together in a lane. Checked here: if not, the part opens every tile.
+float4 accf[C];
+_Pragma("clang loop unroll(full)")
+for (uint16_t c = 0; c < uint16_t(C); ++c) accf[c] = 0.0f;
+\(unroll)
+for (int b = 0; b < 8; ++b) {
+  auto xb = X.slice(b * 256, 0);
+  auto wb = W.slice(b * 256, int(row0));
+  auto part = op.template get_destination_cooperative_tensor<decltype(xb), decltype(wb), int>();
+  op.run(xb, wb, part);
+  _Pragma("clang loop unroll(full)")
+  for (uint16_t c = 0; c < uint16_t(C); ++c) {
+    if (4 * c + 3 < part.get_capacity() && part.is_valid_element(4 * c)) {
+      const uint m = uint(part.get_multidimensional_index(4 * c)[1]);
+      accf[c] = fma(float4(int4(part[4 * c], part[4 * c + 1], part[4 * c + 2], part[4 * c + 3])), sx[min(m, uint(WD - 1)) * 8u + uint(b)], accf[c]);
+    }
+  }
+}
+threadgroup atomic_uint tg_row[WD], tg_bad[1];
+const uint tid = thread_position_in_threadgroup.x;
+if (tid < uint(WD)) atomic_store_explicit(&tg_row[tid], 0u, memory_order_relaxed);
+if (tid == 0u) atomic_store_explicit(&tg_bad[0], 0u, memory_order_relaxed);
+threadgroup_barrier(mem_flags::mem_threadgroup);
+bool placed = (uint(acc.get_capacity()) & 3u) == 0u;
+_Pragma("clang loop unroll(full)")
+for (uint16_t c = 0; c < uint16_t(C); ++c) {
+  if (4 * c + 3 < acc.get_capacity()) {
+    const bool own = acc.is_valid_element(4 * c);
+    const auto p = acc.get_multidimensional_index(4 * c);
+    const uint n = uint(p[0]), m = uint(p[1]), tile = (row0 + n) >> 2u;
+    placed = placed && (!own || (n & 3u) == 0u);
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t j = 1; j < 4; ++j) {
+      const auto o = acc.get_multidimensional_index(4 * c + j);
+      placed = placed && acc.is_valid_element(4 * c + j) == own && (!own || (uint(o[0]) == n + j && uint(o[1]) == m));
+    }
+    if (own && m < uint(WD) && tile * 4u < uint(LIMIT)) {
+      const float v = alpha[tile] * metal::max(metal::max(accf[c].x, accf[c].y), metal::max(accf[c].z, accf[c].w));
+      raw[((m >> 3u) * uint(LT) + tile) * 8u + (m & 7u)] = v4_up(v);
+      atomic_fetch_max_explicit(&tg_row[m], (v4_key_up(v) << 16) | (65535u - tile), memory_order_relaxed);
+    }
+  }
+}
+for (uint16_t j = uint16_t(CAP); j < acc.get_capacity(); ++j) placed = placed && !acc.is_valid_element(j);
+if (!placed) atomic_store_explicit(&tg_bad[0], 1u, memory_order_relaxed);
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (tid < uint(WD)) {
+  const uint t = tid, word = atomic_load_explicit(&tg_row[t], memory_order_relaxed), at = ((t >> 3u) * uint(PC) + tg) * 8u + (t & 7u);
+  const device float4* mt = (const device float4*)(meta + t * 16u);
+  const device float4* et = (const device float4*)(eps + t * 8u);
+  const device half4* fc = (const device half4*)(caps + tg * 16u);
+  const float norm_t = meta[t * 16u + 8u], v = v4_value(word >> 16u);
+  uint kr = 0xffffu, sr = 0u;
+  if (atomic_load_explicit(&tg_bad[0], memory_order_relaxed) == 0u && isfinite(norm_t) && isfinite(v)) {
+    const float err = 0x1p-19f + metal::abs(v) * 0x1p-20f
+      + (dot(float4(fc[0]), mt[0]) + dot(float4(fc[1]), mt[1]) + dot(float4(fc[2]), et[0]) + dot(float4(fc[3]), et[1])) * (1.0f + 0x1p-18f);
+    kr = plane_key(bfloat((v + err) * norm_t));
+    sr = plane_key(bfloat(v * norm_t));
+  }
+  plim[at] = ushort(kr);
+  part_best[at] = (sr << 16) | (word != 0u ? word & 65535u : 65535u - tg * 16u);  // never a tile past the end, whatever the layout
+}
+""",
+header: headerPair8NAX + i8Keys, ensureRowContiguous: true)
+}
+/// The paired rescue behind the INT8 scan, one group per eight positions and 32 parts. nil when the shipped text has changed.
+private static let i8RescueKernel: MLXFast.MLXFastKernel? = Qwen4ExpWideWindows.edited(widePairRescueBody, [
+("""
+const uint first = threadgroup_position_in_grid.z * 32u;
+uint wanted = 0u;
+if ((first + lane) * 4u < uint(LIMIT)) {
+  for (int t = 0; t < TC; ++t) {
+    if (uint(limits[(first + lane) * uint(TC) + uint(t)]) >= seeds[t]) wanted |= 1u << t;
+  }
+}
+uint hits = simd_or(wanted != 0u ? 1u << lane : 0u);
+if (hits == 0u) return;
+""", """
+const uint base = threadgroup_position_in_grid.z * 32u;
+// One lane a part of 64 rows: the positions whose limit for the part reaches their bar, and those that open it whole.
+uint near = 0u, whole = 0u;
+if (base + lane < uint(PC)) {
+  for (int t = 0; t < TC; ++t) {
+    const uint key = uint(parts[(base + lane) * uint(TC) + uint(t)]);
+    if (key >= seeds[t]) near |= 1u << t;
+    if (key == 0xffffu) whole |= 1u << t;
+  }
+}
+const uint some = simd_or(near != 0u ? 1u << lane : 0u);
+uint twos = (some | (some >> 1u)) & 0x55555555u, k2_rank = 0u;
+while (twos != 0u) {
+// Two parts, one lane a tile: the tile's own bound on its largest value.
+const uint two = ctz(twos), first = (base + two) * 16u;
+twos &= twos - 1u;
+const ushort from = ushort(two + (lane >> 4u));
+uint left = simd_shuffle(near, from), wanted = left & simd_shuffle(whole, from);
+if ((first + lane) * 4u < uint(LIMIT)) {
+  left &= ~wanted;
+  while (left != 0u) {
+    const uint t = ctz(left), at = plane * 8u + t;
+    left &= left - 1u;
+    const device float4* mt = (const device float4*)(meta + at * 16u);
+    const device float4* et = (const device float4*)(eps + at * 8u);
+    const device half4* r4 = (const device half4*)(rb + (first + lane) * 8u);
+    const device half4* c4 = (const device half4*)(cn + (first + lane) * 8u);
+    const float v = float(tops[(first + lane) * uint(TC) + t]);
+    const float err = 0x1p-19f + metal::abs(v) * 0x1p-20f
+      + (dot(float4(r4[0]), mt[0]) + dot(float4(r4[1]), mt[1]) + dot(float4(c4[0]), et[0]) + dot(float4(c4[1]), et[1])) * (1.0f + 0x1p-18f);
+    if (plane_key(bfloat((v + err) * meta[at * 16u + 8u])) >= seeds[t]) wanted |= 1u << t;
+  }
+} else {
+  wanted = 0u;
+}
+uint hits = simd_or(wanted != 0u ? 1u << lane : 0u);
+if (hits == 0u) continue;
+"""),
+("uint k2_rank = 0u;\nwhile (hits != 0u) {", "while (hits != 0u) {"),
+]).map {
+MLXFast.metalKernel(
+name: "qwen4_plane_rescue_i8_parts",
+inputNames: ["all_terms", "raw", "plim", "bars", "meta", "eps", "rb", "cn", "w", "scales", "biases"],
+outputNames: ["states"], source: """
+const uint plane = threadgroup_position_in_grid.y;
+auto terms = all_terms + plane * 8u * 8u * 288u;
+auto tops = raw + plane * 8u * uint(LT);
+auto parts = plim + plane * 8u * uint(PC);
+auto seeds = bars + plane * 8u;
+auto state = states + plane * 41u;
+
+""" + $0 + "\n}", header: headerV3 + widePairRescueHeader + "\n", ensureRowContiguous: true, atomicOutputs: true)
+}
+/// The INT8 re-encode of the head rows (once per process), then the screen for `rows`: installed only where its
+/// tokens and flags equal the FP4 screen's on every probe window and it wins `plane head wide <rows> i8 vs fp4`.
+private static func prepareI8(_ wide: Wide, rows: Int, sources: [MLXArray], probes8: [MLXArray], limit: Int) {
+guard i8Enabled, rows == 104 || rows == 128, sources.count == 3, Self.tiles % 16 == 0, (limit + 63) / 64 <= Self.tiles / 16,
+let i8TermsKernel, let i8RescueKernel else { return }
+let tables: [MLXArray]? = i8Lock.withLock { i8Tables } ?? (try? withError { error -> [MLXArray]? in
+guard Memory.activeMemory + Self.n * 2048 + (16 << 30)
+    < min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory)) else { return nil }
+var t = i8PackKernel(
+sources, grid: (32, 32, Self.tiles), threadGroup: (32, 32, 1),
+outputShapes: [[Self.n, 2048], [Self.tiles], [Self.tiles, 8], [Self.tiles, 8]],
+outputDTypes: [.int8, .float32, .float16, .float16])
+guard t.count == 4 else { return nil }
+t += i8PartsKernel(
+[t[2], t[3]], grid: (16, Self.tiles / 16, 1), threadGroup: (16, 1, 1),
+outputShapes: [[Self.tiles / 16, 16]], outputDTypes: [.float16])
+try error.check()
+try checkedEval(t)
+return t.count == 5 ? t : nil
+} ?? nil)
+guard let tables else {
+Qwen4ExpWideWindows.report("plane head wide \(rows) i8", "off: memory or pack")
+return
+}
+i8Lock.withLock { i8Tables = tables }
+let pc = (limit + 63) / 64, limTiles = max(Self.tiles, pc * 16)
+let own = wideSeedsRescueLaunches(rows: rows, limit: limit, pc: pc, limTiles: limTiles, grouped: true)
+let scanGroups = rows == 128 ? 4 : 8
+let i8 = WideI8(
+tables: tables,
+terms: i8TermsKernel.prepare(template: [("T", DType.bfloat16)], grid: (256, rows, 1), threadGroup: (256, 1, 1),
+    outputShapes: [[rows, 8, 288], [rows, 2048], [rows, 16], [rows, 8], [rows, 8]],
+    outputDTypes: [.float32, .int8, .float32, .float32, .float32]),
+scan: i8ScanKernel(scanGroups).prepare(
+    template: [("LIMIT", limit), ("N_ROWS", Self.n), ("WD", rows), ("LT", limTiles), ("PC", pc)],
+    grid: (32 * scanGroups, 1, pc), threadGroup: (32 * scanGroups, 1, 1),
+    outputShapes: [[rows / 8, limTiles, 8], [rows / 8, pc, 8], [rows / 8, pc, 8]], outputDTypes: [.float16, .uint32, .uint16]),
+tail: Wide(
+    pair8: wide.pair8, terms: wide.terms, scan: wide.scan, runScan: wide.runScan,
+    runSeeds: own.seeds, rescue: own.rescue, merge: wide.merge, rows: rows),
+rescue: i8RescueKernel.prepare(
+    template: [("T", DType.bfloat16), ("TC", 8), ("LIMIT", limit), ("LT", limTiles), ("PC", pc)],
+    grid: (32, 4 * (rows / 8), (pc + 31) / 32), threadGroup: (32, 4, 1),
+    outputShapes: [[rows / 8, 41]], outputDTypes: [.uint32], initValue: 0))
+let planes = rows / 8
+var inputs = (0 ..< (probes8.count / planes)).map { g in
+concatenated(probes8[(g * planes) ..< ((g + 1) * planes)], axis: 1)
+}
+// As for the FP4 screen: the last `planes` probes too, so that the noise, zero and non-finite windows are checked at
+// 128 rows as well. The race below reads the first three groups only.
+if probes8.count % planes != 0, probes8.count >= planes {
+inputs.append(concatenated(probes8[(probes8.count - planes)...], axis: 1))
+}
+let same = !inputs.isEmpty && ((try? withError { error -> Bool in
+for x in inputs {
+guard let a = wide.screen(x, launch: wide.runScan) else { return false }
+let ra = wide.run(a, sources, seedTokens: nil), rb = i8.run(x, sources, seedTokens: nil)
+guard ra.count == 3, rb.count == 3 else { return false }
+try error.check()
+guard try Qwen4ExpWideWindows.bitEqual([ra[0], ra[1]], [rb[0], rb[1]]) else { return false }
+}
+return true
+}) ?? false)
+let faster = same && ((try? withError { error -> Bool in
+let r = try Qwen4ExpKernelChoice.preferAlternative(
+"plane head wide \(rows) i8 vs fp4", outputs: 2, trials: 12, cutoff: 0.985
+) { alt, i in
+let x = inputs[i % inputs.count]
+let out = alt ? i8.run(x, sources, seedTokens: nil)
+    : (wide.screen(x, launch: wide.runScan).map { wide.run($0, sources, seedTokens: nil) } ?? [])
+return out.count == 3 ? [out[0], out[1]] : []
+}
+try error.check()
+return r
+}) ?? false)
+// The packed head (+510.9 MB) stays only while some width serves from it.
+i8Lock.withLock { if faster { i8Screens[rows] = i8 } else if i8Screens.isEmpty { i8Tables = nil } }
+Qwen4ExpWideWindows.report(
+"plane head wide \(rows) i8", !same ? "MISMATCH, off" : (faster ? "bit-exact, used" : "bit-exact, slower, off"))
+}
 }

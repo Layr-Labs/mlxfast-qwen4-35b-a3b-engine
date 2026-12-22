@@ -2445,6 +2445,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// Shorter prompt histories stay with the first round.
     static let primeAheadMinimumTokens = 16
     static let longOpening = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_LONG_OPENING")
+    static let repeatEdit = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_REPEAT_EDIT")
     static let omitCopyToken = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_OMISSION")
     /// Avoid computing unused head rows on a fresh long copy. Set to 0 for
     /// the eager prime and eager verification folds.
@@ -2608,13 +2609,19 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 let reqRun = max(1, postRun - 1)
                 if let raw = copy.unambiguousOpeningPreCarry(
                     minLength: minLen, lookahead: width,
-                    margin: Self.wideSeamMargin, requiredRun: reqRun),
+                    margin: Self.wideSeamMargin, requiredRun: reqRun,
+                    prefixRun: Self.prefixRun(width, usable: usablePost, beforeCarry: true)),
                     let seam = copy.seamSource(
                         depth: max(width, Self.wideSeamReach), margin: Self.wideSeamMargin),
                     seam.prefix(width).elementsEqual(raw)
                 {
                     longOpeningReady = true
                 }
+            }
+            if !longOpeningReady, Self.repeatEdit, Self.longOpening, Self.wideSeam,
+                width == 128, copy.repeatedOmission(depth: width, margin: Self.wideSeamMargin) != nil
+            {
+                longOpeningReady = true
             }
             if longOpeningReady || Self.holdAfterPrime, Self.delayWideHead, Self.wideSeam, Self.prefoldSkipsHeadOnCopy,
                 !Self.roundLog, compactsHistory, Self.shortlistSize == nil,
@@ -2746,6 +2753,18 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// (`Qwen4ExpMTPContextCopy.proposeRound(limit:head:)`); the head is read
     /// at most once per round and the depth policy and the first draft step
     /// see the same answer.
+    private static func repeatedOpening(
+        _ state: RequestState, _ copy: Qwen4ExpMTPContextCopy, width: Int, prospective: Bool = false
+    ) -> [Int]? {
+        guard width == 128, repeatEdit, longOpening, wideSeam,
+            state.copyWindowsHeld == 0, state.copiedTokensHeld == 0,
+            state.copyWindowsBroken == 0, state.copySpansBroken == 0, state.nonCopyRounds == 0,
+            state.copyPrefixMissCooldown == 0, copy.count == state.committedHostEnd,
+            copy.seamSource(depth: max(width - 1, wideSeamReach), margin: wideSeamMargin) != nil
+        else { return nil }
+        return copy.repeatedOmission(depth: prospective ? width : width - 1, margin: wideSeamMargin)
+    }
+
     private func gatedCopyProposal(
         _ state: RequestState, copy: Qwen4ExpMTPContextCopy, limit: Int
     ) -> (drafts: [Int], short: Bool, tiny: Bool) {
@@ -2756,7 +2775,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             return hit.proposal
         }
         let result: (drafts: [Int], short: Bool, tiny: Bool)
-        if Self.omitCopyToken, state.delayedPrime, state.delayedWindows.count == 1,
+        if let edit = Self.repeatedOpening(state, copy, width: limit + 1) {
+            result = (edit, false, false)
+        } else if Self.omitCopyToken, state.delayedPrime, state.delayedWindows.count == 1,
             state.copySpansBroken == 1, state.copyWindowsBroken == 1,
             state.copyBreakCounted, state.copyPrefixMissCooldown == 0,
             state.committedHostEnd == copy.count,
@@ -3009,13 +3030,25 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     }
 
     public func canTryWideCopy(requestState: any CBv2MTPRequestState, width: Int) -> Bool {
-        wideCopyAdmission(requestState: requestState, width: width) != nil
+        // The planner filters widths before it records the carry. A prefix
+        // that reaches the evidence threshold on that token must survive
+        // this filter. wideCopySpan checks the actual carry and source again.
+        wideCopyAdmission(requestState: requestState, width: width, prospective: true) != nil
     }
 
     /// nil: no wide round. false: the held-window rule admits it. true: only
     /// the seam rule (`wideSeam`) does.
+    // For an exact start-of-document repeat with at least two blocks
+    // remaining, allow three quarters of a block of evidence. This changes
+    // draft length only. The target still verifies every proposed token.
+    private static let prefixOpening = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_PREFIX_OPENING")
+    private static func prefixRun(_ width: Int, usable: Int, beforeCarry: Bool) -> Int? {
+        guard prefixOpening, usable >= 2 * width else { return nil }
+        return max(Qwen4ExpMTPContextCopy.maximumMatch, width - width / 4) - (beforeCarry ? 1 : 0)
+    }
+
     private func wideCopyAdmission(
-        requestState: any CBv2MTPRequestState, width: Int
+        requestState: any CBv2MTPRequestState, width: Int, prospective: Bool = false
     ) -> Bool? {
         guard CBv2CopiedWide.widths.contains(width),
             !Self.forceDoubleForward,
@@ -3026,7 +3059,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         if Self.seamForbids(copy, width: width) { return nil }
         // When just one block fits before the repeat, require at least
         // half that remaining span in exact consecutive history. A longer
-        // source still needs one whole block of evidence. Measure on the
+        // source normally needs one block unless it covers the prefix. Measure on the
         // committed host view, then check again with the actual carry.
         func openingRun(_ remaining: Int) -> Int {
             guard remaining >= Self.wideSeamMargin else { return width }
@@ -3041,11 +3074,14 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             let remaining = copy.seamRemaining(),
             let raw = copy.unambiguousOpening(
                 minLength: Qwen4ExpMTPContextCopy.maximumMatch, lookahead: width - 1,
-                margin: Self.wideSeamMargin, requiredRun: openingRun(remaining)),
+                margin: Self.wideSeamMargin, requiredRun: openingRun(remaining),
+                prefixRun: Self.prefixRun(width, usable: remaining - Self.wideSeamMargin, beforeCarry: prospective),
+                prospective: prospective),
             let seam = copy.seamSource(
                 depth: max(width - 1, Self.wideSeamReach), margin: Self.wideSeamMargin),
             seam.prefix(width - 1).elementsEqual(raw)
         { return true }
+        if Self.repeatedOpening(state, copy, width: width, prospective: prospective) != nil { return true }
         if Self.wideWidthPays(state: requestState, width: width) { return false }
         // The short opening replaces the 32-row one wherever the target serves it.
         if width == 32, let opening = CBv2CopiedWide.opening, state.copyWindowsHeld == 0,
@@ -3067,6 +3103,12 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         else { return nil }
         let proposal = gatedCopyProposal(state, copy: copy, limit: depth)
         guard !proposal.short, !proposal.tiny, proposal.drafts.count == depth else { return nil }
+        // Recheck the committed history and the entire proposed continuation.
+        // The driver still checks every token against the stop set, and the
+        // target still verifies the drafts, including the join across the edit.
+        if seamOnly, let edit = Self.repeatedOpening(state, copy, width: depth + 1) {
+            return edit == proposal.drafts ? edit : nil
+        }
         // Admitted by the seam rule alone: the proposal must be that very source.
         if seamOnly {
             guard copy.count == state.committedHostEnd,
