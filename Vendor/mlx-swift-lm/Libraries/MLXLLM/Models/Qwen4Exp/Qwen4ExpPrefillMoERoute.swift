@@ -617,8 +617,9 @@ if (lane < 8u) {
 			constexpr uint THREADS = 32u * CHUNKS;
 			threadgroup atomic_uint masks[CHUNKS * E];
 			threadgroup ushort bases[CHUNKS * E];
-			threadgroup uint sg_rows[E / 32u];
-			threadgroup uint sg_tiles[E / 32u];
+			threadgroup ushort origins[E];
+			// At most 4096 slots. The low half never carries into the tile count.
+			threadgroup uint group_totals[E / 32u];
 			const uint lid = thread_index_in_threadgroup;
 			const uint sg = simdgroup_index_in_threadgroup;
 			const uint lane = thread_index_in_simdgroup;
@@ -642,8 +643,7 @@ if (lane < 8u) {
 			threadgroup_barrier(mem_flags::mem_threadgroup);
 			uint count = 0;
 			uint ntiles = 0;
-			uint first_row = 0;
-			uint first_tile = 0;
+			uint prefix = 0u;
 			if (lid < E) {
 			  for (uint c = 0; c < CHUNKS; ++c) {
 			    const uint offset = c * E + lid;
@@ -652,22 +652,18 @@ if (lane < 8u) {
 			    count += popcount(mask);
 			  }
 			  ntiles = (count + uint(BM) - 1u) / uint(BM);
-			  first_row = simd_prefix_exclusive_sum(count);
-			  first_tile = simd_prefix_exclusive_sum(ntiles);
+			  const uint packed = count | (ntiles << 16);
+			  prefix = simd_prefix_exclusive_sum(packed);
 			  if (lane == 31u) {
-			    sg_rows[sg] = first_row + count;
-			    sg_tiles[sg] = first_tile + ntiles;
+			    group_totals[sg] = prefix + packed;
 			  }
 			}
 			threadgroup_barrier(mem_flags::mem_threadgroup);
 			if (lid < E) {
-			  for (uint s = 0; s < sg; ++s) {
-			    first_row += sg_rows[s];
-			    first_tile += sg_tiles[s];
-			  }
-			  for (uint c = 0; c < CHUNKS; ++c) {
-			    bases[c * E + lid] += ushort(first_row);
-			  }
+			  prefix += simd_sum(lane < sg ? group_totals[lane] : 0u);
+			  const uint first_row = prefix & 0xffffu;
+			  const uint first_tile = prefix >> 16;
+			  origins[lid] = ushort(first_row);
 			  for (uint j = 0; j < ntiles && first_tile + j < max_tiles; ++j) {
 			    const uint r = first_row + j * uint(BM);
 			    ((device uint4*)tiles)[first_tile + j] =
@@ -685,7 +681,7 @@ if (lane < 8u) {
 			    const uint before = (1u << (token - start)) - 1u;
 			    const uint index = sg * E + e;
 			    const uint mask = atomic_load_explicit(&masks[index], memory_order_relaxed);
-			    const uint pos = uint(bases[index]) + popcount(mask & before);
+			    const uint pos = uint(origins[e]) + uint(bases[index]) + popcount(mask & before);
 			    ids[pos] = e;
 			    inv[i] = pos;
 			    rm[pos] = token;

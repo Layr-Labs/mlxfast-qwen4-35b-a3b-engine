@@ -43,8 +43,49 @@ final class Qwen4ExpMTPContextCopy {
 	static let quietProposals = 8
 
 	private(set) var tokens: [Int32] = []
-	/// 3-gram key → end positions (index of the 3-gram's last token), ascending.
-	private var index: [UInt64: [Int32]] = [:]
+	// Each recorded triple ends at one position. Link that position to the
+	// previous occurrence instead of allocating an array for every key.
+	private struct Head {
+		var last: Int32 = -1
+		var count: Int32 = 0
+
+		mutating func push(_ end: Int32) -> Int32 {
+			let old = last
+			last = end
+			count += 1
+			return old
+		}
+	}
+
+	private struct Occurrences: Sequence, IteratorProtocol {
+		let previous: [Int32]
+		let count: Int
+		var current: Int32
+
+		// Visit newest first. The first triple ends at token 2.
+		mutating func next() -> Int32? {
+			guard current >= 2 else { return nil }
+			let end = current
+			current = previous[Int(end) - 2]
+			return end
+		}
+	}
+
+	private struct TripleIndex {
+		var heads: [UInt64: Head] = [:]
+		var previous: [Int32] = []
+
+		subscript(key: UInt64) -> Occurrences? {
+			guard let head = heads[key] else { return nil }
+			return Occurrences(previous: previous, count: Int(head.count), current: head.last)
+		}
+
+		mutating func append(_ key: UInt64, end: Int) {
+			previous.append(heads[key, default: Head()].push(Int32(end)))
+		}
+	}
+
+	private var index = TripleIndex()
 	private var misses = 0
 	private var quiet = 0
 	private var shortMisses = 0
@@ -319,7 +360,7 @@ final class Qwen4ExpMTPContextCopy {
 		else { return nil }
 		var selected: ArraySlice<Int32>?
 		var seen = 0
-		for raw in ends.reversed() {
+		for raw in ends {
 			let end = Int(raw)
 			if end >= tail { continue }
 			seen += 1
@@ -383,7 +424,7 @@ final class Qwen4ExpMTPContextCopy {
 		else { return nil }
 		var selected: ArraySlice<Int32>?
 		var seen = 0
-		for raw in ends.reversed() {
+		for raw in ends {
 			let end = Int(raw)
 			if end >= tail { continue }
 			seen += 1
@@ -435,7 +476,7 @@ final class Qwen4ExpMTPContextCopy {
 		// As `openingWindow`: a common start in repeated rows is weak evidence.
 		if startsOften(drafts) { return [] }
 		var windows = [[Int]](), seen = 0, bonuses = Set<Int32>()
-		for raw in ends.reversed() where Int(raw) < tail {
+		for raw in ends where Int(raw) < tail {
 			let end = Int(raw)
 			seen += 1
 			if seen > Self.candidates || windows.count == most { break }
@@ -476,7 +517,7 @@ final class Qwen4ExpMTPContextCopy {
 		func token(_ i: Int) -> Int32 { i < known ? tokens[i] : Int32(drafts[i - known]) }
 		// Matches that end with the last draft, newest first. The longest one is the copy's own.
 		var matches = [(end: Int, length: Int)]()
-		for raw in ends.reversed().prefix(4 * Self.candidates) where Int(raw) + 1 < known {
+		for raw in ends.prefix(4 * Self.candidates) where Int(raw) + 1 < known {
 			var length = 3
 			let end = Int(raw)
 			while length < Self.maximumMatch, end >= length, tokens[end - length] == token(bonusAt - 1 - length) { length += 1 }
@@ -531,7 +572,7 @@ final class Qwen4ExpMTPContextCopy {
 		else { return nil }
 		var selected: ArraySlice<Int32>?
 		var seen = 0
-		for raw in ends.reversed() {
+		for raw in ends {
 			let end = Int(raw)
 			if end >= tail { continue }
 			seen += 1
@@ -615,7 +656,7 @@ final class Qwen4ExpMTPContextCopy {
 			return n
 		}
 		var examined = 0
-		for rawEnd in ends.reversed() {
+		for rawEnd in ends {
 			let end = Int(rawEnd)
 			if end >= tail { continue }
 			examined += 1
@@ -827,6 +868,12 @@ final class Qwen4ExpMTPContextCopy {
 	/// unchanged until the missing positions arrive.
 	func record<C: Collection>(_ values: C, startingAt start: Int) where C.Element == Int {
 		guard start >= 0 else { return }
+		if start == 0, tokens.isEmpty {
+			let n = min(values.underestimatedCount, 16_384)
+			tokens.reserveCapacity(n)
+			index.previous.reserveCapacity(max(0, n - 2))
+			index.heads.reserveCapacity(max(0, n - 2))
+		}
 		var position = start
 		for value in values {
 			defer { position += 1 }
@@ -839,8 +886,7 @@ final class Qwen4ExpMTPContextCopy {
 			tokens.append(token)
 			let end = tokens.count - 1
 			if end >= 2 {
-				index[Self.key(tokens[end - 2], tokens[end - 1], token), default: []]
-					.append(Int32(end))
+				index.append(Self.key(tokens[end - 2], tokens[end - 1], token), end: end)
 			}
 			if Self.generalResumeEnabled, let a = lastLongAnchor, end == a.targetEnd + 1 {
 				let nextSource = a.sourceEnd + 1
@@ -858,11 +904,11 @@ final class Qwen4ExpMTPContextCopy {
 		tokens.removeSubrange(length...)
 		resume = nil
 		lastLongAnchor = nil
-		index.removeAll(keepingCapacity: true)
+		index.heads.removeAll(keepingCapacity: true)
+		index.previous.removeAll(keepingCapacity: true)
 		guard tokens.count >= 3 else { return }
 		for end in 2 ..< tokens.count {
-			index[Self.key(tokens[end - 2], tokens[end - 1], tokens[end]), default: []]
-				.append(Int32(end))
+			index.append(Self.key(tokens[end - 2], tokens[end - 1], tokens[end]), end: end)
 		}
 	}
 
@@ -960,7 +1006,7 @@ final class Qwen4ExpMTPContextCopy {
 			var bestEnd = -1
 			var bestLength = 0
 			var examined = 0
-			for rawEnd in ends.reversed() {
+			for rawEnd in ends {
 				let end = Int(rawEnd)
 				if end >= prefixEnd { continue }
 				examined += 1
@@ -1042,7 +1088,7 @@ final class Qwen4ExpMTPContextCopy {
 		var bestLength = 0
 		var bestAnchor: (resume: Resume, rank: (Int, Int, Int), end: Int, raw: Int)?
 		var examined = 0
-		for rawEnd in ends.reversed() {
+		for rawEnd in ends {
 			let end = Int(rawEnd)
 			if end >= tail { continue }
 			examined += 1
@@ -1107,7 +1153,7 @@ final class Qwen4ExpMTPContextCopy {
 		var bestEnd = -1
 		var bestLength = 0
 		var examined = 0
-		for rawEnd in ends.reversed() {
+		for rawEnd in ends {
 			let end = Int(rawEnd)
 			if end >= tail { continue }
 			examined += 1
@@ -1158,7 +1204,7 @@ final class Qwen4ExpMTPContextCopy {
 		guard drafts.count == 3, tail >= Self.enterMatch - 1, !isPaused,
 			let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])]
 		else { return false }
-		for rawEnd in ends.reversed().prefix(Self.candidates + 1) {
+		for rawEnd in ends.prefix(Self.candidates + 1) {
 			let end = Int(rawEnd)
 			guard end >= Self.enterMatch - 1, tail - end >= 39,
 				(3 ..< Self.enterMatch).allSatisfy({ tokens[end - $0] == tokens[tail - $0] }),
@@ -1193,7 +1239,7 @@ final class Qwen4ExpMTPContextCopy {
 		guard width > Self.enterMatch, depth > 0, tail >= Self.enterMatch - 1,
 			!isPaused, let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])]
 		else { return nil }
-		for rawEnd in ends.reversed().prefix(Self.candidates + 1) {
+		for rawEnd in ends.prefix(Self.candidates + 1) {
 			let end = Int(rawEnd)
 			guard end >= Self.enterMatch - 1, tail - end >= depth + width,
 				(3 ..< Self.enterMatch).allSatisfy({ tokens[end - $0] == tokens[tail - $0] }),
