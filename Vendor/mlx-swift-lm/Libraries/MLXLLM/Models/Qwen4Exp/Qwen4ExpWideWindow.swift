@@ -1299,7 +1299,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
         // choices for groups sharing only weights or only activations.
         // Keep a mixed layout only after the normal exact device race.
         if flagOn("DARKBLOOM_QWEN4_WIDE_Q8_MIXED"), k == 2048,
-            (w == 104 && n >= 8192) || (w == 24 && n == 8192),
+            [24, 32, 64, 96, 104].contains(w),
             let p = makeSumPair(
                 w: w, k: k, n: n, r: 8, t: 4, sg: w == 24 ? 4 : 8, mixed: true),
             improves(p, over: best, label: label + " mixed stripe")
@@ -3520,9 +3520,10 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
             if ok { passed.insert(w) }
             FileHandle.standardError.write(Data(String(format: "[qwen4-wide-race] W=%d: %.3f vs w8 %.3f ms/tok (ratio=%.3f, cut=%.2f) -> %@\n", w, wPerTok, w8PerTok, ratio, raceCutoff, ok ? "ENABLED" : "REJECTED").utf8))
         }
+        var fastContinuation = false
         // The short opening must save most of its eight rows, else the 32-row one is better.
         if let short = CBv2CopiedWide.opening, passed.contains(short), passed.contains(32) {
-            // From `f205f1dc` (bellum19). The two broad sweeps tested these widths in the same order.
+            // The two broad sweeps tested these widths in the same order.
             // Alternate them directly and amortize the per-layer device waits.
             func trial(_ w: Int) -> Double { timeWidth(w, batch: 4) + (sdpaAdd[w] ?? 0) }
             var ratios = [Double]()
@@ -3536,12 +3537,13 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
             // A short opening leaves room for the accelerated 104-row continuation.
             // The larger opening can only fit 96 rows at the same boundary. The
             // broad timing sweep omits preparation shared by the 24/104 pair.
-            let fastContinuation = short == 24 && CBv2CopiedWide.alignBlock == 128
+            fastContinuation = short == 24 && CBv2CopiedWide.alignBlock == 128
                 && passed.contains(104)
                 && Qwen4ExpWideGroupFront.served(rows: 104)?.accel != nil
                 && Qwen4ExpWideGroupTail.served(rows: 104)?.accel != nil
                 && Qwen4ExpAccelQ8.plans(104, k: 2048, n: 12_352)
-            let cutoff = fastContinuation ? 1.0 : 0.90
+            // A lost race there costs a second round of 96 rows in the slower kernels, about 16 of 71 ms. The ratio read 0.79 to 0.996 in 20 loads.
+            let cutoff = fastContinuation ? 1.25 : 0.90
             if ratio > cutoff { passed.remove(short) }
             FileHandle.standardError.write(Data(String(format: "[qwen4-wide-race] opening %d vs 32 rows: ratio=%.3f -> %@ (cut=%.2f)\n", short, ratio, ratio > cutoff ? "32" : "used", cutoff).utf8))
         }
@@ -3551,7 +3553,7 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
             let split = passed.contains(24) && passed.contains(104) ? [24, 104] : [32, 96]
             let base = split.reduce(0.0) { $0 + cost($1) }
             let ratio = base > 0 ? cost(128) / base : 9.9
-            if !split.allSatisfy({ passed.contains($0) }) || !(ratio > 0 && ratio < 0.955) {
+            if !split.allSatisfy({ passed.contains($0) }) || !(ratio > 0 && ratio < (fastContinuation ? 1.15 : 0.955)) {
                 passed.remove(128)
             }
             FileHandle.standardError.write(Data(String(format: "[qwen4-wide-race] 128 vs split %.4f -> %@\n", ratio, passed.contains(128) ? "used" : "split").utf8))
