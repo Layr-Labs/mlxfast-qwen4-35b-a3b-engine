@@ -131,7 +131,7 @@ enum Qwen4ExpWideWindow {
 	// MARK: Wide Q8 dense (W=32: 1x weight read, 76/77 GPR, 0B spill, 0B TGP)
 	private static let wideQ8Kernel = MLXFast.metalKernel(
 		name: "qwen4_wide_q8", inputNames: ["x", "w", "scales", "biases"], outputNames: ["y"],
-        source: """
+		source: """
 static_assert(W==32&&K%256==0&&N%4==0&&alignof(packed_uint2)==4,"s");
 constexpr int TPG=W/8;
 uint r0=threadgroup_position_in_grid.y*4u,t0=simdgroup_index_in_threadgroup*uint(TPG),lane=thread_index_in_simdgroup,WS=uint(K)/4u,GS=uint(K)/64u;
@@ -161,7 +161,7 @@ _Pragma("clang loop unroll(full)") for(int t=0;t<TPG;++t)_Pragma("clang loop unr
 	// Same per-output FP32 graph as `qwen4_wide_q8`: 0x64006400u paired half4 byte unpack,
 	// WQ8LaneHalve<8/16/32> closing butterfly (4-5 shuffles vs 80-160), optional st+=2048
 	// hoisted scales/biases via simd_shuffle, and pre-converted float4 activations (0 allocas).
-    private static let wideQ8PairHeader = """
+	private static let wideQ8PairHeader = """
 using namespace metal;
 template <int M, int STRIDE, bool DUAL = false>
 struct WQ8LaneHalve {
@@ -316,7 +316,7 @@ static __attribute__((always_inline)) inline void wq8_pair_run(
 	private static let stripedQ8 = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_Q8_STRIPES")
 	private static let wideQ8PairKernel = MLXFast.metalKernel(
 		name: "qwen4_wide_q8_pair_v2", inputNames: ["x", "w", "scales", "biases"], outputNames: ["y"],
-        source: """
+		source: """
 static_assert(W % 8 == 0 && W <= 128, "w");
 static_assert(PARTS > 0 && W % (TPG * PARTS) == 0, "complete token stripes");
 constexpr uint perStripe = W / (TPG * PARTS);
@@ -327,7 +327,7 @@ wq8_pair_run<T, K, N, R, TPG, HOIST, F32X>(x, w, scales, biases, y, group / PART
 
 	// Zero-spill single-read W=64/W=96 dense Q8 kernel supporting TPG=4 (FLAT=16/32)
 	// and TPG=6 (FLAT=24 via exact WQ8LaneHalve<16> + WQ8LaneHalve<8>, 90 GPR, 0 B spill).
-    private static let wideQ8SingleHeader = wideQ8PairHeader + """
+	private static let wideQ8SingleHeader = wideQ8PairHeader + """
 template <typename T, int K, int N, int R, int TPG, int F32X>
 static __attribute__((always_inline)) inline void wq8_single_run(
     const device T* x, const device uint* w, const device T* scales, const device T* biases,
@@ -402,7 +402,7 @@ static __attribute__((always_inline)) inline void wq8_single_run(
 """
 	private static let wideQ8SingleKernel = MLXFast.metalKernel(
 		name: "qwen4_wide_q8_single", inputNames: ["x", "w", "scales", "biases"], outputNames: ["y"],
-        source: """
+		source: """
 static_assert((W == 64 || W == 96 || W == 104 || W == 128) && W % TPG == 0, "w");
 wq8_single_run<T, K, N, R, TPG, F32X>(x, w, scales, biases, y, threadgroup_position_in_grid.y, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
 """, header: wideQ8SingleHeader, ensureRowContiguous: true)
@@ -411,7 +411,7 @@ wq8_single_run<T, K, N, R, TPG, F32X>(x, w, scales, biases, y, threadgroup_posit
 	// use the same weight rows in three different tiles of the activation.
 	private static let wideQ8Triplet = MLXFast.metalKernel(
 		name: "qwen4_wide_q8_triplet", inputNames: ["x", "w", "scales", "biases"], outputNames: ["y"],
-        source: """
+		source: """
 const uint group = threadgroup_position_in_grid.y;
 const uint row = (group % 3u) * 32u;
 wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
@@ -441,7 +441,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
 		// Convert each unsigned byte losslessly, before any scaling. The
 		// low and high byte of each halfword are different K positions.
 		static let expandBytes = MLXFast.metalKernel(
-            name: "qwen4_q8_frag_expand", inputNames: ["w"], outputNames: ["z"], source: """
+			name: "qwen4_q8_frag_expand", inputNames: ["w"], outputNames: ["z"], source: """
 const uint t = thread_position_in_grid.x;
 const uchar4 p = as_type<uchar4>(w[t]);
 const bfloat2 lo = bfloat2(p.xz), hi = bfloat2(p.yw);
@@ -629,7 +629,7 @@ const bfloat2 lo = bfloat2(p.xz), hi = bfloat2(p.yw);
 		// disables this family even if final BF16 rounding hides it.
 		static let checkDot = MLXFast.metalKernel(
 			name: "qwen4_fragment_order", inputNames: ["seed"], outputNames: ["diff"],
-            source: """
+			source: """
 const uint lane = thread_index_in_simdgroup;
 const uint r = ((lane/4)&4)+((lane/2)%4);
 const uint c = ((lane/4)&2)*2+(lane%2)*2;
@@ -689,7 +689,7 @@ inline float q8_probe_w(uint v, uint h, uint j) {
 			}) ?? false
 		}
 
-        static let layout = """
+		static let layout = """
 using namespace metal;
 inline uint matrix_pair_lane(uint i, uint j) {
     return ((i & 4u) << 2) | ((i & 3u) << 1) | ((j & 2u) << 2) | (j & 1u);
@@ -699,7 +699,7 @@ inline uint matrix_pair_lane(uint i, uint j) {
 		// same weight row. The second halfword is the neighboring row.
 		static let weightPack = MLXFast.metalKernel(
 			name: "qwen4_q8_frag_weights", inputNames: ["w", "sc", "bi"],
-            outputNames: ["packed", "coeff"], source: """
+			outputNames: ["packed", "coeff"], source: """
 const uint t = thread_position_in_grid.x;
 const uint row = 2u * (t / (K / 16));
 const uint group = t / 4u % (K / 64);
@@ -729,7 +729,7 @@ if (h == 0u) {
 }
 """, header: layout, ensureRowContiguous: true)
 
-        static let activationSource = """
+		static let activationSource = """
 const uint u = thread_position_in_grid.x;
 const uint token = u / (K / 8);
 const uint block = u / 8u % (K / 64);
@@ -759,7 +759,7 @@ sums[(tile * 8u + row)*4u + u%4u] = s;
 			name: "qwen4_q8_frag_from_sums", inputNames: ["x", "prior"], outputNames: ["pairs", "sums"],
 			source: activationSource, header: layout + "\n#define Q4_HAVE_SUM8 1\n", ensureRowContiguous: true)
 
-        static let dotSource = """
+		static let dotSource = """
 // One SIMD group covers four or eight adjacent scalar lanes.
 #if defined(Q8_FOUR_GROUPS)
     constexpr int Seg = 2, Groups = 4;
@@ -1090,7 +1090,7 @@ if (sid<Out) {
 
 	private static let sum8 = MLXFast.metalKernel(
 		name: "qwen4_wide_q8_sum8", inputNames: ["x"], outputNames: ["sums"],
-        source: """
+		source: """
 const uint j = thread_position_in_grid.x;
 const uint4 p = *(const device uint4*)(x + 8u * j);
 const float4 a = float4(as_type<vec<T,4>>(p.xy));
@@ -1101,7 +1101,7 @@ for (int i = 0; i < 4; ++i) s += b[i];
 sums[j] = s;
 """, header: "using namespace metal;\n", ensureRowContiguous: true)
 
-    private static let sum8ProjectionSource = """
+	private static let sum8ProjectionSource = """
 const uint group = threadgroup_position_in_grid.y;
 // In a stripe every SIMD group consumes the same four
 // tokens, but owns a different eight-row output tile.
@@ -1470,7 +1470,7 @@ if (lane < uint(TOKENS) * R && rr >= r0) y[(t0 + lane / R) * uint(N) + rr] = T(v
 		name: "qwen4_wide_kvi",
 		inputNames: ["x", "kw", "ks", "kb", "vw", "vs", "vb", "iw", "iscl", "ib"],
 		outputNames: ["keys", "values", "index_keys"],
-        source: """
+		source: """
 const uint ix = threadgroup_position_in_grid.y;
 const uint row = ix / uint(PARTS);
 const uint sg = simdgroup_index_in_threadgroup + (ix % uint(PARTS)) * uint(SG);
@@ -1484,7 +1484,7 @@ if (row < 64u) {
 }
 """, header: wideQ8PairHeader, ensureRowContiguous: true)
 
-    private static let keySumsHeader = wideQ8PairHeader + """
+	private static let keySumsHeader = wideQ8PairHeader + """
 template <typename T, int N>
 static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
     const device T* x, const device uint* w, const device T* scales, const device T* biases,
@@ -1528,7 +1528,7 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
 		name: "qwen4_wide_kvi_sums",
 		inputNames: ["x", "kw", "ks", "kb", "vw", "vs", "vb", "iw", "iscl", "ib", "sums"],
 		outputNames: ["keys", "values", "index_keys"],
-        source: """
+		source: """
 const uint ix = threadgroup_position_in_grid.y;
 const uint row = ix / uint(PARTS);
 const uint sg = simdgroup_index_in_threadgroup + (ix % uint(PARTS)) * uint(SG);
@@ -1589,7 +1589,7 @@ if (row < 64u) {
 		name: "qwen4_kvi_frag_dot",
 		inputNames: ["x", "sums", "kw", "kc", "vw", "vc", "iw", "ic"],
 		outputNames: ["keys", "values", "index_keys"],
-        source: """
+		source: """
 static_assert(W%(8*P)==0 && 128%(8*Q)==0 && P*Q<=4 && K%256==0, "layout");
 constexpr int Out = P*Q;
 constexpr uint XT = W/(8*P);
@@ -2054,6 +2054,61 @@ if (sid<Out) {
 		return pair(queryArgs) + current.launch(args)
 	}
 
+	private static func splitSites(_ all: [Qwen4ExpAttention], kv: MatrixBank, index: MatrixBank) -> [ObjectIdentifier: SplitQSA.Site]? {
+		var sites = [ObjectIdentifier: SplitQSA.Site]()
+		for a in all {
+			guard let input = keyInputs(a, MLXArray(0)),
+				let k = MatrixBank.key(input[1], input[2], input[3]), let kt = kv.entries[k],
+				let v = MatrixBank.key(input[4], input[5], input[6]), let vt = kv.entries[v],
+				let i = MatrixBank.key(input[7], input[8], input[9]), let it = index.entries[i]
+			else { return nil }
+			sites[ObjectIdentifier(a)] = SplitQSA.Site(attention: a, ids: [k, v, i], tables: kt + vt + it)
+		}
+		return sites
+	}
+
+	/// The query and the keys at 24 rows as the settled query (`Qwen4ExpSettledQ8`) serves them, which is there only now: `prepareSplit` raced
+	/// the keys beside the query it replaced, and there they mostly lost. Here the keys too are a settled product, on the query's rows, so the
+	/// launch that packs the input a second time and its barrier fall away. Serves once every layer has the bits of the separate launches on
+	/// every kind of `Qwen4ExpSettledQ8.probes`, with exact gates and with absorbed ones.
+	/// `DARKBLOOM_QWEN4_SETTLED_KVI_24=0`: the separate launches.
+	static func prepareSmallSplit(_ all: [Qwen4ExpAttention]) {
+		let w = Qwen4ExpSettledQ8.small
+		guard flagOn("DARKBLOOM_QWEN4_SETTLED_KVI_24"), flagOn("DARKBLOOM_QWEN4_WIDE_QSA_ACCEL"), besideProduct, !all.isEmpty else { return }
+		func say(_ text: String) { FileHandle.standardError.write(Data("[qwen4-split-qsa] W=\(w) settled query and keys: \(text)\n".utf8)) }
+		let (fragment, split, joint) = stateLock.withLock { (keyFragments[w], splitQSA[w] != nil, qsaSet[w] != nil) }
+		guard let fragment, !split, !joint, let sites = splitSites(all, kv: fragment.kv, index: fragment.index) else {
+			return say("not tried, " + (joint ? "one launch serves them all" : split ? "the keys beside the older query serve" : "no key fragments"))
+		}
+		let candidate = SplitQSA(w: w, name: "keys beside the settled query", sites: sites, stream: .default, fragment: fragment, separate: nil)
+		Qwen4ExpSettledQ8.prepareKeys(all, only: w) { a, _ in candidate.keysBeside(a) }
+		guard all.allSatisfy({ Qwen4ExpSettledQ8.hasKeys($0.qProj, w) }) else { return say("one of them does not serve, separate launches stay") }
+		let kinds = Qwen4ExpSettledQ8.probes(w: w, Qwen4ExpSettledQ8.query).map(\.x)
+		let differs: String? = try? withError { fault -> String in
+			try checkedEval(kinds)
+			for (i, a) in all.enumerated() {
+				for gateOnly in [false, true] {
+					var equal = [MLXArray]()
+					let made = Qwen4ExpSettledQ8.$gateOnly.withValue(gateOnly) { () -> Bool in
+						for x in kinds {
+							guard let args = keyInputs(a, x), let query = applyWideQ8(a.qProj, x, plain: true), let keys = fragment(args),
+								let y = candidate.apply(a, x), y.count == 4 else { return false }
+							equal += zip([query] + keys, y).map(Qwen4ExpSettledQ8.alike)
+						}
+						return true
+					}
+					guard made else { return "no output" }
+					try checkedEval(equal)
+					try fault.check()
+					if equal.contains(where: { !$0.item(Bool.self) }) { return "layer \(i) differs" }
+				}
+			}
+			return ""
+		}
+		if differs == "" { stateLock.withLock { splitQSA[w] = candidate } }
+		say(differs == "" ? "bit-exact on \(all.count) layers, serve" : "\(differs ?? "a launch failed"), separate launches stay")
+	}
+
 	/// Checks every layer at every width against the launches that serve it now, bit for bit,
 	/// and keeps a pair that is also faster than those as a whole.
 	private static func prepareSplit(
@@ -2064,15 +2119,7 @@ if (sid<Out) {
 		func say(_ text: String) {
 			FileHandle.standardError.write(Data("[qwen4-split-qsa] \(text)\n".utf8))
 		}
-		var sites = [ObjectIdentifier: SplitQSA.Site]()
-		for a in all {
-			guard let input = keyInputs(a, MLXArray(0)),
-				let k = MatrixBank.key(input[1], input[2], input[3]), let kt = banks.kv.entries[k],
-				let v = MatrixBank.key(input[4], input[5], input[6]), let vt = banks.kv.entries[v],
-				let i = MatrixBank.key(input[7], input[8], input[9]), let it = banks.index.entries[i]
-			else { return say("no key tables, off") }
-			sites[ObjectIdentifier(a)] = SplitQSA.Site(attention: a, ids: [k, v, i], tables: kt + vt + it)
-		}
+		guard let sites = splitSites(all, kv: banks.kv, index: banks.index) else { return say("no key tables, off") }
 		var kept = [Int: SplitQSA]()
 		for w in Qwen4ExpAccelQ8.widths.sorted() where CBv2CopiedWide.widths.contains(w) {
 			guard Qwen4ExpAccelQ8.plans(w, k: 2048, n: 8192) else {
@@ -2194,9 +2241,9 @@ if (sid<Out) {
 		}
 		// Both from one settled product instead, where that is faster with the keys beside it.
 		Qwen4ExpSettledQ8.prepareQueries(all.map { a in
-			(a.qProj, Dictionary(uniqueKeysWithValues: parts.compactMap { w in kept[w]?.keysBeside(a).map { (w, $0) } }),
-			[a.kProj, a.vProj, a.indexer.denseKeyOnlyLinear()].compactMap { $0 })
+			(a.qProj, Dictionary(uniqueKeysWithValues: parts.compactMap { w in kept[w]?.keysBeside(a).map { (w, $0) } }))
 		})
+		Qwen4ExpSettledQ8.prepareKeys(all) { a, w in kept[w]?.keysBeside(a) }
 		stateLock.withLock { splitQSA = kept; splitParts = parts }
 	}
 
@@ -2796,7 +2843,7 @@ if (sid<Out) {
 			// Optional Q8_FOUR_GROUPS (unused by the tuned tiles): four SIMD groups of two K
 			// segments, partials combined in the original tree ((g0+g1)+(g2+g3))+((g4+g5)+(g6+g7)).
 			// RAW_SX only reorders which threadgroup computes which output tile.
-            let rawSource = """
+			let rawSource = """
 static_assert(K == 4096 && N == 2048 && W % (8*P) == 0 && N % (8*Q) == 0 && P*Q <= 4, "raw GDN tile");
 #if defined(Q8_FOUR_GROUPS)
     constexpr int Seg = 2, Groups = 4;
@@ -3497,31 +3544,20 @@ if (sid < Out) {
 			}
 		}
 		for w in [8] + eligible { _ = timeWidth(w) }
-		// A width counts with its fastest pass, so one disturbed pass cannot
-		// change which widths open.
-		let passCount = 6, passStart = DispatchTime.now().uptimeNanoseconds
-		var passes = [Int: [Double]]()
-		for it in 0 ..< passCount {
-			for w in (it % 2 == 0 ? [8] + eligible : eligible + [8]) { passes[w, default: []].append(timeWidth(w)) }
+		var tot = [Int: Double]()
+		for it in 0 ..< 2 {
+			for w in (it % 2 == 0 ? [8] + eligible : eligible + [8]) { tot[w, default: 0] += timeWidth(w) }
 		}
-		let passMs = Double(DispatchTime.now().uptimeNanoseconds - passStart) / 1e6
-		func cost(_ w: Int) -> Double { (passes[w]?.min() ?? 0) + (sdpaAdd[w] ?? 0) }
-		let spread = ([8] + eligible).map { w -> String in
-			let t = (passes[w] ?? []).sorted()
-			return String(format: "W=%d %.3f/%.3f", w, t.first ?? 0, t.isEmpty ? 0 : t[t.count / 2])
-		}.joined(separator: ", ")
-		FileHandle.standardError.write(Data((String(format: "[qwen4-wide-race] %d passes, fastest/median ms without attention: ", passCount)
-			+ spread + String(format: "; %.0f ms\n", passMs)).utf8))
-		let w8PerTok = cost(8) / 8.0
+		let w8PerTok = ((tot[8] ?? 0) * 0.5 + (sdpaAdd[8] ?? 0)) / 8.0
 		var passed = Set<Int>()
 		for w in eligible {
-			let wPerTok = cost(w) / Double(w)
+			let wPerTok = ((tot[w] ?? 0) * 0.5 + (sdpaAdd[w] ?? 0)) / Double(w)
 			let ratio = w8PerTok > 0 ? wPerTok / w8PerTok : 9.9
 			let ok = ratio < raceCutoff
 			if ok { passed.insert(w) }
 			FileHandle.standardError.write(Data(String(format: "[qwen4-wide-race] W=%d: %.3f vs w8 %.3f ms/tok (ratio=%.3f, cut=%.2f) -> %@\n", w, wPerTok, w8PerTok, ratio, raceCutoff, ok ? "ENABLED" : "REJECTED").utf8))
 		}
-		// The short opening serves unless its fastest pass is slower than the 32-row one's.
+		// The short opening must save most of its eight rows, else the 32-row one is better.
 		if let short = CBv2CopiedWide.opening, passed.contains(short), passed.contains(32) {
 			// From `f205f1dc` (bellum19). The two broad sweeps tested these widths in the same order.
 			// Alternate them directly and amortize the per-layer device waits.
@@ -3550,6 +3586,7 @@ if (sid < Out) {
 		// device. Compare at the same total row count, including SDPA.
 		if passed.contains(128) {
 			let split = passed.contains(24) && passed.contains(104) ? [24, 104] : [32, 96]
+			func cost(_ w: Int) -> Double { (tot[w] ?? 0) * 0.5 + (sdpaAdd[w] ?? 0) }
 			let base = split.reduce(0.0) { $0 + cost($1) }
 			let ratio = base > 0 ? cost(128) / base : 9.9
 			if !split.allSatisfy({ passed.contains($0) }) || !(ratio > 0 && ratio < 0.955) {

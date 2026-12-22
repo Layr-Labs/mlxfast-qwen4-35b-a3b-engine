@@ -16,244 +16,244 @@ import MLX
 import MLXLMCommon
 
 enum Qwen4ExpIndexerScoreInvocation: Sendable {
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var steel = 0
-    nonisolated(unsafe) private static var jit = 0
+	private static let lock = NSLock()
+	nonisolated(unsafe) private static var steel = 0
+	nonisolated(unsafe) private static var jit = 0
 
-    struct Snapshot: Sendable, Equatable {
-        var steel: Int
-        var jit: Int
-    }
+	struct Snapshot: Sendable, Equatable {
+		var steel: Int
+		var jit: Int
+	}
 
-    static func reset() {
-        lock.lock()
-        steel = 0
-        jit = 0
-        lock.unlock()
-    }
+	static func reset() {
+		lock.lock()
+		steel = 0
+		jit = 0
+		lock.unlock()
+	}
 
-    static func snapshot() -> Snapshot {
-        lock.lock()
-        defer { lock.unlock() }
-        return Snapshot(steel: steel, jit: jit)
-    }
+	static func snapshot() -> Snapshot {
+		lock.lock()
+		defer { lock.unlock() }
+		return Snapshot(steel: steel, jit: jit)
+	}
 
-    static func recordSteel() {
-        lock.lock()
-        steel += 1
-        lock.unlock()
-    }
+	static func recordSteel() {
+		lock.lock()
+		steel += 1
+		lock.unlock()
+	}
 
-    static func recordJIT() {
-        lock.lock()
-        jit += 1
-        lock.unlock()
-    }
+	static func recordJIT() {
+		lock.lock()
+		jit += 1
+		lock.unlock()
+	}
 }
 
 enum Qwen4ExpNativeIndexer: Sendable {
-    static let scoreEnvFlag = "DARKBLOOM_QWEN4_QSA_INDEXER"
-    static let steelEnvFlag = Qwen4ExpSteelIndexer.envFlag
-    static let topKEnvFlag = "DARKBLOOM_QWEN4_QSA_TOPK"
-    static let indexerHeads = 4
-    static let headDim = 128
-    static let topK = 512
-    static let maskRatio = 4
-    static let tileM = 64
-    static let tileN = 64
-    static let scoreThreads = 128
-    static let topKThreads = 256
+	static let scoreEnvFlag = "DARKBLOOM_QWEN4_QSA_INDEXER"
+	static let steelEnvFlag = Qwen4ExpSteelIndexer.envFlag
+	static let topKEnvFlag = "DARKBLOOM_QWEN4_QSA_TOPK"
+	static let indexerHeads = 4
+	static let headDim = 128
+	static let topK = 512
+	static let maskRatio = 4
+	static let tileM = 64
+	static let tileN = 64
+	static let scoreThreads = 128
+	static let topKThreads = 256
 
-    private static let scoreLock = NSLock()
-    nonisolated(unsafe) private static var scoreDisabled = false
-    nonisolated(unsafe) private static var scoreProven = false
-    private static let topKLock = NSLock()
-    nonisolated(unsafe) private static var topKDisabled = false
-    nonisolated(unsafe) private static var topKProven = false
+	private static let scoreLock = NSLock()
+	nonisolated(unsafe) private static var scoreDisabled = false
+	nonisolated(unsafe) private static var scoreProven = false
+	private static let topKLock = NSLock()
+	nonisolated(unsafe) private static var topKDisabled = false
+	nonisolated(unsafe) private static var topKProven = false
 
-    static func scoresEnabled(
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
-    ) -> Bool {
-        enabled(environment[scoreEnvFlag])
-    }
+	static func scoresEnabled(
+		environment: [String: String] = Qwen4ExpEnvironment.snapshot
+	) -> Bool {
+		enabled(environment[scoreEnvFlag])
+	}
 
-    static func topKEnabled(
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
-    ) -> Bool {
-        enabled(environment[topKEnvFlag])
-    }
+	static func topKEnabled(
+		environment: [String: String] = Qwen4ExpEnvironment.snapshot
+	) -> Bool {
+		enabled(environment[topKEnvFlag])
+	}
 
-    /// The score kernel stages each 64-block pooled-key tile once for the
-    /// four index heads (the canonical kernel reloads it per head) and the
-    /// query tile 64 dimensions deep (16 before): a quarter of the key loads
-    /// and of the barriers. Each score is the same chain of 8-wide MMAs over
-    /// the dimensions per head in order, then the same ReLU sum, scale and
-    /// mask, so the bits are the same. Kill:
-    /// DARKBLOOM_QWEN4_QSA_INDEXER_STAGED=0.
-    static let stagedScoreEnvFlag = "DARKBLOOM_QWEN4_QSA_INDEXER_STAGED"
+	/// The score kernel stages each 64-block pooled-key tile once for the
+	/// four index heads (the canonical kernel reloads it per head) and the
+	/// query tile 64 dimensions deep (16 before): a quarter of the key loads
+	/// and of the barriers. Each score is the same chain of 8-wide MMAs over
+	/// the dimensions per head in order, then the same ReLU sum, scale and
+	/// mask, so the bits are the same. Kill:
+	/// DARKBLOOM_QWEN4_QSA_INDEXER_STAGED=0.
+	static let stagedScoreEnvFlag = "DARKBLOOM_QWEN4_QSA_INDEXER_STAGED"
 
-    static func stagedScoresEnabled(
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
-    ) -> Bool {
-        enabled(environment[stagedScoreEnvFlag])
-    }
+	static func stagedScoresEnabled(
+		environment: [String: String] = Qwen4ExpEnvironment.snapshot
+	) -> Bool {
+		enabled(environment[stagedScoreEnvFlag])
+	}
 
-    /// The top-512 kernel finds the same 32-bit threshold in two 12-bit
-    /// passes and one 8-bit pass (the canonical one: four 8-bit passes) and
-    /// keeps the rows matching its top 24 bits in threadgroup memory, so the
-    /// per-thread counts need no extra pass: four reads of the score row
-    /// instead of six (five if that bucket overflows). The selected set, the
-    /// highest-index tie rule and the output order are the canonical ones.
-    /// Kill: DARKBLOOM_QWEN4_QSA_TOPK_COMPACT=0.
-    static let compactTopKEnvFlag = "DARKBLOOM_QWEN4_QSA_TOPK_COMPACT"
+	/// The top-512 kernel finds the same 32-bit threshold in two 12-bit
+	/// passes and one 8-bit pass (the canonical one: four 8-bit passes) and
+	/// keeps the rows matching its top 24 bits in threadgroup memory, so the
+	/// per-thread counts need no extra pass: four reads of the score row
+	/// instead of six (five if that bucket overflows). The selected set, the
+	/// highest-index tie rule and the output order are the canonical ones.
+	/// Kill: DARKBLOOM_QWEN4_QSA_TOPK_COMPACT=0.
+	static let compactTopKEnvFlag = "DARKBLOOM_QWEN4_QSA_TOPK_COMPACT"
 
-    static func compactTopKEnabled(
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
-    ) -> Bool {
-        enabled(environment[compactTopKEnvFlag])
-    }
+	static func compactTopKEnabled(
+		environment: [String: String] = Qwen4ExpEnvironment.snapshot
+	) -> Bool {
+		enabled(environment[compactTopKEnvFlag])
+	}
 
-    static func matchesScoreGeometry(queryHeads: Int, headDim: Int) -> Bool {
-        queryHeads == indexerHeads && headDim == Self.headDim
-    }
+	static func matchesScoreGeometry(queryHeads: Int, headDim: Int) -> Bool {
+		queryHeads == indexerHeads && headDim == Self.headDim
+	}
 
-    /// Fusion `qwen4_qsa_indexer_scores`: q `[1,M,4,128]` → transposed
-    /// `[1,4,M,128]`, pooled k `[1,N,128]` → `[1,1,N,128]`, fp16/bf16,
-    /// mask_ratio=4. Writes fp32 `[1,M,N]`.
-    static func scores(
-        queries: MLXArray, pooledKeys: MLXArray, maskQOffset: Int,
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
-    ) -> MLXArray? {
-        guard scoresEnabled(environment: environment), !isScoreDisabled else { return nil }
-        guard maskQOffset >= 0, queries.ndim == 4, queries.dim(0) == 1,
-            queries.dim(2) == indexerHeads, queries.dim(3) == headDim,
-            pooledKeys.ndim == 3, pooledKeys.dim(0) == 1,
-            pooledKeys.dim(2) == headDim
-        else { return nil }
-        let queryTokens = queries.dim(1)
-        let blocks = pooledKeys.dim(1)
-        guard queryTokens > 0, blocks > 0 else { return nil }
-        let dtype = Qwen4ExpNativeSparseGQA.activationType(queries.dtype)
-        guard Qwen4ExpNativeSparseGQA.matchesDtype(dtype),
-            Qwen4ExpNativeSparseGQA.matchesDtype(
-                Qwen4ExpNativeSparseGQA.activationType(pooledKeys.dtype))
-        else { return nil }
+	/// Fusion `qwen4_qsa_indexer_scores`: q `[1,M,4,128]` → transposed
+	/// `[1,4,M,128]`, pooled k `[1,N,128]` → `[1,1,N,128]`, fp16/bf16,
+	/// mask_ratio=4. Writes fp32 `[1,M,N]`.
+	static func scores(
+		queries: MLXArray, pooledKeys: MLXArray, maskQOffset: Int,
+		environment: [String: String] = Qwen4ExpEnvironment.snapshot
+	) -> MLXArray? {
+		guard scoresEnabled(environment: environment), !isScoreDisabled else { return nil }
+		guard maskQOffset >= 0, queries.ndim == 4, queries.dim(0) == 1,
+			queries.dim(2) == indexerHeads, queries.dim(3) == headDim,
+			pooledKeys.ndim == 3, pooledKeys.dim(0) == 1,
+			pooledKeys.dim(2) == headDim
+		else { return nil }
+		let queryTokens = queries.dim(1)
+		let blocks = pooledKeys.dim(1)
+		guard queryTokens > 0, blocks > 0 else { return nil }
+		let dtype = Qwen4ExpNativeSparseGQA.activationType(queries.dtype)
+		guard Qwen4ExpNativeSparseGQA.matchesDtype(dtype),
+			Qwen4ExpNativeSparseGQA.matchesDtype(
+				Qwen4ExpNativeSparseGQA.activationType(pooledKeys.dtype))
+		else { return nil }
 
-        let q = queries.transposed(0, 2, 1, 3).asType(dtype)
-        let k = pooledKeys.reshaped([1, 1, blocks, headDim]).asType(dtype)
-        let offset = MLXArray([Int32(clamping: maskQOffset)])
-        if let nax = Qwen4ExpQSAIndexerNax.scores(queries: q, pooled: k, maskQOffset: offset) {
-            return nax
-        }
-        if let steel = Qwen4ExpSteelIndexer.scores(
-            queries: q, pooled: k, maskQOffset: offset,
-            queryTokens: queryTokens, blocks: blocks, dtype: dtype,
-            environment: environment)
-        {
-            if !isScoreProven {
-                CBv2DeferredHostFill.resolveBeforeEvaluation()
-                eval(steel)
-                markScoreProven()
-            }
-            Qwen4ExpIndexerScoreInvocation.recordSteel()
-            return steel
-        }
-        let tilesN = (blocks + tileN - 1) / tileN
-        let tilesM = (queryTokens + tileM - 1) / tileM
-        let kernel =
-            stagedScoresEnabled(environment: environment)
-            ? qwen4IndexerScoreStagedKernel : qwen4IndexerScoreKernel
-        let output = kernel(
-            [q, k, offset],
-            template: [("T", dtype)],
-            grid: (tilesN * scoreThreads, tilesM, 1),
-            threadGroup: (scoreThreads, 1, 1),
-            outputShapes: [[1, queryTokens, blocks]],
-            outputDTypes: [.float32])[0]
-        if !isScoreProven {
-            CBv2DeferredHostFill.resolveBeforeEvaluation()
-            eval(output)
-            markScoreProven()
-        }
-        Qwen4ExpIndexerScoreInvocation.recordJIT()
-        return output
-    }
+		let q = queries.transposed(0, 2, 1, 3).asType(dtype)
+		let k = pooledKeys.reshaped([1, 1, blocks, headDim]).asType(dtype)
+		let offset = MLXArray([Int32(clamping: maskQOffset)])
+		if let nax = Qwen4ExpQSAIndexerNax.scores(queries: q, pooled: k, maskQOffset: offset) {
+			return nax
+		}
+		if let steel = Qwen4ExpSteelIndexer.scores(
+			queries: q, pooled: k, maskQOffset: offset,
+			queryTokens: queryTokens, blocks: blocks, dtype: dtype,
+			environment: environment)
+		{
+			if !isScoreProven {
+				CBv2DeferredHostFill.resolveBeforeEvaluation()
+				eval(steel)
+				markScoreProven()
+			}
+			Qwen4ExpIndexerScoreInvocation.recordSteel()
+			return steel
+		}
+		let tilesN = (blocks + tileN - 1) / tileN
+		let tilesM = (queryTokens + tileM - 1) / tileM
+		let kernel =
+			stagedScoresEnabled(environment: environment)
+			? qwen4IndexerScoreStagedKernel : qwen4IndexerScoreKernel
+		let output = kernel(
+			[q, k, offset],
+			template: [("T", dtype)],
+			grid: (tilesN * scoreThreads, tilesM, 1),
+			threadGroup: (scoreThreads, 1, 1),
+			outputShapes: [[1, queryTokens, blocks]],
+			outputDTypes: [.float32])[0]
+		if !isScoreProven {
+			CBv2DeferredHostFill.resolveBeforeEvaluation()
+			eval(output)
+			markScoreProven()
+		}
+		Qwen4ExpIndexerScoreInvocation.recordJIT()
+		return output
+	}
 
-    /// `topKIndices` for a caller selecting `k` blocks: the kernel's 512
-    /// columns where `k` is 512 (A3B's and Flash-Next's 2,048-token budget at
-    /// ratio 4), nil otherwise, so a smaller budget takes the generic top-k
-    /// instead of 512 columns.
-    static func topKIndices(_ scores: MLXArray, k: Int) -> MLXArray? {
-        k == topK ? topKIndices(scores) : nil
-    }
+	/// `topKIndices` for a caller selecting `k` blocks: the kernel's 512
+	/// columns where `k` is 512 (A3B's and Flash-Next's 2,048-token budget at
+	/// ratio 4), nil otherwise, so a smaller budget takes the generic top-k
+	/// instead of 512 columns.
+	static func topKIndices(_ scores: MLXArray, k: Int) -> MLXArray? {
+		k == topK ? topKIndices(scores) : nil
+	}
 
-    /// Fusion `qwen4_qsa_topk_indices`: fp32 `[1,M,N>=512]` → uint32 `[1,M,512]`.
-    static func topKIndices(_ scores: MLXArray) -> MLXArray? {
-        guard topKEnabled(), !isTopKDisabled else { return nil }
-        guard scores.ndim == 3, scores.dim(0) == 1, scores.dtype == .float32
-        else { return nil }
-        let rows = scores.dim(1)
-        let cols = scores.dim(2)
-        guard rows >= 1, cols >= topK else { return nil }
-        let kernel =
-            compactTopKEnabled() ? qwen4IndexerTopKCompactKernel : qwen4IndexerTopKKernel
-        let output = kernel(
-            [scores],
-            grid: (topKThreads * rows, 1, 1),
-            threadGroup: (topKThreads, 1, 1),
-            outputShapes: [[1, rows, topK]],
-            outputDTypes: [.uint32])[0]
-        if !isTopKProven {
-            CBv2DeferredHostFill.resolveBeforeEvaluation()
-            eval(output)
-            markTopKProven()
-        }
-        return output
-    }
+	/// Fusion `qwen4_qsa_topk_indices`: fp32 `[1,M,N>=512]` → uint32 `[1,M,512]`.
+	static func topKIndices(_ scores: MLXArray) -> MLXArray? {
+		guard topKEnabled(), !isTopKDisabled else { return nil }
+		guard scores.ndim == 3, scores.dim(0) == 1, scores.dtype == .float32
+		else { return nil }
+		let rows = scores.dim(1)
+		let cols = scores.dim(2)
+		guard rows >= 1, cols >= topK else { return nil }
+		let kernel =
+			compactTopKEnabled() ? qwen4IndexerTopKCompactKernel : qwen4IndexerTopKKernel
+		let output = kernel(
+			[scores],
+			grid: (topKThreads * rows, 1, 1),
+			threadGroup: (topKThreads, 1, 1),
+			outputShapes: [[1, rows, topK]],
+			outputDTypes: [.uint32])[0]
+		if !isTopKProven {
+			CBv2DeferredHostFill.resolveBeforeEvaluation()
+			eval(output)
+			markTopKProven()
+		}
+		return output
+	}
 
-    private static func enabled(_ raw: String?) -> Bool {
-        let value = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if value == "0" || value == "false" || value == "no" || value == "off" {
-            return false
-        }
-        return true
-    }
+	private static func enabled(_ raw: String?) -> Bool {
+		let value = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+		if value == "0" || value == "false" || value == "no" || value == "off" {
+			return false
+		}
+		return true
+	}
 
-    private static var isScoreDisabled: Bool {
-        scoreLock.lock()
-        defer { scoreLock.unlock() }
-        return scoreDisabled
-    }
+	private static var isScoreDisabled: Bool {
+		scoreLock.lock()
+		defer { scoreLock.unlock() }
+		return scoreDisabled
+	}
 
-    private static var isScoreProven: Bool {
-        scoreLock.lock()
-        defer { scoreLock.unlock() }
-        return scoreProven
-    }
+	private static var isScoreProven: Bool {
+		scoreLock.lock()
+		defer { scoreLock.unlock() }
+		return scoreProven
+	}
 
-    private static func markScoreProven() {
-        scoreLock.lock()
-        scoreProven = true
-        scoreLock.unlock()
-    }
+	private static func markScoreProven() {
+		scoreLock.lock()
+		scoreProven = true
+		scoreLock.unlock()
+	}
 
-    private static var isTopKDisabled: Bool {
-        topKLock.lock()
-        defer { topKLock.unlock() }
-        return topKDisabled
-    }
+	private static var isTopKDisabled: Bool {
+		topKLock.lock()
+		defer { topKLock.unlock() }
+		return topKDisabled
+	}
 
-    private static var isTopKProven: Bool {
-        topKLock.lock()
-        defer { topKLock.unlock() }
-        return topKProven
-    }
+	private static var isTopKProven: Bool {
+		topKLock.lock()
+		defer { topKLock.unlock() }
+		return topKProven
+	}
 
-    private static func markTopKProven() {
-        topKLock.lock()
-        topKProven = true
-        topKLock.unlock()
-    }
+	private static func markTopKProven() {
+		topKLock.lock()
+		topKProven = true
+		topKLock.unlock()
+	}
 }
 
 /// MMA helpers shared with Steel s64 (load converts T → fp32 accumulate).
@@ -398,10 +398,10 @@ let qwen4IndexerScoreHeader = """
 """
 
 private let qwen4IndexerScoreKernel = MLXFast.metalKernel(
-    name: "darkbloom_qwen4_qsa_indexer_score",
-    inputNames: ["queries", "pooled", "mask_q_offset"],
-    outputNames: ["scores"],
-    source: """
+	name: "darkbloom_qwen4_qsa_indexer_score",
+	inputNames: ["queries", "pooled", "mask_q_offset"],
+	outputNames: ["scores"],
+	source: """
     constexpr int BM = 64;
     constexpr int BN = 64;
     constexpr int BK = 16;
@@ -516,17 +516,17 @@ private let qwen4IndexerScoreKernel = MLXFast.metalKernel(
         }
     }
 """,
-    header: qwen4IndexerScoreHeader,
-    ensureRowContiguous: true
+	header: qwen4IndexerScoreHeader,
+	ensureRowContiguous: true
 )
 
 /// `qwen4IndexerScoreKernel` with the pooled-key tile staged once for all
 /// four heads and the query tile 64 dimensions deep (`stagedScoresEnabled`).
 private let qwen4IndexerScoreStagedKernel = MLXFast.metalKernel(
-    name: "darkbloom_qwen4_qsa_indexer_score_staged",
-    inputNames: ["queries", "pooled", "mask_q_offset"],
-    outputNames: ["scores"],
-    source: """
+	name: "darkbloom_qwen4_qsa_indexer_score_staged",
+	inputNames: ["queries", "pooled", "mask_q_offset"],
+	outputNames: ["scores"],
+	source: """
     constexpr int BM = 64;
     constexpr int BN = 64;
     constexpr int H = 4;
@@ -650,17 +650,17 @@ private let qwen4IndexerScoreStagedKernel = MLXFast.metalKernel(
         }
     }
 """,
-    header: qwen4IndexerScoreHeader,
-    ensureRowContiguous: true
+	header: qwen4IndexerScoreHeader,
+	ensureRowContiguous: true
 )
 
 /// `qwen4IndexerTopKKernel` with four reads of the score row
 /// (`compactTopKEnabled`): the same threshold, set and output order.
 private let qwen4IndexerTopKCompactKernel = MLXFast.metalKernel(
-    name: "darkbloom_qwen4_qsa_topk_indices_compact",
-    inputNames: ["scores"],
-    outputNames: ["indices"],
-    source: """
+	name: "darkbloom_qwen4_qsa_topk_indices_compact",
+	inputNames: ["scores"],
+	outputNames: ["indices"],
+	source: """
     constexpr int TOPK = 512;
     constexpr int THREADS = 256;
     constexpr uint kSimdgroups = THREADS / 32;
@@ -809,8 +809,8 @@ private let qwen4IndexerTopKCompactKernel = MLXFast.metalKernel(
         }
     }
 """,
-    header: qwen4IndexerScoreHeader + qwen4TopKCompactHeader,
-    ensureRowContiguous: true
+	header: qwen4IndexerScoreHeader + qwen4TopKCompactHeader,
+	ensureRowContiguous: true
 )
 
 /// Threadgroup scans of the compact top-512 kernel (256 threads).
@@ -871,10 +871,10 @@ private let qwen4TopKCompactHeader = """
 """
 
 private let qwen4IndexerTopKKernel = MLXFast.metalKernel(
-    name: "darkbloom_qwen4_qsa_topk_indices",
-    inputNames: ["scores"],
-    outputNames: ["indices"],
-    source: """
+	name: "darkbloom_qwen4_qsa_topk_indices",
+	inputNames: ["scores"],
+	outputNames: ["indices"],
+	source: """
     constexpr int TOPK = 512;
     constexpr int THREADS = 256;
     constexpr uint kSimdgroups = THREADS / 32;
@@ -1017,6 +1017,6 @@ private let qwen4IndexerTopKKernel = MLXFast.metalKernel(
         }
     }
 """,
-    header: qwen4IndexerScoreHeader,
-    ensureRowContiguous: true
+	header: qwen4IndexerScoreHeader,
+	ensureRowContiguous: true
 )

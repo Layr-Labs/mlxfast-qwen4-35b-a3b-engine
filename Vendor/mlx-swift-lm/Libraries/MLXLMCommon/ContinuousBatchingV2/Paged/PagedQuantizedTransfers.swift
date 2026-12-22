@@ -3,7 +3,7 @@ import MLX
 /// Threadgroup-local quantization and reconstruction. Each record owns one
 /// complete head/token; no two writers share a packed byte or scale entry.
 enum PagedQuantizedTransfers {
-    static let writeBody = """
+	static let writeBody = """
 const uint d = thread_position_in_threadgroup.x;
 const int h = int(threadgroup_position_in_grid.y);
 const int r = int(threadgroup_position_in_grid.z);
@@ -14,7 +14,7 @@ device uchar* destination = const_cast<device uchar*>(storage);
 const size_t valueBase = size_t(value_base[0]);
 """ + "\n" + encodeBody
 
-    private static let encodeBody = """
+	private static let encodeBody = """
 constexpr int GROUPS = D / G;
 constexpr int KDATA = D * KB / 8;
 constexpr int VDATA = D * VB / 8;
@@ -90,9 +90,9 @@ if (page > 0) {
 if (h == 0 && d == 0 && r == 0) fence[0] = previous[0] + 1;
 """
 
-    /// Gather returns native-basis K and V to preserve the sequence-cache
-    /// snapshot/restore interface. Only prefill/debug paths materialize them.
-    static let readBody = """
+	/// Gather returns native-basis K and V to preserve the sequence-cache
+	/// snapshot/restore interface. Only prefill/debug paths materialize them.
+	static let readBody = """
 const uint d = thread_position_in_threadgroup.x;
 const int h = int(threadgroup_position_in_grid.y);
 const int r = int(threadgroup_position_in_grid.z);

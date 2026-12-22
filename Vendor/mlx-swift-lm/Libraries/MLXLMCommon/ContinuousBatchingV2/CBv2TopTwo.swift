@@ -82,10 +82,10 @@ private let cbv2TopTwoHeader = """
 
 /// Stage one: 32 threadgroups per row reduce disjoint vocabulary stripes.
 private let cbv2TopTwoPartialKernel = MLXFast.metalKernel(
-    name: "darkbloom_qwen35_mtp_top2_partial",
-    inputNames: ["logits"],
-    outputNames: ["partial_ids", "partial_values"],
-    source: """
+	name: "darkbloom_qwen35_mtp_top2_partial",
+	inputNames: ["logits"],
+	outputNames: ["partial_ids", "partial_values"],
+	source: """
     uint lane = thread_position_in_threadgroup.x;
     uint group_index = threadgroup_position_in_grid.x;
     uint row = group_index / 32;
@@ -136,16 +136,16 @@ private let cbv2TopTwoPartialKernel = MLXFast.metalKernel(
             ? scratch[0].second_value : sentinel_value;
     }
 """,
-    header: cbv2TopTwoHeader,
-    ensureRowContiguous: false
+	header: cbv2TopTwoHeader,
+	ensureRowContiguous: false
 )
 
 /// Stage two: one 32-lane threadgroup per row merges the partial pairs.
 private let cbv2TopTwoFinalizeKernel = MLXFast.metalKernel(
-    name: "darkbloom_qwen35_mtp_top2_finalize",
-    inputNames: ["partial_ids", "partial_values"],
-    outputNames: ["top_ids", "top_values"],
-    source: """
+	name: "darkbloom_qwen35_mtp_top2_finalize",
+	inputNames: ["partial_ids", "partial_values"],
+	outputNames: ["top_ids", "top_values"],
+	source: """
     uint lane = thread_position_in_threadgroup.x;
     uint row = threadgroup_position_in_grid.x;
     uint base = (row * 32 + lane) * 2;
@@ -180,8 +180,8 @@ private let cbv2TopTwoFinalizeKernel = MLXFast.metalKernel(
         top_values[output_base + 1] = scratch[0].second_value;
     }
 """,
-    header: cbv2TopTwoHeader,
-    ensureRowContiguous: false
+	header: cbv2TopTwoHeader,
+	ensureRowContiguous: false
 )
 
 /// Exact top-2 token ids and logit values for every row of `[1, rows, vocab]`.
@@ -190,26 +190,26 @@ private let cbv2TopTwoFinalizeKernel = MLXFast.metalKernel(
 /// `float32`. No evaluation or host read occurs here. Results are ordered by
 /// value descending, then token id ascending on exact ties, with NaNs last.
 package func cbv2TopTwoRows(_ logits: MLXArray) -> (ids: MLXArray, values: MLXArray) {
-    precondition(logits.ndim == 3 && logits.dim(0) == 1)
-    let rows = logits.dim(1)
-    let vocabularySize = logits.dim(2)
-    precondition(rows > 0 && vocabularySize >= 2)
+	precondition(logits.ndim == 3 && logits.dim(0) == 1)
+	let rows = logits.dim(1)
+	let vocabularySize = logits.dim(2)
+	precondition(rows > 0 && vocabularySize >= 2)
 
-    let partials = cbv2TopTwoPartialKernel(
-        [logits],
-        grid: (rows * 32 * 256, 1, 1),
-        threadGroup: (256, 1, 1),
-        outputShapes: [[rows, 32, 2], [rows, 32, 2]],
-        outputDTypes: [.int32, .float32]
-    )
-    let outputs = cbv2TopTwoFinalizeKernel(
-        partials,
-        grid: (rows * 32, 1, 1),
-        threadGroup: (32, 1, 1),
-        outputShapes: [[rows, 2], [rows, 2]],
-        outputDTypes: [.int32, .float32]
-    )
-    return (outputs[0], outputs[1])
+	let partials = cbv2TopTwoPartialKernel(
+		[logits],
+		grid: (rows * 32 * 256, 1, 1),
+		threadGroup: (256, 1, 1),
+		outputShapes: [[rows, 32, 2], [rows, 32, 2]],
+		outputDTypes: [.int32, .float32]
+	)
+	let outputs = cbv2TopTwoFinalizeKernel(
+		partials,
+		grid: (rows * 32, 1, 1),
+		threadGroup: (32, 1, 1),
+		outputShapes: [[rows, 2], [rows, 2]],
+		outputDTypes: [.int32, .float32]
+	)
+	return (outputs[0], outputs[1])
 }
 
 /// Fused stage one: 32 threadgroups per row reduce disjoint vocabulary stripes,
@@ -217,10 +217,10 @@ package func cbv2TopTwoRows(_ logits: MLXArray) -> (ids: MLXArray, values: MLXAr
 /// computing the exact per-row non-finite flag in the same single DRAM pass.
 /// Credit: benbuschmann, submission 547322bc.
 private let cbv2TopTwoAndNonFinitePartialKernel = MLXFast.metalKernel(
-    name: "darkbloom_qwen4_mtp_top2_nf_partial",
-    inputNames: ["logits"],
-    outputNames: ["partial_ids", "partial_values", "partial_nonfinite"],
-    source: """
+	name: "darkbloom_qwen4_mtp_top2_nf_partial",
+	inputNames: ["logits"],
+	outputNames: ["partial_ids", "partial_values", "partial_nonfinite"],
+	source: """
     uint lane = thread_position_in_threadgroup.x;
     uint group_index = threadgroup_position_in_grid.x;
     uint row = group_index / 32;
@@ -293,17 +293,17 @@ private let cbv2TopTwoAndNonFinitePartialKernel = MLXFast.metalKernel(
         partial_nonfinite[group_flat] = int(nf_scratch[0]);
     }
 """,
-    header: cbv2TopTwoHeader,
-    ensureRowContiguous: false
+	header: cbv2TopTwoHeader,
+	ensureRowContiguous: false
 )
 
 /// Fused stage two: one 32-lane threadgroup per row merges partial top-2 and
 /// non-finite flags into `[rows, 2]` + `[rows]`.
 private let cbv2TopTwoAndNonFiniteFinalizeKernel = MLXFast.metalKernel(
-    name: "darkbloom_qwen4_mtp_top2_nf_finalize",
-    inputNames: ["partial_ids", "partial_values", "partial_nonfinite"],
-    outputNames: ["top_ids", "top_values", "non_finite"],
-    source: """
+	name: "darkbloom_qwen4_mtp_top2_nf_finalize",
+	inputNames: ["partial_ids", "partial_values", "partial_nonfinite"],
+	outputNames: ["top_ids", "top_values", "non_finite"],
+	source: """
     uint lane = thread_position_in_threadgroup.x;
     uint row = threadgroup_position_in_grid.x;
     uint group_flat = row * 32 + lane;
@@ -343,90 +343,90 @@ private let cbv2TopTwoAndNonFiniteFinalizeKernel = MLXFast.metalKernel(
         non_finite[row] = int(nf_scratch[0] != 0u ? 1u : 0u);
     }
 """,
-    header: cbv2TopTwoHeader,
-    ensureRowContiguous: false
+	header: cbv2TopTwoHeader,
+	ensureRowContiguous: false
 )
 
 private struct CBv2TopTwoNFPartialKey: Hashable {
-    let rows: Int
-    let maskMode: Int
-    let maskStart: Int
-    let maskEnd: Int
+	let rows: Int
+	let maskMode: Int
+	let maskStart: Int
+	let maskEnd: Int
 }
 
 private let cbv2TopTwoNFPartialLock = NSLock()
 nonisolated(unsafe) private var cbv2TopTwoNFPartialCache:
-    [CBv2TopTwoNFPartialKey: MLXFast.MLXFastKernel.Launch] = [:]
+	[CBv2TopTwoNFPartialKey: MLXFast.MLXFastKernel.Launch] = [:]
 
 private let cbv2TopTwoNFFinalizeLock = NSLock()
 nonisolated(unsafe) private var cbv2TopTwoNFFinalizeCache:
-    [Int: MLXFast.MLXFastKernel.Launch] = [:]
+	[Int: MLXFast.MLXFastKernel.Launch] = [:]
 
 /// Exact top-2 token ids, top-2 float32 values, and per-row non-finite int32
 /// flags for every row of `[1, rows, vocab]` in one single vocabulary scan,
 /// optionally masking a contiguous reserved-token suffix in-register.
 public func cbv2TopTwoAndNonFiniteRows(
-    _ logits: MLXArray,
-    maskReservedRange: ClosedRange<Int>? = nil
+	_ logits: MLXArray,
+	maskReservedRange: ClosedRange<Int>? = nil
 ) -> (ids: MLXArray, values: MLXArray, nonFinite: MLXArray) {
-    precondition(logits.ndim == 3 && logits.dim(0) == 1)
-    let rows = logits.dim(1)
-    let vocabularySize = logits.dim(2)
-    precondition(rows > 0 && vocabularySize >= 2)
+	precondition(logits.ndim == 3 && logits.dim(0) == 1)
+	let rows = logits.dim(1)
+	let vocabularySize = logits.dim(2)
+	precondition(rows > 0 && vocabularySize >= 2)
 
-    let maskMode: Int
-    let maskStart: Int
-    let maskEnd: Int
-    if let range = maskReservedRange {
-        switch logits.dtype {
-        case .bfloat16: maskMode = 1
-        case .float16: maskMode = 2
-        case .float32: maskMode = 3
-        default: maskMode = 0
-        }
-        maskStart = range.lowerBound
-        maskEnd = range.upperBound
-    } else {
-        maskMode = 0
-        maskStart = 0
-        maskEnd = 0
-    }
+	let maskMode: Int
+	let maskStart: Int
+	let maskEnd: Int
+	if let range = maskReservedRange {
+		switch logits.dtype {
+		case .bfloat16: maskMode = 1
+		case .float16: maskMode = 2
+		case .float32: maskMode = 3
+		default: maskMode = 0
+		}
+		maskStart = range.lowerBound
+		maskEnd = range.upperBound
+	} else {
+		maskMode = 0
+		maskStart = 0
+		maskEnd = 0
+	}
 
-    let partialKey = CBv2TopTwoNFPartialKey(
-        rows: rows, maskMode: maskMode, maskStart: maskStart, maskEnd: maskEnd)
-    let partialLaunch: MLXFast.MLXFastKernel.Launch = cbv2TopTwoNFPartialLock.withLock {
-        if let cached = cbv2TopTwoNFPartialCache[partialKey] { return cached }
-        let built = cbv2TopTwoAndNonFinitePartialKernel.prepare(
-            template: [
-                ("MASK_MODE", maskMode),
-                ("MASK_START", maskStart),
-                ("MASK_END", maskEnd),
-            ],
-            grid: (rows * 32 * 256, 1, 1),
-            threadGroup: (256, 1, 1),
-            outputShapes: [[rows, 32, 2], [rows, 32, 2], [rows, 32]],
-            outputDTypes: [.int32, .float32, .int32]
-        )
-        if cbv2TopTwoNFPartialCache.count < 64 {
-            cbv2TopTwoNFPartialCache[partialKey] = built
-        }
-        return built
-    }
-    let partials = partialLaunch([logits])
+	let partialKey = CBv2TopTwoNFPartialKey(
+		rows: rows, maskMode: maskMode, maskStart: maskStart, maskEnd: maskEnd)
+	let partialLaunch: MLXFast.MLXFastKernel.Launch = cbv2TopTwoNFPartialLock.withLock {
+		if let cached = cbv2TopTwoNFPartialCache[partialKey] { return cached }
+		let built = cbv2TopTwoAndNonFinitePartialKernel.prepare(
+			template: [
+				("MASK_MODE", maskMode),
+				("MASK_START", maskStart),
+				("MASK_END", maskEnd),
+			],
+			grid: (rows * 32 * 256, 1, 1),
+			threadGroup: (256, 1, 1),
+			outputShapes: [[rows, 32, 2], [rows, 32, 2], [rows, 32]],
+			outputDTypes: [.int32, .float32, .int32]
+		)
+		if cbv2TopTwoNFPartialCache.count < 64 {
+			cbv2TopTwoNFPartialCache[partialKey] = built
+		}
+		return built
+	}
+	let partials = partialLaunch([logits])
 
-    let finalizeLaunch: MLXFast.MLXFastKernel.Launch = cbv2TopTwoNFFinalizeLock.withLock {
-        if let cached = cbv2TopTwoNFFinalizeCache[rows] { return cached }
-        let built = cbv2TopTwoAndNonFiniteFinalizeKernel.prepare(
-            grid: (rows * 32, 1, 1),
-            threadGroup: (32, 1, 1),
-            outputShapes: [[rows, 2], [rows, 2], [rows]],
-            outputDTypes: [.int32, .float32, .int32]
-        )
-        if cbv2TopTwoNFFinalizeCache.count < 64 {
-            cbv2TopTwoNFFinalizeCache[rows] = built
-        }
-        return built
-    }
-    let outputs = finalizeLaunch(partials)
-    return (outputs[0], outputs[1], outputs[2])
+	let finalizeLaunch: MLXFast.MLXFastKernel.Launch = cbv2TopTwoNFFinalizeLock.withLock {
+		if let cached = cbv2TopTwoNFFinalizeCache[rows] { return cached }
+		let built = cbv2TopTwoAndNonFiniteFinalizeKernel.prepare(
+			grid: (rows * 32, 1, 1),
+			threadGroup: (32, 1, 1),
+			outputShapes: [[rows, 2], [rows, 2], [rows]],
+			outputDTypes: [.int32, .float32, .int32]
+		)
+		if cbv2TopTwoNFFinalizeCache.count < 64 {
+			cbv2TopTwoNFFinalizeCache[rows] = built
+		}
+		return built
+	}
+	let outputs = finalizeLaunch(partials)
+	return (outputs[0], outputs[1], outputs[2])
 }

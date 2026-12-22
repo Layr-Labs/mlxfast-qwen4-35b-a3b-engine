@@ -22,102 +22,102 @@ import MLXLMCommon
 /// Each shape is compared bit for bit at load with the launch it replaces, on
 /// real banks. A difference or an error keeps today's. None is timed.
 enum Qwen4ExpSmallRows {
-    typealias Launch = MLXFast.MLXFastKernel.Launch
+	typealias Launch = MLXFast.MLXFastKernel.Launch
 
-    private static func numbers(_ launch: String, _ rows: Int, count: Int) -> [Int]? {
-        guard rows == 2 || rows == 3 else { return nil }
-        let key = "DARKBLOOM_QWEN4_SMALL_\(launch)_\(rows)"
-        guard
-            let raw = Qwen4ExpEnvironment.snapshot[key]?
-                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-            !raw.isEmpty, raw != "0"
-        else { return nil }
-        let parts = raw.split(separator: "x").compactMap { Int($0) }
-        return parts.count == count ? parts : nil
-    }
+	private static func numbers(_ launch: String, _ rows: Int, count: Int) -> [Int]? {
+		guard rows == 2 || rows == 3 else { return nil }
+		let key = "DARKBLOOM_QWEN4_SMALL_\(launch)_\(rows)"
+		guard
+			let raw = Qwen4ExpEnvironment.snapshot[key]?
+				.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+			!raw.isEmpty, raw != "0"
+		else { return nil }
+		let parts = raw.split(separator: "x").compactMap { Int($0) }
+		return parts.count == count ? parts : nil
+	}
 
-    static func projectionShape(k: Int, rows: Int) -> (rows: Int, groups: Int)? {
-        guard let n = numbers(k == 2048 ? "IN" : "OUT", rows, count: 2),
-            (2 ... 8).contains(n[0]), n[0] * rows <= 16, [1, 2, 4].contains(n[1])
-        else { return nil }
-        return (n[0], n[1])
-    }
-    static func frontShape(rows: Int) -> (rows: Int, groups: Int)? {
-        guard let n = numbers("FRONT", rows, count: 2), n[0] == 2 || n[0] == 4,
-            n[1] == 1 || n[1] == rows, n != [2, 1]
-        else { return nil }
-        return (n[0], n[1])
-    }
-    static func tailShape(rows: Int) -> (rows: Int, tokens: Int)? {
-        guard let n = numbers("TAIL", rows, count: 2), n[0] == 2 || n[0] == 4,
-            n[1] == 1 || n[1] == rows, n != [2, 1]
-        else { return nil }
-        return (n[0], n[1])
-    }
-    static func mixerRows(rows: Int) -> Int? {
-        guard rows == 2 || rows == 3 else { return nil }
-        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SMALL_MIXER_\(rows)"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let raw, !raw.isEmpty else { return 1 }
-        guard let n = numbers("MIXER", rows, count: 1)?.first, n == 1 || (n == 4 && rows == 2)
-        else { return nil }
-        return n
-    }
+	static func projectionShape(k: Int, rows: Int) -> (rows: Int, groups: Int)? {
+		guard let n = numbers(k == 2048 ? "IN" : "OUT", rows, count: 2),
+			(2 ... 8).contains(n[0]), n[0] * rows <= 16, [1, 2, 4].contains(n[1])
+		else { return nil }
+		return (n[0], n[1])
+	}
+	static func frontShape(rows: Int) -> (rows: Int, groups: Int)? {
+		guard let n = numbers("FRONT", rows, count: 2), n[0] == 2 || n[0] == 4,
+			n[1] == 1 || n[1] == rows, n != [2, 1]
+		else { return nil }
+		return (n[0], n[1])
+	}
+	static func tailShape(rows: Int) -> (rows: Int, tokens: Int)? {
+		guard let n = numbers("TAIL", rows, count: 2), n[0] == 2 || n[0] == 4,
+			n[1] == 1 || n[1] == rows, n != [2, 1]
+		else { return nil }
+		return (n[0], n[1])
+	}
+	static func mixerRows(rows: Int) -> Int? {
+		guard rows == 2 || rows == 3 else { return nil }
+		let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SMALL_MIXER_\(rows)"]?
+			.trimmingCharacters(in: .whitespacesAndNewlines)
+		guard let raw, !raw.isEmpty else { return 1 }
+		guard let n = numbers("MIXER", rows, count: 1)?.first, n == 1 || (n == 4 && rows == 2)
+		else { return nil }
+		return n
+	}
 
-    /// Every output of `got` has the bits of `want`.
-    static func same(_ got: [MLXArray], _ want: [MLXArray]) throws -> Bool {
-        guard !want.isEmpty, got.count == want.count else { return false }
-        var checks = [MLXArray]()
-        for (a, b) in zip(got, want) {
-            guard a.shape == b.shape, a.dtype == b.dtype else { return false }
-            let bits: DType = a.dtype.size == 2 ? .uint16 : .uint32
-            checks.append(all(a.view(dtype: bits) .== b.view(dtype: bits)))
-        }
-        try checkedEval(checks)
-        return checks.allSatisfy { $0.item(Bool.self) }
-    }
+	/// Every output of `got` has the bits of `want`.
+	static func same(_ got: [MLXArray], _ want: [MLXArray]) throws -> Bool {
+		guard !want.isEmpty, got.count == want.count else { return false }
+		var checks = [MLXArray]()
+		for (a, b) in zip(got, want) {
+			guard a.shape == b.shape, a.dtype == b.dtype else { return false }
+			let bits: DType = a.dtype.size == 2 ? .uint16 : .uint32
+			checks.append(all(a.view(dtype: bits) .== b.view(dtype: bits)))
+		}
+		try checkedEval(checks)
+		return checks.allSatisfy { $0.item(Bool.self) }
+	}
 
-    /// Runs `body` in its own error scope; false for an error.
-    static func passes(_ body: () throws -> Bool) -> Bool {
-        (try? withError { fault -> Bool in
-            let ok = try body()
-            try fault.check()
-            return ok
-        }) ?? false
-    }
+	/// Runs `body` in its own error scope; false for an error.
+	static func passes(_ body: () throws -> Bool) -> Bool {
+		(try? withError { fault -> Bool in
+			let ok = try body()
+			try fault.check()
+			return ok
+		}) ?? false
+	}
 
-    static func report(_ what: String, _ ok: Bool) {
-        let result = ok ? "bit-exact, used" : "DIFFERENT or failed, today's shape"
-        FileHandle.standardError.write(Data("[qwen4-small-rows] \(what): \(result)\n".utf8))
-    }
+	static func report(_ what: String, _ ok: Bool) {
+		let result = ok ? "bit-exact, used" : "DIFFERENT or failed, today's shape"
+		FileHandle.standardError.write(Data("[qwen4-small-rows] \(what): \(result)\n".utf8))
+	}
 
-    /// The projection of `[1, rows, k]` through a bank `[w, scales, biases]` of n
-    /// outputs, in another shape. The caller compares it.
-    static func projection(k: Int, n: Int, rows: Int, shape: (rows: Int, groups: Int)) -> Launch {
-        let span = shape.rows * shape.groups
-        return kernel.prepare(
-            template: [
-                ("T", DType.bfloat16), ("K_SIZE", k), ("N_SIZE", n), ("TC", rows),
-                ("ROWS", shape.rows), ("SGS", shape.groups),
-            ],
-            grid: (32, shape.groups, (n + span - 1) / span), threadGroup: (32, shape.groups, 1),
-            outputShapes: [[1, rows, n]], outputDTypes: [.bfloat16])
-    }
+	/// The projection of `[1, rows, k]` through a bank `[w, scales, biases]` of n
+	/// outputs, in another shape. The caller compares it.
+	static func projection(k: Int, n: Int, rows: Int, shape: (rows: Int, groups: Int)) -> Launch {
+		let span = shape.rows * shape.groups
+		return kernel.prepare(
+			template: [
+				("T", DType.bfloat16), ("K_SIZE", k), ("N_SIZE", n), ("TC", rows),
+				("ROWS", shape.rows), ("SGS", shape.groups),
+			],
+			grid: (32, shape.groups, (n + span - 1) / span), threadGroup: (32, shape.groups, 1),
+			outputShapes: [[1, rows, n]], outputDTypes: [.bfloat16])
+	}
 
-    private static let kernel = MLXFast.metalKernel(
-        name: "qwen4_small_rows_q8", inputNames: ["x", "w", "scales", "biases"],
-        outputNames: ["y"],
-        source: """
+	private static let kernel = MLXFast.metalKernel(
+		name: "qwen4_small_rows_q8", inputNames: ["x", "w", "scales", "biases"],
+		outputNames: ["y"],
+		source: """
 const uint unit = threadgroup_position_in_grid.z * SGS + simdgroup_index_in_threadgroup;
 er_project<T, K_SIZE, TC, ROWS, false>(x, x, w, scales, biases, y,
     uint(N_SIZE), unit * uint(ROWS), 0u, thread_index_in_simdgroup);
 """,
-        header: projectionHeader, ensureRowContiguous: true)
+		header: projectionHeader, ensureRowContiguous: true)
 
-    /// One SIMD group: TC tokens by R output rows from `start`; a lane loads one
-    /// factor pair a row and the owner hands it round (`SHUF`), or every lane loads
-    /// its own. The last strip slides back into the bank and masks the rows it repeats.
-    private static let projectionHeader = Qwen4ExpLaneSums.header + """
+	/// One SIMD group: TC tokens by R output rows from `start`; a lane loads one
+	/// factor pair a row and the owner hands it round (`SHUF`), or every lane loads
+	/// its own. The last strip slides back into the bank and masks the rows it repeats.
+	private static let projectionHeader = Qwen4ExpLaneSums.header + """
 using namespace metal;
 template <typename T, int K, int TC, int R, bool SHUF>
 inline void er_project(

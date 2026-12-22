@@ -30,179 +30,179 @@ import MLX
 import MLXLMCommon
 
 enum Qwen4ExpPrefillMoE {
-    static func flag(_ name: String, _ env: [String: String] = Qwen4ExpEnvironment.snapshot)
-        -> Bool
-    {
-        let raw = env[name]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "off", "no"].contains(raw ?? "")
-    }
-    static let master = flag("DARKBLOOM_QWEN4_PFMOE")
-    static let routerByEnvironment = master && flag("DARKBLOOM_QWEN4_PFMOE_ROUTER")
-    static let sortByEnvironment = master && flag("DARKBLOOM_QWEN4_PFMOE_SORT")
-    /// Tests only (nil: the environment's choice).
-    @TaskLocal static var enabledOverride: Bool?
-    static var routerEnabled: Bool { enabledOverride ?? routerByEnvironment }
-    static var sortEnabled: Bool { enabledOverride ?? sortByEnvironment }
+	static func flag(_ name: String, _ env: [String: String] = Qwen4ExpEnvironment.snapshot)
+		-> Bool
+	{
+		let raw = env[name]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+		return !["0", "false", "off", "no"].contains(raw ?? "")
+	}
+	static let master = flag("DARKBLOOM_QWEN4_PFMOE")
+	static let routerByEnvironment = master && flag("DARKBLOOM_QWEN4_PFMOE_ROUTER")
+	static let sortByEnvironment = master && flag("DARKBLOOM_QWEN4_PFMOE_SORT")
+	/// Tests only (nil: the environment's choice).
+	@TaskLocal static var enabledOverride: Bool?
+	static var routerEnabled: Bool { enabledOverride ?? routerByEnvironment }
+	static var sortEnabled: Bool { enabledOverride ?? sortByEnvironment }
 
-    // MARK: First-use self-check
+	// MARK: First-use self-check
 
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var verdicts: [String: Bool] = [:]
+	private static let lock = NSLock()
+	nonisolated(unsafe) private static var verdicts: [String: Bool] = [:]
 
-    /// nil: not checked yet; true: matched; false: mismatched (stock kept).
-    static func verdict(_ kind: String) -> Bool? { lock.withLock { verdicts[kind] } }
+	/// nil: not checked yet; true: matched; false: mismatched (stock kept).
+	static func verdict(_ kind: String) -> Bool? { lock.withLock { verdicts[kind] } }
 
-    static func record(_ kind: String, _ ok: Bool, _ detail: String) {
-        lock.withLock { verdicts[kind] = ok }
-        let line = ok ? "self-check ok \(kind) \(detail)" : "self-check MISMATCH \(kind) \(detail); disabled"
-        FileHandle.standardError.write(Data("[qwen4-pfmoe] \(line)\n".utf8))
-    }
+	static func record(_ kind: String, _ ok: Bool, _ detail: String) {
+		lock.withLock { verdicts[kind] = ok }
+		let line = ok ? "self-check ok \(kind) \(detail)" : "self-check MISMATCH \(kind) \(detail); disabled"
+		FileHandle.standardError.write(Data("[qwen4-pfmoe] \(line)\n".utf8))
+	}
 
-    /// Bitwise equality of evaluated arrays (bf16 compared as uint16).
-    static func sameBits(_ a: MLXArray, _ b: MLXArray) -> Bool {
-        guard a.shape == b.shape, a.dtype == b.dtype else { return false }
-        let (x, y) =
-            a.dtype == .bfloat16 ? (a.view(dtype: .uint16), b.view(dtype: .uint16)) : (a, b)
-        let diff = notEqual(x, y).asType(.int32).sum()
-        guard diff.size == 1 else { return false }
-        do {
-            try checkedEval(diff)
-            return diff.item(Int.self) == 0
-        } catch {
-            return false
-        }
-    }
+	/// Bitwise equality of evaluated arrays (bf16 compared as uint16).
+	static func sameBits(_ a: MLXArray, _ b: MLXArray) -> Bool {
+		guard a.shape == b.shape, a.dtype == b.dtype else { return false }
+		let (x, y) =
+			a.dtype == .bfloat16 ? (a.view(dtype: .uint16), b.view(dtype: .uint16)) : (a, b)
+		let diff = notEqual(x, y).asType(.int32).sum()
+		guard diff.size == 1 else { return false }
+		do {
+			try checkedEval(diff)
+			return diff.item(Int.self) == 0
+		} catch {
+			return false
+		}
+	}
 
-    // MARK: Router finalizer
+	// MARK: Router finalizer
 
-    typealias Route = (expertIDs: MLXArray, routeScores: MLXArray)
+	typealias Route = (expertIDs: MLXArray, routeScores: MLXArray)
 
-    /// The stock prefill route of BF16 router logits `[..., 256]`: precise
-    /// softmax, top-8 ids (argPartition order) and normalized BF16 scores.
-    static func route(logits: MLXArray) -> Route {
-        let stock = { () -> Route in
-            qwen35A3BStockRoute(
-                MLX.softmax(logits, axis: -1, precise: true), topK: 8, normalize: true)
-        }
-        guard routerEnabled, logits.dtype == .bfloat16, logits.ndim >= 1,
-            logits.dim(-1) == 256, logits.size / 256 > 0
-        else { return stock() }
-        let kind = "router"
-        switch verdict(kind) {
-        case .some(false): return stock()
-        case .some(true): return fusedRoute(logits)
-        case .none:
-            let got = fusedRoute(logits)
-            let want = stock()
-            CBv2DeferredHostFill.resolveBeforeEvaluation()
-            eval(got.expertIDs, got.routeScores, want.expertIDs, want.routeScores)
-            let ok =
-                sameBits(got.expertIDs, want.expertIDs)
-                && sameBits(got.routeScores, want.routeScores)
-            record(kind, ok, "rows=\(logits.size / 256)")
-            return want
-        }
-    }
+	/// The stock prefill route of BF16 router logits `[..., 256]`: precise
+	/// softmax, top-8 ids (argPartition order) and normalized BF16 scores.
+	static func route(logits: MLXArray) -> Route {
+		let stock = { () -> Route in
+			qwen35A3BStockRoute(
+				MLX.softmax(logits, axis: -1, precise: true), topK: 8, normalize: true)
+		}
+		guard routerEnabled, logits.dtype == .bfloat16, logits.ndim >= 1,
+			logits.dim(-1) == 256, logits.size / 256 > 0
+		else { return stock() }
+		let kind = "router"
+		switch verdict(kind) {
+		case .some(false): return stock()
+		case .some(true): return fusedRoute(logits)
+		case .none:
+			let got = fusedRoute(logits)
+			let want = stock()
+			CBv2DeferredHostFill.resolveBeforeEvaluation()
+			eval(got.expertIDs, got.routeScores, want.expertIDs, want.routeScores)
+			let ok =
+				sameBits(got.expertIDs, want.expertIDs)
+				&& sameBits(got.routeScores, want.routeScores)
+			record(kind, ok, "rows=\(logits.size / 256)")
+			return want
+		}
+	}
 
-    static let routerSGByEnvironment =
-        routerByEnvironment && flag("DARKBLOOM_QWEN4_PFMOE_ROUTER_SG")
-    nonisolated(unsafe) private static var routerSGSelected = false
+	static let routerSGByEnvironment =
+		routerByEnvironment && flag("DARKBLOOM_QWEN4_PFMOE_ROUTER_SG")
+	nonisolated(unsafe) private static var routerSGSelected = false
 
-    /// Load-time bit-exact verification and timing race of the 0-TG-mem,
-    /// 0-barrier 1-simdgroup-per-row `routerSGKernel` against `routerKernel`
-    /// and `stock`. Kill: `DARKBLOOM_QWEN4_PFMOE_ROUTER_SG=0`.
-    static func preCheckRouter() {
-        guard routerSGByEnvironment, Device.defaultDevice().deviceType == .gpu else { return }
-        if lock.withLock({ verdicts["router-sg"] != nil }) { return }
-        let okAndFast: Bool = (try? withError { fault -> Bool in
-            var probes: [MLXArray] = []
-            for (idx, (rows, scale)) in [(512, Float(1.0)), (512, Float(3.0)), (512, Float(0.2)), (17, Float(1.5))].enumerated() {
-                let x = (MLXRandom.normal([1, rows, 256], key: MLXRandom.key(UInt64(0x5254_5300 + idx)))
-                    * scale).asType(.bfloat16)
-                let got = fusedRouteSG(x)
-                let refK = fusedRouteBase(x)
-                let refS = qwen35A3BStockRoute(
-                    MLX.softmax(x, axis: -1, precise: true), topK: 8, normalize: true)
-                CBv2DeferredHostFill.resolveBeforeEvaluation()
-                try fault.check()
-                try checkedEval(got.expertIDs, got.routeScores, refK.expertIDs, refK.routeScores, refS.expertIDs, refS.routeScores)
-                guard sameBits(got.expertIDs, refK.expertIDs),
-                    sameBits(got.routeScores, refK.routeScores),
-                    sameBits(got.expertIDs, refS.expertIDs),
-                    sameBits(got.routeScores, refS.routeScores)
-                else { return false }
-                if rows == 512 { probes.append(x) }
-            }
-            // Exact and BF16-rounded ties.
-            for first: Float in [0, 0.001] {
-                var ties = [Float](repeating: 0, count: 16 * 256)
-                ties[0] = first
-                let x = MLXArray(ties).reshaped([1, 16, 256]).asType(.bfloat16)
-                let got = fusedRouteSG(x)
-                let refS = qwen35A3BStockRoute(
-                    MLX.softmax(x, axis: -1, precise: true), topK: 8, normalize: true)
-                try fault.check()
-                try checkedEval(got.expertIDs, got.routeScores, refS.expertIDs, refS.routeScores)
-                guard sameBits(got.expertIDs, refS.expertIDs),
-                    sameBits(got.routeScores, refS.routeScores)
-                else { return false }
-            }
-            guard probes.count == 3 else { return false }
-            return try Qwen4ExpKernelChoice.preferAlternative(
-                "pfmoe router sg vs 64t rows=512", outputs: 2
-            ) { alt, i in
-                let r = alt ? fusedRouteSG(probes[i]) : fusedRouteBase(probes[i])
-                return [r.expertIDs, r.routeScores]
-            }
-        }) ?? false
-        lock.withLock {
-            verdicts["router-sg"] = okAndFast
-            routerSGSelected = okAndFast
-        }
-        FileHandle.standardError.write(
-            Data("[qwen4-pfmoe] router-sg (0-barrier) \(okAndFast ? "selected" : "kept 64t")\n".utf8))
-    }
+	/// Load-time bit-exact verification and timing race of the 0-TG-mem,
+	/// 0-barrier 1-simdgroup-per-row `routerSGKernel` against `routerKernel`
+	/// and `stock`. Kill: `DARKBLOOM_QWEN4_PFMOE_ROUTER_SG=0`.
+	static func preCheckRouter() {
+		guard routerSGByEnvironment, Device.defaultDevice().deviceType == .gpu else { return }
+		if lock.withLock({ verdicts["router-sg"] != nil }) { return }
+		let okAndFast: Bool = (try? withError { fault -> Bool in
+			var probes: [MLXArray] = []
+			for (idx, (rows, scale)) in [(512, Float(1.0)), (512, Float(3.0)), (512, Float(0.2)), (17, Float(1.5))].enumerated() {
+				let x = (MLXRandom.normal([1, rows, 256], key: MLXRandom.key(UInt64(0x5254_5300 + idx)))
+					* scale).asType(.bfloat16)
+				let got = fusedRouteSG(x)
+				let refK = fusedRouteBase(x)
+				let refS = qwen35A3BStockRoute(
+					MLX.softmax(x, axis: -1, precise: true), topK: 8, normalize: true)
+				CBv2DeferredHostFill.resolveBeforeEvaluation()
+				try fault.check()
+				try checkedEval(got.expertIDs, got.routeScores, refK.expertIDs, refK.routeScores, refS.expertIDs, refS.routeScores)
+				guard sameBits(got.expertIDs, refK.expertIDs),
+					sameBits(got.routeScores, refK.routeScores),
+					sameBits(got.expertIDs, refS.expertIDs),
+					sameBits(got.routeScores, refS.routeScores)
+				else { return false }
+				if rows == 512 { probes.append(x) }
+			}
+			// Exact and BF16-rounded ties.
+			for first: Float in [0, 0.001] {
+				var ties = [Float](repeating: 0, count: 16 * 256)
+				ties[0] = first
+				let x = MLXArray(ties).reshaped([1, 16, 256]).asType(.bfloat16)
+				let got = fusedRouteSG(x)
+				let refS = qwen35A3BStockRoute(
+					MLX.softmax(x, axis: -1, precise: true), topK: 8, normalize: true)
+				try fault.check()
+				try checkedEval(got.expertIDs, got.routeScores, refS.expertIDs, refS.routeScores)
+				guard sameBits(got.expertIDs, refS.expertIDs),
+					sameBits(got.routeScores, refS.routeScores)
+				else { return false }
+			}
+			guard probes.count == 3 else { return false }
+			return try Qwen4ExpKernelChoice.preferAlternative(
+				"pfmoe router sg vs 64t rows=512", outputs: 2
+			) { alt, i in
+				let r = alt ? fusedRouteSG(probes[i]) : fusedRouteBase(probes[i])
+				return [r.expertIDs, r.routeScores]
+			}
+		}) ?? false
+		lock.withLock {
+			verdicts["router-sg"] = okAndFast
+			routerSGSelected = okAndFast
+		}
+		FileHandle.standardError.write(
+			Data("[qwen4-pfmoe] router-sg (0-barrier) \(okAndFast ? "selected" : "kept 64t")\n".utf8))
+	}
 
-    static func fusedRoute(_ logits: MLXArray) -> Route {
-        if routerSGByEnvironment && lock.withLock({ routerSGSelected }) {
-            return fusedRouteSG(logits)
-        }
-        return fusedRouteBase(logits)
-    }
+	static func fusedRoute(_ logits: MLXArray) -> Route {
+		if routerSGByEnvironment && lock.withLock({ routerSGSelected }) {
+			return fusedRouteSG(logits)
+		}
+		return fusedRouteBase(logits)
+	}
 
-    private static func fusedRouteBase(_ logits: MLXArray) -> Route {
-        let rows = logits.size / 256
-        let outputs = routerKernel(
-            [logits],
-            grid: (rows * 64, 1, 1),
-            threadGroup: (64, 1, 1),
-            outputShapes: [[rows, 8], [rows, 8]],
-            outputDTypes: [.uint32, .bfloat16])
-        let shape = Array(logits.shape.dropLast()) + [8]
-        return (outputs[0].reshaped(shape), outputs[1].reshaped(shape))
-    }
+	private static func fusedRouteBase(_ logits: MLXArray) -> Route {
+		let rows = logits.size / 256
+		let outputs = routerKernel(
+			[logits],
+			grid: (rows * 64, 1, 1),
+			threadGroup: (64, 1, 1),
+			outputShapes: [[rows, 8], [rows, 8]],
+			outputDTypes: [.uint32, .bfloat16])
+		let shape = Array(logits.shape.dropLast()) + [8]
+		return (outputs[0].reshaped(shape), outputs[1].reshaped(shape))
+	}
 
-    static func fusedRouteSG(_ logits: MLXArray) -> Route {
-        let rows = logits.size / 256
-        let gridY = ((rows + 3) / 4) * 4
-        let outputs = routerSGKernel(
-            [logits],
-            template: [("R", rows)],
-            grid: (32, gridY, 1),
-            threadGroup: (32, 4, 1),
-            outputShapes: [[rows, 8], [rows, 8]],
-            outputDTypes: [.uint32, .bfloat16])
-        let shape = Array(logits.shape.dropLast()) + [8]
-        return (outputs[0].reshaped(shape), outputs[1].reshaped(shape))
-    }
+	static func fusedRouteSG(_ logits: MLXArray) -> Route {
+		let rows = logits.size / 256
+		let gridY = ((rows + 3) / 4) * 4
+		let outputs = routerSGKernel(
+			[logits],
+			template: [("R", rows)],
+			grid: (32, gridY, 1),
+			threadGroup: (32, 4, 1),
+			outputShapes: [[rows, 8], [rows, 8]],
+			outputDTypes: [.uint32, .bfloat16])
+		let shape = Array(logits.shape.dropLast()) + [8]
+		return (outputs[0].reshaped(shape), outputs[1].reshaped(shape))
+	}
 
-    /// Line for line the decode `Qwen4ExpFusedRouter` kernel
-    /// (Qwen4ExpDecodeRouting.swift), one 64-thread threadgroup per row.
-    private static let routerKernel = MLXFast.metalKernel(
-        name: "qwen4_pfmoe_softmax_top8_bf16_exact",
-        inputNames: ["logits"],
-        outputNames: ["expert_ids", "route_scores"],
-        source: """
+	/// Line for line the decode `Qwen4ExpFusedRouter` kernel
+	/// (Qwen4ExpDecodeRouting.swift), one 64-thread threadgroup per row.
+	private static let routerKernel = MLXFast.metalKernel(
+		name: "qwen4_pfmoe_softmax_top8_bf16_exact",
+		inputNames: ["logits"],
+		outputNames: ["expert_ids", "route_scores"],
+		source: """
 constexpr int N = 256;
 constexpr int N_READS = 4;
 constexpr int TOPK = 8;
@@ -317,14 +317,14 @@ if (simd_gid == 0) {
   }
 }
 """,
-        ensureRowContiguous: true)
+		ensureRowContiguous: true)
 
-    /// 4 simdgroups/TG, 1 simdgroup/row, 0 TG memory, 0 barriers, coalesced uint2 loads.
-    private static let routerSGKernel = MLXFast.metalKernel(
-        name: "qwen4_pfmoe_softmax_top8_bf16_sg",
-        inputNames: ["logits"],
-        outputNames: ["expert_ids", "route_scores"],
-        source: """
+	/// 4 simdgroups/TG, 1 simdgroup/row, 0 TG memory, 0 barriers, coalesced uint2 loads.
+	private static let routerSGKernel = MLXFast.metalKernel(
+		name: "qwen4_pfmoe_softmax_top8_bf16_sg",
+		inputNames: ["logits"],
+		outputNames: ["expert_ids", "route_scores"],
+		source: """
 const uint row = threadgroup_position_in_grid.y * 4u + simdgroup_index_in_threadgroup;
 if (row >= uint(R)) {
   return;
@@ -407,88 +407,88 @@ if (lane < 8u) {
   route_scores[dst] = bfloat(as_type<float>(mine & 0xffff0000u) / float(total));
 }
 """,
-        ensureRowContiguous: true)
+		ensureRowContiguous: true)
 
-    // MARK: Route sort
+	// MARK: Route sort
 
-    /// The sorted route of `flat` (uint32 `[n]`, n = 8 x tokens, each token's 8
-    /// ids distinct and < 256): sorted ids, inverse permutation, each sorted
-    /// row's token row, and the `(row_start, expert, rows, 0)` tile descriptors
-    /// of at most `tileRows` rows (expert-major) with their count.
-    struct Sorted {
-        let ids: MLXArray
-        let inverse: MLXArray
-        let rowMap: MLXArray
-        let tiles: MLXArray
-        let tileCount: MLXArray
-        let tileRows: Int
-        let maxTiles: Int
-    }
+	/// The sorted route of `flat` (uint32 `[n]`, n = 8 x tokens, each token's 8
+	/// ids distinct and < 256): sorted ids, inverse permutation, each sorted
+	/// row's token row, and the `(row_start, expert, rows, 0)` tile descriptors
+	/// of at most `tileRows` rows (expert-major) with their count.
+	struct Sorted {
+		let ids: MLXArray
+		let inverse: MLXArray
+		let rowMap: MLXArray
+		let tiles: MLXArray
+		let tileCount: MLXArray
+		let tileRows: Int
+		let maxTiles: Int
+	}
 
-    /// Room for every tile: the bound `Qwen4ExpNAXGateUp.launch` sizes its scan by.
-    static func maxTiles(rows: Int, tileRows: Int, experts: Int) -> Int {
-        (rows + tileRows - 1) / tileRows + min(experts, rows)
-    }
+	/// Room for every tile: the bound `Qwen4ExpNAXGateUp.launch` sizes its scan by.
+	static func maxTiles(rows: Int, tileRows: Int, experts: Int) -> Int {
+		(rows + tileRows - 1) / tileRows + min(experts, rows)
+	}
 
-    /// The counting sort, or nil (off, mismatched, or outside its shapes:
-    /// 8 ids a token, fewer than 65,536 rows, ushort run bases).
-    /// `reference` builds the stock `(ids, inverse, rowMap)` for the first-use
-    /// check (argSort and the sort tail).
-    static func sort(
-        flat: MLXArray, tileRows: Int,
-        reference: () -> (ids: MLXArray, inverse: MLXArray, rowMap: MLXArray)
-    ) -> Sorted? {
-        let n = flat.size
-        guard sortEnabled, flat.ndim == 1, flat.dtype == .uint32, n >= 8, n % 8 == 0,
-            n < 65_536, tileRows == 32 || tileRows == 64 || tileRows == 128
-        else { return nil }
-        let kind = "sort bm\(tileRows)"
-        if verdict(kind) == false { return nil }
-        let bound = maxTiles(rows: n, tileRows: tileRows, experts: 256)
-        let out = sortKernel(
-            [flat, MLXArray([Int32(n), Int32(bound)])],
-            template: [("BM", tileRows)],
-            grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
-            outputShapes: [[n], [n], [n], [bound * 4], [1]],
-            outputDTypes: [.uint32, .uint32, .uint32, .uint32, .uint32])
-        let got = Sorted(
-            ids: out[0], inverse: out[1], rowMap: out[2], tiles: out[3], tileCount: out[4],
-            tileRows: tileRows, maxTiles: bound)
-        if verdict(kind) == true { return got }
+	/// The counting sort, or nil (off, mismatched, or outside its shapes:
+	/// 8 ids a token, fewer than 65,536 rows, ushort run bases).
+	/// `reference` builds the stock `(ids, inverse, rowMap)` for the first-use
+	/// check (argSort and the sort tail).
+	static func sort(
+		flat: MLXArray, tileRows: Int,
+		reference: () -> (ids: MLXArray, inverse: MLXArray, rowMap: MLXArray)
+	) -> Sorted? {
+		let n = flat.size
+		guard sortEnabled, flat.ndim == 1, flat.dtype == .uint32, n >= 8, n % 8 == 0,
+			n < 65_536, tileRows == 32 || tileRows == 64 || tileRows == 128
+		else { return nil }
+		let kind = "sort bm\(tileRows)"
+		if verdict(kind) == false { return nil }
+		let bound = maxTiles(rows: n, tileRows: tileRows, experts: 256)
+		let out = sortKernel(
+			[flat, MLXArray([Int32(n), Int32(bound)])],
+			template: [("BM", tileRows)],
+			grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
+			outputShapes: [[n], [n], [n], [bound * 4], [1]],
+			outputDTypes: [.uint32, .uint32, .uint32, .uint32, .uint32])
+		let got = Sorted(
+			ids: out[0], inverse: out[1], rowMap: out[2], tiles: out[3], tileCount: out[4],
+			tileRows: tileRows, maxTiles: bound)
+		if verdict(kind) == true { return got }
 
-        let want = reference()
-        let scan = scanKernel(
-            [want.ids, MLXArray([Int32(n), Int32(256), Int32(bound)])],
-            template: [("BM", tileRows), ("MAXE", 256)],
-            grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
-            outputShapes: [[bound * 4], [1]], outputDTypes: [.uint32, .uint32])
-        CBv2DeferredHostFill.resolveBeforeEvaluation()
-        eval(got.ids, got.inverse, got.rowMap, got.tiles, got.tileCount)
-        eval(want.ids, want.inverse, want.rowMap, scan[0], scan[1])
-        var ok =
-            sameBits(got.ids, want.ids.asType(.uint32)) && sameBits(got.inverse, want.inverse.asType(.uint32))
-            && sameBits(got.rowMap, want.rowMap.asType(.uint32))
-        let count = got.tileCount.item(Int.self)
-        ok = ok && count == scan[1].item(Int.self) && count > 0 && count <= bound
-        if ok {
-            ok = sameBits(got.tiles[0 ..< (count * 4)], scan[0][0 ..< (count * 4)])
-        }
-        record(kind, ok, "rows=\(n) tiles=\(count)")
-        return ok ? got : nil
-    }
+		let want = reference()
+		let scan = scanKernel(
+			[want.ids, MLXArray([Int32(n), Int32(256), Int32(bound)])],
+			template: [("BM", tileRows), ("MAXE", 256)],
+			grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
+			outputShapes: [[bound * 4], [1]], outputDTypes: [.uint32, .uint32])
+		CBv2DeferredHostFill.resolveBeforeEvaluation()
+		eval(got.ids, got.inverse, got.rowMap, got.tiles, got.tileCount)
+		eval(want.ids, want.inverse, want.rowMap, scan[0], scan[1])
+		var ok =
+			sameBits(got.ids, want.ids.asType(.uint32)) && sameBits(got.inverse, want.inverse.asType(.uint32))
+			&& sameBits(got.rowMap, want.rowMap.asType(.uint32))
+		let count = got.tileCount.item(Int.self)
+		ok = ok && count == scan[1].item(Int.self) && count > 0 && count <= bound
+		if ok {
+			ok = sameBits(got.tiles[0 ..< (count * 4)], scan[0][0 ..< (count * 4)])
+		}
+		record(kind, ok, "rows=\(n) tiles=\(count)")
+		return ok ? got : nil
+	}
 
-    /// One threadgroup of 1024 threads (32 SIMD groups). Chunk c (SIMD group c)
-    /// owns tokens [c * per, (c + 1) * per): (A) per-chunk expert counts, one
-    /// token a step on 8 lanes (distinct ids, no write conflicts); (B) thread e
-    /// sums its expert's counts, the expert prefix gives its first row and
-    /// first tile, its chunk counts become running bases and it writes its
-    /// tiles; (C) each chunk places its tokens in token order, so every
-    /// expert's rows are its tokens in order: the stable sort.
-    private static let sortKernel = MLXFast.metalKernel(
-        name: "qwen4_pfmoe_counting_sort",
-        inputNames: ["flat", "params"],
-        outputNames: ["ids", "inv", "rm", "tiles", "tile_count"],
-        source: """
+	/// One threadgroup of 1024 threads (32 SIMD groups). Chunk c (SIMD group c)
+	/// owns tokens [c * per, (c + 1) * per): (A) per-chunk expert counts, one
+	/// token a step on 8 lanes (distinct ids, no write conflicts); (B) thread e
+	/// sums its expert's counts, the expert prefix gives its first row and
+	/// first tile, its chunk counts become running bases and it writes its
+	/// tiles; (C) each chunk places its tokens in token order, so every
+	/// expert's rows are its tokens in order: the stable sort.
+	private static let sortKernel = MLXFast.metalKernel(
+		name: "qwen4_pfmoe_counting_sort",
+		inputNames: ["flat", "params"],
+		outputNames: ["ids", "inv", "rm", "tiles", "tile_count"],
+		source: """
 constexpr int E = 256;
 constexpr int TOPK = 8;
 constexpr int CHUNKS = 32;
@@ -574,13 +574,13 @@ for (int t = t0; t < t1; t++) {
   simdgroup_barrier(mem_flags::mem_threadgroup);
 }
 """,
-        ensureRowContiguous: true)
+		ensureRowContiguous: true)
 
-    /// The stock tile scan (the pinned one-threadgroup scan the NAX GEMMs run),
-    /// built only for the first-use check of the tile descriptors.
-    private static let scanKernel = MLXFast.metalKernel(
-        name: "qwen4_pfmoe_tile_scan_reference",
-        inputNames: ["idx", "params"], outputNames: ["tiles", "tile_count"],
-        source: MiMoV26NAXMetalSources.scanSource,
-        header: MiMoV26NAXMetalSources.scanHeader + "\n", ensureRowContiguous: true)
+	/// The stock tile scan (the pinned one-threadgroup scan the NAX GEMMs run),
+	/// built only for the first-use check of the tile descriptors.
+	private static let scanKernel = MLXFast.metalKernel(
+		name: "qwen4_pfmoe_tile_scan_reference",
+		inputNames: ["idx", "params"], outputNames: ["tiles", "tile_count"],
+		source: MiMoV26NAXMetalSources.scanSource,
+		header: MiMoV26NAXMetalSources.scanHeader + "\n", ensureRowContiguous: true)
 }

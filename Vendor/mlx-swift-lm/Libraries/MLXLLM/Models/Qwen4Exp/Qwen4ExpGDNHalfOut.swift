@@ -14,78 +14,78 @@ import MLXNN
 /// the same chain as in the whole window. Checked at load against MLX's
 /// 512-row result (`preCheck`).
 enum Qwen4ExpGDNHalfOut {
-    nonisolated(unsafe) static var verified = false
+	nonisolated(unsafe) static var verified = false
 
-    static func supports(_ linear: Linear) -> QuantizedLinear? {
-        guard let q = linear as? QuantizedLinear,
-            ObjectIdentifier(type(of: q)) == ObjectIdentifier(QuantizedLinear.self),
-            q.bias == nil, q.mode == .affine, q.bits == 8, q.groupSize == 64,
-            let biases = q.biases, q.weight.dtype == .uint32, q.scales.dtype == .bfloat16,
-            biases.dtype == .bfloat16, q.globalScale == nil, q.weight.ndim == 2,
-            q.weight.dim(0) % 64 == 0, (q.weight.dim(1) * 4) % 64 == 0
-        else { return nil }
-        return q
-    }
+	static func supports(_ linear: Linear) -> QuantizedLinear? {
+		guard let q = linear as? QuantizedLinear,
+			ObjectIdentifier(type(of: q)) == ObjectIdentifier(QuantizedLinear.self),
+			q.bias == nil, q.mode == .affine, q.bits == 8, q.groupSize == 64,
+			let biases = q.biases, q.weight.dtype == .uint32, q.scales.dtype == .bfloat16,
+			biases.dtype == .bfloat16, q.globalScale == nil, q.weight.ndim == 2,
+			q.weight.dim(0) % 64 == 0, (q.weight.dim(1) * 4) % 64 == 0
+		else { return nil }
+		return q
+	}
 
-    /// `x` `[M, K]` bf16 -> `[M, N]`.
-    static func launch(_ x: MLXArray, _ q: QuantizedLinear) -> MLXArray {
-        // Launch order (`Qwen4ExpPrefillDense`).
-        if Qwen4ExpPrefillDense.active, let y = Qwen4ExpPrefillDense.applyGDNOut(x, q) { return y }
-        let n = q.weight.dim(0)
-        let k = q.weight.dim(1) * 4
-        let m = x.dim(0)
-        return kernel(
-            [x, q.weight, q.scales, q.biases!],
-            template: [("T", x.dtype), ("K", k), ("N", n)],
-            grid: (n / 64 * 128, (m + 63) / 64, 1), threadGroup: (128, 1, 1),
-            outputShapes: [[m, n]], outputDTypes: [x.dtype])[0]
-    }
+	/// `x` `[M, K]` bf16 -> `[M, N]`.
+	static func launch(_ x: MLXArray, _ q: QuantizedLinear) -> MLXArray {
+		// Launch order (`Qwen4ExpPrefillDense`).
+		if Qwen4ExpPrefillDense.active, let y = Qwen4ExpPrefillDense.applyGDNOut(x, q) { return y }
+		let n = q.weight.dim(0)
+		let k = q.weight.dim(1) * 4
+		let m = x.dim(0)
+		return kernel(
+			[x, q.weight, q.scales, q.biases!],
+			template: [("T", x.dtype), ("K", k), ("N", n)],
+			grid: (n / 64 * 128, (m + 63) / 64, 1), threadGroup: (128, 1, 1),
+			outputShapes: [[m, n]], outputDTypes: [x.dtype])[0]
+	}
 
-    /// Both halves of a 512-row window against MLX's whole-window result.
-    static func preCheck(_ linear: Linear?) {
-        verified = false
-        guard let linear, let q = supports(linear) else { return }
-        let start = DispatchTime.now().uptimeNanoseconds
-        let k = q.weight.dim(1) * 4
-        let ok = (try? withError { error -> Bool in
-            for seed in 0 ..< 2 {
-                let x = (MLXRandom.normal([1, 512, k], key: MLXRandom.key(UInt64(6300 + seed)))
-                    * Float(seed + 1)).asType(.bfloat16)
-                let want = Qwen4ExpAffineQMM.apply(linear, x).reshaped([512, -1])
-                let flat = x.reshaped([512, k])
-                let got = concatenated(
-                    [launch(flat[..<256], q), launch(flat[256...], q)], axis: 0)
-                try error.check()
-                try checkedEval(want, got)
-                guard Qwen4ExpPrefillMoE.sameBits(want, got) else { return false }
-            }
-            return true
-        }) ?? false
-        verified = ok
-        let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
-        FileHandle.standardError.write(
-            Data(String(format: "[qwen4-gdn-half-out] load-time check against MLX's 512-row out-projection: %@, %.0f ms\n", ok ? "same" : "DIFFERENT, off", ms).utf8))
-    }
+	/// Both halves of a 512-row window against MLX's whole-window result.
+	static func preCheck(_ linear: Linear?) {
+		verified = false
+		guard let linear, let q = supports(linear) else { return }
+		let start = DispatchTime.now().uptimeNanoseconds
+		let k = q.weight.dim(1) * 4
+		let ok = (try? withError { error -> Bool in
+			for seed in 0 ..< 2 {
+				let x = (MLXRandom.normal([1, 512, k], key: MLXRandom.key(UInt64(6300 + seed)))
+					* Float(seed + 1)).asType(.bfloat16)
+				let want = Qwen4ExpAffineQMM.apply(linear, x).reshaped([512, -1])
+				let flat = x.reshaped([512, k])
+				let got = concatenated(
+					[launch(flat[..<256], q), launch(flat[256...], q)], axis: 0)
+				try error.check()
+				try checkedEval(want, got)
+				guard Qwen4ExpPrefillMoE.sameBits(want, got) else { return false }
+			}
+			return true
+		}) ?? false
+		verified = ok
+		let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+		FileHandle.standardError.write(
+			Data(String(format: "[qwen4-gdn-half-out] load-time check against MLX's 512-row out-projection: %@, %.0f ms\n", ok ? "same" : "DIFFERENT, off", ms).utf8))
+	}
 
-    private static let kernel = MLXFast.metalKernel(
-        name: "qwen4_gdn_half_out_staged",
-        inputNames: ["x", "w", "scales", "biases"],
-        outputNames: ["y"],
-        source: """
+	private static let kernel = MLXFast.metalKernel(
+		name: "qwen4_gdn_half_out_staged",
+		inputNames: ["x", "w", "scales", "biases"],
+		outputNames: ["y"],
+		source: """
 threadgroup T Ws[2 * 64 * (64 + 16 / sizeof(T))];
 qmm_t_nax_staged_impl<T, 64, 8, T, 64, 64, 64, 16>(
     w, scales, biases, x, y, Ws, K, N, int(x_shape[0]), K,
     threadgroup_position_in_grid, simdgroup_index_in_threadgroup,
     thread_index_in_simdgroup);
 """,
-        header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n"
-            + staged + "\n",
-        ensureRowContiguous: true)
+		header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n"
+			+ staged + "\n",
+		ensureRowContiguous: true)
 
-    // MLX quantized_nax.h (Apple, MIT): pack helpers, dequantize, the staged
-    // loader and qmm_t_nax_staged_impl, unchanged except that K, N and M are
-    // passed by value.
-    static let staged = #"""
+	// MLX quantized_nax.h (Apple, MIT): pack helpers, dequantize, the staged
+	// loader and qmm_t_nax_staged_impl, unchanged except that K, N and M are
+	// passed by value.
+	static let staged = #"""
 using namespace metal;
 
 #define MLX_MTL_CONST static constant constexpr const

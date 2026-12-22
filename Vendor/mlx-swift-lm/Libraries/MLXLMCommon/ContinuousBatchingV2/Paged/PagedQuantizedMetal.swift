@@ -1,7 +1,7 @@
 /// Shared packed format interpretation. Decode reconstructs only its register
 /// tile; no allocation proportional to the sequence length is introduced here.
 enum PagedQuantizedMetal {
-    static let header = """
+	static let header = """
 #include <metal_stdlib>
 using namespace metal;
 namespace cbv2 {

@@ -23,276 +23,276 @@ import MLXLMCommon
 /// `DARKBLOOM_QWEN4_QSA_DECODE_CORE=0` (also `false/no/off`, read once)
 /// keeps the uint32 cast and the original values kernel.
 enum Qwen4ExpDecodePV {
-    static let environmentKey = "DARKBLOOM_QWEN4_QSA_DECODE_CORE"
+	static let environmentKey = "DARKBLOOM_QWEN4_QSA_DECODE_CORE"
 
-    /// `environmentKey` as this process started with it.
-    static let enabledInProcess: Bool = enabled(environment: Qwen4ExpEnvironment.snapshot)
+	/// `environmentKey` as this process started with it.
+	static let enabledInProcess: Bool = enabled(environment: Qwen4ExpEnvironment.snapshot)
 
-    static func enabled(environment: [String: String]) -> Bool {
-        let raw = environment[environmentKey]?.trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        return !["0", "false", "no", "off"].contains(raw ?? "")
-    }
+	static func enabled(environment: [String: String]) -> Bool {
+		let raw = environment[environmentKey]?.trimmingCharacters(in: .whitespacesAndNewlines)
+			.lowercased()
+		return !["0", "false", "no", "off"].contains(raw ?? "")
+	}
 
-    /// Whether a target of `modelType` takes the pipelined decode core.
-    static func applies(modelType: String, enabled: Bool = enabledInProcess) -> Bool {
-        enabled && modelType.hasPrefix("qwen4_moe")
-    }
+	/// Whether a target of `modelType` takes the pipelined decode core.
+	static func applies(modelType: String, enabled: Bool = enabledInProcess) -> Bool {
+		enabled && modelType.hasPrefix("qwen4_moe")
+	}
 
-    /// Whether a compact window takes the pipelined core (`enabled`: the
-    /// model's `applies` / `qkApplies`): one request's calls only (a decode
-    /// token or that request's MTP verify window). A batched decode's rows
-    /// (`batchedRow`) keep the earlier kernels: sd2 BATCH selgate2 at 4.4K
-    /// read c8 -2.0% plain / -1.7% MTP with them, c5 neutral. Same bits
-    /// either way.
-    static func coreApplies(_ enabled: Bool, batchedRow: Bool) -> Bool {
-        enabled && !batchedRow
-    }
+	/// Whether a compact window takes the pipelined core (`enabled`: the
+	/// model's `applies` / `qkApplies`): one request's calls only (a decode
+	/// token or that request's MTP verify window). A batched decode's rows
+	/// (`batchedRow`) keep the earlier kernels: sd2 BATCH selgate2 at 4.4K
+	/// read c8 -2.0% plain / -1.7% MTP with them, c5 neutral. Same bits
+	/// either way.
+	static func coreApplies(_ enabled: Bool, batchedRow: Bool) -> Bool {
+		enabled && !batchedRow
+	}
 
-    /// Whether the pipelined values kernel serves this layout.
-    static func covers(valueTile: Int, partitions: Int, compactKV: Bool) -> Bool {
-        compactKV && valueTile % 8 == 0 && valueTile * partitions == 256
-    }
+	/// Whether the pipelined values kernel serves this layout.
+	static func covers(valueTile: Int, partitions: Int, compactKV: Bool) -> Bool {
+		compactKV && valueTile % 8 == 0 && valueTile * partitions == 256
+	}
 
-    /// `DARKBLOOM_QWEN4_QSA_DECODE_QK`: the QK score kernel of the same
-    /// windows, software-pipelined (`scoresSource`). Read once.
-    static let qkEnvironmentKey = "DARKBLOOM_QWEN4_QSA_DECODE_QK"
-    static let qkEnabledInProcess: Bool = qkEnabled(environment: Qwen4ExpEnvironment.snapshot)
+	/// `DARKBLOOM_QWEN4_QSA_DECODE_QK`: the QK score kernel of the same
+	/// windows, software-pipelined (`scoresSource`). Read once.
+	static let qkEnvironmentKey = "DARKBLOOM_QWEN4_QSA_DECODE_QK"
+	static let qkEnabledInProcess: Bool = qkEnabled(environment: Qwen4ExpEnvironment.snapshot)
 
-    static func qkEnabled(environment: [String: String]) -> Bool {
-        let raw = environment[qkEnvironmentKey]?.trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        return !["0", "false", "no", "off"].contains(raw ?? "")
-    }
+	static func qkEnabled(environment: [String: String]) -> Bool {
+		let raw = environment[qkEnvironmentKey]?.trimmingCharacters(in: .whitespacesAndNewlines)
+			.lowercased()
+		return !["0", "false", "no", "off"].contains(raw ?? "")
+	}
 
-    static func qkApplies(modelType: String, enabled: Bool = qkEnabledInProcess) -> Bool {
-        enabled && modelType.hasPrefix("qwen4_moe")
-    }
+	static func qkApplies(modelType: String, enabled: Bool = qkEnabledInProcess) -> Bool {
+		enabled && modelType.hasPrefix("qwen4_moe")
+	}
 
-    /// `DARKBLOOM_QWEN4_QSA_PV_TUNE=1`: load-time QK/PV tile & partition tuning.
-    /// Off by default: spariev measured copied text 0.5 to 1 % slower with it (c4994b68).
-    static let tuneEnvironmentKey = "DARKBLOOM_QWEN4_QSA_PV_TUNE"
-    static let tuneEnabledInProcess: Bool = {
-        let raw = Qwen4ExpEnvironment.snapshot[tuneEnvironmentKey]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return ["1", "true", "yes", "on"].contains(raw ?? "")
-    }()
+	/// `DARKBLOOM_QWEN4_QSA_PV_TUNE=1`: load-time QK/PV tile & partition tuning.
+	/// Off by default: spariev measured copied text 0.5 to 1 % slower with it (c4994b68).
+	static let tuneEnvironmentKey = "DARKBLOOM_QWEN4_QSA_PV_TUNE"
+	static let tuneEnabledInProcess: Bool = {
+		let raw = Qwen4ExpEnvironment.snapshot[tuneEnvironmentKey]?
+			.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+		return ["1", "true", "yes", "on"].contains(raw ?? "")
+	}()
 
-    struct TunedConfig: Sendable {
-        let scoresDimChunk: Int
-        let valuePartitions: Int
-        let useTilePosValues: Bool
-    }
+	struct TunedConfig: Sendable {
+		let scoresDimChunk: Int
+		let valuePartitions: Int
+		let useTilePosValues: Bool
+	}
 
-    private struct TuneKey: Hashable {
-        let gqa: Int
-        let queryTokens: Int
-    }
+	private struct TuneKey: Hashable {
+		let gqa: Int
+		let queryTokens: Int
+	}
 
-    private static let kernelLock = NSLock()
-    nonisolated(unsafe) private static var kernels: [Int: MLXFast.MLXFastKernel] = [:]
-    nonisolated(unsafe) private static var tilePosKernels: [Int: MLXFast.MLXFastKernel] = [:]
-    nonisolated(unsafe) private static var scoreKernels: [Int: MLXFast.MLXFastKernel] = [:]
-    nonisolated(unsafe) private static var tunedConfigs: [TuneKey: TunedConfig] = [:]
+	private static let kernelLock = NSLock()
+	nonisolated(unsafe) private static var kernels: [Int: MLXFast.MLXFastKernel] = [:]
+	nonisolated(unsafe) private static var tilePosKernels: [Int: MLXFast.MLXFastKernel] = [:]
+	nonisolated(unsafe) private static var scoreKernels: [Int: MLXFast.MLXFastKernel] = [:]
+	nonisolated(unsafe) private static var tunedConfigs: [TuneKey: TunedConfig] = [:]
 
-    static func tunedConfig(gqa: Int, queryTokens: Int) -> TunedConfig? {
-        guard tuneEnabledInProcess else { return nil }
-        return kernelLock.withLock {
-            tunedConfigs[TuneKey(gqa: gqa, queryTokens: queryTokens)]
-        }
-    }
+	static func tunedConfig(gqa: Int, queryTokens: Int) -> TunedConfig? {
+		guard tuneEnabledInProcess else { return nil }
+		return kernelLock.withLock {
+			tunedConfigs[TuneKey(gqa: gqa, queryTokens: queryTokens)]
+		}
+	}
 
-    static func valuesTilePosKernel(gqa: Int) -> MLXFast.MLXFastKernel {
-        kernelLock.withLock {
-            if let cached = tilePosKernels[gqa] { return cached }
-            let kernel = MLXFast.metalKernel(
-                name: "qwen4_ordered_pv_pipelined_tilepos_gqa\(gqa)",
-                inputNames: ["queries", "values", "selected", "q_offset", "score_bank"],
-                outputNames: ["output"],
-                source: valuesTilePosSource(gqa: gqa),
-                header: qwen4SparseGQASteelHeader,
-                ensureRowContiguous: true)
-            tilePosKernels[gqa] = kernel
-            return kernel
-        }
-    }
+	static func valuesTilePosKernel(gqa: Int) -> MLXFast.MLXFastKernel {
+		kernelLock.withLock {
+			if let cached = tilePosKernels[gqa] { return cached }
+			let kernel = MLXFast.metalKernel(
+				name: "qwen4_ordered_pv_pipelined_tilepos_gqa\(gqa)",
+				inputNames: ["queries", "values", "selected", "q_offset", "score_bank"],
+				outputNames: ["output"],
+				source: valuesTilePosSource(gqa: gqa),
+				header: qwen4SparseGQASteelHeader,
+				ensureRowContiguous: true)
+			tilePosKernels[gqa] = kernel
+			return kernel
+		}
+	}
 
-    /// Load-time uint16 bit-exact verification and per-width race for QSA
-    /// decode/verify QK (`DC = 32` <= 12.8 KB vs `DC = 64` 22.8 KB) and PV
-    /// (`OPARTS in [8, 16, 32]` with double-buffered per-tile `selected_pos`
-    /// <= 10.5 KB vs baseline 32-partition `valuesKernel`).
-    static func preCheck(gqa: Int, dtype: DType) {
-        guard tuneEnabledInProcess, Device.defaultDevice().deviceType == .gpu,
-            dtype == .bfloat16, qwen4SparseGQAGroups.contains(gqa)
-        else { return }
-        let alreadyChecked = kernelLock.withLock {
-            tunedConfigs[TuneKey(gqa: gqa, queryTokens: 1)] != nil
-        }
-        guard !alreadyChecked else { return }
+	/// Load-time uint16 bit-exact verification and per-width race for QSA
+	/// decode/verify QK (`DC = 32` <= 12.8 KB vs `DC = 64` 22.8 KB) and PV
+	/// (`OPARTS in [8, 16, 32]` with double-buffered per-tile `selected_pos`
+	/// <= 10.5 KB vs baseline 32-partition `valuesKernel`).
+	static func preCheck(gqa: Int, dtype: DType) {
+		guard tuneEnabledInProcess, Device.defaultDevice().deviceType == .gpu,
+			dtype == .bfloat16, qwen4SparseGQAGroups.contains(gqa)
+		else { return }
+		let alreadyChecked = kernelLock.withLock {
+			tunedConfigs[TuneKey(gqa: gqa, queryTokens: 1)] != nil
+		}
+		guard !alreadyChecked else { return }
 
-        let heads = gqa * 2
-        let kL = 4096
-        let slotsPerQuery = Qwen4ExpCompactQSA.slotsPerQuery
-        let keyTiles = (slotsPerQuery + 63) / 64
-        let scoresKernelRef = scoresKernel(gqa: gqa)
-        let baseValuesKernel = valuesKernel(gqa: gqa)
-        let tilePosValues = valuesTilePosKernel(gqa: gqa)
+		let heads = gqa * 2
+		let kL = 4096
+		let slotsPerQuery = Qwen4ExpCompactQSA.slotsPerQuery
+		let keyTiles = (slotsPerQuery + 63) / 64
+		let scoresKernelRef = scoresKernel(gqa: gqa)
+		let baseValuesKernel = valuesKernel(gqa: gqa)
+		let tilePosValues = valuesTilePosKernel(gqa: gqa)
 
-        for qL in 1 ... Qwen4ExpGatheredQSA.optimizedVerifyMaxQueryTokens {
-            let offset = MLXArray([Int32(kL - qL), Int32(kL)])
-            var probes: [(q: MLXArray, k: MLXArray, v: MLXArray, sel: MLXArray)] = []
-            for p in 0 ..< 3 {
-                let seed = UInt64(0x5153_4100 + qL * 16 + p)
-                let q = (MLXRandom.normal([1, heads, qL, 256], key: MLXRandom.key(seed))
-                    * Float(0.3)).asType(dtype)
-                let k = (MLXRandom.normal([1, 2, qL * slotsPerQuery, 256], key: MLXRandom.key(seed + 1))
-                    * Float(0.3)).asType(dtype)
-                let v = (MLXRandom.normal([1, 2, qL * slotsPerQuery, 256], key: MLXRandom.key(seed + 2))
-                    * Float(0.3)).asType(dtype)
-                let maxBlocks = kL / 4
-                let sel = MLXRandom.randInt(
-                    0 ..< maxBlocks, [1, 1, qL, 512], key: MLXRandom.key(seed + 3)
-                ).asType(.int32)
-                probes.append((q, k, v, sel))
-            }
+		for qL in 1 ... Qwen4ExpGatheredQSA.optimizedVerifyMaxQueryTokens {
+			let offset = MLXArray([Int32(kL - qL), Int32(kL)])
+			var probes: [(q: MLXArray, k: MLXArray, v: MLXArray, sel: MLXArray)] = []
+			for p in 0 ..< 3 {
+				let seed = UInt64(0x5153_4100 + qL * 16 + p)
+				let q = (MLXRandom.normal([1, heads, qL, 256], key: MLXRandom.key(seed))
+					* Float(0.3)).asType(dtype)
+				let k = (MLXRandom.normal([1, 2, qL * slotsPerQuery, 256], key: MLXRandom.key(seed + 1))
+					* Float(0.3)).asType(dtype)
+				let v = (MLXRandom.normal([1, 2, qL * slotsPerQuery, 256], key: MLXRandom.key(seed + 2))
+					* Float(0.3)).asType(dtype)
+				let maxBlocks = kL / 4
+				let sel = MLXRandom.randInt(
+					0 ..< maxBlocks, [1, 1, qL, 512], key: MLXRandom.key(seed + 3)
+				).asType(.int32)
+				probes.append((q, k, v, sel))
+			}
 
-            func runScores(_ p: (q: MLXArray, k: MLXArray, v: MLXArray, sel: MLXArray), dc: Int)
-                -> MLXArray
-            {
-                scoresKernelRef(
-                    [p.q, p.k, p.sel, offset],
-                    template: [("T", dtype), ("BK", 64), ("DC", dc)],
-                    grid: (qL * 32, 2 * 2, keyTiles), threadGroup: (32, 2, 1),
-                    outputShapes: [[qL, 2, 16, keyTiles * 64]], outputDTypes: [.float32])[0]
-            }
+			func runScores(_ p: (q: MLXArray, k: MLXArray, v: MLXArray, sel: MLXArray), dc: Int)
+				-> MLXArray
+			{
+				scoresKernelRef(
+					[p.q, p.k, p.sel, offset],
+					template: [("T", dtype), ("BK", 64), ("DC", dc)],
+					grid: (qL * 32, 2 * 2, keyTiles), threadGroup: (32, 2, 1),
+					outputShapes: [[qL, 2, 16, keyTiles * 64]], outputDTypes: [.float32])[0]
+			}
 
-            func runValues(
-                _ p: (q: MLXArray, k: MLXArray, v: MLXArray, sel: MLXArray),
-                bank: MLXArray, partitions: Int, tilePos: Bool
-            ) -> MLXArray {
-                let kernel = tilePos ? tilePosValues : baseValuesKernel
-                return kernel(
-                    [p.q, p.v, p.sel, offset, bank],
-                    template: [("T", dtype), ("BK", 64), ("DC", 256 / partitions), ("OPARTS", partitions)],
-                    grid: (qL * 32, 2 * 2, partitions), threadGroup: (32, 2, 1),
-                    outputShapes: [[1, heads, qL, 256]], outputDTypes: [dtype])[0]
-            }
+			func runValues(
+				_ p: (q: MLXArray, k: MLXArray, v: MLXArray, sel: MLXArray),
+				bank: MLXArray, partitions: Int, tilePos: Bool
+			) -> MLXArray {
+				let kernel = tilePos ? tilePosValues : baseValuesKernel
+				return kernel(
+					[p.q, p.v, p.sel, offset, bank],
+					template: [("T", dtype), ("BK", 64), ("DC", 256 / partitions), ("OPARTS", partitions)],
+					grid: (qL * 32, 2 * 2, partitions), threadGroup: (32, 2, 1),
+					outputShapes: [[1, heads, qL, 256]], outputDTypes: [dtype])[0]
+			}
 
-            let chosen: TunedConfig? = try? withError { fault -> TunedConfig? in
-                // 1. Verify QK DC=32 bit-exact vs DC=64, then race per qL.
-                var dc32Ok = true
-                for p in probes {
-                    let refS = runScores(p, dc: 64)
-                    let candS = runScores(p, dc: 32)
-                    let same = all(refS.view(dtype: .uint32) .== candS.view(dtype: .uint32))
-                    try fault.check()
-                    try checkedEval(same)
-                    if !same.item(Bool.self) {
-                        dc32Ok = false
-                        break
-                    }
-                }
-                var bestDC = 64
-                if dc32Ok {
-                    let wins = try Qwen4ExpKernelChoice.preferAlternative(
-                        "qsa decode qk dc=32 vs dc=64 qL=\(qL)", outputs: 1
-                    ) { alt, i in
-                        [runScores(probes[i], dc: alt ? 32 : 64)]
-                    }
-                    try fault.check()
-                    if wins { bestDC = 32 }
-                }
+			let chosen: TunedConfig? = try? withError { fault -> TunedConfig? in
+				// 1. Verify QK DC=32 bit-exact vs DC=64, then race per qL.
+				var dc32Ok = true
+				for p in probes {
+					let refS = runScores(p, dc: 64)
+					let candS = runScores(p, dc: 32)
+					let same = all(refS.view(dtype: .uint32) .== candS.view(dtype: .uint32))
+					try fault.check()
+					try checkedEval(same)
+					if !same.item(Bool.self) {
+						dc32Ok = false
+						break
+					}
+				}
+				var bestDC = 64
+				if dc32Ok {
+					let wins = try Qwen4ExpKernelChoice.preferAlternative(
+						"qsa decode qk dc=32 vs dc=64 qL=\(qL)", outputs: 1
+					) { alt, i in
+						[runScores(probes[i], dc: alt ? 32 : 64)]
+					}
+					try fault.check()
+					if wins { bestDC = 32 }
+				}
 
-                // 2. Verify tilePos values kernel across OPARTS = 32, 16, 8 bit-exact vs baseline 32.
-                let baseBanks = probes.map { runScores($0, dc: bestDC) }
-                try checkedEval(baseBanks)
-                var validOparts: [Int] = []
-                for op in [32, 16, 8] {
-                    var opOk = true
-                    for (idx, p) in probes.enumerated() {
-                        let refV = runValues(p, bank: baseBanks[idx], partitions: 32, tilePos: false)
-                        let candV = runValues(p, bank: baseBanks[idx], partitions: op, tilePos: true)
-                        let same = all(refV.view(dtype: .uint16) .== candV.view(dtype: .uint16))
-                        try fault.check()
-                        try checkedEval(same)
-                        if !same.item(Bool.self) {
-                            opOk = false
-                            break
-                        }
-                    }
-                    if opOk { validOparts.append(op) }
-                }
+				// 2. Verify tilePos values kernel across OPARTS = 32, 16, 8 bit-exact vs baseline 32.
+				let baseBanks = probes.map { runScores($0, dc: bestDC) }
+				try checkedEval(baseBanks)
+				var validOparts: [Int] = []
+				for op in [32, 16, 8] {
+					var opOk = true
+					for (idx, p) in probes.enumerated() {
+						let refV = runValues(p, bank: baseBanks[idx], partitions: 32, tilePos: false)
+						let candV = runValues(p, bank: baseBanks[idx], partitions: op, tilePos: true)
+						let same = all(refV.view(dtype: .uint16) .== candV.view(dtype: .uint16))
+						try fault.check()
+						try checkedEval(same)
+						if !same.item(Bool.self) {
+							opOk = false
+							break
+						}
+					}
+					if opOk { validOparts.append(op) }
+				}
 
-                var bestOparts = 32
-                var useTilePos = false
-                if validOparts.contains(32) {
-                    let tilePos32Wins = try Qwen4ExpKernelChoice.preferAlternative(
-                        "qsa decode pv tilepos oparts=32 qL=\(qL)", outputs: 1
-                    ) { alt, i in
-                        [runValues(probes[i], bank: baseBanks[i], partitions: 32, tilePos: alt)]
-                    }
-                    try fault.check()
-                    if tilePos32Wins { useTilePos = true }
-                }
-                for op in validOparts where op != 32 {
-                    let curOparts = bestOparts
-                    let curTilePos = useTilePos
-                    let wins = try Qwen4ExpKernelChoice.preferAlternative(
-                        "qsa decode pv oparts=\(op) qL=\(qL)", outputs: 1
-                    ) { alt, i in
-                        if alt {
-                            return [runValues(probes[i], bank: baseBanks[i], partitions: op, tilePos: true)]
-                        }
-                        return [runValues(
-                            probes[i], bank: baseBanks[i], partitions: curOparts, tilePos: curTilePos)]
-                    }
-                    try fault.check()
-                    if wins {
-                        bestOparts = op
-                        useTilePos = true
-                    }
-                }
-                return TunedConfig(
-                    scoresDimChunk: bestDC, valuePartitions: bestOparts, useTilePosValues: useTilePos)
-            }
-            if let chosen {
-                kernelLock.withLock {
-                    tunedConfigs[TuneKey(gqa: gqa, queryTokens: qL)] = chosen
-                }
-            }
-        }
-        let summary = (1 ... Qwen4ExpGatheredQSA.optimizedVerifyMaxQueryTokens).map { qL in
-            let cfg = tunedConfig(gqa: gqa, queryTokens: qL)
-            return "qL=\(qL):(qkDC=\(cfg?.scoresDimChunk ?? 64),op=\(cfg?.valuePartitions ?? 32),tp=\(cfg?.useTilePosValues ?? false))"
-        }.joined(separator: " ")
-        FileHandle.standardError.write(Data("[qwen4-qsa-pv-tune] gqa=\(gqa) \(summary)\n".utf8))
-    }
+				var bestOparts = 32
+				var useTilePos = false
+				if validOparts.contains(32) {
+					let tilePos32Wins = try Qwen4ExpKernelChoice.preferAlternative(
+						"qsa decode pv tilepos oparts=32 qL=\(qL)", outputs: 1
+					) { alt, i in
+						[runValues(probes[i], bank: baseBanks[i], partitions: 32, tilePos: alt)]
+					}
+					try fault.check()
+					if tilePos32Wins { useTilePos = true }
+				}
+				for op in validOparts where op != 32 {
+					let curOparts = bestOparts
+					let curTilePos = useTilePos
+					let wins = try Qwen4ExpKernelChoice.preferAlternative(
+						"qsa decode pv oparts=\(op) qL=\(qL)", outputs: 1
+					) { alt, i in
+						if alt {
+							return [runValues(probes[i], bank: baseBanks[i], partitions: op, tilePos: true)]
+						}
+						return [runValues(
+							probes[i], bank: baseBanks[i], partitions: curOparts, tilePos: curTilePos)]
+					}
+					try fault.check()
+					if wins {
+						bestOparts = op
+						useTilePos = true
+					}
+				}
+				return TunedConfig(
+					scoresDimChunk: bestDC, valuePartitions: bestOparts, useTilePosValues: useTilePos)
+			}
+			if let chosen {
+				kernelLock.withLock {
+					tunedConfigs[TuneKey(gqa: gqa, queryTokens: qL)] = chosen
+				}
+			}
+		}
+		let summary = (1 ... Qwen4ExpGatheredQSA.optimizedVerifyMaxQueryTokens).map { qL in
+			let cfg = tunedConfig(gqa: gqa, queryTokens: qL)
+			return "qL=\(qL):(qkDC=\(cfg?.scoresDimChunk ?? 64),op=\(cfg?.valuePartitions ?? 32),tp=\(cfg?.useTilePosValues ?? false))"
+		}.joined(separator: " ")
+		FileHandle.standardError.write(Data("[qwen4-qsa-pv-tune] gqa=\(gqa) \(summary)\n".utf8))
+	}
 
-    static func scoresKernel(gqa: Int) -> MLXFast.MLXFastKernel {
-        kernelLock.withLock {
-            if let cached = scoreKernels[gqa] { return cached }
-            let kernel = MLXFast.metalKernel(
-                name: "qwen4_parallel_qk_scores_pipelined_gqa\(gqa)",
-                inputNames: ["queries", "keys", "selected", "q_offset"],
-                outputNames: ["output"],
-                source: scoresSource(gqa: gqa),
-                header: qwen4SparseGQASteelHeader,
-                ensureRowContiguous: true)
-            scoreKernels[gqa] = kernel
-            return kernel
-        }
-    }
+	static func scoresKernel(gqa: Int) -> MLXFast.MLXFastKernel {
+		kernelLock.withLock {
+			if let cached = scoreKernels[gqa] { return cached }
+			let kernel = MLXFast.metalKernel(
+				name: "qwen4_parallel_qk_scores_pipelined_gqa\(gqa)",
+				inputNames: ["queries", "keys", "selected", "q_offset"],
+				outputNames: ["output"],
+				source: scoresSource(gqa: gqa),
+				header: qwen4SparseGQASteelHeader,
+				ensureRowContiguous: true)
+			scoreKernels[gqa] = kernel
+			return kernel
+		}
+	}
 
-    /// `Qwen4ExpParallelQSA.scoresSource(gqa:)` (the QK-only Steel prefix +
-    /// dot + score store) for COMPACT_KV and !STRIDED_KV, software-pipelined:
-    /// each 64-wide dimension chunk's query and key words are loaded while
-    /// the previous chunk's MMA runs, into double-buffered tiles (one barrier
-    /// per chunk instead of two). Keys are staged key-major (one 16-byte
-    /// store per lane, as the prefill key-major kernel does); every fragment
-    /// register receives the same element, so each score is the same MMA
-    /// chain over the same chunks in the same order.
-    static func scoresSource(gqa: Int) -> String {
-        """
+	/// `Qwen4ExpParallelQSA.scoresSource(gqa:)` (the QK-only Steel prefix +
+	/// dot + score store) for COMPACT_KV and !STRIDED_KV, software-pipelined:
+	/// each 64-wide dimension chunk's query and key words are loaded while
+	/// the previous chunk's MMA runs, into double-buffered tiles (one barrier
+	/// per chunk instead of two). Keys are staged key-major (one 16-byte
+	/// store per lane, as the prefill key-major kernel does); every fragment
+	/// register receives the same element, so each score is the same MMA
+	/// chain over the same chunks in the same order.
+	static func scoresSource(gqa: Int) -> String {
+		"""
     uint simd_lane_id = thread_index_in_simdgroup;
     uint simd_group_id = simdgroup_index_in_threadgroup;
     uint3 tid = threadgroup_position_in_grid;
@@ -462,28 +462,28 @@ enum Qwen4ExpDecodePV {
     Stile.template store_safe<float, 1, 1>(
         dst, padded_tokens, short2(BK - sn, H_PAD - (tm + sm)));
 """
-    }
+	}
 
-    static func valuesKernel(gqa: Int) -> MLXFast.MLXFastKernel {
-        kernelLock.withLock {
-            if let cached = kernels[gqa] { return cached }
-            let kernel = MLXFast.metalKernel(
-                name: "qwen4_ordered_pv_pipelined_gqa\(gqa)",
-                inputNames: ["queries", "values", "selected", "q_offset", "score_bank"],
-                outputNames: ["output"],
-                source: valuesSource(gqa: gqa),
-                header: qwen4SparseGQASteelHeader,
-                ensureRowContiguous: true)
-            kernels[gqa] = kernel
-            return kernel
-        }
-    }
+	static func valuesKernel(gqa: Int) -> MLXFast.MLXFastKernel {
+		kernelLock.withLock {
+			if let cached = kernels[gqa] { return cached }
+			let kernel = MLXFast.metalKernel(
+				name: "qwen4_ordered_pv_pipelined_gqa\(gqa)",
+				inputNames: ["queries", "values", "selected", "q_offset", "score_bank"],
+				outputNames: ["output"],
+				source: valuesSource(gqa: gqa),
+				header: qwen4SparseGQASteelHeader,
+				ensureRowContiguous: true)
+			kernels[gqa] = kernel
+			return kernel
+		}
+	}
 
-    /// `qwen4SparseGQASteelPrefix(gqa:) + scoreLoad +
-    /// qwen4SparseGQASteelValueSource` for COMPACT_KV, !STRIDED_KV and
-    /// O_CHUNKS == 1, software-pipelined.
-    static func valuesSource(gqa: Int) -> String {
-        """
+	/// `qwen4SparseGQASteelPrefix(gqa:) + scoreLoad +
+	/// qwen4SparseGQASteelValueSource` for COMPACT_KV, !STRIDED_KV and
+	/// O_CHUNKS == 1, software-pipelined.
+	static func valuesSource(gqa: Int) -> String {
+		"""
     uint simd_lane_id = thread_index_in_simdgroup;
     uint simd_group_id = simdgroup_index_in_threadgroup;
     uint3 tid = threadgroup_position_in_grid;
@@ -688,13 +688,13 @@ enum Qwen4ExpDecodePV {
         Otile.template store_safe<T, 1, 1>(out, o_ld, short2(O_CHUNKS * DC - sn, rows_left));
     }
 """
-    }
+	}
 
-    /// Pipelined values kernel with double-buffered per-tile `selected_pos[2][BK]`
-    /// (512 B instead of 8,448 B), allowing `OPARTS = 8` (`DC = 32`, 10.5 KB) and
-    /// `OPARTS = 16` (`DC = 16`, 6.5 KB) under 16 KB threadgroup memory.
-    static func valuesTilePosSource(gqa: Int) -> String {
-        """
+	/// Pipelined values kernel with double-buffered per-tile `selected_pos[2][BK]`
+	/// (512 B instead of 8,448 B), allowing `OPARTS = 8` (`DC = 32`, 10.5 KB) and
+	/// `OPARTS = 16` (`DC = 16`, 6.5 KB) under 16 KB threadgroup memory.
+	static func valuesTilePosSource(gqa: Int) -> String {
+		"""
     uint simd_lane_id = thread_index_in_simdgroup;
     uint simd_group_id = simdgroup_index_in_threadgroup;
     uint3 tid = threadgroup_position_in_grid;
@@ -895,5 +895,5 @@ enum Qwen4ExpDecodePV {
         Otile.template store_safe<T, 1, 1>(out, o_ld, short2(O_CHUNKS * DC - sn, rows_left));
     }
 """
-    }
+	}
 }

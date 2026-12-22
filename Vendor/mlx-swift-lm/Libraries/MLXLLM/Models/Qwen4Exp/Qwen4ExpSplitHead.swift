@@ -213,6 +213,8 @@ private static let chunk = 15_520
 /// scan. That block is fp4: what `refine` takes back (`rs`) belongs to the two-bit blocks and never touches it.
 private static let laneCharge: Float = 32
 private static let laneDefine = "\n#define LANE_CHARGE float(\(laneCharge))\n"
+/// The gram matrix behind the last basis: `Qwen4ExpPlaneHead`'s turned screen adds the head's own to it.
+nonisolated(unsafe) static var lastGram: MLXArray? = nil
 /// `[2048, 2048]` float16, strongest direction first. Read from weights only:
 /// `D (sum_e E_e E_e^T) D`, `E_e` the experts' output projections and `D`
 /// the RMS gain of the final hyper-connection norm.
@@ -234,6 +236,7 @@ let gain = 1 + norm.asType(.float32).reshaped([4, 2048])
 let d = sqrt((gain * gain).mean(axis: 0))
 gram = gram * d.expandedDimensions(axis: 0) * d.expandedDimensions(axis: 1)
 gram = gram / gram.max()
+lastGram = gram
 let vectors = eigh(gram, stream: .cpu).1
 let order = MLXArray((0 ..< 2048).map { Int32(2047 - $0) })
 let rotation = contiguous(take(vectors, order, axis: 1).transposed().asType(.float16))
@@ -581,8 +584,8 @@ ensureRowContiguous: true, atomicOutputs: true)
 private static let listWideKernel = MLXFast.metalKernel(
 name: "qwen4_split_head_list_wide", inputNames: ["limits", "seeds"], outputNames: ["list", "open_mask"],
 source: listGenSource.replacingOccurrences(
-    of: "open_mask[row] = open;",
-    with: "atomic_store_explicit(&open_mask[row], open, memory_order_relaxed);"),
+	of: "open_mask[row] = open;",
+	with: "atomic_store_explicit(&open_mask[row], open, memory_order_relaxed);"),
 ensureRowContiguous: true, atomicOutputs: true)
 private static let refineGenSource = """
 const uint lane = thread_index_in_simdgroup, total = list[0];
@@ -699,7 +702,7 @@ name: "qwen4_split_head_pack", inputNames: ["wr", "extra", "least"],
 outputNames: ["w4", "w2", "r2", "sc", "bounds", "rs"],
 source: packSource, header: Qwen4ExpPlaneHead.headerV3 + "\n" + packHelpers, ensureRowContiguous: true)
 /// One row of the rotation times the eight inputs.
-    private static let rotateSource = """
+	private static let rotateSource = """
 const uint row = threadgroup_position_in_grid.x, lane = thread_index_in_simdgroup;
 float sums[8] = {};
 for (uint k = 0; k < 8; ++k) {
@@ -718,7 +721,7 @@ if (lane == 0u) y[t * 2048u + row] = v;
 """
 /// The exact score's terms, the rotated input over its norm, and per input
 /// 8 block norms, the norm, the mean's dot and 1.5 times the two-bit columns' sum.
-    private static let termsSource = """
+	private static let termsSource = """
 const uint t = threadgroup_position_in_grid.y;
 const uint lane = thread_index_in_simdgroup, block = simdgroup_index_in_threadgroup;
 threadgroup float parts[8], extra[8], tops[8], lost[8], inverse[1], charge[1];
@@ -780,7 +783,7 @@ for (uint k = 0; k < 8; ++k) total += extra[k];
 mt[16] = 1.5f * total;
 }
 """
-    private static let scanSource = """
+	private static let scanSource = """
 const uint tg = threadgroup_position_in_grid.z, tid = thread_position_in_threadgroup.x;
 const uint row0 = tg * 32u;
 tensor<device half, dextents<int32_t, 2>, tensor_inline> X(
@@ -848,7 +851,7 @@ part_best[tg * 8u + tid] = best;
 }
 """
 /// `list[0]` rows follow: the row in 18 bits, then one bit per input.
-    private static let listSource = """
+	private static let listSource = """
 const uint lane = thread_index_in_simdgroup;
 const uint row = threadgroup_position_in_grid.x * 32u + lane;
 uint open = 0u;
@@ -862,7 +865,7 @@ if (lane == 0u) at = atomic_fetch_add_explicit(&list[0], count, memory_order_rel
 at = simd_broadcast_first(at) + simd_prefix_exclusive_sum(hit);
 if (hit != 0u) atomic_store_explicit(&list[1u + at], row | (open << 18u), memory_order_relaxed);
 """
-    private static let refineSource = """
+	private static let refineSource = """
 const uint lane = thread_index_in_simdgroup, total = list[0];
 constexpr int B4 = K4 / 256, B2 = K2 / 256;
 uint scored = 0u;
@@ -915,7 +918,7 @@ if (lane == 0u && scored != 0u) {
 atomic_fetch_add_explicit(&state[40], (scored + 3u) / 4u, memory_order_relaxed);
 }
 """
-    private static let packHelpers = """
+	private static let packHelpers = """
 inline uint split_code4(float v, thread float& q) {
 constexpr float level[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
 const float a = metal::abs(v);
@@ -958,7 +961,7 @@ return h;
 """
 /// Codes, one scale per format, the limits' bounds, and the second two bits
 /// with their scale and how much they lower each bound.
-    private static let packSource = """
+	private static let packSource = """
 const uint lane = thread_index_in_simdgroup, band = simdgroup_index_in_threadgroup;
 const uint row = threadgroup_position_in_grid.z;
 constexpr uint B4 = uint(K4 / 256);

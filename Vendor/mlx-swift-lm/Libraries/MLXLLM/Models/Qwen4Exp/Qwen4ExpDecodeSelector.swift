@@ -31,193 +31,193 @@ import MLXLMCommon
 /// on). `DARKBLOOM_QWEN4_QSA_DECODE_SELECTOR=0` (also `false/no/off`, read
 /// once) keeps the four-launch selector.
 enum Qwen4ExpDecodeSelector {
-    static let environmentKey = "DARKBLOOM_QWEN4_QSA_DECODE_SELECTOR"
-    /// Widest query window the score strip holds (one 8-row MMA fragment).
-    static let maxQueries = 8
-    static let topK = 512
-    static let scoreBlocksPerThreadgroup = 64
-    static let scoreThreads = 64
-    static let topKThreads = 256
+	static let environmentKey = "DARKBLOOM_QWEN4_QSA_DECODE_SELECTOR"
+	/// Widest query window the score strip holds (one 8-row MMA fragment).
+	static let maxQueries = 8
+	static let topK = 512
+	static let scoreBlocksPerThreadgroup = 64
+	static let scoreThreads = 64
+	static let topKThreads = 256
 
-    static let lowTGEnvironmentKey = "DARKBLOOM_QWEN4_QSA_SELECTOR_LOW_TG"
-    static let lowTGEnabledInProcess: Bool = {
-        let raw = Qwen4ExpEnvironment.snapshot[lowTGEnvironmentKey]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "no", "off"].contains(raw ?? "")
-    }()
+	static let lowTGEnvironmentKey = "DARKBLOOM_QWEN4_QSA_SELECTOR_LOW_TG"
+	static let lowTGEnabledInProcess: Bool = {
+		let raw = Qwen4ExpEnvironment.snapshot[lowTGEnvironmentKey]?
+			.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+		return !["0", "false", "no", "off"].contains(raw ?? "")
+	}()
 
-    private static let tuneLock = NSLock()
-    /// Selected DK (`32` -> 7.5 KB, `64` -> 13.5 KB) per (dtype, isMultiRow), or nil for baseline (25.1 KB).
-    private struct TuneKey: Hashable {
-        let dtype: DType
-        let multiRow: Bool
-    }
-    nonisolated(unsafe) private static var tunedDK: [TuneKey: Int] = [:]
+	private static let tuneLock = NSLock()
+	/// Selected DK (`32` -> 7.5 KB, `64` -> 13.5 KB) per (dtype, isMultiRow), or nil for baseline (25.1 KB).
+	private struct TuneKey: Hashable {
+		let dtype: DType
+		let multiRow: Bool
+	}
+	nonisolated(unsafe) private static var tunedDK: [TuneKey: Int] = [:]
 
-    /// Load-time uint32 bit-exact verification and timing race for low-TG-memory
-    /// narrow indexer score kernels (`DK = 64` 13.5 KB, `DK = 32` 7.5 KB vs
-    /// baseline 25.1 KB). Kill: `DARKBLOOM_QWEN4_QSA_SELECTOR_LOW_TG=0`.
-    static func preCheck(dtype: DType) {
-        guard lowTGEnabledInProcess, Device.defaultDevice().deviceType == .gpu,
-            Qwen4ExpNativeSparseGQA.matchesDtype(dtype),
-            Qwen4ExpNativeIndexer.scoresEnabled(), !Qwen4ExpSteelIndexer.isEnabled()
-        else { return }
-        let already = tuneLock.withLock { tunedDK[TuneKey(dtype: dtype, multiRow: false)] != nil }
-        guard !already else { return }
+	/// Load-time uint32 bit-exact verification and timing race for low-TG-memory
+	/// narrow indexer score kernels (`DK = 64` 13.5 KB, `DK = 32` 7.5 KB vs
+	/// baseline 25.1 KB). Kill: `DARKBLOOM_QWEN4_QSA_SELECTOR_LOW_TG=0`.
+	static func preCheck(dtype: DType) {
+		guard lowTGEnabledInProcess, Device.defaultDevice().deviceType == .gpu,
+			Qwen4ExpNativeSparseGQA.matchesDtype(dtype),
+			Qwen4ExpNativeIndexer.scoresEnabled(), !Qwen4ExpSteelIndexer.isEnabled()
+		else { return }
+		let already = tuneLock.withLock { tunedDK[TuneKey(dtype: dtype, multiRow: false)] != nil }
+		guard !already else { return }
 
-        let blocks = 2048
-        let maskOffset = MLXArray([Int32(blocks * 4 - 4)])
-        let tiles = (blocks + scoreBlocksPerThreadgroup - 1) / scoreBlocksPerThreadgroup
+		let blocks = 2048
+		let maskOffset = MLXArray([Int32(blocks * 4 - 4)])
+		let tiles = (blocks + scoreBlocksPerThreadgroup - 1) / scoreBlocksPerThreadgroup
 
-        for (multiRow, queryTokens) in [(false, 1), (true, 4)] {
-            let probes = (0 ..< 3).map { p -> (q: MLXArray, k: MLXArray) in
-                let seed = UInt64(0x5345_4C00 + queryTokens * 16 + p)
-                let q = (MLXRandom.normal(
-                    [1, Qwen4ExpNativeIndexer.indexerHeads, queryTokens, Qwen4ExpNativeIndexer.headDim],
-                    key: MLXRandom.key(seed)) * Float(0.3)).asType(dtype)
-                let k = (MLXRandom.normal(
-                    [1, 1, blocks, Qwen4ExpNativeIndexer.headDim],
-                    key: MLXRandom.key(seed + 1)) * Float(0.3)).asType(dtype)
-                return (q, k)
-            }
-            func runScore(_ p: (q: MLXArray, k: MLXArray), dk: Int?) -> MLXArray {
-                if let dk {
-                    return narrowScoreLowTGKernel(
-                        [p.q, p.k, maskOffset],
-                        template: [("T", dtype), ("DK", dk)],
-                        grid: (tiles * scoreThreads, 1, 1),
-                        threadGroup: (scoreThreads, 1, 1),
-                        outputShapes: [[1, queryTokens, blocks]],
-                        outputDTypes: [.float32])[0]
-                }
-                return narrowScoreKernel(
-                    [p.q, p.k, maskOffset],
-                    template: [("T", dtype)],
-                    grid: (tiles * scoreThreads, 1, 1),
-                    threadGroup: (scoreThreads, 1, 1),
-                    outputShapes: [[1, queryTokens, blocks]],
-                    outputDTypes: [.float32])[0]
-            }
+		for (multiRow, queryTokens) in [(false, 1), (true, 4)] {
+			let probes = (0 ..< 3).map { p -> (q: MLXArray, k: MLXArray) in
+				let seed = UInt64(0x5345_4C00 + queryTokens * 16 + p)
+				let q = (MLXRandom.normal(
+					[1, Qwen4ExpNativeIndexer.indexerHeads, queryTokens, Qwen4ExpNativeIndexer.headDim],
+					key: MLXRandom.key(seed)) * Float(0.3)).asType(dtype)
+				let k = (MLXRandom.normal(
+					[1, 1, blocks, Qwen4ExpNativeIndexer.headDim],
+					key: MLXRandom.key(seed + 1)) * Float(0.3)).asType(dtype)
+				return (q, k)
+			}
+			func runScore(_ p: (q: MLXArray, k: MLXArray), dk: Int?) -> MLXArray {
+				if let dk {
+					return narrowScoreLowTGKernel(
+						[p.q, p.k, maskOffset],
+						template: [("T", dtype), ("DK", dk)],
+						grid: (tiles * scoreThreads, 1, 1),
+						threadGroup: (scoreThreads, 1, 1),
+						outputShapes: [[1, queryTokens, blocks]],
+						outputDTypes: [.float32])[0]
+				}
+				return narrowScoreKernel(
+					[p.q, p.k, maskOffset],
+					template: [("T", dtype)],
+					grid: (tiles * scoreThreads, 1, 1),
+					threadGroup: (scoreThreads, 1, 1),
+					outputShapes: [[1, queryTokens, blocks]],
+					outputDTypes: [.float32])[0]
+			}
 
-            let selectedDK: Int = (try? withError { fault -> Int in
-                var bestDK = 0
-                for dk in [64, 32] {
-                    var ok = true
-                    for p in probes {
-                        let refS = runScore(p, dk: nil)
-                        let candS = runScore(p, dk: dk)
-                        let same = all(refS.view(dtype: .uint32) .== candS.view(dtype: .uint32))
-                        try fault.check()
-                        try checkedEval(same)
-                        if !same.item(Bool.self) {
-                            ok = false
-                            break
-                        }
-                    }
-                    guard ok else { continue }
-                    let incumbent = bestDK == 0 ? nil : Optional(bestDK)
-                    let wins = try Qwen4ExpKernelChoice.preferAlternative(
-                        "qsa narrow selector dk=\(dk) m=\(queryTokens)", outputs: 1
-                    ) { alt, i in
-                        [runScore(probes[i], dk: alt ? dk : incumbent)]
-                    }
-                    try fault.check()
-                    if wins { bestDK = dk }
-                }
-                return bestDK
-            }) ?? 0
-            tuneLock.withLock {
-                tunedDK[TuneKey(dtype: dtype, multiRow: multiRow)] = selectedDK
-            }
-        }
-        let m1 = tuneLock.withLock { tunedDK[TuneKey(dtype: dtype, multiRow: false)] ?? 0 }
-        let m4 = tuneLock.withLock { tunedDK[TuneKey(dtype: dtype, multiRow: true)] ?? 0 }
-        FileHandle.standardError.write(
-            Data("[qwen4-qsa-selector] dtype=\(dtype) selected dk m=1:\(m1) m>1:\(m4)\n".utf8))
-    }
+			let selectedDK: Int = (try? withError { fault -> Int in
+				var bestDK = 0
+				for dk in [64, 32] {
+					var ok = true
+					for p in probes {
+						let refS = runScore(p, dk: nil)
+						let candS = runScore(p, dk: dk)
+						let same = all(refS.view(dtype: .uint32) .== candS.view(dtype: .uint32))
+						try fault.check()
+						try checkedEval(same)
+						if !same.item(Bool.self) {
+							ok = false
+							break
+						}
+					}
+					guard ok else { continue }
+					let incumbent = bestDK == 0 ? nil : Optional(bestDK)
+					let wins = try Qwen4ExpKernelChoice.preferAlternative(
+						"qsa narrow selector dk=\(dk) m=\(queryTokens)", outputs: 1
+					) { alt, i in
+						[runScore(probes[i], dk: alt ? dk : incumbent)]
+					}
+					try fault.check()
+					if wins { bestDK = dk }
+				}
+				return bestDK
+			}) ?? 0
+			tuneLock.withLock {
+				tunedDK[TuneKey(dtype: dtype, multiRow: multiRow)] = selectedDK
+			}
+		}
+		let m1 = tuneLock.withLock { tunedDK[TuneKey(dtype: dtype, multiRow: false)] ?? 0 }
+		let m4 = tuneLock.withLock { tunedDK[TuneKey(dtype: dtype, multiRow: true)] ?? 0 }
+		FileHandle.standardError.write(
+			Data("[qwen4-qsa-selector] dtype=\(dtype) selected dk m=1:\(m1) m>1:\(m4)\n".utf8))
+	}
 
-    /// `environmentKey` as this process started with it.
-    static let enabledInProcess: Bool = enabled(environment: Qwen4ExpEnvironment.snapshot)
+	/// `environmentKey` as this process started with it.
+	static let enabledInProcess: Bool = enabled(environment: Qwen4ExpEnvironment.snapshot)
 
-    static func enabled(environment: [String: String]) -> Bool {
-        let raw = environment[environmentKey]?.trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        return !["0", "false", "no", "off"].contains(raw ?? "")
-    }
+	static func enabled(environment: [String: String]) -> Bool {
+		let raw = environment[environmentKey]?.trimmingCharacters(in: .whitespacesAndNewlines)
+			.lowercased()
+		return !["0", "false", "no", "off"].contains(raw ?? "")
+	}
 
-    /// Whether a target of `modelType` takes the narrow selector.
-    static func applies(modelType: String, enabled: Bool = enabledInProcess) -> Bool {
-        enabled && modelType.hasPrefix("qwen4_moe")
-    }
+	/// Whether a target of `modelType` takes the narrow selector.
+	static func applies(modelType: String, enabled: Bool = enabledInProcess) -> Bool {
+		enabled && modelType.hasPrefix("qwen4_moe")
+	}
 
-    /// `Qwen4ExpNativeIndexer.scores` for `queries` `[1, M, 4, 128]` (M <= 8)
-    /// and `pooledKeys` `[1, N, 128]`: fp32 `[1, M, N]`, the same bits. Nil
-    /// where today's path would not take the JIT score kernel.
-    static func scores(
-        queries: MLXArray, pooledKeys: MLXArray, maskQOffset: Int,
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
-    ) -> MLXArray? {
-        guard Qwen4ExpNativeIndexer.scoresEnabled(environment: environment),
-            !Qwen4ExpSteelIndexer.isEnabled(environment: environment)
-        else { return nil }
-        guard maskQOffset >= 0, queries.ndim == 4, queries.dim(0) == 1,
-            queries.dim(2) == Qwen4ExpNativeIndexer.indexerHeads,
-            queries.dim(3) == Qwen4ExpNativeIndexer.headDim,
-            pooledKeys.ndim == 3, pooledKeys.dim(0) == 1,
-            pooledKeys.dim(2) == Qwen4ExpNativeIndexer.headDim
-        else { return nil }
-        let queryTokens = queries.dim(1)
-        let blocks = pooledKeys.dim(1)
-        guard (1 ... maxQueries).contains(queryTokens), blocks > 0 else { return nil }
-        let dtype = Qwen4ExpNativeSparseGQA.activationType(queries.dtype)
-        guard Qwen4ExpNativeSparseGQA.matchesDtype(dtype),
-            Qwen4ExpNativeSparseGQA.matchesDtype(
-                Qwen4ExpNativeSparseGQA.activationType(pooledKeys.dtype))
-        else { return nil }
-        // The JIT path's operands exactly (`Qwen4ExpNativeIndexer.scores`).
-        let q = queries.transposed(0, 2, 1, 3).asType(dtype)
-        let k = pooledKeys.reshaped([1, 1, blocks, Qwen4ExpNativeIndexer.headDim]).asType(dtype)
-        let offset = MLXArray([Int32(clamping: maskQOffset)])
-        let tiles = (blocks + scoreBlocksPerThreadgroup - 1) / scoreBlocksPerThreadgroup
-        let chosenDK = lowTGEnabledInProcess
-            ? tuneLock.withLock {
-                tunedDK[TuneKey(dtype: dtype, multiRow: queryTokens > 1)] ?? 0
-            }
-            : 0
-        if chosenDK > 0 {
-            return narrowScoreLowTGKernel(
-                [q, k, offset],
-                template: [("T", dtype), ("DK", chosenDK)],
-                grid: (tiles * scoreThreads, 1, 1),
-                threadGroup: (scoreThreads, 1, 1),
-                outputShapes: [[1, queryTokens, blocks]],
-                outputDTypes: [.float32])[0]
-        }
-        return narrowScoreKernel(
-            [q, k, offset],
-            template: [("T", dtype)],
-            grid: (tiles * scoreThreads, 1, 1),
-            threadGroup: (scoreThreads, 1, 1),
-            outputShapes: [[1, queryTokens, blocks]],
-            outputDTypes: [.float32])[0]
-    }
+	/// `Qwen4ExpNativeIndexer.scores` for `queries` `[1, M, 4, 128]` (M <= 8)
+	/// and `pooledKeys` `[1, N, 128]`: fp32 `[1, M, N]`, the same bits. Nil
+	/// where today's path would not take the JIT score kernel.
+	static func scores(
+		queries: MLXArray, pooledKeys: MLXArray, maskQOffset: Int,
+		environment: [String: String] = Qwen4ExpEnvironment.snapshot
+	) -> MLXArray? {
+		guard Qwen4ExpNativeIndexer.scoresEnabled(environment: environment),
+			!Qwen4ExpSteelIndexer.isEnabled(environment: environment)
+		else { return nil }
+		guard maskQOffset >= 0, queries.ndim == 4, queries.dim(0) == 1,
+			queries.dim(2) == Qwen4ExpNativeIndexer.indexerHeads,
+			queries.dim(3) == Qwen4ExpNativeIndexer.headDim,
+			pooledKeys.ndim == 3, pooledKeys.dim(0) == 1,
+			pooledKeys.dim(2) == Qwen4ExpNativeIndexer.headDim
+		else { return nil }
+		let queryTokens = queries.dim(1)
+		let blocks = pooledKeys.dim(1)
+		guard (1 ... maxQueries).contains(queryTokens), blocks > 0 else { return nil }
+		let dtype = Qwen4ExpNativeSparseGQA.activationType(queries.dtype)
+		guard Qwen4ExpNativeSparseGQA.matchesDtype(dtype),
+			Qwen4ExpNativeSparseGQA.matchesDtype(
+				Qwen4ExpNativeSparseGQA.activationType(pooledKeys.dtype))
+		else { return nil }
+		// The JIT path's operands exactly (`Qwen4ExpNativeIndexer.scores`).
+		let q = queries.transposed(0, 2, 1, 3).asType(dtype)
+		let k = pooledKeys.reshaped([1, 1, blocks, Qwen4ExpNativeIndexer.headDim]).asType(dtype)
+		let offset = MLXArray([Int32(clamping: maskQOffset)])
+		let tiles = (blocks + scoreBlocksPerThreadgroup - 1) / scoreBlocksPerThreadgroup
+		let chosenDK = lowTGEnabledInProcess
+			? tuneLock.withLock {
+				tunedDK[TuneKey(dtype: dtype, multiRow: queryTokens > 1)] ?? 0
+			}
+			: 0
+		if chosenDK > 0 {
+			return narrowScoreLowTGKernel(
+				[q, k, offset],
+				template: [("T", dtype), ("DK", chosenDK)],
+				grid: (tiles * scoreThreads, 1, 1),
+				threadGroup: (scoreThreads, 1, 1),
+				outputShapes: [[1, queryTokens, blocks]],
+				outputDTypes: [.float32])[0]
+		}
+		return narrowScoreKernel(
+			[q, k, offset],
+			template: [("T", dtype)],
+			grid: (tiles * scoreThreads, 1, 1),
+			threadGroup: (scoreThreads, 1, 1),
+			outputShapes: [[1, queryTokens, blocks]],
+			outputDTypes: [.float32])[0]
+	}
 
-    /// `sorted(Qwen4ExpNativeIndexer.topKIndices(scores)!, axis: -1)
-    /// .asType(.int32)` in one launch: fp32 `[1, M, N >= 512]` to int32
-    /// `[1, M, 512]`, each row ascending. Nil where today's path would not
-    /// take the native top-k.
-    static func ascendingTopK(_ scores: MLXArray) -> MLXArray? {
-        guard Qwen4ExpNativeIndexer.topKEnabled() else { return nil }
-        guard scores.ndim == 3, scores.dim(0) == 1, scores.dtype == .float32 else { return nil }
-        let rows = scores.dim(1)
-        guard rows >= 1, scores.dim(2) >= topK else { return nil }
-        return ascendingTopKKernel(
-            [scores],
-            grid: (topKThreads * rows, 1, 1),
-            threadGroup: (topKThreads, 1, 1),
-            outputShapes: [[1, rows, topK]],
-            outputDTypes: [.int32])[0]
-    }
+	/// `sorted(Qwen4ExpNativeIndexer.topKIndices(scores)!, axis: -1)
+	/// .asType(.int32)` in one launch: fp32 `[1, M, N >= 512]` to int32
+	/// `[1, M, 512]`, each row ascending. Nil where today's path would not
+	/// take the native top-k.
+	static func ascendingTopK(_ scores: MLXArray) -> MLXArray? {
+		guard Qwen4ExpNativeIndexer.topKEnabled() else { return nil }
+		guard scores.ndim == 3, scores.dim(0) == 1, scores.dtype == .float32 else { return nil }
+		let rows = scores.dim(1)
+		guard rows >= 1, scores.dim(2) >= topK else { return nil }
+		return ascendingTopKKernel(
+			[scores],
+			grid: (topKThreads * rows, 1, 1),
+			threadGroup: (topKThreads, 1, 1),
+			outputShapes: [[1, rows, topK]],
+			outputDTypes: [.int32])[0]
+	}
 }
 
 /// `narrowScoreKernel`'s source (also the batched sparse rows' score
@@ -485,12 +485,12 @@ let qwen4AscendingTopKSource = """
 /// `qwen4IndexerScoreKernel` for an 8-row query strip: two SIMD groups of 32
 /// blocks each per 64-block tile; queries and keys staged once per tile.
 private let narrowScoreKernel = MLXFast.metalKernel(
-    name: "darkbloom_qwen4_qsa_indexer_score_narrow",
-    inputNames: ["queries", "pooled", "mask_q_offset"],
-    outputNames: ["scores"],
-    source: qwen4NarrowScoreSource,
-    header: qwen4IndexerScoreHeader,
-    ensureRowContiguous: true
+	name: "darkbloom_qwen4_qsa_indexer_score_narrow",
+	inputNames: ["queries", "pooled", "mask_q_offset"],
+	outputNames: ["scores"],
+	source: qwen4NarrowScoreSource,
+	header: qwen4IndexerScoreHeader,
+	ensureRowContiguous: true
 )
 
 /// Low-TG-memory (`DK = 32` -> 7.5 KB, `DK = 64` -> 13.5 KB vs 25.1 KB) narrow
@@ -612,20 +612,20 @@ let qwen4NarrowScoreLowTGSource = """
 """
 
 private let narrowScoreLowTGKernel = MLXFast.metalKernel(
-    name: "darkbloom_qwen4_qsa_indexer_score_narrow_low_tg",
-    inputNames: ["queries", "pooled", "mask_q_offset"],
-    outputNames: ["scores"],
-    source: qwen4NarrowScoreLowTGSource,
-    header: qwen4IndexerScoreHeader,
-    ensureRowContiguous: true
+	name: "darkbloom_qwen4_qsa_indexer_score_narrow_low_tg",
+	inputNames: ["queries", "pooled", "mask_q_offset"],
+	outputNames: ["scores"],
+	source: qwen4NarrowScoreLowTGSource,
+	header: qwen4IndexerScoreHeader,
+	ensureRowContiguous: true
 )
 
 /// `qwen4IndexerTopKKernel` writing each row's winners ascending as int32.
 private let ascendingTopKKernel = MLXFast.metalKernel(
-    name: "darkbloom_qwen4_qsa_topk_ascending",
-    inputNames: ["scores"],
-    outputNames: ["indices"],
-    source: qwen4AscendingTopKSource,
-    header: qwen4IndexerScoreHeader,
-    ensureRowContiguous: true
+	name: "darkbloom_qwen4_qsa_topk_ascending",
+	inputNames: ["scores"],
+	outputNames: ["indices"],
+	source: qwen4AscendingTopKSource,
+	header: qwen4IndexerScoreHeader,
+	ensureRowContiguous: true
 )

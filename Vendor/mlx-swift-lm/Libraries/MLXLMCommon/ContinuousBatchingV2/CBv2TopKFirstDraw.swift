@@ -59,256 +59,256 @@ import MLXFast
 /// (owner lists or the scan) with MLX's ops; the caller keeps MLX's ops when it
 /// fails or the rows are not covered.
 public enum CBv2TopKFirstDraw {
-    /// MLX's `softmax_looped` threadgroup on Apple GPUs (the pipeline's
-    /// maximum threads) and its reads per thread (`SOFTMAX_N_READS`).
-    static let softmaxThreads = 1_024
-    static let softmaxReads = 4
-    /// The kept tokens one thread replays from its own list; more send the row
-    /// through the scan.
-    static let ownedLimit = 16
-    /// Token-bitmap words (the scan) that fit beside the reduction scratch in
-    /// 32 KB of threadgroup memory.
-    static let maxBitmapWords = 7_936
-    static let maxRows = 65_535
-    /// The widest candidate set (`TopKFirstPlan.width`, at most
-    /// `LogitsPipelineV2.topKFirstLimit`).
-    static let maxWidth = 1_024
+	/// MLX's `softmax_looped` threadgroup on Apple GPUs (the pipeline's
+	/// maximum threads) and its reads per thread (`SOFTMAX_N_READS`).
+	static let softmaxThreads = 1_024
+	static let softmaxReads = 4
+	/// The kept tokens one thread replays from its own list; more send the row
+	/// through the scan.
+	static let ownedLimit = 16
+	/// Token-bitmap words (the scan) that fit beside the reduction scratch in
+	/// 32 KB of threadgroup memory.
+	static let maxBitmapWords = 7_936
+	static let maxRows = 65_535
+	/// The widest candidate set (`TopKFirstPlan.width`, at most
+	/// `LogitsPipelineV2.topKFirstLimit`).
+	static let maxWidth = 1_024
 
-    /// Whether `rows` draws over `vocab` from `width` candidates each are
-    /// covered.
-    static func covers(rows: Int, vocab: Int, width: Int) -> Bool {
-        let words = (vocab + 31) / 32
-        return rows >= 1 && rows <= maxRows && vocab > MLXLMTopKFirstDrawLimits.softmaxLoopedLimit
-            && words <= maxBitmapWords && width >= 1 && width <= maxWidth && width <= words
-    }
+	/// Whether `rows` draws over `vocab` from `width` candidates each are
+	/// covered.
+	static func covers(rows: Int, vocab: Int, width: Int) -> Bool {
+		let words = (vocab + 31) / 32
+		return rows >= 1 && rows <= maxRows && vocab > MLXLMTopKFirstDrawLimits.softmaxLoopedLimit
+			&& words <= maxBitmapWords && width >= 1 && width <= maxWidth && width <= words
+	}
 
-    /// The tokens `[rows]` (int32) the masked row gives, or nil where not
-    /// covered. `x [rows, vocab]` float32 is the logits the candidates came
-    /// from; `sortedIndices [rows, width]` uint32 and `keep [rows, width]` bool
-    /// are `LogitsPipelineV2.TopKFirstRows`'; `keys [rows, 2]` uint32 the rows'
-    /// `MLXRandom.key` words; a row set in `greedy [rows]` (bool) takes its
-    /// logits' argmax.
-    static func draw(
-        x: MLXArray, sortedIndices: MLXArray, keep: MLXArray, greedy: MLXArray? = nil,
-        keys: MLXArray
-    ) -> MLXArray? {
-        guard
-            let kept = keptList(
-                x: x, sortedIndices: sortedIndices, keep: keep, greedy: greedy, keys: keys)
-        else { return nil }
-        return pick(kept)
-    }
+	/// The tokens `[rows]` (int32) the masked row gives, or nil where not
+	/// covered. `x [rows, vocab]` float32 is the logits the candidates came
+	/// from; `sortedIndices [rows, width]` uint32 and `keep [rows, width]` bool
+	/// are `LogitsPipelineV2.TopKFirstRows`'; `keys [rows, 2]` uint32 the rows'
+	/// `MLXRandom.key` words; a row set in `greedy [rows]` (bool) takes its
+	/// logits' argmax.
+	static func draw(
+		x: MLXArray, sortedIndices: MLXArray, keep: MLXArray, greedy: MLXArray? = nil,
+		keys: MLXArray
+	) -> MLXArray? {
+		guard
+			let kept = keptList(
+				x: x, sortedIndices: sortedIndices, keep: keep, greedy: greedy, keys: keys)
+		else { return nil }
+		return pick(kept)
+	}
 
-    /// Step 1's outputs, `[rows, width]` and `[rows]`.
-    struct KeptList {
-        let indices: MLXArray
-        let t: MLXArray
-        let probabilities: MLXArray
-        let special: MLXArray
-    }
+	/// Step 1's outputs, `[rows, width]` and `[rows]`.
+	struct KeptList {
+		let indices: MLXArray
+		let t: MLXArray
+		let probabilities: MLXArray
+		let special: MLXArray
+	}
 
-    static func keptList(
-        x: MLXArray, sortedIndices: MLXArray, keep: MLXArray, greedy: MLXArray?, keys: MLXArray
-    ) -> KeptList? {
-        guard Device.defaultDevice().deviceType == .gpu, x.ndim == 2, x.dtype == .float32,
-            sortedIndices.ndim == 2, sortedIndices.dim(0) == x.dim(0),
-            sortedIndices.dtype == .uint32, keep.shape == sortedIndices.shape, keep.dtype == .bool,
-            keys.shape == [x.dim(0), 2], keys.dtype == .uint32,
-            greedy.map({ $0.size == x.dim(0) }) ?? true,
-            covers(rows: x.dim(0), vocab: x.dim(1), width: sortedIndices.dim(1))
-        else { return nil }
-        let rows = x.dim(0)
-        let vocab = x.dim(1)
-        let width = sortedIndices.dim(1)
-        let modes = greedy?.reshaped([rows]).asType(.int32) ?? MLXArray.zeros([rows], dtype: .int32)
-        let outputs = keptKernel(
-            [x, sortedIndices, keep, keys, modes],
-            // The width is read at run time (`sidx_shape`): one compile for every top-k.
-            template: [
-                ("TPB", softmaxThreads), ("NREADS", softmaxReads), ("OWN_MAX", ownedLimit),
-                ("WORDS", (vocab + 31) / 32),
-            ],
-            grid: (softmaxThreads, 1, rows), threadGroup: (softmaxThreads, 1, 1),
-            outputShapes: [[rows, width], [rows, width], [rows, width], [rows]],
-            outputDTypes: [.int32, .float32, .float32, .int32])
-        return KeptList(
-            indices: outputs[0], t: outputs[1], probabilities: outputs[2], special: outputs[3])
-    }
+	static func keptList(
+		x: MLXArray, sortedIndices: MLXArray, keep: MLXArray, greedy: MLXArray?, keys: MLXArray
+	) -> KeptList? {
+		guard Device.defaultDevice().deviceType == .gpu, x.ndim == 2, x.dtype == .float32,
+			sortedIndices.ndim == 2, sortedIndices.dim(0) == x.dim(0),
+			sortedIndices.dtype == .uint32, keep.shape == sortedIndices.shape, keep.dtype == .bool,
+			keys.shape == [x.dim(0), 2], keys.dtype == .uint32,
+			greedy.map({ $0.size == x.dim(0) }) ?? true,
+			covers(rows: x.dim(0), vocab: x.dim(1), width: sortedIndices.dim(1))
+		else { return nil }
+		let rows = x.dim(0)
+		let vocab = x.dim(1)
+		let width = sortedIndices.dim(1)
+		let modes = greedy?.reshaped([rows]).asType(.int32) ?? MLXArray.zeros([rows], dtype: .int32)
+		let outputs = keptKernel(
+			[x, sortedIndices, keep, keys, modes],
+			// The width is read at run time (`sidx_shape`): one compile for every top-k.
+			template: [
+				("TPB", softmaxThreads), ("NREADS", softmaxReads), ("OWN_MAX", ownedLimit),
+				("WORDS", (vocab + 31) / 32),
+			],
+			grid: (softmaxThreads, 1, rows), threadGroup: (softmaxThreads, 1, 1),
+			outputShapes: [[rows, width], [rows, width], [rows, width], [rows]],
+			outputDTypes: [.int32, .float32, .float32, .int32])
+		return KeptList(
+			indices: outputs[0], t: outputs[1], probabilities: outputs[2], special: outputs[3])
+	}
 
-    /// Steps 2 and 3.
-    static func pick(_ kept: KeptList) -> MLXArray {
-        let rows = kept.t.dim(0)
-        let noise = maximum(-log1p(kept.t), MLXArray(Float(0x1p-33)))
-        let ratio = kept.probabilities / noise
-        return pickKernel(
-            [ratio, kept.indices, kept.special], template: [],
-            grid: (32, 1, rows), threadGroup: (32, 1, 1),
-            outputShapes: [[rows]], outputDTypes: [.int32])[0]
-    }
+	/// Steps 2 and 3.
+	static func pick(_ kept: KeptList) -> MLXArray {
+		let rows = kept.t.dim(0)
+		let noise = maximum(-log1p(kept.t), MLXArray(Float(0x1p-33)))
+		let ratio = kept.probabilities / noise
+		return pickKernel(
+			[ratio, kept.indices, kept.special], template: [],
+			grid: (32, 1, rows), threadGroup: (32, 1, 1),
+			outputShapes: [[rows]], outputDTypes: [.int32])[0]
+	}
 
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var checked: [Int: Bool] = [:]
+	private static let lock = NSLock()
+	nonisolated(unsafe) private static var checked: [Int: Bool] = [:]
 
-    /// Whether the launches matched MLX's ops at `vocab` (`selfCheck`, once per
-    /// vocabulary and process; call it at load). A failure keeps MLX's ops and
-    /// says so once.
-    static func verified(vocab: Int) -> Bool {
-        if let known = lock.withLock({ checked[vocab] }) { return known }
-        let report = selfCheckReport(vocab: vocab)
-        let ok = report?.passed ?? false
-        lock.withLock { checked[vocab] = ok }
-        if !ok {
-            let detail =
-                report.map {
-                    "tokens \($0.tokens), probabilities \($0.probabilities), uniforms \($0.uniforms), routes \($0.routes)"
-                } ?? "not covered"
-            FileHandle.standardError.write(
-                Data(
-                    "[cbv2-topk-first-draw] self-check failed at vocab \(vocab) (\(detail) match); the masked row keeps the draw\n"
-                        .utf8))
-        }
-        return ok
-    }
+	/// Whether the launches matched MLX's ops at `vocab` (`selfCheck`, once per
+	/// vocabulary and process; call it at load). A failure keeps MLX's ops and
+	/// says so once.
+	static func verified(vocab: Int) -> Bool {
+		if let known = lock.withLock({ checked[vocab] }) { return known }
+		let report = selfCheckReport(vocab: vocab)
+		let ok = report?.passed ?? false
+		lock.withLock { checked[vocab] = ok }
+		if !ok {
+			let detail =
+				report.map {
+					"tokens \($0.tokens), probabilities \($0.probabilities), uniforms \($0.uniforms), routes \($0.routes)"
+				} ?? "not covered"
+			FileHandle.standardError.write(
+				Data(
+					"[cbv2-topk-first-draw] self-check failed at vocab \(vocab) (\(detail) match); the masked row keeps the draw\n"
+						.utf8))
+		}
+		return ok
+	}
 
-    static func selfCheck(vocab: Int) -> Bool {
-        selfCheckReport(vocab: vocab)?.passed ?? false
-    }
+	static func selfCheck(vocab: Int) -> Bool {
+		selfCheckReport(vocab: vocab)?.passed ?? false
+	}
 
-    struct SelfCheckReport {
-        let tokens: Bool
-        let probabilities: Bool
-        let uniforms: Bool
-        /// Each drawn row took the expected route (`special` -1 for the owner
-        /// lists, -2 for the scan where one thread owns more than
-        /// `ownedLimit` kept tokens).
-        let routes: Bool
-        var passed: Bool { tokens && probabilities && uniforms && routes }
-    }
+	struct SelfCheckReport {
+		let tokens: Bool
+		let probabilities: Bool
+		let uniforms: Bool
+		/// Each drawn row took the expected route (`special` -1 for the owner
+		/// lists, -2 for the scan where one thread owns more than
+		/// `ownedLimit` kept tokens).
+		let routes: Bool
+		var passed: Bool { tokens && probabilities && uniforms && routes }
+	}
 
-    /// Kept tokens all read by one thread of MLX's `softmax_looped`: thread
-    /// 5's first read of `count` blocks (`count` at most `vocab / 4,096`).
-    static func sameThreadTokens(count: Int) -> [Int] {
-        let block = softmaxThreads * softmaxReads
-        return (0 ..< count).map { $0 * block + 5 * softmaxReads + $0 % softmaxReads }
-    }
+	/// Kept tokens all read by one thread of MLX's `softmax_looped`: thread
+	/// 5's first read of `count` blocks (`count` at most `vocab / 4,096`).
+	static func sameThreadTokens(count: Int) -> [Int] {
+		let block = softmaxThreads * softmaxReads
+		return (0 ..< count).map { $0 * block + 5 * softmaxReads + $0 % softmaxReads }
+	}
 
-    /// The launches against MLX's ops (the top-k-first tail's mask, softmax,
-    /// keyed Exp(1) noise and argmax; a greedy row's argmax) on synthetic rows:
-    /// bf16 values with ties at the top, a flat row, masked tokens, a greedy
-    /// row; top-k 1 / 20 / 50 / 1,024 with top-p, min-p and their disabled
-    /// sentinels; and two rows whose kept tokens one thread reads more than
-    /// `ownedLimit` of (the scan). Every token, every kept slot's probability
-    /// and `t`, and every route must be MLX's bit for bit.
-    static func selfCheckReport(vocab: Int) -> SelfCheckReport? {
-        let n = 7
-        let crowded = 24
-        guard covers(rows: n, vocab: vocab, width: maxWidth),
-            vocab >= crowded * softmaxThreads * softmaxReads,
-            Device.defaultDevice().deviceType == .gpu
-        else { return nil }
-        let owned = sameThreadTokens(count: crowded)
-        var rows: [MLXArray] = []
-        for r in 0 ..< n {
-            let scale: Float = [4, 2, 0.05, 3, 4, 2, 1][r]
-            var row = (MLXRandom.normal([1, vocab], key: MLXRandom.key(UInt64(7_100 + r))) * scale)
-                .asType(.bfloat16).asType(.float32)
-            if r == 1 || r == 4 {
-                // Ties at the top: one value at many indices.
-                var ties = [Float](repeating: -.infinity, count: vocab)
-                for i in stride(from: 5, to: vocab, by: 7_919) { ties[i] = 9 }
-                row = maximum(row, MLXArray(ties).reshaped([1, vocab]))
-            }
-            if r == 3 {
-                // Masked tokens, as a grammar or the reserved ids leave them.
-                var mask = [Bool](repeating: false, count: vocab)
-                for i in 0 ..< 300 { mask[i] = true }
-                row = which(MLXArray(mask).reshaped([1, vocab]), MLXArray(-Float.infinity), row)
-            }
-            if r == 5 || r == 6 {
-                // One thread reads every top token: distinct values (row 5) or a
-                // tie (row 6).
-                var top = [Float](repeating: -.infinity, count: vocab)
-                for (i, v) in owned.enumerated() { top[v] = r == 5 ? 20 - 0.25 * Float(i) : 10 }
-                row = maximum(row, MLXArray(top).reshaped([1, vocab]))
-            }
-            rows.append(row)
-        }
-        let x = concatenated(rows, axis: 0)
-        // Row 4 is greedy: the identity sentinels, as `setRows` leaves it.
-        let topKs: [Int32] = [20, 1_024, 50, 1, Int32(vocab), 20, 50]
-        let greedyRows = [false, false, false, false, true, false, false]
-        let scanRows = [false, false, false, false, false, true, true]
-        let topK = MLXArray(topKs).reshaped([n, 1])
-        let topP = MLXArray([Float(0.95), 0.5, 2, 0.95, 2, 2, 0.95]).reshaped([n, 1])
-        let minP = MLXArray([Float(0), 0.05, 0, 0, 0, 0, 0]).reshaped([n, 1])
-        let seeds: [UInt64] = [11, 0xDEAD_BEEF_0123, 1 << 40, 42, 5, 77, 0xFFFF_FFFF]
-        guard
-            let plan = LogitsPipelineV2.TopKFirstPlan(
-                topKs: topKs, sampled: greedyRows.map { !$0 }, vocabSize: vocab, enabled: true),
-            !plan.needsFullSort
-        else { return nil }
-        let masked = LogitsPipelineV2.applyTopKTopPMinP(
-            x, topK: topK, topP: topP, minP: minP, topKFirst: plan)
-        let probs = softmax(masked, axis: -1)
-        let uniforms = concatenated(
-            seeds.map {
-                MLXRandom.uniform(
-                    low: Float(0), high: Float(1), [1, vocab], type: Float.self,
-                    key: MLXRandom.key($0))
-            }, axis: 0)
-        let noise = SamplerV2.exponentialNoise(fromUniform: uniforms)
-        let expected = which(
-            MLXArray(greedyRows), argMax(masked, axis: -1), argMax(probs / noise, axis: -1)
-        ).asType(.int32)
-        let candidates = LogitsPipelineV2.topKFirstRows(
-            x, plan: plan, topK: topK, topP: topP, minP: minP)
-        var words: [UInt32] = []
-        for seed in seeds {
-            let (a, b) = keyWords(seed)
-            words += [a, b]
-        }
-        guard
-            let kept = keptList(
-                x: x, sortedIndices: candidates.sortedIndices, keep: candidates.keep,
-                greedy: MLXArray(greedyRows), keys: MLXArray(words).reshaped([n, 2]))
-        else { return nil }
-        let drawn = pick(kept)
-        // Each slot against MLX's at its candidate (not kept: token 0, p 0,
-        // t -0.5).
-        let keep = candidates.keep
-        let sidx = candidates.sortedIndices
-        let wantIndices = which(keep, sidx.asType(.int32), MLXArray(Int32(0)))
-        let wantP = which(keep, takeAlong(probs, sidx, axis: -1), MLXArray(Float(0)))
-        let wantT = which(
-            keep, -maximum(takeAlong(uniforms, sidx, axis: -1), MLXArray(Float(0x1p-33))),
-            MLXArray(Float(-0.5)))
-        let drawnRows = MLXArray(greedyRows.indices.filter { !greedyRows[$0] }.map { Int32($0) })
-        let gotIndices = take(kept.indices, drawnRows, axis: 0)
-        let gotP = take(kept.probabilities, drawnRows, axis: 0)
-        let gotT = take(kept.t, drawnRows, axis: 0)
-        let wI = take(wantIndices, drawnRows, axis: 0)
-        let wP = take(wantP, drawnRows, axis: 0)
-        let wT = take(wantT, drawnRows, axis: 0)
-        eval(expected, drawn, kept.special, gotIndices, gotP, gotT, wI, wP, wT)
-        let special = kept.special.asArray(Int32.self)
-        let expectedTokens = expected.asArray(Int32.self)
-        let routes = (0 ..< n).allSatisfy { r in
-            greedyRows[r] ? special[r] == expectedTokens[r] : special[r] == (scanRows[r] ? -2 : -1)
-        }
-        return SelfCheckReport(
-            tokens: expectedTokens == drawn.asArray(Int32.self),
-            probabilities: wP.asArray(Float.self) == gotP.asArray(Float.self)
-                && wI.asArray(Int32.self) == gotIndices.asArray(Int32.self),
-            uniforms: wT.asArray(Float.self) == gotT.asArray(Float.self),
-            routes: routes)
-    }
+	/// The launches against MLX's ops (the top-k-first tail's mask, softmax,
+	/// keyed Exp(1) noise and argmax; a greedy row's argmax) on synthetic rows:
+	/// bf16 values with ties at the top, a flat row, masked tokens, a greedy
+	/// row; top-k 1 / 20 / 50 / 1,024 with top-p, min-p and their disabled
+	/// sentinels; and two rows whose kept tokens one thread reads more than
+	/// `ownedLimit` of (the scan). Every token, every kept slot's probability
+	/// and `t`, and every route must be MLX's bit for bit.
+	static func selfCheckReport(vocab: Int) -> SelfCheckReport? {
+		let n = 7
+		let crowded = 24
+		guard covers(rows: n, vocab: vocab, width: maxWidth),
+			vocab >= crowded * softmaxThreads * softmaxReads,
+			Device.defaultDevice().deviceType == .gpu
+		else { return nil }
+		let owned = sameThreadTokens(count: crowded)
+		var rows: [MLXArray] = []
+		for r in 0 ..< n {
+			let scale: Float = [4, 2, 0.05, 3, 4, 2, 1][r]
+			var row = (MLXRandom.normal([1, vocab], key: MLXRandom.key(UInt64(7_100 + r))) * scale)
+				.asType(.bfloat16).asType(.float32)
+			if r == 1 || r == 4 {
+				// Ties at the top: one value at many indices.
+				var ties = [Float](repeating: -.infinity, count: vocab)
+				for i in stride(from: 5, to: vocab, by: 7_919) { ties[i] = 9 }
+				row = maximum(row, MLXArray(ties).reshaped([1, vocab]))
+			}
+			if r == 3 {
+				// Masked tokens, as a grammar or the reserved ids leave them.
+				var mask = [Bool](repeating: false, count: vocab)
+				for i in 0 ..< 300 { mask[i] = true }
+				row = which(MLXArray(mask).reshaped([1, vocab]), MLXArray(-Float.infinity), row)
+			}
+			if r == 5 || r == 6 {
+				// One thread reads every top token: distinct values (row 5) or a
+				// tie (row 6).
+				var top = [Float](repeating: -.infinity, count: vocab)
+				for (i, v) in owned.enumerated() { top[v] = r == 5 ? 20 - 0.25 * Float(i) : 10 }
+				row = maximum(row, MLXArray(top).reshaped([1, vocab]))
+			}
+			rows.append(row)
+		}
+		let x = concatenated(rows, axis: 0)
+		// Row 4 is greedy: the identity sentinels, as `setRows` leaves it.
+		let topKs: [Int32] = [20, 1_024, 50, 1, Int32(vocab), 20, 50]
+		let greedyRows = [false, false, false, false, true, false, false]
+		let scanRows = [false, false, false, false, false, true, true]
+		let topK = MLXArray(topKs).reshaped([n, 1])
+		let topP = MLXArray([Float(0.95), 0.5, 2, 0.95, 2, 2, 0.95]).reshaped([n, 1])
+		let minP = MLXArray([Float(0), 0.05, 0, 0, 0, 0, 0]).reshaped([n, 1])
+		let seeds: [UInt64] = [11, 0xDEAD_BEEF_0123, 1 << 40, 42, 5, 77, 0xFFFF_FFFF]
+		guard
+			let plan = LogitsPipelineV2.TopKFirstPlan(
+				topKs: topKs, sampled: greedyRows.map { !$0 }, vocabSize: vocab, enabled: true),
+			!plan.needsFullSort
+		else { return nil }
+		let masked = LogitsPipelineV2.applyTopKTopPMinP(
+			x, topK: topK, topP: topP, minP: minP, topKFirst: plan)
+		let probs = softmax(masked, axis: -1)
+		let uniforms = concatenated(
+			seeds.map {
+				MLXRandom.uniform(
+					low: Float(0), high: Float(1), [1, vocab], type: Float.self,
+					key: MLXRandom.key($0))
+			}, axis: 0)
+		let noise = SamplerV2.exponentialNoise(fromUniform: uniforms)
+		let expected = which(
+			MLXArray(greedyRows), argMax(masked, axis: -1), argMax(probs / noise, axis: -1)
+		).asType(.int32)
+		let candidates = LogitsPipelineV2.topKFirstRows(
+			x, plan: plan, topK: topK, topP: topP, minP: minP)
+		var words: [UInt32] = []
+		for seed in seeds {
+			let (a, b) = keyWords(seed)
+			words += [a, b]
+		}
+		guard
+			let kept = keptList(
+				x: x, sortedIndices: candidates.sortedIndices, keep: candidates.keep,
+				greedy: MLXArray(greedyRows), keys: MLXArray(words).reshaped([n, 2]))
+		else { return nil }
+		let drawn = pick(kept)
+		// Each slot against MLX's at its candidate (not kept: token 0, p 0,
+		// t -0.5).
+		let keep = candidates.keep
+		let sidx = candidates.sortedIndices
+		let wantIndices = which(keep, sidx.asType(.int32), MLXArray(Int32(0)))
+		let wantP = which(keep, takeAlong(probs, sidx, axis: -1), MLXArray(Float(0)))
+		let wantT = which(
+			keep, -maximum(takeAlong(uniforms, sidx, axis: -1), MLXArray(Float(0x1p-33))),
+			MLXArray(Float(-0.5)))
+		let drawnRows = MLXArray(greedyRows.indices.filter { !greedyRows[$0] }.map { Int32($0) })
+		let gotIndices = take(kept.indices, drawnRows, axis: 0)
+		let gotP = take(kept.probabilities, drawnRows, axis: 0)
+		let gotT = take(kept.t, drawnRows, axis: 0)
+		let wI = take(wantIndices, drawnRows, axis: 0)
+		let wP = take(wantP, drawnRows, axis: 0)
+		let wT = take(wantT, drawnRows, axis: 0)
+		eval(expected, drawn, kept.special, gotIndices, gotP, gotT, wI, wP, wT)
+		let special = kept.special.asArray(Int32.self)
+		let expectedTokens = expected.asArray(Int32.self)
+		let routes = (0 ..< n).allSatisfy { r in
+			greedyRows[r] ? special[r] == expectedTokens[r] : special[r] == (scanRows[r] ? -2 : -1)
+		}
+		return SelfCheckReport(
+			tokens: expectedTokens == drawn.asArray(Int32.self),
+			probabilities: wP.asArray(Float.self) == gotP.asArray(Float.self)
+				&& wI.asArray(Int32.self) == gotIndices.asArray(Int32.self),
+			uniforms: wT.asArray(Float.self) == gotT.asArray(Float.self),
+			routes: routes)
+	}
 
-    /// `MLXRandom.key(seed)`'s two words.
-    static func keyWords(_ seed: UInt64) -> (UInt32, UInt32) {
-        (UInt32(truncatingIfNeeded: seed >> 32), UInt32(truncatingIfNeeded: seed))
-    }
+	/// `MLXRandom.key(seed)`'s two words.
+	static func keyWords(_ seed: UInt64) -> (UInt32, UInt32) {
+		(UInt32(truncatingIfNeeded: seed >> 32), UInt32(truncatingIfNeeded: seed))
+	}
 
-    static let header = """
+	static let header = """
 // MLX ArgMax's comparator (arg_reduce.metal): whether `(cv, ci)`
 // replaces the best `(bv, bi)`.
 inline bool cbv2_draw_takes(float bv, uint bi, float cv, uint ci) {
@@ -374,7 +374,7 @@ inline float cbv2_neg_uniform(uint bits) {
 }
 """
 
-    static let keptSource = """
+	static let keptSource = """
 constexpr uint L = uint(TPB);
 constexpr uint N = uint(NREADS);
 constexpr uint OWNED = uint(OWN_MAX);
@@ -571,7 +571,7 @@ if (tid == 0) {
 }
 """
 
-    static let pickSource = """
+	static let pickSource = """
 constexpr uint EMPTY = 0xFFFFFFFFu;
 const uint lane = thread_index_in_simdgroup;
 const uint row = threadgroup_position_in_grid.z;
@@ -594,60 +594,60 @@ if (lane == 0) {
 }
 """
 
-    private static let keptKernel = MLXFast.metalKernel(
-        name: "cbv2_topk_first_draw_kept",
-        inputNames: ["x", "sidx", "keep", "keys", "modes"],
-        outputNames: ["idx", "t", "p", "special"],
-        source: keptSource, header: header, ensureRowContiguous: true)
+	private static let keptKernel = MLXFast.metalKernel(
+		name: "cbv2_topk_first_draw_kept",
+		inputNames: ["x", "sidx", "keep", "keys", "modes"],
+		outputNames: ["idx", "t", "p", "special"],
+		source: keptSource, header: header, ensureRowContiguous: true)
 
-    private static let pickKernel = MLXFast.metalKernel(
-        name: "cbv2_topk_first_draw_pick",
-        inputNames: ["ratio", "idx", "special"],
-        outputNames: ["tokens"],
-        source: pickSource, header: header, ensureRowContiguous: true)
+	private static let pickKernel = MLXFast.metalKernel(
+		name: "cbv2_topk_first_draw_pick",
+		inputNames: ["ratio", "idx", "special"],
+		outputNames: ["tokens"],
+		source: pickSource, header: header, ensureRowContiguous: true)
 }
 
 extension CBv2TopKFirstDraw {
-    /// Tests: `-maximum(u, 2^-33)` for each uint32 `bits` value (`cbv2_neg_uniform`).
-    static func negUniformForTesting(bits: MLXArray) -> MLXArray {
-        negUniformKernel(
-            [bits.asType(.uint32)], template: [], grid: (bits.size, 1, 1),
-            threadGroup: (min(256, bits.size), 1, 1), outputShapes: [bits.shape],
-            outputDTypes: [.float32])[0]
-    }
+	/// Tests: `-maximum(u, 2^-33)` for each uint32 `bits` value (`cbv2_neg_uniform`).
+	static func negUniformForTesting(bits: MLXArray) -> MLXArray {
+		negUniformKernel(
+			[bits.asType(.uint32)], template: [], grid: (bits.size, 1, 1),
+			threadGroup: (min(256, bits.size), 1, 1), outputShapes: [bits.shape],
+			outputDTypes: [.float32])[0]
+	}
 
-    /// Tests: `-maximum(u, 2^-33)` at every index of a `[1, vocab]` draw keyed
-    /// by `key` (`cbv2_bits` then `cbv2_neg_uniform`).
-    static func keyedNegUniformForTesting(key: (UInt32, UInt32), vocab: Int) -> MLXArray {
-        keyedNegUniformKernel(
-            [MLXArray([key.0, key.1]), MLXArray([Int32(vocab)])], template: [],
-            grid: (vocab, 1, 1), threadGroup: (256, 1, 1), outputShapes: [[1, vocab]],
-            outputDTypes: [.float32])[0]
-    }
+	/// Tests: `-maximum(u, 2^-33)` at every index of a `[1, vocab]` draw keyed
+	/// by `key` (`cbv2_bits` then `cbv2_neg_uniform`).
+	static func keyedNegUniformForTesting(key: (UInt32, UInt32), vocab: Int) -> MLXArray {
+		keyedNegUniformKernel(
+			[MLXArray([key.0, key.1]), MLXArray([Int32(vocab)])], template: [],
+			grid: (vocab, 1, 1), threadGroup: (256, 1, 1), outputShapes: [[1, vocab]],
+			outputDTypes: [.float32])[0]
+	}
 
-    private static let negUniformKernel = MLXFast.metalKernel(
-        name: "cbv2_topk_first_draw_neg_uniform_test", inputNames: ["bits"], outputNames: ["t"],
-        source: """
+	private static let negUniformKernel = MLXFast.metalKernel(
+		name: "cbv2_topk_first_draw_neg_uniform_test", inputNames: ["bits"], outputNames: ["t"],
+		source: """
 const uint i = thread_position_in_grid.x;
 t[i] = cbv2_neg_uniform(bits[i]);
 """,
-        header: header, ensureRowContiguous: true)
+		header: header, ensureRowContiguous: true)
 
-    private static let keyedNegUniformKernel = MLXFast.metalKernel(
-        name: "cbv2_topk_first_draw_keyed_neg_uniform_test", inputNames: ["key", "dims"],
-        outputNames: ["t"],
-        source: """
+	private static let keyedNegUniformKernel = MLXFast.metalKernel(
+		name: "cbv2_topk_first_draw_keyed_neg_uniform_test", inputNames: ["key", "dims"],
+		outputNames: ["t"],
+		source: """
 const uint v = thread_position_in_grid.x;
 const uint V = uint(dims[0]);
 if (v < V) {
   t[v] = cbv2_neg_uniform(cbv2_bits(uint2(key[0], key[1]), v, V));
 }
 """,
-        header: header, ensureRowContiguous: true)
+		header: header, ensureRowContiguous: true)
 }
 
 /// MLX's softmax picks the looped kernel above this axis size
 /// (`SOFTMAX_LOOPED_LIMIT`, softmax.cpp); the draw replays that kernel only.
 enum MLXLMTopKFirstDrawLimits {
-    static let softmaxLoopedLimit = 4_096
+	static let softmaxLoopedLimit = 4_096
 }

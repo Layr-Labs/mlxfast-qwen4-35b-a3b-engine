@@ -16,198 +16,187 @@ import MLXLMCommon
 import MLXNN
 
 enum Qwen4ExpSettledGateUp {
-    typealias Launch = MLXFast.MLXFastKernel.Launch
-    typealias Bank = Qwen4ExpWideWindow.MatrixBank
-    /// By the gate's weight, scales and biases: codes, scales and biases, column factors.
-    typealias Table = [Bank.Key: [MLXArray]]
+	typealias Launch = MLXFast.MLXFastKernel.Launch
+	typealias Bank = Qwen4ExpWideWindow.MatrixBank
+	/// By the gate's weight, scales and biases: codes, scales and biases, column factors.
+	typealias Table = [Bank.Key: [MLXArray]]
 
-    static let k = 2048, n = 1024
-    static let mode = (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SETTLED_SHARED_GATE_UP"] ?? "1").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    static let enabled = ["1", "on", "true", "yes", "force"].contains(mode)
-    static let widths = [104, 128].filter { Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_SHARED_GATE_UP_\($0)") }
-    /// At 24 rows, where the routed experts stay on their present launch (`Qwen4ExpPairExperts.runSettledFront`): the rows of a tile, 24 or 16
-    /// (then the second tile is half empty). That it pays there is from `ed83fcf2` (ercumentyildirim), whose product is another one.
-    /// `DARKBLOOM_QWEN4_SETTLED_SHARED_GATE_UP_24=24`, `16`, `0`: the launch before it. Default `24`.
-    static let few: [Int: Int] = {
-        let rows = Int((Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SETTLED_SHARED_GATE_UP_24"] ?? "24").trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
-        return enabled && [16, 24].contains(rows) ? [24: rows] : [:]
-    }()
-    /// The units round to nearest, in this product's shape too.
-    static let nearest = Qwen4ExpAccelQ8.nearest32 && Qwen4ExpAccelQ8.checkNearest(16, 16, 32)
-    static let nearest24 = nearest && Qwen4ExpAccelQ8.checkNearest(24, 16, 32)
+	static let k = 2048, n = 1024
+	static let mode = (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SETTLED_SHARED_GATE_UP"] ?? "1").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+	static let enabled = ["1", "on", "true", "yes", "force"].contains(mode)
+	static let widths = [104, 128].filter { Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_SHARED_GATE_UP_\($0)") }
+	/// At 24 rows, where the routed experts stay on their present launch (`Qwen4ExpPairExperts.runSettledFront`): the rows of a tile, 24 or 16
+	/// (then the second tile is half empty). That it pays there is from `ed83fcf2` (ercumentyildirim), whose product is another one.
+	/// `DARKBLOOM_QWEN4_SETTLED_SHARED_GATE_UP_24=24`, `16`, `0`: the launch before it. Default `24`.
+	static let few: [Int: Int] = {
+		let rows = Int((Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SETTLED_SHARED_GATE_UP_24"] ?? "24").trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+		return enabled && [16, 24].contains(rows) ? [24: rows] : [:]
+	}()
+	/// The units round to nearest, in this product's shape too.
+	static let nearest = Qwen4ExpAccelQ8.nearest32 && Qwen4ExpAccelQ8.checkNearest(16, 16, 32)
+	static let nearest24 = nearest && Qwen4ExpAccelQ8.checkNearest(24, 16, 32)
 
-    /// `DARKBLOOM_QWEN4_SETTLED_EXACT_STEPS=1`: at 104 and 128 rows too the bound leaves out the engine's product of the octet sum and b where it is
-    /// exact, from `ed83fcf2` (ercumentyildirim); `all`: and counts the steps of an octet by spacings. Default `0`. Tiles of 24 rows have the first.
-    private static let exactSteps: Int = {
-        switch (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SETTLED_EXACT_STEPS"] ?? "0").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "1", "on", "true", "yes": 2
-        case "all": 3
-        default: 0
-        }
-    }()
+	struct Plan {
+		let w: Int
+		fileprivate let rows: Launch, product: Launch
+		fileprivate let tables: Table
 
-    struct Plan {
-        let w: Int
-        fileprivate let rows: Launch, product: Launch
-        fileprivate let tables: Table
+		func table(_ w: MLXArray, _ s: MLXArray, _ b: MLXArray) -> [MLXArray]? { Bank.key(w, s, b).flatMap { tables[$0] } }
 
-        func table(_ w: MLXArray, _ s: MLXArray, _ b: MLXArray) -> [MLXArray]? { Bank.key(w, s, b).flatMap { tables[$0] } }
+		/// Activations [1, w, 512] and gate logits [1, w, 1]. `x`: what the rows' pass reads. `a`: the front's inputs, `x` first.
+		/// `bound`: the layer's tables, looked up before a trace.
+		func apply(_ x: MLXArray, _ a: [MLXArray], bound: [MLXArray]? = nil) -> [MLXArray]? {
+			guard let r = prep(x) else { return nil }
+			return apply(ready: r, a, bound: bound)
+		}
 
-        /// Activations [1, w, 512] and gate logits [1, w, 1]. `x`: what the rows' pass reads. `a`: the front's inputs, `x` first.
-        /// `bound`: the layer's tables, looked up before a trace.
-        func apply(_ x: MLXArray, _ a: [MLXArray], bound: [MLXArray]? = nil) -> [MLXArray]? {
-            guard let r = prep(x) else { return nil }
-            return apply(ready: r, a, bound: bound)
-        }
+		/// The rows' pass alone.
+		func prep(_ x: MLXArray) -> [MLXArray]? {
+			guard x.dtype == .bfloat16, x.size == w * k else { return nil }
+			let r = rows([x])
+			return r.count == 5 ? r : nil
+		}
 
-        /// The rows' pass alone.
-        func prep(_ x: MLXArray) -> [MLXArray]? {
-            guard x.dtype == .bfloat16, x.size == w * k else { return nil }
-            let r = rows([x])
-            return r.count == 5 ? r : nil
-        }
+		/// `ready`: what `prep` made of `x`.
+		func apply(ready r: [MLXArray], _ a: [MLXArray], bound: [MLXArray]? = nil) -> [MLXArray]? {
+			guard r.count == 5, a.count >= 10, let t = bound ?? table(a[1], a[2], a[3]), t.count == 3 else { return nil }
+			Qwen4ExpServedLog.note(.q8, "settled, shared expert's gate and up", (k, n, w))
+			let y = product([r[0], r[1], r[2]] + t + [r[3], r[4], a[0], a[7], a[8], a[9]])
+			return y.count == 2 ? y : nil
+		}
+	}
 
-        /// `ready`: what `prep` made of `x`.
-        func apply(ready r: [MLXArray], _ a: [MLXArray], bound: [MLXArray]? = nil) -> [MLXArray]? {
-            guard r.count == 5, a.count >= 10, let t = bound ?? table(a[1], a[2], a[3]), t.count == 3 else { return nil }
-            Qwen4ExpServedLog.note(.q8, "settled, shared expert's gate and up", (k, n, w))
-            let y = product([r[0], r[1], r[2]] + t + [r[3], r[4], a[0], a[7], a[8], a[9]])
-            return y.count == 2 ? y : nil
-        }
-    }
+	/// `tile`: its rows.
+	static func makePlan(w: Int, tables: Table, tile: Int = 16, steps: Int = Qwen4ExpSettledQ8.roundingSteps()) -> Plan? {
+		guard w % 8 == 0, tile == 16 || tile == 24, let base = Qwen4ExpExpertFront.wideGroupedHeader() else { return nil }
+		let across = (w + tile - 1) / tile, padded = across * tile, packs = Qwen4ExpAffineQMV.packsPerThread(inputDim: k, outputDim: 1, bits: 8)
+		return Plan(
+			w: w,
+			rows: MLXFast.metalKernel(
+				name: "qwen4_settled_gate_up_rows", inputNames: ["x"], outputNames: ["xp", "gx", "lim", "sp", "wild"], source: rowsSource,
+				header: "using namespace metal;\n", ensureRowContiguous: true
+			).prepare(
+				template: [("K", k), ("W", w), ("R", tile), ("STEPS", steps)], grid: (k / 8, padded, 1), threadGroup: (k / 8, 1, 1),
+				outputShapes: [[padded * k], [padded * 32], [padded * 128], [padded * 256], [padded * 8]],
+				outputDTypes: [.bfloat16, .float32, .bfloat16, .float32, .uint8]),
+			product: MLXFast.metalKernel(
+				name: "qwen4_settled_gate_up_whole",
+				inputNames: ["xp0", "gx0", "lim0", "cs", "co", "caps", "sp0", "wild0", "x", "w_l", "s_l", "b_l"], outputNames: ["act", "yl"],
+				source: productSource,
+				header: base + "\n#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+					+ "using namespace metal;\nusing namespace mpp::tensor_ops;\n",
+				ensureRowContiguous: true
+			).prepare(
+				template: [("K", k), ("N", n), ("W", tile), ("ROWS", w), ("PACKS", packs)],
+				grid: (128 * across, n / 16 + (w + 4 * across - 1) / (4 * across), 1), threadGroup: (128, 1, 1),
+				outputShapes: [[1, w, 512], [1, w, 1]], outputDTypes: [.bfloat16, .bfloat16]),
+			tables: tables)
+	}
 
-    /// `tile`: its rows.
-    static func makePlan(w: Int, tables: Table, tile: Int = 16) -> Plan? {
-        let steps = max(exactSteps, few[w] == tile ? 2 : 0)
-        guard w % 8 == 0, tile == 16 || tile == 24, let base = Qwen4ExpExpertFront.wideGroupedHeader() else { return nil }
-        let across = (w + tile - 1) / tile, padded = across * tile, packs = Qwen4ExpAffineQMV.packsPerThread(inputDim: k, outputDim: 1, bits: 8)
-        return Plan(
-            w: w,
-            rows: MLXFast.metalKernel(
-                name: "qwen4_settled_gate_up_rows", inputNames: ["x"], outputNames: ["xp", "gx", "lim", "sp", "wild"], source: rowsSource,
-                header: "using namespace metal;\n", ensureRowContiguous: true
-            ).prepare(
-                template: [("K", k), ("W", w), ("R", tile), ("STEPS", steps)], grid: (k / 8, padded, 1), threadGroup: (k / 8, 1, 1),
-                outputShapes: [[padded * k], [padded * 32], [padded * 128], [padded * 256], [padded * 8]],
-                outputDTypes: [.bfloat16, .float32, .bfloat16, .float32, .uint8]),
-            product: MLXFast.metalKernel(
-                name: "qwen4_settled_gate_up_whole",
-                inputNames: ["xp0", "gx0", "lim0", "cs", "co", "caps", "sp0", "wild0", "x", "w_l", "s_l", "b_l"], outputNames: ["act", "yl"],
-                source: productSource,
-                header: base + "\n#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
-                    + "using namespace metal;\nusing namespace mpp::tensor_ops;\n",
-                ensureRowContiguous: true
-            ).prepare(
-                template: [("K", k), ("N", n), ("W", tile), ("ROWS", w), ("PACKS", packs)],
-                grid: (128 * across, n / 16 + (w + 4 * across - 1) / (4 * across), 1), threadGroup: (128, 1, 1),
-                outputShapes: [[1, w, 512], [1, w, 1]], outputDTypes: [.bfloat16, .bfloat16]),
-            tables: tables)
-    }
+	// MARK: Tables and checks, at load
 
-    // MARK: Tables and checks, at load
+	/// Codes less 128 in blocks, scale and bias of each group of 64, 64 column factors an output: 2.375 MiB a layer.
+	static let tableBytes = n * k + n * 64 * 2 + n * 128 * 2
 
-    /// Codes less 128 in blocks, scale and bias of each group of 64, 64 column factors an output: 2.375 MiB a layer.
-    static let tableBytes = n * k + n * 64 * 2 + n * 128 * 2
+	/// Weight, scales and biases of one projection, if the shape is right and every scale and bias is 0 or in the range the bound needs.
+	static func checked(_ linear: Linear, k: Int, n: Int) -> [MLXArray]? {
+		guard let q = linear as? QuantizedLinear, ObjectIdentifier(type(of: q)) == ObjectIdentifier(QuantizedLinear.self),
+			q.bits == 8, q.groupSize == 128, q.mode == .affine, q.bias == nil, q.weight.shape == [n, k / 4], q.weight.dtype == .uint32,
+			q.scales.shape == [n, k / 128], q.scales.dtype == .bfloat16, let b = q.biases, b.shape == q.scales.shape, b.dtype == .bfloat16
+		else { return nil }
+		let inside = [q.scales, b].map { v -> MLXArray in
+			let size: MLXArray = abs(v.asType(.float32))
+			return ((size .== 0) .|| ((size .>= Float(0x1p-40)) .&& (size .<= Float(256)))).all()
+		}
+		guard (try? checkedEval(inside)) != nil, inside.allSatisfy({ $0.item(Bool.self) }) else { return nil }
+		return [q.weight, q.scales, b]
+	}
 
-    /// Weight, scales and biases of one projection, if the shape is right and every scale and bias is 0 or in the range the bound needs.
-    static func checked(_ linear: Linear, k: Int, n: Int) -> [MLXArray]? {
-        guard let q = linear as? QuantizedLinear, ObjectIdentifier(type(of: q)) == ObjectIdentifier(QuantizedLinear.self),
-            q.bits == 8, q.groupSize == 128, q.mode == .affine, q.bias == nil, q.weight.shape == [n, k / 4], q.weight.dtype == .uint32,
-            q.scales.shape == [n, k / 128], q.scales.dtype == .bfloat16, let b = q.biases, b.shape == q.scales.shape, b.dtype == .bfloat16
-        else { return nil }
-        let inside = [q.scales, b].map { v -> MLXArray in
-            let size: MLXArray = abs(v.asType(.float32))
-            return ((size .== 0) .|| ((size .>= Float(0x1p-40)) .&& (size .<= Float(256)))).all()
-        }
-        guard (try? checkedEval(inside)) != nil, inside.allSatisfy({ $0.item(Bool.self) }) else { return nil }
-        return [q.weight, q.scales, b]
-    }
+	/// Weights, scales and biases of every layer's gate and up; nil if one has another shape or range.
+	static func layers(_ blocks: [Qwen35SparseMoeBlock]) -> [[MLXArray]]? {
+		let all = blocks.compactMap { b -> [MLXArray]? in
+			guard let gate = checked(b.sharedExpert.gateProj, k: k, n: n / 2), let up = checked(b.sharedExpert.upProj, k: k, n: n / 2) else { return nil }
+			return gate + up
+		}
+		return all.count == blocks.count ? all : nil
+	}
 
-    /// Weights, scales and biases of every layer's gate and up; nil if one has another shape or range.
-    static func layers(_ blocks: [Qwen35SparseMoeBlock]) -> [[MLXArray]]? {
-        let all = blocks.compactMap { b -> [MLXArray]? in
-            guard let gate = checked(b.sharedExpert.gateProj, k: k, n: n / 2), let up = checked(b.sharedExpert.upProj, k: k, n: n / 2) else { return nil }
-            return gate + up
-        }
-        return all.count == blocks.count ? all : nil
-    }
+	/// Tables of all layers, one set for all widths; nil without room. `layers`: gate's, then up's weight, scales and biases.
+	static func pack(_ layers: [[MLXArray]]) throws -> Table? {
+		let cap = min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory))
+		guard Memory.activeMemory + (layers.count + 4) * tableBytes <= cap / 10 * 8 else { return nil }
+		let launch = MLXFast.metalKernel(
+			name: "qwen4_settled_gate_up_tables", inputNames: ["w", "sc", "bi"], outputNames: ["cs", "co", "caps"], source: tableSource,
+			header: "using namespace metal;\n#define COLUMN(o) ((((o) >> 4u) << 3u) + ((o) & 7u) + (((o) & 8u) << 6u))\n", ensureRowContiguous: true
+		).prepare(
+			template: [("K", k)], grid: (32, n, 1), threadGroup: (32, 1, 1),
+			outputShapes: [[n * k], [n * 64], [n * 128]], outputDTypes: [.int8, .bfloat16, .bfloat16])
+		var out = Table()
+		for a in layers {
+			// Each group of 128 twice: the kernels count in groups of 64.
+			let t = launch([
+				concatenated([a[0], a[3]], axis: 0), repeated(concatenated([a[1], a[4]], axis: 0), count: 2, axis: 1),
+				repeated(concatenated([a[2], a[5]], axis: 0), count: 2, axis: 1),
+			])
+			guard t.count == 3, let key = Bank.key(a[0], a[1], a[2]) else { return nil }
+			try checkedEval(t)
+			out[key] = t
+		}
+		return out
+	}
 
-    /// Tables of all layers, one set for all widths; nil without room. `layers`: gate's, then up's weight, scales and biases.
-    static func pack(_ layers: [[MLXArray]]) throws -> Table? {
-        let cap = min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory))
-        guard Memory.activeMemory + (layers.count + 4) * tableBytes <= cap / 10 * 8 else { return nil }
-        let launch = MLXFast.metalKernel(
-            name: "qwen4_settled_gate_up_tables", inputNames: ["w", "sc", "bi"], outputNames: ["cs", "co", "caps"], source: tableSource,
-            header: "using namespace metal;\n#define COLUMN(o) ((((o) >> 4u) << 3u) + ((o) & 7u) + (((o) & 8u) << 6u))\n", ensureRowContiguous: true
-        ).prepare(
-            template: [("K", k)], grid: (32, n, 1), threadGroup: (32, 1, 1),
-            outputShapes: [[n * k], [n * 64], [n * 128]], outputDTypes: [.int8, .bfloat16, .bfloat16])
-        var out = Table()
-        for a in layers {
-            // Each group of 128 twice: the kernels count in groups of 64.
-            let t = launch([
-                concatenated([a[0], a[3]], axis: 0), repeated(concatenated([a[1], a[4]], axis: 0), count: 2, axis: 1),
-                repeated(concatenated([a[2], a[5]], axis: 0), count: 2, axis: 1),
-            ])
-            guard t.count == 3, let key = Bank.key(a[0], a[1], a[2]) else { return nil }
-            try checkedEval(t)
-            out[key] = t
-        }
-        return out
-    }
+	/// The plan of one width if every layer gives the bits of the present pair on every kind of input; nil otherwise.
+	/// `fronts`: each layer's front inputs without `x`: gate, up and gate logit, weight, scales and biases of each.
+	static func plan(w: Int, fronts: [[MLXArray]], tables: Table, tile: Int = 16, present: ([MLXArray]) -> [MLXArray]?) throws -> Plan? {
+		guard let plan = makePlan(w: w, tables: tables, tile: tile) else { return nil }
+		let kinds = probes(w: w, k: k)
+		try checkedEval(kinds)
+		for bank in fronts {
+			for x in kinds {
+				let a = [x] + bank
+				guard let now = present(a), let next = plan.apply(x, a), now.count == 2 else { return nil }
+				let equal = zip(now, next).map { same($0, $1) }
+				try checkedEval(equal)
+				guard equal.allSatisfy({ $0.item(Bool.self) }) else { return nil }
+			}
+		}
+		return plan
+	}
 
-    /// The plan of one width if every layer gives the bits of the present pair on every kind of input; nil otherwise.
-    /// `fronts`: each layer's front inputs without `x`: gate, up and gate logit, weight, scales and biases of each.
-    static func plan(w: Int, fronts: [[MLXArray]], tables: Table, tile: Int = 16, present: ([MLXArray]) -> [MLXArray]?) throws -> Plan? {
-        guard let plan = makePlan(w: w, tables: tables, tile: tile) else { return nil }
-        let kinds = probes(w: w, k: k)
-        try checkedEval(kinds)
-        for bank in fronts {
-            for x in kinds {
-                let a = [x] + bank
-                guard let now = present(a), let next = plan.apply(x, a), now.count == 2 else { return nil }
-                let equal = zip(now, next).map { same($0, $1) }
-                try checkedEval(equal)
-                guard equal.allSatisfy({ $0.item(Bool.self) }) else { return nil }
-            }
-        }
-        return plan
-    }
+	/// Whether two bf16 arrays have the same bits, or NaN in the same places.
+	static func same(_ a: MLXArray, _ b: MLXArray) -> MLXArray {
+		let u = a.reshaped([-1]), v = b.reshaped([-1])
+		guard u.size == v.size, u.dtype == .bfloat16, v.dtype == .bfloat16 else { return MLXArray(false) }
+		return ((u.view(dtype: .uint16) .== v.view(dtype: .uint16)) .|| (isNaN(u) .&& isNaN(v))).all()
+	}
 
-    /// Whether two bf16 arrays have the same bits, or NaN in the same places.
-    static func same(_ a: MLXArray, _ b: MLXArray) -> MLXArray {
-        let u = a.reshaped([-1]), v = b.reshaped([-1])
-        guard u.size == v.size, u.dtype == .bfloat16, v.dtype == .bfloat16 else { return MLXArray(false) }
-        return ((u.view(dtype: .uint16) .== v.view(dtype: .uint16)) .|| (isNaN(u) .&& isNaN(v))).all()
-    }
+	/// Plain values, sizes spread over 2^24, sums that cancel, zeros of both signs with empty groups, level rows, and the ends of the range
+	/// with infinities and NaN in some rows.
+	static func probes(w: Int, k: Int) -> [MLXArray] {
+		func normal(_ i: Int) -> MLXArray { MLXRandom.normal([1, w, k], key: MLXRandom.key(UInt64(0x5353_8000 + w * 16 + i))) }
+		func pick(_ i: Int, _ shape: [Int]) -> MLXArray { MLXRandom.uniform(0.0 ..< 1.0, shape, key: MLXRandom.key(UInt64(0x5353_C000 + w * 16 + i))) }
+		let spread: MLXArray = exp(pick(0, [1, w, k]) * Float(16.6) - Float(11))
+		let half: MLXArray = normal(2).reshaped([1, w, k / 2, 2])[0..., 0..., 0..., 0 ..< 1]
+		let nudge: MLXArray = which(pick(1, [1, w, k / 2, 1]) .< Float(0.1), Float(-1.0078125), Float(-1))
+		let cancel: MLXArray = concatenated([half, half * nudge], axis: 3).reshaped([1, w, k])
+		let empty: MLXArray = repeated(which(pick(2, [1, w, k / 64]) .< Float(0.3), Float(0), Float(1)), count: 64, axis: 2)
+		let zeros: MLXArray = which(pick(3, [1, w, k]) .< Float(0.5), Float(0), normal(3)) * empty * which(pick(4, [1, w, k]) .< Float(0.5), Float(-1), Float(1))
+		let level: MLXArray = broadcast(normal(5)[0..., 0..., 0 ..< 1], to: [1, w, k])
+		var ends = (normal(4) * Float(0.25)).asType(.bfloat16)
+		let chosen: MLXArray = pick(6, [1, w, k]) + which(pick(7, [1, w, 1]) .< Float(0.5), Float(1), Float(0))
+		for (i, bits) in ([0x0001, 0x0080, 0x8D00, 0x5D80, 0xFB00, 0x7F7F, 0x7F80, 0xFF80, 0x7FC0] as [UInt16]).enumerated() {
+			let row: MLXArray = (MLXArray(0 ..< Int32(w)).reshaped([1, w, 1]) % 8) .== Int32(i % 8)
+			let here: MLXArray = (chosen .>= Float(i) * Float(4e-3)) .&& (chosen .< Float(i + 1) * Float(4e-3))
+			ends = which(i < 5 ? here : here .&& row, MLXArray([bits]).view(dtype: .bfloat16), ends)
+		}
+		return [normal(0) * Float(0.25), normal(1) * spread, cancel, zeros, level, ends].map { contiguous($0.asType(.bfloat16)) }
+	}
 
-    /// Plain values, sizes spread over 2^24, sums that cancel, zeros of both signs with empty groups, level rows, and the ends of the range
-    /// with infinities and NaN in some rows.
-    static func probes(w: Int, k: Int) -> [MLXArray] {
-        func normal(_ i: Int) -> MLXArray { MLXRandom.normal([1, w, k], key: MLXRandom.key(UInt64(0x5353_8000 + w * 16 + i))) }
-        func pick(_ i: Int, _ shape: [Int]) -> MLXArray { MLXRandom.uniform(0.0 ..< 1.0, shape, key: MLXRandom.key(UInt64(0x5353_C000 + w * 16 + i))) }
-        let spread: MLXArray = exp(pick(0, [1, w, k]) * Float(16.6) - Float(11))
-        let half: MLXArray = normal(2).reshaped([1, w, k / 2, 2])[0..., 0..., 0..., 0 ..< 1]
-        let nudge: MLXArray = which(pick(1, [1, w, k / 2, 1]) .< Float(0.1), Float(-1.0078125), Float(-1))
-        let cancel: MLXArray = concatenated([half, half * nudge], axis: 3).reshaped([1, w, k])
-        let empty: MLXArray = repeated(which(pick(2, [1, w, k / 64]) .< Float(0.3), Float(0), Float(1)), count: 64, axis: 2)
-        let zeros: MLXArray = which(pick(3, [1, w, k]) .< Float(0.5), Float(0), normal(3)) * empty * which(pick(4, [1, w, k]) .< Float(0.5), Float(-1), Float(1))
-        let level: MLXArray = broadcast(normal(5)[0..., 0..., 0 ..< 1], to: [1, w, k])
-        var ends = (normal(4) * Float(0.25)).asType(.bfloat16)
-        let chosen: MLXArray = pick(6, [1, w, k]) + which(pick(7, [1, w, 1]) .< Float(0.5), Float(1), Float(0))
-        for (i, bits) in ([0x0001, 0x0080, 0x8D00, 0x5D80, 0xFB00, 0x7F7F, 0x7F80, 0xFF80, 0x7FC0] as [UInt16]).enumerated() {
-            let row: MLXArray = (MLXArray(0 ..< Int32(w)).reshaped([1, w, 1]) % 8) .== Int32(i % 8)
-            let here: MLXArray = (chosen .>= Float(i) * Float(4e-3)) .&& (chosen .< Float(i + 1) * Float(4e-3))
-            ends = which(i < 5 ? here : here .&& row, MLXArray([bits]).view(dtype: .bfloat16), ends)
-        }
-        return [normal(0) * Float(0.25), normal(1) * spread, cancel, zeros, level, ends].map { contiguous($0.asType(.bfloat16)) }
-    }
+	static func say(_ text: String) { FileHandle.standardError.write(Data("[qwen4-settled-gate-up] \(text)\n".utf8)) }
 
-    static func say(_ text: String) { FileHandle.standardError.write(Data("[qwen4-settled-gate-up] \(text)\n".utf8)) }
+	// MARK: Metal
 
-    // MARK: Metal
-
-    static let tableSource = #"""
+	static let tableSource = #"""
 const uint g = thread_position_in_grid.x, n = thread_position_in_grid.y, j = n & 31u;
 constexpr uint G = uint(K / 64), LS = G;
 const uint block = (n >> 5u) * G + g, from = COLUMN(n);
@@ -232,7 +221,7 @@ caps[to + G / 2u] = UP16(fabs(b));
 caps[to + 3u * G / 4u] = UP16(shifted);
 """#
 
-    static let rowsSource = #"""
+	static let rowsSource = #"""
 const uint lane = thread_index_in_simdgroup;
 const uint j = thread_position_in_grid.x, m = thread_position_in_grid.y, i = j >> 5u, g = j >> 3u, o = j & 7u;
 constexpr uint G = uint(K / 64), LS = G;
@@ -316,7 +305,7 @@ const bool odd = simd_any(!inside);
 if (lane == 0u) wild[m * uint(K / 256) + i] = odd ? 1 : 0;
 """#
 
-    static let productSource = #"""
+	static let productSource = #"""
 // Threadgroups past the last tile form the shared expert's gate logits as they are formed now, a row a SIMD group.
 if (threadgroup_position_in_grid.y >= uint(N) / 16u) {
   const uint token = ((threadgroup_position_in_grid.y - uint(N) / 16u) * ((uint(ROWS) + uint(W) - 1u) / uint(W)) + threadgroup_position_in_grid.x) * 4u + simdgroup_index_in_threadgroup;

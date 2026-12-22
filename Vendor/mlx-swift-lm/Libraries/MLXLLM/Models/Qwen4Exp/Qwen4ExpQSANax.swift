@@ -22,84 +22,84 @@ import MLX
 import MLXLMCommon
 
 public enum Qwen4ExpQSANaxInvocation: Sendable {
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var calls = 0
+	private static let lock = NSLock()
+	nonisolated(unsafe) private static var calls = 0
 
-    static func record() { lock.withLock { calls += 1 } }
-    public static func snapshot() -> Int { lock.withLock { calls } }
+	static func record() { lock.withLock { calls += 1 } }
+	public static func snapshot() -> Int { lock.withLock { calls } }
 }
 
 enum Qwen4ExpQSANax {
-    static let envFlag = "DARKBLOOM_QWEN4_QSA_NAX"
-    static let headDim = 256
-    static let topK = 512
+	static let envFlag = "DARKBLOOM_QWEN4_QSA_NAX"
+	static let headDim = 256
+	static let topK = 512
 
-    static func isEnabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Bool {
-        Qwen4ExpInexactOptIn.isEnabled(envFlag, environment: environment)
-    }
+	static func isEnabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Bool {
+		Qwen4ExpInexactOptIn.isEnabled(envFlag, environment: environment)
+	}
 
-    /// Neural Accelerators (MLX's NAX probe: OS, architecture and build).
-    static let available: Bool = {
-        #if os(macOS) || os(iOS) || os(tvOS) || os(visionOS)
-        return GPU.gemma4ExpertQMMDiagnostics().naxAvailable
-        #else
-        return false
-        #endif
-    }()
+	/// Neural Accelerators (MLX's NAX probe: OS, architecture and build).
+	static let available: Bool = {
+		#if os(macOS) || os(iOS) || os(tvOS) || os(visionOS)
+		return GPU.gemma4ExpertQMMDiagnostics().naxAvailable
+		#else
+		return false
+		#endif
+	}()
 
-    /// `[1, qL, H, 256]` for queries `[1, H, qL, 256]` (H = 8 or 12 per KV
-    /// head) at absolute rows `qOffset ..< qOffset + qL`, bf16 K/V
-    /// `[1, 2, kL, 256]` and chronological `selectedBlocks` `[1, qL, 512]`;
-    /// nil where the kernel does not apply.
-    static func attend(
-        queries: MLXArray, keys: MLXArray, values: MLXArray, selectedBlocks: MLXArray,
-        qOffset: Int, scale: Float
-    ) -> MLXArray? {
-        guard isEnabled(), available,
-            queries.ndim == 4, queries.dim(0) == 1, queries.dim(3) == headDim,
-            keys.ndim == 4, keys.dim(0) == 1, keys.dim(3) == headDim, values.shape == keys.shape,
-            queries.dtype == .bfloat16, keys.dtype == .bfloat16, values.dtype == .bfloat16,
-            keys.dim(1) > 0, queries.dim(1) % keys.dim(1) == 0,
-            [8, 12].contains(queries.dim(1) / keys.dim(1)),
-            selectedBlocks.size == queries.dim(2) * topK
-        else { return nil }
-        let qL = queries.dim(2)
-        let kL = keys.dim(2)
-        guard qL > 0, qOffset >= 0, qOffset + qL <= kL else { return nil }
-        let selected = selectedBlocks.reshaped([qL, topK]).asType(.int32).contiguous()
-        let params = MLXArray([Int32(clamping: qOffset), Int32(clamping: kL)])
-        let output = kernel(
-            [queries, keys, values, selected, params, MLXArray([scale])],
-            template: [
-                ("GQA", queries.dim(1) / keys.dim(1)), ("TOPK", topK),
-                ("PT", DType.float16), ("PV_TERMS", 2),
-            ],
-            grid: (qL * 64, keys.dim(1), 1),
-            threadGroup: (64, 1, 1),
-            outputShapes: [[1, qL, queries.dim(1), headDim]],
-            outputDTypes: [queries.dtype])[0]
-        Qwen4ExpQSANaxInvocation.record()
-        return output
-    }
+	/// `[1, qL, H, 256]` for queries `[1, H, qL, 256]` (H = 8 or 12 per KV
+	/// head) at absolute rows `qOffset ..< qOffset + qL`, bf16 K/V
+	/// `[1, 2, kL, 256]` and chronological `selectedBlocks` `[1, qL, 512]`;
+	/// nil where the kernel does not apply.
+	static func attend(
+		queries: MLXArray, keys: MLXArray, values: MLXArray, selectedBlocks: MLXArray,
+		qOffset: Int, scale: Float
+	) -> MLXArray? {
+		guard isEnabled(), available,
+			queries.ndim == 4, queries.dim(0) == 1, queries.dim(3) == headDim,
+			keys.ndim == 4, keys.dim(0) == 1, keys.dim(3) == headDim, values.shape == keys.shape,
+			queries.dtype == .bfloat16, keys.dtype == .bfloat16, values.dtype == .bfloat16,
+			keys.dim(1) > 0, queries.dim(1) % keys.dim(1) == 0,
+			[8, 12].contains(queries.dim(1) / keys.dim(1)),
+			selectedBlocks.size == queries.dim(2) * topK
+		else { return nil }
+		let qL = queries.dim(2)
+		let kL = keys.dim(2)
+		guard qL > 0, qOffset >= 0, qOffset + qL <= kL else { return nil }
+		let selected = selectedBlocks.reshaped([qL, topK]).asType(.int32).contiguous()
+		let params = MLXArray([Int32(clamping: qOffset), Int32(clamping: kL)])
+		let output = kernel(
+			[queries, keys, values, selected, params, MLXArray([scale])],
+			template: [
+				("GQA", queries.dim(1) / keys.dim(1)), ("TOPK", topK),
+				("PT", DType.float16), ("PV_TERMS", 2),
+			],
+			grid: (qL * 64, keys.dim(1), 1),
+			threadGroup: (64, 1, 1),
+			outputShapes: [[1, qL, queries.dim(1), headDim]],
+			outputDTypes: [queries.dtype])[0]
+		Qwen4ExpQSANaxInvocation.record()
+		return output
+	}
 
-    private static let kernel = MLXFast.metalKernel(
-        name: "darkbloom_qwen4_qsa_nax_query_attention",
-        inputNames: ["q", "k", "v", "sel", "params", "scale"],
-        outputNames: ["out"],
-        source: source,
-        // MLX appends the kernel's template line right after the header,
-        // which ends in a #define: keep its trailing newline.
-        header: header,
-        ensureRowContiguous: false)
+	private static let kernel = MLXFast.metalKernel(
+		name: "darkbloom_qwen4_qsa_nax_query_attention",
+		inputNames: ["q", "k", "v", "sel", "params", "scale"],
+		outputNames: ["out"],
+		source: source,
+		// MLX appends the kernel's template line right after the header,
+		// which ends in a #define: keep its trailing newline.
+		header: header,
+		ensureRowContiguous: false)
 
-    private static let header = #"""
+	private static let header = #"""
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
 #define UNROLL _Pragma("clang loop unroll(full)")
 
 """#
 
-    private static let source = #"""
+	private static let source = #"""
     // Grid: (query, KV head); 2 simdgroups: sg = which 128-dim half of D.
     // Tensor-unit fragments (MLX NAX layout): each lane holds rows (fm, fm + 8)
     // x columns (fn .. fn + 3) of a 16x16 fragment. Rows are the GQA heads of

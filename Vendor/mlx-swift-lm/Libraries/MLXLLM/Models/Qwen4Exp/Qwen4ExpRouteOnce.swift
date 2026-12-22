@@ -8,70 +8,70 @@ import MLXLMCommon
 /// of repeating the same route in both SIMD groups of every expert tile.
 /// No cross-row dependencies. DARKBLOOM_QWEN4_MOE_ROUTE_ONCE=0 excludes this candidate.
 enum Qwen4ExpRouteOnce {
-    static let enabled =
-        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MOE_ROUTE_ONCE"] != "0"
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var checked: [Int: MLXFast.MLXFastKernel.Launch] = [:]
+	static let enabled =
+		Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MOE_ROUTE_ONCE"] != "0"
+	private static let lock = NSLock()
+	nonisolated(unsafe) private static var checked: [Int: MLXFast.MLXFastKernel.Launch] = [:]
 
-    private static func width(_ logits: MLXArray) -> Int? {
-        guard enabled, logits.dtype == .bfloat16, logits.ndim == 3, logits.dim(0) == 1,
-            logits.dim(2) == 256, (1 ... 4).contains(logits.dim(1))
-        else { return nil }
-        return logits.dim(1)
-    }
+	private static func width(_ logits: MLXArray) -> Int? {
+		guard enabled, logits.dtype == .bfloat16, logits.ndim == 3, logits.dim(0) == 1,
+			logits.dim(2) == 256, (1 ... 4).contains(logits.dim(1))
+		else { return nil }
+		return logits.dim(1)
+	}
 
-    static func apply(_ logits: MLXArray) -> (ids: MLXArray, scores: MLXArray)? {
-        // The indexed front can opt into a separate expert-order experiment.
-        // Leave that diagnostic configuration on its original path.
-        guard let rows = width(logits),
-            !(Qwen4ExpAffineQMV.expertOrderOverride ?? Qwen4ExpAffineQMV.multirowExpertOrder),
-            let launch = lock.withLock({ checked[rows] })
-        else { return nil }
-        let out = launch([logits])
-        return out.count == 2 ? (out[0], out[1]) : nil
-    }
+	static func apply(_ logits: MLXArray) -> (ids: MLXArray, scores: MLXArray)? {
+		// The indexed front can opt into a separate expert-order experiment.
+		// Leave that diagnostic configuration on its original path.
+		guard let rows = width(logits),
+			!(Qwen4ExpAffineQMV.expertOrderOverride ?? Qwen4ExpAffineQMV.multirowExpertOrder),
+			let launch = lock.withLock({ checked[rows] })
+		else { return nil }
+		let out = launch([logits])
+		return out.count == 2 ? (out[0], out[1]) : nil
+	}
 
-    /// Check real-bank logits plus exact and BF16-rounded ties. Keep the old
-    /// front on unchecked widths, errors or bit mismatches.
-    static func preCheck(logits: MLXArray) {
-        guard let rows = width(logits), Qwen4ExpFusedRouter.isEnabled,
-            Qwen4ExpMoEDecodeFolds.isEnabled, Qwen4ExpMoEDecodeFolds.routerFoldEnabled
-        else { return }
-        let verified = try? withError { fault -> MLXFast.MLXFastKernel.Launch? in
-            let launch = kernel.prepare(
-                grid: (rows * 32, 1, 1), threadGroup: (32, 1, 1),
-                outputShapes: [[rows, 8], [rows, 8]], outputDTypes: [.uint32, .bfloat16])
-            // Expert 0 has the largest logit in row 0, yet its rounded
-            // probability ties with every other expert. Remaining rows tie exactly.
-            var ties = [Float](repeating: 0, count: rows * 256)
-            ties[0] = 0.001
-            for probe in [logits, MLXArray(ties).reshaped(logits.shape).asType(.bfloat16)] {
-                let out = launch([probe])
-                guard out.count == 2, let want = Qwen4ExpFusedRouter.apply(probe) else { return nil }
-                let ids = notEqual(out[0], want.expertIDs.reshaped(rows, 8))
-                let scores = notEqual(
-                    out[1].view(dtype: .uint16),
-                    want.routeScores.reshaped(rows, 8).view(dtype: .uint16))
-                let errors = ids.asType(.int32).sum() + scores.asType(.int32).sum()
-                try fault.check()
-                guard errors.size == 1 else { return nil }
-                try checkedEval(errors)
-                if errors.item(Int.self) != 0 { return nil }
-            }
-            return launch
-        }
-        lock.withLock { checked[rows] = verified }
-        let result = verified == nil ? "failed, keeping folded front" : "ok"
-        FileHandle.standardError.write(Data("[qwen4-route-once] rows=\(rows) \(result)\n".utf8))
-    }
+	/// Check real-bank logits plus exact and BF16-rounded ties. Keep the old
+	/// front on unchecked widths, errors or bit mismatches.
+	static func preCheck(logits: MLXArray) {
+		guard let rows = width(logits), Qwen4ExpFusedRouter.isEnabled,
+			Qwen4ExpMoEDecodeFolds.isEnabled, Qwen4ExpMoEDecodeFolds.routerFoldEnabled
+		else { return }
+		let verified = try? withError { fault -> MLXFast.MLXFastKernel.Launch? in
+			let launch = kernel.prepare(
+				grid: (rows * 32, 1, 1), threadGroup: (32, 1, 1),
+				outputShapes: [[rows, 8], [rows, 8]], outputDTypes: [.uint32, .bfloat16])
+			// Expert 0 has the largest logit in row 0, yet its rounded
+			// probability ties with every other expert. Remaining rows tie exactly.
+			var ties = [Float](repeating: 0, count: rows * 256)
+			ties[0] = 0.001
+			for probe in [logits, MLXArray(ties).reshaped(logits.shape).asType(.bfloat16)] {
+				let out = launch([probe])
+				guard out.count == 2, let want = Qwen4ExpFusedRouter.apply(probe) else { return nil }
+				let ids = notEqual(out[0], want.expertIDs.reshaped(rows, 8))
+				let scores = notEqual(
+					out[1].view(dtype: .uint16),
+					want.routeScores.reshaped(rows, 8).view(dtype: .uint16))
+				let errors = ids.asType(.int32).sum() + scores.asType(.int32).sum()
+				try fault.check()
+				guard errors.size == 1 else { return nil }
+				try checkedEval(errors)
+				if errors.item(Int.self) != 0 { return nil }
+			}
+			return launch
+		}
+		lock.withLock { checked[rows] = verified }
+		let result = verified == nil ? "failed, keeping folded front" : "ok"
+		FileHandle.standardError.write(Data("[qwen4-route-once] rows=\(rows) \(result)\n".utf8))
+	}
 
-    // Same lane assignment and reductions as qwen4FrontRouteSource. Each
-    // lane handles four values in each half, with the half reductions then
-    // meeting in lanes 0 and 1. Rank only after the BF16 probability cast.
-    private static let kernel = MLXFast.metalKernel(
-        name: "qwen4_route_once_bf16",
-        inputNames: ["logits"], outputNames: ["ids", "scores"],
-        source: """
+	// Same lane assignment and reductions as qwen4FrontRouteSource. Each
+	// lane handles four values in each half, with the half reductions then
+	// meeting in lanes 0 and 1. Rank only after the BF16 probability cast.
+	private static let kernel = MLXFast.metalKernel(
+		name: "qwen4_route_once_bf16",
+		inputNames: ["logits"], outputNames: ["ids", "scores"],
+		source: """
 const uint row = threadgroup_position_in_grid.x;
 const uint lane = thread_index_in_simdgroup;
 const device bfloat* in = logits + row * 256 + lane * 4;
@@ -127,5 +127,5 @@ if (lane < 8) {
   scores[row * 8 + lane] = bfloat(as_type<float>(mine & 0xffff0000u) / float(total));
 }
 """,
-        ensureRowContiguous: true)
+		ensureRowContiguous: true)
 }
