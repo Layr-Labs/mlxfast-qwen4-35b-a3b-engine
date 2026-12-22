@@ -1677,10 +1677,15 @@ extension Qwen35GatedDeltaNet {
                     } else if useFusedReplay, let pending,
                         pending.keep + keep <= Qwen4ExpGDNDeferred.maxFusedReplayKeep
                     {
-                        let combinedTape = carried ? tape : contiguous(
-                            concatenated([pending.tape[0..., 0 ..< pending.keep], tape], axis: 1))
-                        let combinedGB = carried ? tapeGB : contiguous(
-                            concatenated([pending.tapeGB[0..., 0 ..< pending.keep], tapeGB], axis: 1))
+                        // Carried tensors can be used directly. Only construct the
+                        // concatenation when the pending prefix must be joined.
+                        func bindReplay(_ previous: MLXArray, _ next: MLXArray) -> MLXArray {
+                            if carried { return next }
+                            let joined = concatenated([previous[0..., 0 ..< pending.keep], next], axis: 1)
+                            return Qwen4ExpGDNDeferred.tapeInPlace ? joined : contiguous(joined)
+                        }
+                        let combinedTape = bindReplay(pending.tape, tape)
+                        let combinedGB = bindReplay(pending.tapeGB, tapeGB)
                         let totalKeep = pending.keep + keep
                         nextSSM = {
                             Qwen4ExpGDNDeferred.fold(

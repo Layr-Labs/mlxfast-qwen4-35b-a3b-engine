@@ -649,11 +649,21 @@ enum Qwen4ExpWideGroupFront {
                 guard shared.count == 2 else { return nil }
             }
         }
+        // Issue the range test with the initial row work. The packets still
+        // depend on its answer when they need the unrounded input.
+        let outside: [MLXArray]
+        if let check = l.rangeCheck {
+            let r = check([x])
+            guard r.count == 1 else { return nil }
+            outside = r
+        } else {
+            outside = []
+        }
         let p: [MLXArray]
         var own = packets
         var tiles = [MLXArray]()
         if let accel = l.accel, let table, let routed {
-            guard let t = accel.tiles(x, after: [scaled[0]] + ready.prefix(1), w: w_r, routed, table)
+            guard let t = accel.tiles(x, after: [scaled[0]] + ready.prefix(1) + outside, w: w_r, routed, table)
             else { return nil }
             (tiles, own) = (t.done, t.left)
         } else if !ready.isEmpty, place != .router {
@@ -662,10 +672,8 @@ enum Qwen4ExpWideGroupFront {
         if let paired = l.paired, let table = l.boundCoefficients ?? paired.bank.lookup(s_r, b_r) {
             if let rows = l.packedRows, let w = l.boundRows ?? rows.bank.lookup(w_r) {
                 var inputs = [scaled[0], scaled[1], w, table, b_r, own[0], own[1], own[2]]
-                if let check = l.rangeCheck {
-                    let outside = check([x])
-                    guard outside.count == 1 else { return nil }
-                    inputs += [x, outside[0]]
+                if let out = outside.first {
+                    inputs += [x, out]
                 }
                 p = rows.projection(inputs)
             } else {

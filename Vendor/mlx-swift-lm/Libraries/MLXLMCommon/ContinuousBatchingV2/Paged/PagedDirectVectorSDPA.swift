@@ -1570,13 +1570,37 @@ enum PagedDirectVectorSDPA {
             template: [("T", DType.bfloat16), ("W", width)],
             grid: (4096, width, 2), threadGroup: (128, 1, 1),
             outputShapes: [[width * 16 * 1024]], outputDTypes: [.float32])
-        let finish = fragmentPV.prepare(
+        // With the token on grid X and the head pair on Y, a token's groups launch together.
+        let flat = pvTokenFirst ? fragmentPVTokenFirst : nil
+        let finish = (flat ?? fragmentPV).prepare(
             template: [("T", DType.bfloat16), ("W", width), ("KVH", 2), ("HQ", 16), ("GQA", 8)],
-            grid: (512 * 8, width, 1), threadGroup: (512, 1, 1),
+            grid: flat != nil ? (512 * width, 8, 1) : (512 * 8, width, 1), threadGroup: (512, 1, 1),
             outputShapes: [[1, width, 16 * headDim], [1], [1]],
             outputDTypes: [.bfloat16, .int32, .int32])
         return WidePlan(finish, pack: pack, dot: dot)
     }
+
+    /// `DARKBLOOM_QWEN4_SDPA_PV_TOKEN_FIRST=0`: the fragment plan's value pass keeps the head
+    /// pair on grid X. Otherwise the same threadgroups with the axes swapped; every thread does the
+    /// same work in the same order. The plan still passes `verifyAll` and its race.
+    private static let pvTokenFirst =
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_SDPA_PV_TOKEN_FIRST"] != "0"
+
+    private static let fragmentPVTokenFirst: MLXFast.MLXFastKernel? = {
+        let hx = "const int hg_idx = int(threadgroup_position_in_grid.x);"
+        let ty = "const int tok = int(threadgroup_position_in_grid.y);"
+        guard wideTwinSource.components(separatedBy: hx).count == 2,
+            wideTwinSource.components(separatedBy: ty).count == 2
+        else { return nil }
+        let source = wideTwinSource
+            .replacingOccurrences(of: hx, with: "const int hg_idx = int(threadgroup_position_in_grid.y);")
+            .replacingOccurrences(of: ty, with: "const int tok = int(threadgroup_position_in_grid.x);")
+        return pageKernel(
+            name: "cbv2_paged_verify_sdpa_fragment_pv_token_first",
+            inputNames: wideInputNames + ["scores"],
+            outputNames: ["out", "fence", "next_offsets"],
+            source: source, header: fastHeader + "\n#define CBV2_QK_FRAGMENTS 1\n")
+    }()
 
     // Two adjacent 8-element lanes per thread, two independent keys per
     // SIMD group. Keep the original online order and the 32-key reduction.
@@ -1701,7 +1725,14 @@ enum PagedDirectVectorSDPA {
             float nm = max(max_score[qi], sc[qi]);
             // The maximum has weight exp(0) = 1. Only scale the smaller term.
             const bool higher = sc[qi] > max_score[qi];
+        #ifdef CBV2_QK_FRAGMENTS
+            // For finite scores the smaller minus the larger is the
+            // negative magnitude of their difference. This lets exp
+            // start independently of the update of the running maximum.
+            const float delta = -metal::abs(max_score[qi] - sc[qi]);
+        #else
             const float delta = (higher ? max_score[qi] : sc[qi]) - nm;
+        #endif
             const float f = metal::fast::exp(delta);
             max_score[qi] = nm;
             if (higher) {
