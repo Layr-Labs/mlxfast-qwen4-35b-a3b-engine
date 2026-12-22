@@ -5391,7 +5391,7 @@ else {
 				guard let q = m.inputMixWeightDown as? QuantizedLinear, let b = q.biases, let sb = side.biases else { return false }
 				let (inv, eps) = decodeConstants(hidden: 2048, eps: m.hcNorm.eps, short: false)
 				let bank = [q.weight, q.scales, b], injection = [side.weight, side.scales, sb]
-				var equal = [MLXArray]()
+				var equal = [MLXArray](), enough = [MLXArray]()
 				for (j, x) in inputs.enumerated() {
 					let residual = (i + j) % 2 == 0
 					let a = [x, residual ? branch : x, residual ? inject : x, m.hcNorm.weight, eps, inv]
@@ -5408,10 +5408,13 @@ else {
 						(up[3], f.rows[3], .uint32), (old[0][0..., 0..., 256 ..< 260], f.combined[0..., 0..., 256 ..< 260], .uint16),
 					]
 					if residual { pairs.append((n[0], f.hidden, .uint16)) }
-					equal.append(stacked(pairs.map { arrayEqual($0.0.view(dtype: $0.2), $0.1.view(dtype: $0.2)) }).all())
+					let bits: MLXArray = stacked(pairs.map { arrayEqual($0.0.view(dtype: $0.2), $0.1.view(dtype: $0.2)) }).all()
+					equal.append(bits)
+					if let covered = front.covered(a, down: bank) { enough.append(covered) }
 				}
-				try checkedEval(equal)
+				try checkedEval(equal + enough)
 				try error.check()
+				if let j = enough.firstIndex(where: { !$0.item(Bool.self) }) { fault = "mixer \(i) input \(j): the allowance is too small"; return false }
 				if let j = equal.firstIndex(where: { !$0.item(Bool.self) }) { fault = "mixer \(i) input \(j) differs"; return false }
 			}
 			return true
@@ -6006,7 +6009,13 @@ else {
 					if var winner {
 						for detail in Qwen4ExpHCFront.Detail.allCases {
 							guard let next = winner.front.refined(detail) else { continue }
-							let fault = frontFault(next, base.set, mixers: banked, inputs: probeInputs, branch: samples[0].1, inject: samples[0].2)
+							var fault = frontFault(next, base.set, mixers: banked, inputs: probeInputs, branch: samples[0].1, inject: samples[0].2)
+							if fault == nil, detail == .wideBounds {
+								let caught = next.blinded().flatMap {
+									frontFault($0, base.set, mixers: quickMixers, inputs: probeInputs, branch: samples[0].1, inject: samples[0].2)
+								}
+								if caught?.hasSuffix("differs") != true { fault = "the form without an allowance was not noticed" }
+							}
 							Qwen4ExpHCFront.say("W=\(w): \(detail.rawValue) " + (fault.map { "not used, " + $0 } ?? "bit-exact on \(banked.count) mixers, serves"))
 							if fault == nil { (winner.front, winner.set.front) = (next, next) }
 						}

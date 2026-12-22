@@ -3589,10 +3589,13 @@ if (sid < Out) {
 			func cost(_ w: Int) -> Double { (tot[w] ?? 0) * 0.5 + (sdpaAdd[w] ?? 0) }
 			let base = split.reduce(0.0) { $0 + cost($1) }
 			let ratio = base > 0 ? cost(128) / base : 9.9
-			if !split.allSatisfy({ passed.contains($0) }) || !(ratio > 0 && ratio < 0.955) {
+			// Fixed, as in bellum19's 63db8c18: 522 of our 522 loads took the round of 128, at 0.67 to 0.90. One disturbed race would cost a copied span
+			// two rounds for the whole run. `DARKBLOOM_QWEN4_WIDE_ROUND_PIN=0`: raced.
+			let fixed: Bool = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_ROUND_PIN")
+			if !split.allSatisfy({ passed.contains($0) }) || !(ratio > 0 && (fixed || ratio < 0.955)) {
 				passed.remove(128)
 			}
-			FileHandle.standardError.write(Data(String(format: "[qwen4-wide-race] 128 vs split %.4f -> %@\n", ratio, passed.contains(128) ? "used" : "split").utf8))
+			FileHandle.standardError.write(Data(String(format: "[qwen4-wide-race] 128 vs split %.4f -> %@%@\n", ratio, passed.contains(128) ? "used" : "split", fixed ? ", fixed" : "").utf8))
 		}
 		stateLock.withLock { racedOK = passed }
 		planeHead.resetPair8State()
