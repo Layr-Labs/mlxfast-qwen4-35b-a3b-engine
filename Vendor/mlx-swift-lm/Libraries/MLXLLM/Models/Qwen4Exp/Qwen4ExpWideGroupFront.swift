@@ -129,6 +129,8 @@ enum Qwen4ExpWideGroupFront {
         var rangeCheck: Launch?
         /// Tiles of the busy experts on the matrix units, beside the packets.
         var accel: Qwen4ExpAccelFront.Plan?
+        /// The tail's own cut into tiles, when it is not the front's.
+        var tailRoute: Launch?
     }
 
     // A lane consumes two Q4 words in each of two gate rows and their
@@ -314,11 +316,17 @@ enum Qwen4ExpWideGroupFront {
 
     static func drop(rows: Int) -> Bool { lock.withLock { selected.removeValue(forKey: rows) != nil } }
 
+    /// Beside `accel`: a cut of its own for the tail, or nil for the front's.
+    static func setTailRoute(_ route: Launch?, rows: Int) {
+        lock.withLock { if selected[rows]?.accel != nil { selected[rows]?.tailRoute = route } }
+    }
+
     /// Back to the packets alone. True if that changed anything.
     static func dropAccel(rows: Int) -> Bool {
         lock.withLock {
             guard selected[rows]?.accel != nil else { return false }
             selected[rows]?.accel = nil
+            selected[rows]?.tailRoute = nil
             return true
         }
     }
@@ -537,7 +545,7 @@ enum Qwen4ExpWideGroupFront {
 
     /// `run` plus its expert packets, which the grouped tail of the same width
     /// accepts: both cut them from the same ids with the same source. `routed`:
-    /// the cut into tiles, when the front made one.
+    /// the cut into tiles for the tail, when the front made one.
     static func runWithPackets(
         _ l: Launches, _ a: [MLXArray]
     ) -> (outputs: [MLXArray], packets: [MLXArray], routed: Qwen4ExpAccelFront.Routed?)? {
@@ -565,10 +573,17 @@ enum Qwen4ExpWideGroupFront {
         let rs = l.router([scoresInput])
         guard rs.count == 2 else { return nil }
         let ids = rs[0], scores = rs[1]
-        var routed: Qwen4ExpAccelFront.Routed?
+        var routed: Qwen4ExpAccelFront.Routed?, tailRouted: Qwen4ExpAccelFront.Routed?
         func cut(_ ids: MLXArray) -> [MLXArray] {
             guard let accel = l.accel, table != nil else { return l.route([ids]) }
             routed = accel.routed(ids)
+            if let route = l.tailRoute {
+                // Beside the front's: what comes next waits for both, so the second one adds no barrier of its own.
+                guard let own = routed, let other = Qwen4ExpAccelFront.routed(route, ids) else { return [] }
+                routed?.all[0] = depends(input: own.all[0], dependencies: [other.place])
+                routed?.place = depends(input: own.place, dependencies: [other.place])
+                tailRouted = other
+            }
             return routed?.all ?? []
         }
         let fourSum8 = l.sharedFourSum8
@@ -686,7 +701,7 @@ enum Qwen4ExpWideGroupFront {
             guard shared.count == 2 else { return nil }
             yr = depends(input: yr, dependencies: [shared[0]])
         }
-        return ([shared[0], shared[1], yr, ids, scores], packets, routed)
+        return ([shared[0], shared[1], yr, ids, scores], tailRouted?.all ?? packets, tailRouted ?? routed)
     }
 
     // MARK: - Load-time selection
@@ -987,7 +1002,8 @@ enum Qwen4ExpWideGroupFront {
                 return out
             }
             try fault.check()
-            note = "bit-exact on \(all.count) layers, \(won ? "selected" : "slower")"
+            let cut = Qwen4ExpAccelFront.frontCut
+            note = "cut \(cut.least)/\(cut.split), bit-exact on \(all.count) layers, \(won ? "selected" : "slower")"
             return won ? candidate : nil
         }
         if let made { l = made }

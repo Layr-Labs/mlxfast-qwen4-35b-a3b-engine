@@ -36,8 +36,30 @@ enum Qwen4ExpAccelFront {
 
     static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_FRONT_ACCEL")
     static let widths = [104, 128]
-    /// Slots of one expert that make a tile. 8 ... 17: `route` holds at most W tiles of 16 rows.
-    static let least = 14
+
+    /// How an expert's slots beyond its full tiles of 32 are cut: fewer than `least` go to packets, up to `split` make a tile of
+    /// 16 rows and packets for what exceeds it, more make a tile of 32.
+    struct Cut: Equatable {
+        let least, split: Int
+        /// `least` 8 ... 17: `route` holds at most W tiles of 16 rows, and leaves out at most 16 slots of an expert. `split` 16 ... 31:
+        /// a tile of 32 has at least 17 slots, so there are at most W / 2.
+        var valid: Bool { (8 ... 17).contains(least) && (16 ... 31).contains(split) }
+
+        /// `DARKBLOOM_QWEN4_WIDE_<side>_TILE_LEAST` and `_TILE_SPLIT`. A value that is no number or out of range: the default.
+        static func named(_ side: String, _ own: Cut) -> Cut {
+            let env = ProcessInfo.processInfo.environment
+            let asked = Cut(
+                least: env["DARKBLOOM_QWEN4_WIDE_\(side)_TILE_LEAST"].flatMap { Int($0) } ?? own.least,
+                split: env["DARKBLOOM_QWEN4_WIDE_\(side)_TILE_SPLIT"].flatMap { Int($0) } ?? own.split)
+            return asked.valid ? asked : own
+        }
+    }
+    static let frontCut = Cut.named("FRONT", Cut(least: 12, split: 16)), tailCut = Cut.named("TAIL", Cut(least: 12, split: 16))
+
+    /// The codes are never negative, so every partial sum of x c lies between -15 times the negative and 15 times the positive
+    /// part of |x|: the common grid follows the larger of the two instead of their sum, is often one bit finer, and fewer values
+    /// have to be computed again. Front and tail. `DARKBLOOM_QWEN4_WIDE_ACCEL_SIDES=0`: the sum.
+    static let sides = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_ACCEL_SIDES")
 
     // MARK: Tables
 
@@ -95,9 +117,10 @@ enum Qwen4ExpAccelFront {
     // MARK: One width
 
     struct Routed {
-        let all: [MLXArray]  // the tail's packets: jobs, slots, job_count
+        var all: [MLXArray]  // the tail's packets: jobs, slots, job_count
         let left: [MLXArray]  // the packets of the slots without a tile
-        let tiles32, tiles16, count, place: MLXArray
+        let tiles32, tiles16, count: MLXArray
+        var place: MLXArray
     }
 
     struct Plan {
@@ -138,9 +161,19 @@ enum Qwen4ExpAccelFront {
         return Routed(all: Array(r[0 ..< 3]), left: Array(r[3 ..< 6]), tiles32: r[6], tiles16: r[7], count: r[8], place: r[9])
     }
 
-    static func makePlan(rows w: Int, tables: Tables) -> Plan? {
-        guard enabled, widths.contains(w), (8 ... 17).contains(least) else { return nil }
+    /// Everything one projection needs, from one launch: an expert's slots come in the order of the atomic tickets, so the lists
+    /// of two launches must not be mixed.
+    static func routeLaunch(rows w: Int, _ cut: Cut) -> Launch {
         let s = 8 * w, jobs = (s + 768) / 4
+        return routeKernel.prepare(
+            template: [("W", w), ("R", cut.least), ("CUT", cut.split)], grid: (32, 8, 1), threadGroup: (32, 8, 1),
+            outputShapes: [[jobs], [2 * jobs], [1], [jobs], [2 * jobs], [1], [w / 2, 2], [w, 2], [2], [s]],
+            outputDTypes: Array(repeating: .uint32, count: 10))
+    }
+
+    static func makePlan(rows w: Int, tables: Tables) -> Plan? {
+        guard enabled, widths.contains(w), frontCut.valid else { return nil }
+        let s = 8 * w
         func tile(_ m: Int) -> Launch {
             tileKernel.prepare(
                 template: [("K", 2048), ("MT", m), ("NT", tileColumns), ("SG", 2), ("VEC", tables.columnsPerLane)],
@@ -149,10 +182,7 @@ enum Qwen4ExpAccelFront {
         }
         return Plan(
             rows: w,
-            route: routeKernel.prepare(
-                template: [("W", w), ("R", least)], grid: (32, 8, 1), threadGroup: (32, 8, 1),
-                outputShapes: [[jobs], [2 * jobs], [1], [jobs], [2 * jobs], [1], [w / 2, 2], [w, 2], [2], [s]],
-                outputDTypes: Array(repeating: .uint32, count: 10)),
+            route: routeLaunch(rows: w, frontCut),
             prep: rowsKernel.prepare(
                 grid: (128 * w, 1, 1), threadGroup: (128, 1, 1),
                 outputShapes: [[s + 32, 2048], [s + 32, 32, 2], [s + 32, 96]],
@@ -188,12 +218,12 @@ enum Qwen4ExpAccelFront {
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         // After full tiles, a nearly empty second half wastes work in both projections.
-        // Keep 16 rows on the tile and handle up to 12 suffix slots in the packet launch.
+        // Keep 16 rows on the tile and handle up to CUT - 16 suffix slots in the packet launch.
         // Every tile preceding a packet contains a multiple of four slots, so the packet lists agree.
         const uint count = atomic_load_explicit(&counts[tid], memory_order_relaxed), whole = count / 32u, over = count & 31u;
-        constexpr uint CUT = 28u;
-        const uint wide = whole + (over > CUT ? 1u : 0u), slim = over <= CUT && over >= uint(R) ? 1u : 0u;
-        const uint kept = over < uint(R) ? over : (over <= CUT && over > 16u ? over - 16u : 0u);
+        constexpr uint SPLIT = uint(CUT);
+        const uint wide = whole + (over > SPLIT ? 1u : 0u), slim = over <= SPLIT && over >= uint(R) ? 1u : 0u;
+        const uint kept = over < uint(R) ? over : (over <= SPLIT && over > 16u ? over - 16u : 0u);
         const uint4 here = uint4((count + 3u) / 4u, count, (kept + 3u) / 4u, wide | (slim << 16u));
         const uint4 offset = simd_prefix_exclusive_sum(here);
         if (lane == 31u) totals[sg] = offset + here;
@@ -211,12 +241,12 @@ enum Qwen4ExpAccelFront {
           const uint at = tid + 256u * q;
           if (at < SLOTS) {
             const uint e = expert[q], held = atomic_load_explicit(&counts[e], memory_order_relaxed), last = held & 31u;
-            const uint tiled = held - (last < uint(R) ? last : (last <= CUT && last > 16u ? last - 16u : 0u));
+            const uint tiled = held - (last < uint(R) ? last : (last <= SPLIT && last > 16u ? last - 16u : 0u));
             const uint4 b = base[e];
             ((threadgroup ushort*)full)[4u * b.x + pos[q]] = ushort(at);
             uint to = (b.y + pos[q]) | (e << 16u);
             if (pos[q] >= tiled) ((threadgroup ushort*)left)[4u * b.z + pos[q] - tiled] = ushort(at);
-            else to |= last <= CUT && pos[q] >= held - last ? 3u << 30u : 1u << 31u;
+            else to |= last <= SPLIT && pos[q] >= held - last ? 3u << 30u : 1u << 31u;
             place[at] = to;
           }
         }
@@ -374,7 +404,7 @@ enum Qwen4ExpAccelFront {
         // The present kernel's own rounding, in units of 2^-24. Sums of x c, c <= 15, are exact as long as they fit 24 bits above the lowest
         // bit in use. It adds four products, then the fours: only the sums that may not fit are counted, by norm (pre) and by sum of x (walk).
         #define FITS(mass, low) ((mass) == 0.0f || ((mass) * 16.5f < LSB(low) * 131072.0f && (low) > 0x1p-100f))
-        float pre = 0.0f, walk = 0.0f, part = 0.0f, sq = 0.0f, s = 0.0f, mass = 0.0f, low = INFINITY;
+        float up = 0.0f, down = 0.0f, pre = 0.0f, walk = 0.0f, part = 0.0f, sq = 0.0f, s = 0.0f, mass = 0.0f, low = INFINITY;
         _Pragma("clang loop unroll(full)")
         for (uint h = 0; h < 4u; ++h) {
           const float4 a = v[h], q = abs(a), l4 = select(q, float4(INFINITY), q == 0.0f);
@@ -383,6 +413,8 @@ enum Qwen4ExpAccelFront {
           const float bm = q.x + q.y + q.z + q.w, bl = min(min(l4.x, l4.y), min(l4.z, l4.w));
           if (!FITS(bm, bl)) { pre += sqrt(n2) + sqrt(n3) + sqrt(n4); walk += abs(s2) + abs(s3) + abs(s4); }
           part += abs(s2) + abs(s3) + abs(s4);
+          const float4 p = max(a, 0.0f), n = max(-a, 0.0f);
+          up += (p.x + p.y) + (p.z + p.w); down += (n.x + n.y) + (n.z + n.w);
           sq += n4; mass += bm; low = min(low, bl); s += s4;   // s: the present kernel's 16-column sum, in its order
           if (h > 0u) part += abs(s);
           if (h > 0u && !FITS(mass, low)) { pre += sqrt(sq); walk += abs(s); }
@@ -393,15 +425,16 @@ enum Qwen4ExpAccelFront {
         float along = abs(s), total = s;
         #define RED4(v) v += simd_shuffle_xor(v, 1); v += simd_shuffle_xor(v, 2);
         #define LOW4(v) v = min(v, simd_shuffle_xor(v, 1)); v = min(v, simd_shuffle_xor(v, 2));
-        RED4(ao) RED4(total) RED4(along) RED4(walk) RED4(part) RED4(mass) LOW4(low)
-        // Choose a binary grid with at most 2^20 units of absolute mass.
+        RED4(up) RED4(down) RED4(ao) RED4(total) RED4(along) RED4(walk) RED4(part) RED4(mass) LOW4(low)
+        // Choose a binary grid with at most 2^20 units of absolute mass, or with SIDES of positive and of negative mass each: c >= 0, so
+        // every partial sum of x c lies in [-15 down, 15 up]. Both together stay below 2^21, so sum(rounded * (c - 8)) <= 2^24 is exact too.
           // Check the rounded mass itself, with room for 64 half-unit errors.
           // 15 * (2^20 + 64) < 2^24, so even the unsigned code dot and
           // every partial sum are exact in FP32, in any reduction order.
           // Scaling a BF16 number by a power of two keeps its significand.
           // If rounding it to an integer changes it, its magnitude was below
           // 128 and the result also fits in BF16.
-        const int e = int(as_type<uint>(mass) >> 23) - 127;
+        const int e = int(as_type<uint>(SIDES ? max(up, down) * (1.0f + 0x1p-13f) : mass) >> 23) - 127;
         const bool active = some && e > -60 && e < 80;
         const float unit = active ? as_type<float>(uint(e - 19 + 127) << 23) : 1.0f;
         const float mult = active ? as_type<float>(uint(19 - e + 127) << 23) : 0.0f;
@@ -425,7 +458,7 @@ enum Qwen4ExpAccelFront {
         // The flat term retains the reference summation and bias allowance.
         const float left = (rmass + 0x1p-74f) * 0x1p24f * grow;
         const float flat = usable ? (3.0f * abs(total) + 2.0f * along + walk + 2.0f * rmass + 0x1p-10f * mass + (exact ? 0.0f : 2.0f * part + 6.0f * along + 36.0f * rmass)) * grow : INFINITY;
-        const bool safe = usable && (!some || active) && units <= 1048640.0f;
+        const bool safe = usable && (!some || active) && units <= (SIDES ? 2097152.0f : 1048640.0f);
         const float2 row = float2(safe ? total : NAN, -8.0f * center);
         for (uint k = 0; k < 8u; ++k) {
           const uint pl = place[m * 8u + k];
@@ -443,7 +476,7 @@ enum Qwen4ExpAccelFront {
         """
     private static let rowsKernel = MLXFast.metalKernel(
         name: "qwen4_accel_front_rows", inputNames: ["x", "place"], outputNames: ["rounded", "grp", "lim"],
-        source: rowsSource, header: header, ensureRowContiguous: true)
+        source: rowsSource, header: header + "\n#define SIDES \(sides)\n", ensureRowContiguous: true)
 
     static let tileSource = """
         const uint tile = threadgroup_position_in_grid.x, n0 = threadgroup_position_in_grid.y * uint(NT);

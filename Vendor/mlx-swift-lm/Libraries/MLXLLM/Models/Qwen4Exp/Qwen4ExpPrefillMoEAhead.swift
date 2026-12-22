@@ -1235,13 +1235,24 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
         header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header,
         ensureRowContiguous: true, mathMode: .safe)
 
+    /// `TILES_FIRST`: one line of threadgroups, every tile's first 64 columns, then every tile's next 64. The kernels then see strips of one tile.
+    private static let panelOrder = """
+        uint3 tg = threadgroup_position_in_grid;
+        if (TILES_FIRST) {
+          const uint count = tile_count[0], blocks = uint(N_C) / 64u;
+          if (tg.y >= count * blocks) return;
+          tg = uint3(0u, (tg.y % count) * blocks + tg.y / count, 0u);
+        }
+        """
+
     private static let panelSB20Kernel = MLXFast.metalKernel(
         name: "qwen4_pfmoe_panels_sb20_nax",
         inputNames: ["x", "panels", "meta", "tiles", "tile_count", "row_map"], outputNames: ["y"],
         source: """
+            \(panelOrder)
             qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTES, true>(
                 x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y,
-                threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, meta);
+                tg, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, meta);
             """,
         header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header,
         ensureRowContiguous: true, mathMode: .safe)
@@ -1262,9 +1273,10 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
         name: "qwen4_pfmoe_panels_nax",
         inputNames: ["x", "panels", "tiles", "tile_count", "row_map"], outputNames: ["y"],
         source: """
+            \(panelOrder)
             qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTES, false, false, FRACTION>(
                 x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y,
-                threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+                tg, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
             """,
         header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header,
         ensureRowContiguous: true, mathMode: .safe)
@@ -1284,9 +1296,10 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
         name: "qwen4_pfmoe_panels_paired_k",
         inputNames: ["x", "panels", "tiles", "tile_count", "row_map"], outputNames: ["y"],
         source: """
+            \(panelOrder)
             qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTES, false, false, FRACTION>(
                 x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y,
-                threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+                tg, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
             """,
         header: MiMoV26NAXMetalSources.mlxHeader + "\n" + pairedKHeader,
         ensureRowContiguous: true, mathMode: .safe)
@@ -1297,9 +1310,10 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
         name: "qwen4_pfmoe_panels_merged_nax",
         inputNames: ["x", "panels", "tiles", "tile_count", "row_map"], outputNames: ["y"],
         source: """
+            \(panelOrder)
             qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTES, false, true, FRACTION>(
                 x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y,
-                threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+                tg, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
             """,
         header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header,
         ensureRowContiguous: true, mathMode: .safe)
@@ -1330,13 +1344,14 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
         var pairedK = false
         var merged = false
         var fractional = false
+        var tilesFirst = false  // one line instead of strips of `gx` tiles
 
         var sb20: Bool { meta != nil }
         var label: String {
             let s = sb20 ? "-s20" : (pairedK ? "-k2" : "")
             return bn256
                 ? "bn256-gx\(gx)-b\(bytePairs ? 1 : 0)\(s)"
-                : "bn64-gx\(gx)-a\(ahead)-b\(bytePairs ? 1 : 0)\(s)\(merged ? "-m64" : "")\(fractional ? "-frac" : "")"
+                : "bn64-gx\(gx)-a\(ahead)-b\(bytePairs ? 1 : 0)\(s)\(merged ? "-m64" : "")\(fractional ? "-frac" : "")\(tilesFirst ? "-tf" : "")"
         }
 
         func project(_ x: MLXArray, _ sorted: Qwen4ExpPrefillMoE.Sorted, _ rowMap: MLXArray?)
@@ -1358,6 +1373,7 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                     grid: (gx * 32, groups * 8, 1), threadGroup: (32, 8, 1),
                     outputShapes: outShape, outputDTypes: [.bfloat16])[0]
             }
+            let gx = tilesFirst ? 1 : self.gx
             let groups = (sorted.maxTiles + gx - 1) / gx * (n / 64)
             let kernel = sb20 ? panelSB20Kernel : (merged ? panelMergedKernel : (pairedK ? pairedKKernel : panelKernel))
             return kernel(
@@ -1365,7 +1381,7 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                 template: [
                     ("T", DType.bfloat16), ("ROW_MAP", rowMap != nil), ("EPI", gateUp),
                     ("N_C", n), ("K_C", k), ("AHEAD", ahead), ("GX", gx), ("BYTES", bytePairs),
-                    ("FRACTION", fractional),
+                    ("FRACTION", fractional), ("TILES_FIRST", tilesFirst),
                 ],
                 grid: (gx * 32, groups * 2, 1), threadGroup: (32, 2, 1),
                 outputShapes: outShape, outputDTypes: [.bfloat16])[0]
@@ -1413,6 +1429,15 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
     /// `DARKBLOOM_QWEN4_PFMOE_PANEL_PIN_DOWN=0` races them again.
     private static let pinDownPanel = Qwen4ExpPrefillMoE.flag(
         "DARKBLOOM_QWEN4_PFMOE_PANEL_PIN_DOWN")
+    /// The gate/up launch's strip width, reach and nibble form race on the route shaped
+    /// like a prompt's. On the even and the skewed route one tile a strip wins, on a
+    /// prompt's the long strip does. `DARKBLOOM_QWEN4_PFMOE_PANEL_PROMPT_RACE=0` races
+    /// them on those two again.
+    private static let racePanelOnPrompt = Qwen4ExpPrefillMoE.flag(
+        "DARKBLOOM_QWEN4_PFMOE_PANEL_PROMPT_RACE")
+    /// The panel launch that serves, once more with its threadgroups in one line, tiles first, when that wins on the route shaped like a prompt's.
+    /// `DARKBLOOM_QWEN4_PFMOE_TILES_FIRST=0`: the strips stay.
+    private static let tilesFirstEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_TILES_FIRST")
     /// Two 32-row tiles of one expert in one launch when that wins its load race.
     private static let mergeTiles = Qwen4ExpPrefillMoE.flag(
         "DARKBLOOM_QWEN4_PFMOE_PANEL_MERGE")
@@ -1512,6 +1537,25 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
         let timed = probes.filter { $0.sorted.ids.size == 512 * 8 && !$0.promptLike }
         let promptLike = probes.filter(\.promptLike)
         guard timed.count == 2, promptLike.count == 1 else { return nil }
+        // After every other choice, so it runs against whatever strip and form won.
+        func ordered(_ winner: Panel) throws -> Panel {
+            guard tilesFirstEnabled, !winner.bn256 else { return winner }
+            var trial = winner
+            trial.tilesFirst = true
+            for (p, want) in zip(probes, reference) {
+                let got = trial.project(p.x, p.sorted, p.rowMap)
+                try checkedEval(got)
+                guard Qwen4ExpPrefillMoE.sameBits(want, got) else {
+                    log("panels \(trial.label) gateUp=\(gateUp) mismatch")
+                    return winner
+                }
+            }
+            let r = try coldRace(pairs: 24, cutoff: 0.99) { useAlt in
+                promptLike.map { (useAlt ? trial : winner).project($0.x, $0.sorted, $0.rowMap) }
+            }
+            log(String(format: "panels %@ vs %@ gateUp=%@ ratio=%.4f", trial.label, winner.label, "\(gateUp)", r.ratio))
+            return r.won ? trial : winner
+        }
         let formats: [Bool] = panelsMode == "sb20" ? [true] : (panelsMode == "race" ? [false, true] : [false])
         var best: Panel?
         for sb20 in formats {
@@ -1551,9 +1595,12 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                             // candidate is here and the races below decide as before.
                             if pinDownPanel, !gateUp, candidate.label == "bn64-gx384-a1-b0" {
                                 log("panels \(candidate.label) gateUp=false bit-exact, pinned")
-                                return candidate
+                                return try ordered(candidate)
                             }
                             var winner = candidate
+                            let onPrompt = gateUp && racePanelOnPrompt
+                            let raced = onPrompt ? promptLike : timed
+                            let racePairs = onPrompt ? 24 : 12
                             func checkExact(_ p: Panel) throws -> Bool {
                                 for (pr, want) in zip(probes, reference) {
                                     let got = p.project(pr.x, pr.sorted, pr.rowMap)
@@ -1567,9 +1614,9 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                                     bank: bank, data: data, meta: meta, gateUp: gateUp,
                                     ahead: winner.ahead, bytePairs: bytePairs, bn256: false, gx: gx)
                                 if try checkExact(alt) {
-                                    let r = try coldRace(cutoff: 0.99) { useAlt in
+                                    let r = try coldRace(pairs: racePairs, cutoff: 0.99) { useAlt in
                                         let p = useAlt ? alt : winner
-                                        return timed.map { p.project($0.x, $0.sorted, $0.rowMap) }
+                                        return raced.map { p.project($0.x, $0.sorted, $0.rowMap) }
                                     }
                                     log(String(
                                         format: "panels %@ gx=%d vs gx=%d gateUp=%@ ratio=%.4f",
@@ -1582,9 +1629,9 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                                     bank: bank, data: data, meta: meta, gateUp: gateUp,
                                     ahead: ahead, bytePairs: bytePairs, bn256: false, gx: winner.gx)
                                 if try checkExact(alt) {
-                                    let r = try coldRace(cutoff: 0.99) { useAlt in
+                                    let r = try coldRace(pairs: racePairs, cutoff: 0.99) { useAlt in
                                         let p = useAlt ? alt : winner
-                                        return timed.map { p.project($0.x, $0.sorted, $0.rowMap) }
+                                        return raced.map { p.project($0.x, $0.sorted, $0.rowMap) }
                                     }
                                     log(String(
                                         format: "panels %@ gx=%d vs %@ gateUp=%@ ratio=%.4f",
@@ -1600,9 +1647,9 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                                     ahead: winner.ahead, bytePairs: true, bn256: false,
                                     gx: winner.gx)
                                 if try checkExact(alt) {
-                                    let r = try coldRace(cutoff: 0.99) { useAlt in
+                                    let r = try coldRace(pairs: racePairs, cutoff: 0.99) { useAlt in
                                         let p = useAlt ? alt : winner
-                                        return timed.map { p.project($0.x, $0.sorted, $0.rowMap) }
+                                        return raced.map { p.project($0.x, $0.sorted, $0.rowMap) }
                                     }
                                     log(String(
                                         format: "panels %@ gx=%d vs %@ gateUp=%@ ratio=%.4f",
@@ -1661,6 +1708,7 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                                     if r.won { winner = trial }
                                 }
                             }
+                            winner = try ordered(winner)
                             log("panels \(winner.label) gx=\(winner.gx) gateUp=\(gateUp) forced")
                             return winner
                         }
@@ -1728,6 +1776,7 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                         panel.fractional = (try? withError { try supportsFractions(bank) }) == true
                     }
                 }
+                panel.tilesFirst = winner.tilesFirst
                 if gateUp { layer.promptPanels.up = panel } else { layer.promptPanels.down = panel }
                 installed += 1
             }

@@ -1240,12 +1240,17 @@ extension Qwen4ExpPairExperts {
                             return sf(a)
                         })
                     if let route = Qwen4ExpWideGroupFront.served(rows: rows)?.accel?.route {
-                        Qwen4ExpWideGroupTail.accelerate(experts, rows: rows, cut: route, tables: &accelTailTables)
+                        // The tail's cut: the front's own launch when the two are the same.
+                        let own = Qwen4ExpAccelFront.tailCut == Qwen4ExpAccelFront.frontCut
+                            ? nil : Qwen4ExpAccelFront.routeLaunch(rows: rows, Qwen4ExpAccelFront.tailCut)
+                        Qwen4ExpWideGroupTail.accelerate(experts, rows: rows, cut: own ?? route, tables: &accelTailTables)
+                        if Qwen4ExpWideGroupTail.served(rows: rows)?.accel != nil { Qwen4ExpWideGroupFront.setTailRoute(own, rows: rows) }
                     }
                     if Qwen4ExpWideGroupFront.served(rows: rows) != nil {
                         for l in model.layers { l.wideExperts.reset(windows: n) }
                         var groupedOK = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
                         if !groupedOK, Qwen4ExpWideGroupTail.dropAccel(rows: rows) {
+                            Qwen4ExpWideGroupFront.setTailRoute(nil, rows: rows)
                             for l in model.layers { l.wideExperts.reset(windows: n) }
                             groupedOK = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
                         }
