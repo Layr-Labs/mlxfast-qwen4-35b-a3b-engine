@@ -148,61 +148,61 @@ enum Qwen4ExpWideRMSNorm {
         inputNames: ["x", "w", "eps"],
         outputNames: ["y"],
         source: """
-            constexpr int N_READS = 4;
-            constexpr int NS = TG / 32;
-            constexpr int BLOCKS = D / (TG * N_READS);
-            constexpr int PER_THREAD = BLOCKS * N_READS;
-            threadgroup float partials[NS];
-            const uint lane = thread_index_in_simdgroup;
-            const uint v = simdgroup_index_in_threadgroup;
-            const uint row = threadgroup_position_in_grid.z;
-            const int64_t base = elem_to_loc(int64_t(row) * D, x_shape, x_strides, x_ndim);
-            const int64_t step = x_strides[x_ndim - 1];
-            const int t = int(v) * 32 + int(lane);
-            float values[PER_THREAD];
-            float total = 0.0f;
-            {
-              #pragma clang fp reassociate(off)
-              #pragma clang fp contract(off)
-              for (int blk = 0; blk < BLOCKS; ++blk) {
-                for (int i = 0; i < N_READS; ++i) {
-                  const int idx = blk * TG * N_READS + t * N_READS + i;
-                  const float xv = static_cast<float>(x[base + idx * step]);
-                  values[blk * N_READS + i] = xv;
-                  const float squared = xv * xv;
-                  total = squared + total;
-                }
-              }
-              // `row_reduce_looped`'s aggregation over its one row.
-              total = 0.0f + total;
-            }
-            const float partial = simd_sum(total);
-            if (lane == 0) {
-              partials[v] = partial;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            // Every SIMD group sums the same NS partials in the same lanes.
-            const float sum = simd_sum(int(lane) < NS ? partials[lane] : 0.0f);
-            float inv;
-            {
-              #pragma clang fp reassociate(off)
-              #pragma clang fp contract(off)
-              const float mean = sum * (1.0f / float(D));
-              const float shifted = mean + eps[0];
-              inv = metal::precise::rsqrt(shifted);
-            }
-            {
-              #pragma clang fp reassociate(off)
-              #pragma clang fp contract(off)
-              for (int blk = 0; blk < BLOCKS; ++blk) {
-                for (int i = 0; i < N_READS; ++i) {
-                  const int idx = blk * TG * N_READS + t * N_READS + i;
-                  const float normed = values[blk * N_READS + i] * inv;
-                  const float scale = 1.0f + static_cast<float>(w[idx * w_strides[0]]);
-                  y[size_t(row) * D + idx] = static_cast<T>(normed * scale);
-                }
-              }
-            }
-            """,
+constexpr int N_READS = 4;
+constexpr int NS = TG / 32;
+constexpr int BLOCKS = D / (TG * N_READS);
+constexpr int PER_THREAD = BLOCKS * N_READS;
+threadgroup float partials[NS];
+const uint lane = thread_index_in_simdgroup;
+const uint v = simdgroup_index_in_threadgroup;
+const uint row = threadgroup_position_in_grid.z;
+const int64_t base = elem_to_loc(int64_t(row) * D, x_shape, x_strides, x_ndim);
+const int64_t step = x_strides[x_ndim - 1];
+const int t = int(v) * 32 + int(lane);
+float values[PER_THREAD];
+float total = 0.0f;
+{
+  #pragma clang fp reassociate(off)
+  #pragma clang fp contract(off)
+  for (int blk = 0; blk < BLOCKS; ++blk) {
+    for (int i = 0; i < N_READS; ++i) {
+      const int idx = blk * TG * N_READS + t * N_READS + i;
+      const float xv = static_cast<float>(x[base + idx * step]);
+      values[blk * N_READS + i] = xv;
+      const float squared = xv * xv;
+      total = squared + total;
+    }
+  }
+  // `row_reduce_looped`'s aggregation over its one row.
+  total = 0.0f + total;
+}
+const float partial = simd_sum(total);
+if (lane == 0) {
+  partials[v] = partial;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+// Every SIMD group sums the same NS partials in the same lanes.
+const float sum = simd_sum(int(lane) < NS ? partials[lane] : 0.0f);
+float inv;
+{
+  #pragma clang fp reassociate(off)
+  #pragma clang fp contract(off)
+  const float mean = sum * (1.0f / float(D));
+  const float shifted = mean + eps[0];
+  inv = metal::precise::rsqrt(shifted);
+}
+{
+  #pragma clang fp reassociate(off)
+  #pragma clang fp contract(off)
+  for (int blk = 0; blk < BLOCKS; ++blk) {
+    for (int i = 0; i < N_READS; ++i) {
+      const int idx = blk * TG * N_READS + t * N_READS + i;
+      const float normed = values[blk * N_READS + i] * inv;
+      const float scale = 1.0f + static_cast<float>(w[idx * w_strides[0]]);
+      y[size_t(row) * D + idx] = static_cast<T>(normed * scale);
+    }
+  }
+}
+""",
         ensureRowContiguous: false)
 }

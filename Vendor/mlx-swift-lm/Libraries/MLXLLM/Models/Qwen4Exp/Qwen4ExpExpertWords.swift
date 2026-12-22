@@ -155,115 +155,115 @@ extension Qwen4ExpExpertFront {
     }()
 
     private static let wordHeader = """
-        static_assert(alignof(packed_uint2) == 4, "scalar-aligned weight pairs");
+static_assert(alignof(packed_uint2) == 4, "scalar-aligned weight pairs");
 
-        // A SIMD group owns P gate rows and the matching P up rows. It needs
-        // no threadgroup exchange. The shared rows serve all W input tokens.
-        template <typename T, int BITS, int P, int ROWS, bool SHUFFLE>
-        inline void front_words(
-            const device T* x, const device uint* wg, const device T* sg, const device T* bg,
-            const device uint* wu, const device T* su, const device T* bu,
-            uint n, uint lane, device T* out) {
-          constexpr uint VPT = 64 / BITS;
-          constexpr uint GS = BITS == 4 ? 64 : 128;
-          constexpr uint GROUPS = 2048 / GS;
-          constexpr uint WORDS = 2048 * BITS / 32;
-          constexpr uint STRIPES = P * GROUPS / 32;
-          float acc[ROWS][2 * P] = {};
+// A SIMD group owns P gate rows and the matching P up rows. It needs
+// no threadgroup exchange. The shared rows serve all W input tokens.
+template <typename T, int BITS, int P, int ROWS, bool SHUFFLE>
+inline void front_words(
+    const device T* x, const device uint* wg, const device T* sg, const device T* bg,
+    const device uint* wu, const device T* su, const device T* bu,
+    uint n, uint lane, device T* out) {
+  constexpr uint VPT = 64 / BITS;
+  constexpr uint GS = BITS == 4 ? 64 : 128;
+  constexpr uint GROUPS = 2048 / GS;
+  constexpr uint WORDS = 2048 * BITS / 32;
+  constexpr uint STRIPES = P * GROUPS / 32;
+  float acc[ROWS][2 * P] = {};
 
-          // Optional distributed cache: a lane holds the original BF16 pair
-          // for one group per stripe. Each stripe spans one W4 or two W8 rows.
-          uint pairs[2][STRIPES];
-          if (SHUFFLE) {
-            #pragma unroll
-            for (uint j = 0; j < STRIPES; ++j) {
-              const uint i = n * GROUPS + 32 * j + lane;
-              pairs[0][j] = as_type<uint>(vec<T, 2>(sg[i], bg[i]));
-              pairs[1][j] = as_type<uint>(vec<T, 2>(su[i], bu[i]));
-            }
-          }
-          for (uint col = 0; col < 2048; col += 32 * VPT) {
-            uint2 words[2 * P];
-            float scales[2 * P], biases[2 * P];
-            #pragma unroll
-            for (uint r = 0; r < P; ++r) {
-              const uint w = (n + r) * WORDS + col * BITS / 32 + lane * 2;
-              words[r] = uint2(*(const device packed_uint2*)(wg + w));
-              words[P + r] = uint2(*(const device packed_uint2*)(wu + w));
-              const uint g = r * GROUPS + (col + lane * VPT) / GS;
-              if (SHUFFLE) {
-                const uint j = r * GROUPS / 32;
-                const auto gval = as_type<vec<T, 2>>(simd_shuffle(pairs[0][j], ushort(g % 32)));
-                scales[r] = float(gval.x); biases[r] = float(gval.y);
-                const auto uval = as_type<vec<T, 2>>(simd_shuffle(pairs[1][j], ushort(g % 32)));
-                scales[P + r] = float(uval.x); biases[P + r] = float(uval.y);
-              } else {
-                const uint i = n * GROUPS + g;
-                scales[r] = float(sg[i]); biases[r] = float(bg[i]);
-                scales[P + r] = float(su[i]); biases[P + r] = float(bu[i]);
-              }
-            }
-            #pragma unroll
-            for (uint t = 0; t < ROWS; ++t) {
-              float xv[VPT];
-              const device T* xp = x + t * 2048 + col + lane * VPT;
-              // Routed gate/up widens BEFORE the four-term activation sums.
-              const float sum = BITS == 4 ? dedup_stock_load_vector_4<T, VPT>(xp, xv)
-                                          : dedup_qmv_load_vector<T, VPT, 8>(xp, xv);
-              #pragma unroll
-              for (uint r = 0; r < 2 * P; ++r) {
-                acc[t][r] += dedup_qmv_qdot_bytes<VPT, BITS>(
-                    (const thread uint8_t*)&words[r], xv,
-                    scales[r], biases[r], sum);
-              }
-            }
-          }
-          #pragma unroll
-          for (uint t = 0; t < ROWS; ++t) {
-            #pragma unroll
-            for (uint r = 0; r < P; ++r) {
-              const T g = T(simd_sum(acc[t][r]));
-              const T u = T(simd_sum(acc[t][P + r]));
-              if (lane == 0) {
-                const T a = g * DedupSharedSigmoid()(g);
-                out[t * 512 + n + r] = a * u;
-              }
-            }
-          }
-        }
-        """
+  // Optional distributed cache: a lane holds the original BF16 pair
+  // for one group per stripe. Each stripe spans one W4 or two W8 rows.
+  uint pairs[2][STRIPES];
+  if (SHUFFLE) {
+    #pragma unroll
+    for (uint j = 0; j < STRIPES; ++j) {
+      const uint i = n * GROUPS + 32 * j + lane;
+      pairs[0][j] = as_type<uint>(vec<T, 2>(sg[i], bg[i]));
+      pairs[1][j] = as_type<uint>(vec<T, 2>(su[i], bu[i]));
+    }
+  }
+  for (uint col = 0; col < 2048; col += 32 * VPT) {
+    uint2 words[2 * P];
+    float scales[2 * P], biases[2 * P];
+    #pragma unroll
+    for (uint r = 0; r < P; ++r) {
+      const uint w = (n + r) * WORDS + col * BITS / 32 + lane * 2;
+      words[r] = uint2(*(const device packed_uint2*)(wg + w));
+      words[P + r] = uint2(*(const device packed_uint2*)(wu + w));
+      const uint g = r * GROUPS + (col + lane * VPT) / GS;
+      if (SHUFFLE) {
+        const uint j = r * GROUPS / 32;
+        const auto gval = as_type<vec<T, 2>>(simd_shuffle(pairs[0][j], ushort(g % 32)));
+        scales[r] = float(gval.x); biases[r] = float(gval.y);
+        const auto uval = as_type<vec<T, 2>>(simd_shuffle(pairs[1][j], ushort(g % 32)));
+        scales[P + r] = float(uval.x); biases[P + r] = float(uval.y);
+      } else {
+        const uint i = n * GROUPS + g;
+        scales[r] = float(sg[i]); biases[r] = float(bg[i]);
+        scales[P + r] = float(su[i]); biases[P + r] = float(bu[i]);
+      }
+    }
+    #pragma unroll
+    for (uint t = 0; t < ROWS; ++t) {
+      float xv[VPT];
+      const device T* xp = x + t * 2048 + col + lane * VPT;
+      // Routed gate/up widens BEFORE the four-term activation sums.
+      const float sum = BITS == 4 ? dedup_stock_load_vector_4<T, VPT>(xp, xv)
+                                  : dedup_qmv_load_vector<T, VPT, 8>(xp, xv);
+      #pragma unroll
+      for (uint r = 0; r < 2 * P; ++r) {
+        acc[t][r] += dedup_qmv_qdot_bytes<VPT, BITS>(
+            (const thread uint8_t*)&words[r], xv,
+            scales[r], biases[r], sum);
+      }
+    }
+  }
+  #pragma unroll
+  for (uint t = 0; t < ROWS; ++t) {
+    #pragma unroll
+    for (uint r = 0; r < P; ++r) {
+      const T g = T(simd_sum(acc[t][r]));
+      const T u = T(simd_sum(acc[t][P + r]));
+      if (lane == 0) {
+        const T a = g * DedupSharedSigmoid()(g);
+        out[t * 512 + n + r] = a * u;
+      }
+    }
+  }
+}
+"""
 
     private static let wordSource = """
-        const uint lane = thread_index_in_simdgroup;
-        const uint sg = simdgroup_index_in_threadgroup;
-        const uint task = threadgroup_position_in_grid.z;
-        if (task < 128) {
-          front_words<T, 8, 2, W, SHUFFLE>(
-              x, w_g, s_g, b_g, w_u, s_u, b_u, task * 4 + sg * 2, lane, y);
-        } else if (task == 128) {
-          // The single shared gate logit has one pack per lane, not two.
-          for (uint t = sg; t < W; t += 2) {
-            float acc = 0.0f;
-            for (uint col = lane * 4; col < 2048; col += 128) {
-              float xv[4];
-              const float sum = dedup_qmv_load_vector<T, 4, 8>(x + t * 2048 + col, xv);
-              const uint word = w_l[col / 4];
-              acc += dedup_qmv_qdot_bytes<4, 8>(
-                  (const thread uint8_t*)&word, xv, float(s_l[col / 64]), float(b_l[col / 64]), sum);
-            }
-            const T value = T(simd_sum(acc));
-            if (lane == 0) yl[t] = value;
-          }
-        } else {
-          // Visit the same output tile across all slots before advancing.
-          const uint slot = (task - 129) % (8 * W);
-          const uint n = (task - 129) / (8 * W) * 8 + sg * 4;
-          const uint base = idx[slot] * 1024;
-          front_words<T, 4, 4, 1, SHUFFLE>(
-              x + (slot / 8) * 2048,
-              w_r + base * 256, s_r + base * 32, b_r + base * 32,
-              w_r + (base + 512) * 256, s_r + (base + 512) * 32, b_r + (base + 512) * 32,
-              n, lane, yr + slot * 512);
-        }
-        """
+const uint lane = thread_index_in_simdgroup;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint task = threadgroup_position_in_grid.z;
+if (task < 128) {
+  front_words<T, 8, 2, W, SHUFFLE>(
+      x, w_g, s_g, b_g, w_u, s_u, b_u, task * 4 + sg * 2, lane, y);
+} else if (task == 128) {
+  // The single shared gate logit has one pack per lane, not two.
+  for (uint t = sg; t < W; t += 2) {
+    float acc = 0.0f;
+    for (uint col = lane * 4; col < 2048; col += 128) {
+      float xv[4];
+      const float sum = dedup_qmv_load_vector<T, 4, 8>(x + t * 2048 + col, xv);
+      const uint word = w_l[col / 4];
+      acc += dedup_qmv_qdot_bytes<4, 8>(
+          (const thread uint8_t*)&word, xv, float(s_l[col / 64]), float(b_l[col / 64]), sum);
+    }
+    const T value = T(simd_sum(acc));
+    if (lane == 0) yl[t] = value;
+  }
+} else {
+  // Visit the same output tile across all slots before advancing.
+  const uint slot = (task - 129) % (8 * W);
+  const uint n = (task - 129) / (8 * W) * 8 + sg * 4;
+  const uint base = idx[slot] * 1024;
+  front_words<T, 4, 4, 1, SHUFFLE>(
+      x + (slot / 8) * 2048,
+      w_r + base * 256, s_r + base * 32, b_r + base * 32,
+      w_r + (base + 512) * 256, s_r + (base + 512) * 32, b_r + (base + 512) * 32,
+      n, lane, yr + slot * 512);
+}
+"""
 }

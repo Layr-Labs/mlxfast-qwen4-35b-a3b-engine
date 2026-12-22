@@ -902,21 +902,21 @@ struct Qwen4ExpDraftListQMV {
     private static func rescoreProbTail(_ confMode: RescoreConfMode, customConf: Bool) -> String {
         guard customConf else { return "" }
         let p4Flip = """
-          if (bi > 0u && tg_win_enc >= 0x80000000u && tg_peak > -metal::numeric_limits<float>::max()
-              && !metal::isinf(tg_peak) && metal::isfinite(tg_lse)) {
-            prob = metal::precise::exp(uniq_p4[bi] - tg_lse);
-          }
-        """
+  if (bi > 0u && tg_win_enc >= 0x80000000u && tg_peak > -metal::numeric_limits<float>::max()
+      && !metal::isinf(tg_peak) && metal::isfinite(tg_lse)) {
+    prob = metal::precise::exp(uniq_p4[bi] - tg_lse);
+  }
+"""
         let p6Bound = """
-          if (!metal::isnan(bv) && tg_win_enc >= 0x80000000u) {
-            float l6s = 0.0f;
-            for (uint i = 0u; i < nu; ++i) {
-              const float v = cand_scores[i];
-              l6s += (v == bv) ? 1.0f : metal::precise::exp(v - bv);
-            }
-            prob = metal::min(prob, 1.0f / l6s);
-          }
-        """
+  if (!metal::isnan(bv) && tg_win_enc >= 0x80000000u) {
+    float l6s = 0.0f;
+    for (uint i = 0u; i < nu; ++i) {
+      const float v = cand_scores[i];
+      l6s += (v == bv) ? 1.0f : metal::precise::exp(v - bv);
+    }
+    prob = metal::min(prob, 1.0f / l6s);
+  }
+"""
         switch confMode {
         case .stock: return ""
         case .flipP4: return "  float prob = tg_p4;\n\(p4Flip)  probability[0] = prob;"
@@ -1369,40 +1369,40 @@ if (sg == 0u && lane == 0u) {
     }
 
     private static let fusedDot4 = """
-        float accum = 0.0f;
-        _Pragma("clang loop unroll(full)")
-        for (int i = 0; i < 4; ++i)
-          accum += (xt[4*i] * (ws[i] & 0x000f) + xt[4*i+1] * (ws[i] & 0x00f0)
-                + xt[4*i+2] * (ws[i] & 0x0f00) + xt[4*i+3] * (ws[i] & 0xf000));
-        result[r] += s * accum + sum * b;
-        """
+float accum = 0.0f;
+_Pragma("clang loop unroll(full)")
+for (int i = 0; i < 4; ++i)
+  accum += (xt[4*i] * (ws[i] & 0x000f) + xt[4*i+1] * (ws[i] & 0x00f0)
+        + xt[4*i+2] * (ws[i] & 0x0f00) + xt[4*i+3] * (ws[i] & 0xf000));
+result[r] += s * accum + sum * b;
+"""
 
     private static func fusedTileReduce(tailGuard: Bool, confidence: Bool) -> String {
         let g = tailGuard ? "if (off + r < cnt) " : ""
         let gate = confidence
             ? """
-            if (sm > 0.0f && prev != pk) sm *= metal::fast::exp(prev - pk);
-            _Pragma("clang loop unroll(full)")
-            for (uint r = 0; r < 4; ++r) { \(g)sm += metal::fast::exp(vals[r] - pk); }
-            """ : ""
+if (sm > 0.0f && prev != pk) sm *= metal::fast::exp(prev - pk);
+_Pragma("clang loop unroll(full)")
+for (uint r = 0; r < 4; ++r) { \(g)sm += metal::fast::exp(vals[r] - pk); }
+""" : ""
         return """
-        float vals[4];
-        _Pragma("clang loop unroll(full)")
-        for (uint r = 0; r < 4; ++r) vals[r] = float(T(simd_sum(result[r])));
-        if (lane == 0) {
-          const float prev = pk;
-          _Pragma("clang loop unroll(full)")
-          for (uint r = 0; r < 4; ++r) {
-            \(g){
-              const float v = vals[r]; const uint c = base + r;
-              if (col == 0xffffffffu) col = c;
-              if (metal::isnan(v)) nanC = metal::min(nanC, c);
-              if (pk < v) { pk = v; col = c; }
-            }
-          }
-          \(gate)
-        }
-        """
+float vals[4];
+_Pragma("clang loop unroll(full)")
+for (uint r = 0; r < 4; ++r) vals[r] = float(T(simd_sum(result[r])));
+if (lane == 0) {
+  const float prev = pk;
+  _Pragma("clang loop unroll(full)")
+  for (uint r = 0; r < 4; ++r) {
+    \(g){
+      const float v = vals[r]; const uint c = base + r;
+      if (col == 0xffffffffu) col = c;
+      if (metal::isnan(v)) nanC = metal::min(nanC, c);
+      if (pk < v) { pk = v; col = c; }
+    }
+  }
+  \(gate)
+}
+"""
     }
 
     private static func fusedPartialSource(
@@ -1412,33 +1412,33 @@ if (sg == 0u && lane == 0u) {
             ? "const uint off = (tgBase - uint(PREFIX)) + simd * 4u;\n          if (off < cnt) {"
             : "for (uint tile = 0; tile < 2u; ++tile) {\n            const uint off = tile * 32u + simd * 4u;\n            if (off >= cnt) break;"
         let tail = listed ? """
-        } else {
-          const uint cnt = uint(entries[0]);
-          \(tailLoopHead)
-            const uint base = uint(PREFIX) + off;
-            uint4 rows;
-            _Pragma("clang loop unroll(full)")
-            for (uint r = 0; r < 4; ++r) rows[r] = metal::min(uint(entries[1u + off + r]), uint(MAX_ROW));
-            float result[4] = {};
-            _Pragma("clang loop unroll(disable)")
-            for (uint k = 0; k < 4; ++k) {
-              const uint grp = k * 8u + lane / 4u;
-              const float sum = tg_x[k][16][lane];
-              float xt[16];
-              _Pragma("clang loop unroll(full)")
-              for (int i = 0; i < 16; ++i) xt[i] = tg_x[k][i][lane];
-              _Pragma("clang loop unroll(disable)")
-              for (uint r = 0; r < 4; ++r) {
-                const ushort4 ws = as_type<ushort4>(uint2(*(const device packed_uint2*)(w + rows[r] * 256u + k * 64u + lane * 2u)));
-                const uint idx = rows[r] * 32u + grp;
-                const float s = float(scales[idx]), b = float(biases[idx]);
-                \(fusedDot4)
-              }
-            }
-            \(fusedTileReduce(tailGuard: true, confidence: confidence))
-          }
-        }
-        """ : "}"
+} else {
+  const uint cnt = uint(entries[0]);
+  \(tailLoopHead)
+    const uint base = uint(PREFIX) + off;
+    uint4 rows;
+    _Pragma("clang loop unroll(full)")
+    for (uint r = 0; r < 4; ++r) rows[r] = metal::min(uint(entries[1u + off + r]), uint(MAX_ROW));
+    float result[4] = {};
+    _Pragma("clang loop unroll(disable)")
+    for (uint k = 0; k < 4; ++k) {
+      const uint grp = k * 8u + lane / 4u;
+      const float sum = tg_x[k][16][lane];
+      float xt[16];
+      _Pragma("clang loop unroll(full)")
+      for (int i = 0; i < 16; ++i) xt[i] = tg_x[k][i][lane];
+      _Pragma("clang loop unroll(disable)")
+      for (uint r = 0; r < 4; ++r) {
+        const ushort4 ws = as_type<ushort4>(uint2(*(const device packed_uint2*)(w + rows[r] * 256u + k * 64u + lane * 2u)));
+        const uint idx = rows[r] * 32u + grp;
+        const float s = float(scales[idx]), b = float(biases[idx]);
+        \(fusedDot4)
+      }
+    }
+    \(fusedTileReduce(tailGuard: true, confidence: confidence))
+  }
+}
+""" : "}"
         let prefixCore = sb20 ? """
 const device uint4* pBase = ((const device uint4*)panel) + size_t(base >> 2) * 256u;
 const device uint* sBase = sb_pkts + size_t(base >> 2) * 80u;
@@ -1513,53 +1513,53 @@ for (uint k = 0; k < 4; ++k) {
             ? "const float s = lane < 8u ? tg_sum[lane] : 0.0f;\nconst float tgSum = simd_sum(s > 0.0f ? (p == tgPeak ? s : s * metal::fast::exp(p - tgPeak)) : 0.0f);"
             : ""
         return """
-        threadgroup float tg_x[4][17][32], tg_peak[8];
-        threadgroup uint tg_best[8];
-        \(confidence ? "threadgroup float tg_sum[8];" : "")
-        const uint lane = thread_index_in_simdgroup, simd = simdgroup_index_in_threadgroup;
-        if (simd < 4u) {
-          const device T* v = x + simd * 512u + lane * 16u;
-          float sum = 0.0f;
-          _Pragma("clang loop unroll(full)")
-          for (int i = 0; i < 16; i += 4) {
-            sum += float(v[i]) + float(v[i+1]) + float(v[i+2]) + float(v[i+3]);
-            tg_x[simd][i][lane] = float(v[i]); tg_x[simd][i+1][lane] = float(v[i+1]) / 16.0f;
-            tg_x[simd][i+2][lane] = float(v[i+2]) / 256.0f; tg_x[simd][i+3][lane] = float(v[i+3]) / 4096.0f;
-          }
-          tg_x[simd][16][lane] = sum;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint tgIdx = threadgroup_position_in_grid.z, tgBase = tgIdx * (uint(TILES_PER_TG) * 32u);
-        float pk = -metal::numeric_limits<float>::max();
-        uint col = 0xffffffffu, nanC = 0xffffffffu;
-        \(confidence ? "float sm = 0.0f;" : "")
-        \(listed ? "if (tgBase < uint(PREFIX)) {" : "{")
-          \(prefixBody)
-        \(tail)
-        if (lane == 0) {
-          const uint best = metal::min(nanC, col != 0xffffffffu ? (0x80000000u | col) : 0xffffffffu);
-          tg_peak[simd] = pk;
-          tg_best[simd] = best;
-          \(writeCand)
-          \(confidence ? "tg_sum[simd] = sm;" : "")
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (simd == 0) {
-          const float p = lane < 8u ? tg_peak[lane] : -metal::numeric_limits<float>::max();
-          const float tgPeak = simd_max(p);
-          uint cand = 0xffffffffu;
-          if (lane < 8u) {
-            const uint b = tg_best[lane];
-            if (b < 0x80000000u || (b != 0xffffffffu && p == tgPeak)) cand = b;
-          }
-          const uint tgBest = simd_min(cand);
-          \(rSum)
-          if (lane == 0) {
-            out_peak[tgIdx] = tgPeak; out_best[tgIdx] = tgBest;
-            \(confidence ? "out_sum[tgIdx] = tgSum;" : "")
-          }
-        }
-        """
+threadgroup float tg_x[4][17][32], tg_peak[8];
+threadgroup uint tg_best[8];
+\(confidence ? "threadgroup float tg_sum[8];" : "")
+const uint lane = thread_index_in_simdgroup, simd = simdgroup_index_in_threadgroup;
+if (simd < 4u) {
+  const device T* v = x + simd * 512u + lane * 16u;
+  float sum = 0.0f;
+  _Pragma("clang loop unroll(full)")
+  for (int i = 0; i < 16; i += 4) {
+    sum += float(v[i]) + float(v[i+1]) + float(v[i+2]) + float(v[i+3]);
+    tg_x[simd][i][lane] = float(v[i]); tg_x[simd][i+1][lane] = float(v[i+1]) / 16.0f;
+    tg_x[simd][i+2][lane] = float(v[i+2]) / 256.0f; tg_x[simd][i+3][lane] = float(v[i+3]) / 4096.0f;
+  }
+  tg_x[simd][16][lane] = sum;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+const uint tgIdx = threadgroup_position_in_grid.z, tgBase = tgIdx * (uint(TILES_PER_TG) * 32u);
+float pk = -metal::numeric_limits<float>::max();
+uint col = 0xffffffffu, nanC = 0xffffffffu;
+\(confidence ? "float sm = 0.0f;" : "")
+\(listed ? "if (tgBase < uint(PREFIX)) {" : "{")
+  \(prefixBody)
+\(tail)
+if (lane == 0) {
+  const uint best = metal::min(nanC, col != 0xffffffffu ? (0x80000000u | col) : 0xffffffffu);
+  tg_peak[simd] = pk;
+  tg_best[simd] = best;
+  \(writeCand)
+  \(confidence ? "tg_sum[simd] = sm;" : "")
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (simd == 0) {
+  const float p = lane < 8u ? tg_peak[lane] : -metal::numeric_limits<float>::max();
+  const float tgPeak = simd_max(p);
+  uint cand = 0xffffffffu;
+  if (lane < 8u) {
+    const uint b = tg_best[lane];
+    if (b < 0x80000000u || (b != 0xffffffffu && p == tgPeak)) cand = b;
+  }
+  const uint tgBest = simd_min(cand);
+  \(rSum)
+  if (lane == 0) {
+    out_peak[tgIdx] = tgPeak; out_best[tgIdx] = tgBest;
+    \(confidence ? "out_sum[tgIdx] = tgSum;" : "")
+  }
+}
+"""
     }
 
     private static func fusedFinishBody(
@@ -1568,27 +1568,27 @@ for (uint k = 0; k < 4; ++k) {
     ) -> String {
         let tok = mapColExpr("c", dest: dest, listed: listed)
         let conf = confidence ? """
-        float sum = 0.0f;
-        for (uint i = lane; i < uint(PARTS); i += 32u) {
-          const float s = out_sum[i];
-          if (s > 0.0f) { const float p = out_peak[i]; sum += p == peak ? s : s * metal::fast::exp(p - peak); }
-        }
-        sum = simd_sum(sum);
-        \(probFinalExpr(saveState: saveState, savePeak0: savePeak0))
-        """ : ""
+float sum = 0.0f;
+for (uint i = lane; i < uint(PARTS); i += 32u) {
+  const float s = out_sum[i];
+  if (s > 0.0f) { const float p = out_peak[i]; sum += p == peak ? s : s * metal::fast::exp(p - peak); }
+}
+sum = simd_sum(sum);
+\(probFinalExpr(saveState: saveState, savePeak0: savePeak0))
+""" : ""
         return """
-        float peak = -metal::numeric_limits<float>::max();
-        for (uint i = lane; i < uint(PARTS); i += 32u) peak = metal::max(peak, out_peak[i]);
-        peak = simd_max(peak);
-        uint winner = 0xffffffffu;
-        for (uint i = lane; i < uint(PARTS); i += 32u) {
-          const uint b = out_best[i];
-          if (b < 0x80000000u || (b != 0xffffffffu && out_peak[i] == peak)) winner = metal::min(winner, b);
-        }
-        winner = simd_min(winner);
-        if (lane == 0) { const uint c = winner & 0x7fffffffu; \(tok) }
-        \(conf)
-        """
+float peak = -metal::numeric_limits<float>::max();
+for (uint i = lane; i < uint(PARTS); i += 32u) peak = metal::max(peak, out_peak[i]);
+peak = simd_max(peak);
+uint winner = 0xffffffffu;
+for (uint i = lane; i < uint(PARTS); i += 32u) {
+  const uint b = out_best[i];
+  if (b < 0x80000000u || (b != 0xffffffffu && out_peak[i] == peak)) winner = metal::min(winner, b);
+}
+winner = simd_min(winner);
+if (lane == 0) { const uint c = winner & 0x7fffffffu; \(tok) }
+\(conf)
+"""
     }
 
     private static func fusedFinishSource(listed: Bool, confidence: Bool) -> String {
@@ -1636,135 +1636,135 @@ for (uint k = 0; k < 4; ++k) {
     }
 
     private static let stagedSetup = """
-        threadgroup float tg_x[4][17][32];
-        const uint lane = thread_index_in_simdgroup;
-        const uint simd = simdgroup_index_in_threadgroup;
-        if (simd < 4u) {
-          const device T* v = x + simd * 512 + lane * 16;
-          float sum = 0;
-          _Pragma("clang loop unroll(full)")
-          for (int i = 0; i < 16; i += 4) {
-            sum += float(v[i]) + float(v[i + 1]) + float(v[i + 2]) + float(v[i + 3]);
-            tg_x[simd][i][lane] = v[i];
-            tg_x[simd][i + 1][lane] = v[i + 1] / 16.0f;
-            tg_x[simd][i + 2][lane] = v[i + 2] / 256.0f;
-            tg_x[simd][i + 3][lane] = v[i + 3] / 4096.0f;
-          }
-          tg_x[simd][16][lane] = sum;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint first = threadgroup_position_in_grid.z * 32 + simd * 4;
-        uint4 rows = uint4(first, first + 1, first + 2, first + 3);
-        device T* dst = prefix;
-        uint offset = first;
-        """
+threadgroup float tg_x[4][17][32];
+const uint lane = thread_index_in_simdgroup;
+const uint simd = simdgroup_index_in_threadgroup;
+if (simd < 4u) {
+  const device T* v = x + simd * 512 + lane * 16;
+  float sum = 0;
+  _Pragma("clang loop unroll(full)")
+  for (int i = 0; i < 16; i += 4) {
+    sum += float(v[i]) + float(v[i + 1]) + float(v[i + 2]) + float(v[i + 3]);
+    tg_x[simd][i][lane] = v[i];
+    tg_x[simd][i + 1][lane] = v[i + 1] / 16.0f;
+    tg_x[simd][i + 2][lane] = v[i + 2] / 256.0f;
+    tg_x[simd][i + 3][lane] = v[i + 3] / 4096.0f;
+  }
+  tg_x[simd][16][lane] = sum;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+const uint first = threadgroup_position_in_grid.z * 32 + simd * 4;
+uint4 rows = uint4(first, first + 1, first + 2, first + 3);
+device T* dst = prefix;
+uint offset = first;
+"""
 
     private static let stagedLoop = """
-        float result[4] = {};
-        for (uint k = 0; k < 4; ++k) {
-          const uint group = k * 8 + lane / 4;
-        """
+float result[4] = {};
+for (uint k = 0; k < 4; ++k) {
+  const uint group = k * 8 + lane / 4;
+"""
 
     private static let stagedDot = """
-          const float sum = tg_x[k][16][lane];
-          _Pragma("clang loop unroll(full)")
-          for (uint r = 0; r < 4; ++r) {
-            const uint wi = rows[r] * 256 + k * 64 + lane * 2;
-            const ushort4 ws = as_type<ushort4>(uint2(*(const device packed_uint2*)(w + wi)));
-            const ushort2 pair = as_type<ushort2>(sb[r]);
-            const float s = float(as_type<T>(pair.x));
-            const float b = float(as_type<T>(pair.y));
-            float accum = 0;
-            _Pragma("clang loop unroll(full)")
-            for (int i = 0; i < 4; ++i) {
-              accum += (tg_x[k][4*i][lane] * (ws[i] & 0x000f)
-                    + tg_x[k][4*i+1][lane] * (ws[i] & 0x00f0)
-                    + tg_x[k][4*i+2][lane] * (ws[i] & 0x0f00)
-                    + tg_x[k][4*i+3][lane] * (ws[i] & 0xf000));
-            }
-            result[r] += s * accum + sum * b;
-          }
-        }
-        _Pragma("clang loop unroll(full)")
-        for (uint r = 0; r < 4; ++r) {
-          const float value = simd_sum(result[r]);
-          if (lane == 0) dst[offset + r] = T(value);
-        }
-        """
+  const float sum = tg_x[k][16][lane];
+  _Pragma("clang loop unroll(full)")
+  for (uint r = 0; r < 4; ++r) {
+    const uint wi = rows[r] * 256 + k * 64 + lane * 2;
+    const ushort4 ws = as_type<ushort4>(uint2(*(const device packed_uint2*)(w + wi)));
+    const ushort2 pair = as_type<ushort2>(sb[r]);
+    const float s = float(as_type<T>(pair.x));
+    const float b = float(as_type<T>(pair.y));
+    float accum = 0;
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < 4; ++i) {
+      accum += (tg_x[k][4*i][lane] * (ws[i] & 0x000f)
+            + tg_x[k][4*i+1][lane] * (ws[i] & 0x00f0)
+            + tg_x[k][4*i+2][lane] * (ws[i] & 0x0f00)
+            + tg_x[k][4*i+3][lane] * (ws[i] & 0xf000));
+    }
+    result[r] += s * accum + sum * b;
+  }
+}
+_Pragma("clang loop unroll(full)")
+for (uint r = 0; r < 4; ++r) {
+  const float value = simd_sum(result[r]);
+  if (lane == 0) dst[offset + r] = T(value);
+}
+"""
 
     private static let setup = """
-        const uint lane = thread_index_in_simdgroup;
-        const uint first = threadgroup_position_in_grid.z * 8 + simdgroup_index_in_threadgroup * 4;
-        uint4 rows = uint4(first, first + 1, first + 2, first + 3);
-        device T* dst = prefix;
-        uint offset = first;
-        """
+const uint lane = thread_index_in_simdgroup;
+const uint first = threadgroup_position_in_grid.z * 8 + simdgroup_index_in_threadgroup * 4;
+uint4 rows = uint4(first, first + 1, first + 2, first + 3);
+device T* dst = prefix;
+uint offset = first;
+"""
 
     private static let selectRows = """
-        if (first >= 49152u) {
-          dst = tail;
-          offset -= 49152u;
-          for (uint r = 0; r < 4; ++r) {
-            rows[r] = metal::min(uint(entries[1 + offset + r]), uint(MAX_ROW));
-          }
-        }
-        """
+if (first >= 49152u) {
+  dst = tail;
+  offset -= 49152u;
+  for (uint r = 0; r < 4; ++r) {
+    rows[r] = metal::min(uint(entries[1 + offset + r]), uint(MAX_ROW));
+  }
+}
+"""
 
     private static let loop = """
-        float result[4] = {};
-        for (uint k = 0; k < 4; ++k) {
-          const uint group = k * 8 + lane / 4;
-        """
+float result[4] = {};
+for (uint k = 0; k < 4; ++k) {
+  const uint group = k * 8 + lane / 4;
+"""
 
     private static let prefixFactors = """
-          const uint4 sb = ((const device uint4*)pairs)[first / 4 * 32 + group];
-        """
+  const uint4 sb = ((const device uint4*)pairs)[first / 4 * 32 + group];
+"""
 
     private static let listedFactors = """
-          uint4 sb;
-          if (first < 49152u) {
-            sb = ((const device uint4*)pairs)[first / 4 * 32 + group];
-          } else {
-            _Pragma("clang loop unroll(full)")
-            for (uint r = 0; r < 4; ++r) {
-              const uint i = rows[r] * 32 + group;
-              sb[r] = as_type<uint>(ushort2(as_type<ushort>(scales[i]), as_type<ushort>(biases[i])));
-            }
-          }
-        """
+  uint4 sb;
+  if (first < 49152u) {
+    sb = ((const device uint4*)pairs)[first / 4 * 32 + group];
+  } else {
+    _Pragma("clang loop unroll(full)")
+    for (uint r = 0; r < 4; ++r) {
+      const uint i = rows[r] * 32 + group;
+      sb[r] = as_type<uint>(ushort2(as_type<ushort>(scales[i]), as_type<ushort>(biases[i])));
+    }
+  }
+"""
 
     private static let dot = """
-          const device T* v = x + k * 512 + lane * 16;
-          float xt[16];
-          float sum = 0;
-          _Pragma("clang loop unroll(full)")
-          for (int i = 0; i < 16; i += 4) {
-            sum += float(v[i]) + float(v[i + 1]) + float(v[i + 2]) + float(v[i + 3]);
-            xt[i] = v[i];
-            xt[i + 1] = v[i + 1] / 16.0f;
-            xt[i + 2] = v[i + 2] / 256.0f;
-            xt[i + 3] = v[i + 3] / 4096.0f;
-          }
-          _Pragma("clang loop unroll(full)")
-          for (uint r = 0; r < 4; ++r) {
-            const uint wi = rows[r] * 256 + k * 64 + lane * 2;
-            const ushort4 ws = as_type<ushort4>(uint2(*(const device packed_uint2*)(w + wi)));
-            const ushort2 pair = as_type<ushort2>(sb[r]);
-            const float s = float(as_type<T>(pair.x));
-            const float b = float(as_type<T>(pair.y));
-            float accum = 0;
-            _Pragma("clang loop unroll(full)")
-            for (int i = 0; i < 4; ++i) {
-              accum += (xt[4*i] * (ws[i] & 0x000f) + xt[4*i+1] * (ws[i] & 0x00f0)
-                    + xt[4*i+2] * (ws[i] & 0x0f00) + xt[4*i+3] * (ws[i] & 0xf000));
-            }
-            result[r] += s * accum + sum * b;
-          }
-        }
-        _Pragma("clang loop unroll(full)")
-        for (uint r = 0; r < 4; ++r) {
-          const float value = simd_sum(result[r]);
-          if (lane == 0) dst[offset + r] = T(value);
-        }
-        """
+  const device T* v = x + k * 512 + lane * 16;
+  float xt[16];
+  float sum = 0;
+  _Pragma("clang loop unroll(full)")
+  for (int i = 0; i < 16; i += 4) {
+    sum += float(v[i]) + float(v[i + 1]) + float(v[i + 2]) + float(v[i + 3]);
+    xt[i] = v[i];
+    xt[i + 1] = v[i + 1] / 16.0f;
+    xt[i + 2] = v[i + 2] / 256.0f;
+    xt[i + 3] = v[i + 3] / 4096.0f;
+  }
+  _Pragma("clang loop unroll(full)")
+  for (uint r = 0; r < 4; ++r) {
+    const uint wi = rows[r] * 256 + k * 64 + lane * 2;
+    const ushort4 ws = as_type<ushort4>(uint2(*(const device packed_uint2*)(w + wi)));
+    const ushort2 pair = as_type<ushort2>(sb[r]);
+    const float s = float(as_type<T>(pair.x));
+    const float b = float(as_type<T>(pair.y));
+    float accum = 0;
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < 4; ++i) {
+      accum += (xt[4*i] * (ws[i] & 0x000f) + xt[4*i+1] * (ws[i] & 0x00f0)
+            + xt[4*i+2] * (ws[i] & 0x0f00) + xt[4*i+3] * (ws[i] & 0xf000));
+    }
+    result[r] += s * accum + sum * b;
+  }
+}
+_Pragma("clang loop unroll(full)")
+for (uint r = 0; r < 4; ++r) {
+  const float value = simd_sum(result[r]);
+  if (lane == 0) dst[offset + r] = T(value);
+}
+"""
 }

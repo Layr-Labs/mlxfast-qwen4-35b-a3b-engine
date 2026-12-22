@@ -172,77 +172,77 @@ enum Qwen4ExpDraftListPick {
         outputNames: ["parts"], source: partialSource)
 
     private static let partialSource = """
-        const uint lane = thread_index_in_simdgroup;
-        const uint group = threadgroup_position_in_grid.x;
-        const uint first = thread_position_in_grid.x * 4;
-        const uint end = uint(PREFIX) + uint(entries[0]);
-        float peak = -metal::numeric_limits<float>::max();
-        float sum = 0;
-        uint column = first;
-        uint firstNan = 0xffffffffu;
-        // Keep MLX's final padded iteration in every lane for confidence.
-        // For a plain pick only lanes with real tail data need that iteration.
-        const uint stop = GATE ? end : end - first;
-        for (uint base = 0; base < stop; base += 4 * 32 * PARTS) {
-          const uint offset = base + first;
-          const float previous = peak;
-          float v[4];
-          for (uint i = 0; i < 4; ++i) {
-            const uint j = offset + i;
-            v[i] = base < uint(PREFIX) ? float(prefix[j])
-                : (j < end ? float(tail[j - uint(PREFIX)]) : -metal::numeric_limits<float>::infinity());
-            if (metal::isnan(v[i])) firstNan = metal::min(firstNan, j);
-            if (peak < v[i]) { peak = v[i]; column = j; }
-          }
-          if constexpr (GATE) {
-            sum *= metal::fast::exp(previous - peak);
-            for (uint i = 0; i < 4; ++i) sum += metal::fast::exp(v[i] - peak);
-          }
-        }
-        const float groupPeak = simd_max(peak);
-        // All column indices (< 131,072) fit 17 bits, exact in FP32. NaNs sort
-        // before numbers and the first column wins within either class, including +/-0 ties.
-        const uint best = simd_min(metal::min(firstNan,
-            peak == groupPeak ? column + 131072u : 0xffffffffu));
-        if constexpr (GATE) {
-          sum *= metal::fast::exp(peak - groupPeak);
-          sum = simd_sum(sum);
-        }
-        if (lane == 0) {
-          parts[group] = groupPeak;
-          parts[PARTS + group] = float(best);
-          if constexpr (GATE) parts[2 * PARTS + group] = sum;
-        }
-        """
+const uint lane = thread_index_in_simdgroup;
+const uint group = threadgroup_position_in_grid.x;
+const uint first = thread_position_in_grid.x * 4;
+const uint end = uint(PREFIX) + uint(entries[0]);
+float peak = -metal::numeric_limits<float>::max();
+float sum = 0;
+uint column = first;
+uint firstNan = 0xffffffffu;
+// Keep MLX's final padded iteration in every lane for confidence.
+// For a plain pick only lanes with real tail data need that iteration.
+const uint stop = GATE ? end : end - first;
+for (uint base = 0; base < stop; base += 4 * 32 * PARTS) {
+  const uint offset = base + first;
+  const float previous = peak;
+  float v[4];
+  for (uint i = 0; i < 4; ++i) {
+    const uint j = offset + i;
+    v[i] = base < uint(PREFIX) ? float(prefix[j])
+        : (j < end ? float(tail[j - uint(PREFIX)]) : -metal::numeric_limits<float>::infinity());
+    if (metal::isnan(v[i])) firstNan = metal::min(firstNan, j);
+    if (peak < v[i]) { peak = v[i]; column = j; }
+  }
+  if constexpr (GATE) {
+    sum *= metal::fast::exp(previous - peak);
+    for (uint i = 0; i < 4; ++i) sum += metal::fast::exp(v[i] - peak);
+  }
+}
+const float groupPeak = simd_max(peak);
+// All column indices (< 131,072) fit 17 bits, exact in FP32. NaNs sort
+// before numbers and the first column wins within either class, including +/-0 ties.
+const uint best = simd_min(metal::min(firstNan,
+    peak == groupPeak ? column + 131072u : 0xffffffffu));
+if constexpr (GATE) {
+  sum *= metal::fast::exp(peak - groupPeak);
+  sum = simd_sum(sum);
+}
+if (lane == 0) {
+  parts[group] = groupPeak;
+  parts[PARTS + group] = float(best);
+  if constexpr (GATE) parts[2 * PARTS + group] = sum;
+}
+"""
 
     private static let finishSource = """
-        const uint lane = thread_index_in_simdgroup;
-        float peak = parts[lane];
-        for (uint i = lane + 32; i < PARTS; i += 32) peak = metal::max(peak, parts[i]);
-        peak = simd_max(peak);
-        uint winner = 0xffffffffu;
-        for (uint i = lane; i < PARTS; i += 32) {
-          const uint c = uint(parts[PARTS + i]);
-          if (c < 131072u || parts[i] == peak) winner = metal::min(winner, c);
-        }
-        winner = simd_min(winner);
-        if (lane == 0) {
-          const uint c = winner & 131071u;
-          token[0] = c < uint(PREFIX) ? int(c) : entries[1 + c - uint(PREFIX)];
-        }
-        """
+const uint lane = thread_index_in_simdgroup;
+float peak = parts[lane];
+for (uint i = lane + 32; i < PARTS; i += 32) peak = metal::max(peak, parts[i]);
+peak = simd_max(peak);
+uint winner = 0xffffffffu;
+for (uint i = lane; i < PARTS; i += 32) {
+  const uint c = uint(parts[PARTS + i]);
+  if (c < 131072u || parts[i] == peak) winner = metal::min(winner, c);
+}
+winner = simd_min(winner);
+if (lane == 0) {
+  const uint c = winner & 131071u;
+  token[0] = c < uint(PREFIX) ? int(c) : entries[1 + c - uint(PREFIX)];
+}
+"""
 
     private static let confidenceSource = """
-        float sum = parts[64 + lane] * metal::fast::exp(parts[lane] - peak);
-        sum = simd_sum(sum);
-        if (lane == 0) {
-          // Keep the FP32 log, addition and subtraction before precise exp.
-          // -FLT_MAX is below every finite BF16, so it marks all -inf.
-          const float lse = metal::isinf(peak) ? peak : metal::log(sum) + peak;
-          const float rowMax = winner < 131072u ? metal::numeric_limits<float>::quiet_NaN()
-              : (peak == -metal::numeric_limits<float>::max()
-                  ? -metal::numeric_limits<float>::infinity() : peak);
-          probability[0] = metal::precise::exp(rowMax - lse);
-        }
-        """
+float sum = parts[64 + lane] * metal::fast::exp(parts[lane] - peak);
+sum = simd_sum(sum);
+if (lane == 0) {
+  // Keep the FP32 log, addition and subtraction before precise exp.
+  // -FLT_MAX is below every finite BF16, so it marks all -inf.
+  const float lse = metal::isinf(peak) ? peak : metal::log(sum) + peak;
+  const float rowMax = winner < 131072u ? metal::numeric_limits<float>::quiet_NaN()
+      : (peak == -metal::numeric_limits<float>::max()
+          ? -metal::numeric_limits<float>::infinity() : peak);
+  probability[0] = metal::precise::exp(rowMax - lse);
+}
+"""
 }

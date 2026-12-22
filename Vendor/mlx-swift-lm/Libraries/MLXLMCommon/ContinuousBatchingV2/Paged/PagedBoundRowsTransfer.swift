@@ -75,31 +75,31 @@ enum PagedBoundRowsTransfer {
         let copies = (0 ..< bindings).map { index in
             let branch = index == 0 ? "if" : "else if"
             return """
-                    \(branch) (page > bounds[\(2 * index)] && page < bounds[\(2 * index + 1)]) {
-                        const int local = page - bounds[\(2 * index)];
-                        const size_t target = (((size_t)local * H + h) * S + slot) * D + d;
-                        segment\(index)[target] = keys[source_k];
-                        segment\(index)[size_t(value_offsets[\(index)]) + target] = values[source_v];
-                    }
-                """
+    \(branch) (page > bounds[\(2 * index)] && page < bounds[\(2 * index + 1)]) {
+        const int local = page - bounds[\(2 * index)];
+        const size_t target = (((size_t)local * H + h) * S + slot) * D + d;
+        segment\(index)[target] = keys[source_k];
+        segment\(index)[size_t(value_offsets[\(index)]) + target] = values[source_v];
+    }
+"""
         }.joined(separator: "\n")
         return """
-            const int d = int(thread_position_in_grid.x);
-            const int h = int(thread_position_in_grid.y);
-            const int n = int(thread_position_in_grid.z);
-            const int L = keys_shape[2];
-            const int b = n / L;
-            const int t = n - b * L;
-            const size_t source_k = (size_t)b * keys_strides[0] + (size_t)h * keys_strides[1]
-                + (size_t)t * keys_strides[2] + (size_t)d * keys_strides[3];
-            const size_t source_v = (size_t)b * values_strides[0] + (size_t)h * values_strides[1]
-                + (size_t)t * values_strides[2] + (size_t)d * values_strides[3];
-            const int position = slots[n];
-            const int page = position / S;
-            const int slot = position - page * S;
-            \(copies)
-            if (h == 0 && d == 0 && n == 0) fence[0] = previous[0] + 1;
-            """
+const int d = int(thread_position_in_grid.x);
+const int h = int(thread_position_in_grid.y);
+const int n = int(thread_position_in_grid.z);
+const int L = keys_shape[2];
+const int b = n / L;
+const int t = n - b * L;
+const size_t source_k = (size_t)b * keys_strides[0] + (size_t)h * keys_strides[1]
+    + (size_t)t * keys_strides[2] + (size_t)d * keys_strides[3];
+const size_t source_v = (size_t)b * values_strides[0] + (size_t)h * values_strides[1]
+    + (size_t)t * values_strides[2] + (size_t)d * values_strides[3];
+const int position = slots[n];
+const int page = position / S;
+const int slot = position - page * S;
+\(copies)
+if (h == 0 && d == 0 && n == 0) fence[0] = previous[0] + 1;
+"""
     }
 
     private static let kernelLock = NSLock()
@@ -162,36 +162,36 @@ enum PagedBoundRowsTransfer {
         let copies = (0 ..< bindings).map { index in
             let branch = index == 0 ? "if" : "else if"
             return """
-                        \(branch) (page > bounds[\(2 * index)] && page < bounds[\(2 * index + 1)]) {
-                            const int local = page - bounds[\(2 * index)];
-                            const size_t source = (((size_t)local * H + h) * S + slot) * D + d;
-                            k = segment\(index)[source];
-                            v = segment\(index)[size_t(value_offsets[\(index)]) + source];
-                            owned = true;
-                        }
-                """
+        \(branch) (page > bounds[\(2 * index)] && page < bounds[\(2 * index + 1)]) {
+            const int local = page - bounds[\(2 * index)];
+            const size_t source = (((size_t)local * H + h) * S + slot) * D + d;
+            k = segment\(index)[source];
+            v = segment\(index)[size_t(value_offsets[\(index)]) + source];
+            owned = true;
+        }
+"""
         }.joined(separator: "\n")
         return """
-            const int d = int(thread_position_in_grid.x);
-            const int h = int(thread_position_in_grid.y);
-            const int c = int(thread_position_in_grid.z);
-            const int count = range[0];
-            const int C = range[1];
-            const size_t target = ((size_t)h * C + c) * D + d;
-            T k = T(0), v = T(0);
-            bool owned = false;
-            if (c < count) {
-                const int position = slots[c];
-                const int page = position / S;
-                const int slot = position - page * S;
-            \(copies)
-            }
-            if (\(zeroElse ? "true" : "owned")) {
-                output[target] = k;
-                output[(size_t)H * C * D + target] = v;
-            }
-            if (h == 0 && d == 0 && c == 0) fence[0] = previous[0] + 1;
-            """
+const int d = int(thread_position_in_grid.x);
+const int h = int(thread_position_in_grid.y);
+const int c = int(thread_position_in_grid.z);
+const int count = range[0];
+const int C = range[1];
+const size_t target = ((size_t)h * C + c) * D + d;
+T k = T(0), v = T(0);
+bool owned = false;
+if (c < count) {
+    const int position = slots[c];
+    const int page = position / S;
+    const int slot = position - page * S;
+\(copies)
+}
+if (\(zeroElse ? "true" : "owned")) {
+    output[target] = k;
+    output[(size_t)H * C * D + target] = v;
+}
+if (h == 0 && d == 0 && c == 0) fence[0] = previous[0] + 1;
+"""
     }
 
     /// `first`: makes the output and writes every column; otherwise writes its

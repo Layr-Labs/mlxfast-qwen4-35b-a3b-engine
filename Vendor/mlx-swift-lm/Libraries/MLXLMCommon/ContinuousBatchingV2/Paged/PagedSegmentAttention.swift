@@ -20,21 +20,21 @@ enum PagedSegmentAttention {
     static func body(bindings: Int) -> String {
         let pointers = (0 ..< bindings).map { "segment\($0)" }.joined(separator: ", ")
         return """
-            const device int32_t* record = records + threadgroup_position_in_grid.y * STRIDE;
-            const cbv2::PagedSegmentAccessor<T, SEGMENTS> cache{
-                {\(pointers)}, value_offsets, record, (size_t)KVH * S * D};
-            const uint3 position(threadgroup_position_in_grid.x, record[0], record[1]);
-            if (thread_position_in_grid.x == 0 && thread_position_in_grid.y == 0) {
-                fence[0] = previous[0] + 1;
-            }
-            threadgroup float q_smem[HPT * D];
-            threadgroup float red_smem[NSG * HPT * (D + 2)];
-            cbv2::paged_attention_part_cached_impl<T, D, S, GQA, HPT, NSG, PTOK, HAS_WRITE, HAS_SOFTCAP>(
-                q, knew, vnew, cache, seqinfo, seqinfo, params, KVH, 0, record[6],
-                q_smem, red_smem, partials, meta,
-                position, thread_position_in_threadgroup, simdgroup_index_in_threadgroup,
-                thread_index_in_simdgroup);
-            """
+const device int32_t* record = records + threadgroup_position_in_grid.y * STRIDE;
+const cbv2::PagedSegmentAccessor<T, SEGMENTS> cache{
+    {\(pointers)}, value_offsets, record, (size_t)KVH * S * D};
+const uint3 position(threadgroup_position_in_grid.x, record[0], record[1]);
+if (thread_position_in_grid.x == 0 && thread_position_in_grid.y == 0) {
+    fence[0] = previous[0] + 1;
+}
+threadgroup float q_smem[HPT * D];
+threadgroup float red_smem[NSG * HPT * (D + 2)];
+cbv2::paged_attention_part_cached_impl<T, D, S, GQA, HPT, NSG, PTOK, HAS_WRITE, HAS_SOFTCAP>(
+    q, knew, vnew, cache, seqinfo, seqinfo, params, KVH, 0, record[6],
+    q_smem, red_smem, partials, meta,
+    position, thread_position_in_threadgroup, simdgroup_index_in_threadgroup,
+    thread_index_in_simdgroup);
+"""
     }
 
     private static func kernel(
@@ -349,109 +349,109 @@ enum PagedMultiQueryAttention {
     static func body(bindings: Int) -> String {
         let pointers = (0 ..< bindings).map { "segment\($0)" }.joined(separator: ", ")
         return """
-            const device int32_t* record = records + threadgroup_position_in_grid.y * STRIDE;
-            const cbv2::PagedSegmentAccessor<T, SEGMENTS> cache{
-                {\(pointers)}, value_offsets, record, (size_t)KVH * S * D};
-            if (thread_position_in_grid.x == 0 && thread_position_in_grid.y == 0) {
-                fence[0] = previous[0] + 1;
-            }
-            constexpr int EPT = D / 32;
-            const int kv_head = threadgroup_position_in_grid.x / GROUPS;
-            const int part = record[1];
-            const int maxpart = record[6];
-            const int pair = simdgroup_index_in_threadgroup;
-            const uint lane = thread_index_in_simdgroup;
-            const int col = (threadgroup_position_in_grid.x % GROUPS) * CPT + pair / GQA;
-            if (col >= COLS) {
-                return;
-            }
-            const int head = kv_head * GQA + pair % GQA;
-            const int qh = KVH * GQA;
-            const device int32_t* info = seqinfo + col * 8;
-            const int attend_start = info[0];
-            const int attend_len = info[1];
-            const int lo = part * PTOK;
-            if (lo >= attend_len) {
-                return;
-            }
-            const int hi = min(attend_len, lo + PTOK);
-            const float softcap = params[0];
-            const float scale = params[1];
-            float qv[EPT];
-            const device T* qrow = q + ((size_t)col * (size_t)qh + (size_t)head) * D + lane * EPT;
+const device int32_t* record = records + threadgroup_position_in_grid.y * STRIDE;
+const cbv2::PagedSegmentAccessor<T, SEGMENTS> cache{
+    {\(pointers)}, value_offsets, record, (size_t)KVH * S * D};
+if (thread_position_in_grid.x == 0 && thread_position_in_grid.y == 0) {
+    fence[0] = previous[0] + 1;
+}
+constexpr int EPT = D / 32;
+const int kv_head = threadgroup_position_in_grid.x / GROUPS;
+const int part = record[1];
+const int maxpart = record[6];
+const int pair = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const int col = (threadgroup_position_in_grid.x % GROUPS) * CPT + pair / GQA;
+if (col >= COLS) {
+    return;
+}
+const int head = kv_head * GQA + pair % GQA;
+const int qh = KVH * GQA;
+const device int32_t* info = seqinfo + col * 8;
+const int attend_start = info[0];
+const int attend_len = info[1];
+const int lo = part * PTOK;
+if (lo >= attend_len) {
+    return;
+}
+const int hi = min(attend_len, lo + PTOK);
+const float softcap = params[0];
+const float scale = params[1];
+float qv[EPT];
+const device T* qrow = q + ((size_t)col * (size_t)qh + (size_t)head) * D + lane * EPT;
+for (int e = 0; e < EPT; e++) {
+    qv[e] = float(qrow[e]) * scale;
+}
+// NSG online-softmax states, token i to state (i - lo) % NSG, merged
+// in state order: the per-column kernel's simdgroup split and
+// merge, replayed by one simdgroup, so every column's partial is
+// the one-token decode kernel's for that column.
+float m[NSG];
+float l[NSG];
+float acc[NSG][EPT];
+for (int s = 0; s < NSG; s++) {
+    m[s] = -FLT_MAX;
+    l[s] = 0.0f;
+    for (int e = 0; e < EPT; e++) {
+        acc[s][e] = 0.0f;
+    }
+}
+float kf[EPT];
+float vf[EPT];
+// Unrolled by NSG so each state index is a compile-time constant
+// (no dynamically indexed register arrays).
+for (int first = lo; first < hi; first += NSG) {
+    #pragma unroll
+    for (int s = 0; s < NSG; s++) {
+        const int i = first + s;
+        if (i < hi) {
+            const int pos = attend_start + i;
+            const auto page = cache.read_page(seqinfo, pos / S, 0);
+            const size_t base = ((size_t)kv_head * S + (size_t)(pos % S)) * D;
+            cbv2::load_row<T, EPT>(page.key + base, lane, kf);
+            cbv2::load_row<T, EPT>(page.value + base, lane, vf);
+            float partial = 0.0f;
             for (int e = 0; e < EPT; e++) {
-                qv[e] = float(qrow[e]) * scale;
+                partial += qv[e] * kf[e];
             }
-            // NSG online-softmax states, token i to state (i - lo) % NSG, merged
-            // in state order: the per-column kernel's simdgroup split and
-            // merge, replayed by one simdgroup, so every column's partial is
-            // the one-token decode kernel's for that column.
-            float m[NSG];
-            float l[NSG];
-            float acc[NSG][EPT];
-            for (int s = 0; s < NSG; s++) {
-                m[s] = -FLT_MAX;
-                l[s] = 0.0f;
-                for (int e = 0; e < EPT; e++) {
-                    acc[s][e] = 0.0f;
-                }
+            float qk = simd_sum(partial);
+            if (HAS_SOFTCAP) {
+                qk = softcap * precise::tanh(qk / softcap);
             }
-            float kf[EPT];
-            float vf[EPT];
-            // Unrolled by NSG so each state index is a compile-time constant
-            // (no dynamically indexed register arrays).
-            for (int first = lo; first < hi; first += NSG) {
-                #pragma unroll
-                for (int s = 0; s < NSG; s++) {
-                    const int i = first + s;
-                    if (i < hi) {
-                        const int pos = attend_start + i;
-                        const auto page = cache.read_page(seqinfo, pos / S, 0);
-                        const size_t base = ((size_t)kv_head * S + (size_t)(pos % S)) * D;
-                        cbv2::load_row<T, EPT>(page.key + base, lane, kf);
-                        cbv2::load_row<T, EPT>(page.value + base, lane, vf);
-                        float partial = 0.0f;
-                        for (int e = 0; e < EPT; e++) {
-                            partial += qv[e] * kf[e];
-                        }
-                        float qk = simd_sum(partial);
-                        if (HAS_SOFTCAP) {
-                            qk = softcap * precise::tanh(qk / softcap);
-                        }
-                        qk *= M_LOG2E_F;
-                        const float m_new = max(m[s], qk);
-                        const float corr = exp2(m[s] - m_new);
-                        const float p = exp2(qk - m_new);
-                        l[s] = l[s] * corr + p;
-                        for (int e = 0; e < EPT; e++) {
-                            acc[s][e] = acc[s][e] * corr + p * vf[e];
-                        }
-                        m[s] = m_new;
-                    }
-                }
-            }
-            float pm = -FLT_MAX;
-            for (int t = 0; t < NSG; t++) {
-                pm = max(pm, m[t]);
-            }
-            float pl = 0.0f;
-            for (int t = 0; t < NSG; t++) {
-                pl += l[t] * exp2(m[t] - pm);
-            }
-            const size_t slot = ((size_t)col * (size_t)qh + (size_t)head) * (size_t)maxpart + (size_t)part;
-            device float* prow = partials + slot * D + lane * EPT;
+            qk *= M_LOG2E_F;
+            const float m_new = max(m[s], qk);
+            const float corr = exp2(m[s] - m_new);
+            const float p = exp2(qk - m_new);
+            l[s] = l[s] * corr + p;
             for (int e = 0; e < EPT; e++) {
-                float v = 0.0f;
-                for (int t = 0; t < NSG; t++) {
-                    v += acc[t][e] * exp2(m[t] - pm);
-                }
-                prow[e] = v;
+                acc[s][e] = acc[s][e] * corr + p * vf[e];
             }
-            if (lane == 0) {
-                meta[slot * 2] = pm;
-                meta[slot * 2 + 1] = pl;
-            }
-            """
+            m[s] = m_new;
+        }
+    }
+}
+float pm = -FLT_MAX;
+for (int t = 0; t < NSG; t++) {
+    pm = max(pm, m[t]);
+}
+float pl = 0.0f;
+for (int t = 0; t < NSG; t++) {
+    pl += l[t] * exp2(m[t] - pm);
+}
+const size_t slot = ((size_t)col * (size_t)qh + (size_t)head) * (size_t)maxpart + (size_t)part;
+device float* prow = partials + slot * D + lane * EPT;
+for (int e = 0; e < EPT; e++) {
+    float v = 0.0f;
+    for (int t = 0; t < NSG; t++) {
+        v += acc[t][e] * exp2(m[t] - pm);
+    }
+    prow[e] = v;
+}
+if (lane == 0) {
+    meta[slot * 2] = pm;
+    meta[slot * 2 + 1] = pl;
+}
+"""
     }
 
     private static func kernel(name: String, bindings: Int, source: String) -> MLXFast.MLXFastKernel

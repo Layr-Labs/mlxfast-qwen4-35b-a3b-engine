@@ -191,44 +191,44 @@ inline T hc_normed_value(T h, float r, const device WT* w, int p) {
 
 let qwen4HCFoldHeader = """
 
-    /// `hc_qdot`'s 8-bit branch over weight bytes already in registers (the same arithmetic).
-    template <int N, int bits>
-    inline float hc_qdot_regs(
-        const thread uint8_t* w,
-        const thread float* xt,
-        float scale,
-        float bias,
-        float sum) {
-        static_assert(bits == 8, "hc_qdot_regs: 8-bit rows");
-        float accum = 0.0f;
-        for (int i = 0; i < N; ++i) accum += xt[i] * w[i];
-        return scale * accum + sum * bias;
-    }
+/// `hc_qdot`'s 8-bit branch over weight bytes already in registers (the same arithmetic).
+template <int N, int bits>
+inline float hc_qdot_regs(
+    const thread uint8_t* w,
+    const thread float* xt,
+    float scale,
+    float bias,
+    float sum) {
+    static_assert(bits == 8, "hc_qdot_regs: 8-bit rows");
+    float accum = 0.0f;
+    for (int i = 0; i < N; ++i) accum += xt[i] * w[i];
+    return scale * accum + sum * bias;
+}
 
-    template <int N, int bits>
-    __attribute__((always_inline)) inline float hc_qdot_u2_regs(uint2 w2, const thread float* xt, float sc, float bi, float sum) {
-     static_assert(bits == 8 && N == 8, "u2r");
-     const half4 ev = as_type<half4>((w2 & 0x00ff00ffu) | 0x64006400u) - half(1024);
-     const half4 od = as_type<half4>(((w2 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
-     float a = 0.0f;
-     a += xt[0]*float(ev.x); a += xt[1]*float(od.x); a += xt[2]*float(ev.y); a += xt[3]*float(od.y);
-     a += xt[4]*float(ev.z); a += xt[5]*float(od.z); a += xt[6]*float(ev.w); a += xt[7]*float(od.w);
-     return sc * a + sum * bi;
-    }
+template <int N, int bits>
+__attribute__((always_inline)) inline float hc_qdot_u2_regs(uint2 w2, const thread float* xt, float sc, float bi, float sum) {
+ static_assert(bits == 8 && N == 8, "u2r");
+ const half4 ev = as_type<half4>((w2 & 0x00ff00ffu) | 0x64006400u) - half(1024);
+ const half4 od = as_type<half4>(((w2 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+ float a = 0.0f;
+ a += xt[0]*float(ev.x); a += xt[1]*float(od.x); a += xt[2]*float(ev.y); a += xt[3]*float(od.y);
+ a += xt[4]*float(ev.z); a += xt[5]*float(od.z); a += xt[6]*float(ev.w); a += xt[7]*float(od.w);
+ return sc * a + sum * bi;
+}
 
-    template <int N, int bits>
-    __attribute__((always_inline)) inline float hc_qdot_u2(const device uint8_t* w, const thread float* xt, float sc, float bi, float sum) {
-     static_assert(bits == 8 && (N == 4 || N == 8), "u2");
-     if (N == 8) return hc_qdot_u2_regs<8, 8>(*(const device uint2*)w, xt, sc, bi, sum);
-     const uint w1 = *(const device uint*)w;
-     const half2 ev = as_type<half2>((w1 & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
-     const half2 od = as_type<half2>(((w1 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
-     float a = 0.0f;
-     a += xt[0]*float(ev.x); a += xt[1]*float(od.x); a += xt[2]*float(ev.y); a += xt[3]*float(od.y);
-     return sc * a + sum * bi;
-    }
+template <int N, int bits>
+__attribute__((always_inline)) inline float hc_qdot_u2(const device uint8_t* w, const thread float* xt, float sc, float bi, float sum) {
+ static_assert(bits == 8 && (N == 4 || N == 8), "u2");
+ if (N == 8) return hc_qdot_u2_regs<8, 8>(*(const device uint2*)w, xt, sc, bi, sum);
+ const uint w1 = *(const device uint*)w;
+ const half2 ev = as_type<half2>((w1 & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+ const half2 od = as_type<half2>(((w1 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+ float a = 0.0f;
+ a += xt[0]*float(ev.x); a += xt[1]*float(od.x); a += xt[2]*float(ev.y); a += xt[3]*float(od.y);
+ return sc * a + sum * bi;
+}
 
-    """
+"""
 
 func qwen4HCNormHybridFoldSource(rows: Int, downBits: Int = 8) -> String {
     if downBits == 6, let source = qwen4HCNormHybridFoldSixBitSource(rows: rows) { return source }
@@ -278,188 +278,90 @@ func qwen4HCNormHybridFoldOptSource(rows: Int) -> String {
 
 func qwen4HCNormHybridFoldStockSource(rows: Int) -> String {
     """
-    const uint tg = threadgroup_position_in_grid.y;
-    const uint tok = threadgroup_position_in_grid.z;
-    const uint sg = simdgroup_index_in_threadgroup;
-    const uint lane = thread_index_in_simdgroup;
-    constexpr int NSIMD = H / 128;
-    constexpr int QUADS = \(rows) / RPT;
-    static_assert(K == 4 * H && NSIMD <= 32, "HC fold: four streams, at most 32 norm partials a stream");
-    static_assert(SPLIT == 16 || SPLIT == 32, "HC fold: split 16 / 32");
-    const int irow0 = (int(tg) - QUADS) * IRPT;
-    const device T* hyper_row = hyper + size_t(tok) * K;
-    const device T* branch_row = branch + size_t(tok) * H;
-    T inject_row[4];
-    for (int s = 0; s < 4; ++s) {
-        inject_row[s] = RESIDUAL ? T(inject[size_t(tok) * 4 + s]) : T(0);
-    }
-    threadgroup float hc_part[4 * NSIMD];
-    threadgroup float staged_q[STAGED * 32];
-    threadgroup float lead_q[(RPT > 4 ? RPT : 4) * 32];
-    constexpr int GROUPS = K / 64;
+const uint tg = threadgroup_position_in_grid.y;
+const uint tok = threadgroup_position_in_grid.z;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+constexpr int NSIMD = H / 128;
+constexpr int QUADS = \(rows) / RPT;
+static_assert(K == 4 * H && NSIMD <= 32, "HC fold: four streams, at most 32 norm partials a stream");
+static_assert(SPLIT == 16 || SPLIT == 32, "HC fold: split 16 / 32");
+const int irow0 = (int(tg) - QUADS) * IRPT;
+const device T* hyper_row = hyper + size_t(tok) * K;
+const device T* branch_row = branch + size_t(tok) * H;
+T inject_row[4];
+for (int s = 0; s < 4; ++s) {
+    inject_row[s] = RESIDUAL ? T(inject[size_t(tok) * 4 + s]) : T(0);
+}
+threadgroup float hc_part[4 * NSIMD];
+threadgroup float staged_q[STAGED * 32];
+threadgroup float lead_q[(RPT > 4 ? RPT : 4) * 32];
+constexpr int GROUPS = K / 64;
 
-    if (tg < uint(QUADS)) {
-        constexpr int PF = hc_pack_factor<DOWN_BITS>();
-        constexpr int BP = hc_bytes_per_pack<DOWN_BITS>();
-        constexpr int ROW_BYTES = K * BP / PF;
-        constexpr int PPT = 2;
-        constexpr int VPT = PF * PPT;
-        constexpr int BLOCK = VPT * 32;
-        constexpr int SCALE_STEP = 64 / VPT;
-        constexpr int NB = K / BLOCK;
-        constexpr int NQ = NB / SPLIT;
-        static_assert(VPT == 8 && H % BLOCK == 0 && (H / BLOCK) % NQ == 0,
-            "HC fold: two norm threads a down lane, a SIMD group's blocks in one stream");
-        const int out_row = int(tg) * RPT;
-        // This SIMD group's NQ blocks lie in one stream (H / BLOCK blocks a stream).
-        const int s = (int(sg) * NQ * BLOCK) / H;
-        T hb[NQ][VPT];
-        uint8_t wq[PFW ? NQ : 1][PFW ? RPT : 1][VPT];
-        float wsc[PFW ? NQ : 1][PFW ? RPT : 1];
-        float wbi[PFW ? NQ : 1][PFW ? RPT : 1];
-        for (int q = 0; q < NQ; ++q) {
-            const int b = int(sg) * NQ + q;
-            const int k = b * BLOCK;
-            for (int i = 0; i < VPT; ++i) {
-                const int p = k + int(lane) * VPT + i;
-                hb[q][i] = hc_stream_value<T, RESIDUAL>(hyper_row, branch_row, inject_row, H, s, p - s * H);
-            }
-            if (PFW) {
-                const device uint8_t* wp = (const device uint8_t*)down_w
-                    + out_row * ROW_BYTES + int(lane) * PPT * BP + k * BP / PF;
-                const device T* sp = down_s + out_row * GROUPS + int(lane) / SCALE_STEP + k / 64;
-                const device T* bp = down_b + out_row * GROUPS + int(lane) / SCALE_STEP + k / 64;
-                for (int row = 0; row < RPT; ++row) {
-                    for (int i = 0; i < VPT; ++i) {
-                        wq[PFW ? q : 0][PFW ? row : 0][i] = wp[row * ROW_BYTES + i];
-                    }
-                    wsc[PFW ? q : 0][PFW ? row : 0] = float(sp[row * GROUPS]);
-                    wbi[PFW ? q : 0][PFW ? row : 0] = float(bp[row * GROUPS]);
-                }
-            }
-            // qwen4_hc_norm's per-thread sums of squares: lane l holds the block's virtual threads 2l (values
-            // 0..3) and 2l + 1 (values 4..7), each summed in the norm launch's order.
-            float ta = 0.0f;
-            float tb = 0.0f;
-            for (int i = 0; i < 4; ++i) {
-                float y = static_cast<float>(hb[q][i]);
-                float sq = y * y;
-                ta = sq + ta;
-            }
-            for (int i = 4; i < 8; ++i) {
-                float y = static_cast<float>(hb[q][i]);
-                float sq = y * y;
-                tb = sq + tb;
-            }
-            // The block's virtual SIMD group v: its lane j is thread 32v + j, held by lane 16v + j/2 (ta for even
-            // j, tb for odd j). The same 32 values in the same lanes as the norm launch's simd_sum.
-            const int vb = 2 * (b % (H / BLOCK));
-            for (int v = 0; v < 2; ++v) {
-                const ushort src = ushort(16 * v + int(lane) / 2);
-                const float a = simd_shuffle(ta, src);
-                const float c = simd_shuffle(tb, src);
-                const float partial = simd_sum((lane & 1u) == 0u ? a : c);
-                if (lane == 0) {
-                    hc_part[s * NSIMD + vb + v] = partial;
-                }
-            }
+if (tg < uint(QUADS)) {
+    constexpr int PF = hc_pack_factor<DOWN_BITS>();
+    constexpr int BP = hc_bytes_per_pack<DOWN_BITS>();
+    constexpr int ROW_BYTES = K * BP / PF;
+    constexpr int PPT = 2;
+    constexpr int VPT = PF * PPT;
+    constexpr int BLOCK = VPT * 32;
+    constexpr int SCALE_STEP = 64 / VPT;
+    constexpr int NB = K / BLOCK;
+    constexpr int NQ = NB / SPLIT;
+    static_assert(VPT == 8 && H % BLOCK == 0 && (H / BLOCK) % NQ == 0,
+        "HC fold: two norm threads a down lane, a SIMD group's blocks in one stream");
+    const int out_row = int(tg) * RPT;
+    // This SIMD group's NQ blocks lie in one stream (H / BLOCK blocks a stream).
+    const int s = (int(sg) * NQ * BLOCK) / H;
+    T hb[NQ][VPT];
+    uint8_t wq[PFW ? NQ : 1][PFW ? RPT : 1][VPT];
+    float wsc[PFW ? NQ : 1][PFW ? RPT : 1];
+    float wbi[PFW ? NQ : 1][PFW ? RPT : 1];
+    for (int q = 0; q < NQ; ++q) {
+        const int b = int(sg) * NQ + q;
+        const int k = b * BLOCK;
+        for (int i = 0; i < VPT; ++i) {
+            const int p = k + int(lane) * VPT + i;
+            hb[q][i] = hc_stream_value<T, RESIDUAL>(hyper_row, branch_row, inject_row, H, s, p - s * H);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float r;
-        {
-            float value = (lane < uint(NSIMD)) ? hc_part[s * NSIMD + int(lane)] : 0.0f;
-            float sum = simd_sum(value);
-            float mean = sum * inv[0];
-            float shifted = mean + eps[0];
-            r = metal::precise::rsqrt(shifted);
-        }
-
-        float result[RPT > 4 ? RPT : 4] = {0.0f};
-        float xv[VPT];
-        T xb[VPT];
-        for (int q = 0; q < NQ; ++q) {
-            const int b = int(sg) * NQ + q;
-            const int k = b * BLOCK;
-            for (int i = 0; i < VPT; ++i) {
-                const int p = k + int(lane) * VPT + i;
-                xb[i] = hc_normed_value<T, WT>(hb[q][i], r, weight, p);
-            }
-            if (int(tg) == b % QUADS) {
-                // One writer per block (every threadgroup computes the same values).
-                for (int i = 0; i < VPT; ++i) {
-                    const int p = k + int(lane) * VPT + i;
-                    if (RESIDUAL) {
-                        hidden[size_t(tok) * K + p] = hb[q][i];
-                    }
-                    normed[size_t(tok) * K + p] = xb[i];
-                }
-            }
-            float sum = hc_load_vector_regs<T, VPT, DOWN_BITS>(xb, xv);
+        if (PFW) {
             const device uint8_t* wp = (const device uint8_t*)down_w
                 + out_row * ROW_BYTES + int(lane) * PPT * BP + k * BP / PF;
             const device T* sp = down_s + out_row * GROUPS + int(lane) / SCALE_STEP + k / 64;
             const device T* bp = down_b + out_row * GROUPS + int(lane) / SCALE_STEP + k / 64;
             for (int row = 0; row < RPT; ++row) {
-                const float qv = PFW
-                    ? hc_qdot_regs<VPT, DOWN_BITS>(
-                          wq[PFW ? q : 0][PFW ? row : 0], xv, wsc[PFW ? q : 0][PFW ? row : 0],
-                          wbi[PFW ? q : 0][PFW ? row : 0], sum)
-                    : hc_qdot<VPT, DOWN_BITS>(
-                          wp + row * ROW_BYTES, xv, float(sp[row * GROUPS]), float(bp[row * GROUPS]), sum);
-                if (sg == 0) {
-                    result[row] += qv;
-                } else {
-                    staged_q[(row * (NB - NQ) + (b - NQ)) * 32 + int(lane)] = qv;
+                for (int i = 0; i < VPT; ++i) {
+                    wq[PFW ? q : 0][PFW ? row : 0][i] = wp[row * ROW_BYTES + i];
                 }
+                wsc[PFW ? q : 0][PFW ? row : 0] = float(sp[row * GROUPS]);
+                wbi[PFW ? q : 0][PFW ? row : 0] = float(bp[row * GROUPS]);
             }
         }
-        if (sg == 0) {
-            for (int row = 0; row < RPT; ++row) {
-                lead_q[row * 32 + int(lane)] = result[row];
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg >= uint(RPT)) return;
-        {
-            const int row = int(sg);
-            float acc = lead_q[row * 32 + int(lane)];
-            for (int b = NQ; b < NB; ++b) {
-                acc += staged_q[(row * (NB - NQ) + (b - NQ)) * 32 + int(lane)];
-            }
-            acc = simd_sum(acc);
-            if (lane == 0) combined[size_t(tok) * \(rows + 4) + out_row + row] = T(acc);
-        }
-        return;
-    }
-
-    constexpr int IPF = hc_pack_factor<INJECT_BITS>();
-    constexpr int IBP = hc_bytes_per_pack<INJECT_BITS>();
-    constexpr int IROW_BYTES = K * IBP / IPF;
-    constexpr int VPT = IPF;
-    constexpr int BLOCK = VPT * 32;
-    constexpr int SCALE_STEP = 64 / VPT;
-    constexpr int NB = K / BLOCK;
-    constexpr int NE = NB / SPLIT;
-    static_assert(VPT == 4 && H % BLOCK == 0 && (H / BLOCK) % NE == 0,
-        "HC fold: one norm thread an inject lane, a SIMD group's blocks in one stream");
-    // This SIMD group's NE blocks lie in one stream (H / BLOCK blocks a stream).
-    const int s = (int(sg) * NE * BLOCK) / H;
-    T hb[NE][VPT];
-    for (int e = 0; e < NE; ++e) {
-        const int b = int(sg) * NE + e;
-        const int k = b * BLOCK;
-        float total = 0.0f;
-        for (int i = 0; i < VPT; ++i) {
-            const int p = k + int(lane) * VPT + i;
-            hb[e][i] = hc_stream_value<T, RESIDUAL>(hyper_row, branch_row, inject_row, H, s, p - s * H);
-            float y = static_cast<float>(hb[e][i]);
+        // qwen4_hc_norm's per-thread sums of squares: lane l holds the block's virtual threads 2l (values
+        // 0..3) and 2l + 1 (values 4..7), each summed in the norm launch's order.
+        float ta = 0.0f;
+        float tb = 0.0f;
+        for (int i = 0; i < 4; ++i) {
+            float y = static_cast<float>(hb[q][i]);
             float sq = y * y;
-            total = sq + total;
+            ta = sq + ta;
         }
-        // Lane l is thread l of the block's virtual SIMD group.
-        const float partial = simd_sum(total);
-        if (lane == 0) {
-            hc_part[s * NSIMD + (b % (H / BLOCK))] = partial;
+        for (int i = 4; i < 8; ++i) {
+            float y = static_cast<float>(hb[q][i]);
+            float sq = y * y;
+            tb = sq + tb;
+        }
+        // The block's virtual SIMD group v: its lane j is thread 32v + j, held by lane 16v + j/2 (ta for even
+        // j, tb for odd j). The same 32 values in the same lanes as the norm launch's simd_sum.
+        const int vb = 2 * (b % (H / BLOCK));
+        for (int v = 0; v < 2; ++v) {
+            const ushort src = ushort(16 * v + int(lane) / 2);
+            const float a = simd_shuffle(ta, src);
+            const float c = simd_shuffle(tb, src);
+            const float partial = simd_sum((lane & 1u) == 0u ? a : c);
+            if (lane == 0) {
+                hc_part[s * NSIMD + vb + v] = partial;
+            }
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -471,62 +373,160 @@ func qwen4HCNormHybridFoldStockSource(rows: Int) -> String {
         float shifted = mean + eps[0];
         r = metal::precise::rsqrt(shifted);
     }
-    float result[4] = {0.0f};
+
+    float result[RPT > 4 ? RPT : 4] = {0.0f};
     float xv[VPT];
     T xb[VPT];
-    for (int e = 0; e < NE; ++e) {
-        const int b = int(sg) * NE + e;
+    for (int q = 0; q < NQ; ++q) {
+        const int b = int(sg) * NQ + q;
         const int k = b * BLOCK;
-        const device uint8_t* wp = (const device uint8_t*)inject_w
-            + int(lane) * IBP + k * IBP / IPF;
-        const device T* sp = inject_s + int(lane) / SCALE_STEP + k / 64;
-        const device T* bp = inject_b + int(lane) / SCALE_STEP + k / 64;
         for (int i = 0; i < VPT; ++i) {
             const int p = k + int(lane) * VPT + i;
-            xb[i] = hc_normed_value<T, WT>(hb[e][i], r, weight, p);
+            xb[i] = hc_normed_value<T, WT>(hb[q][i], r, weight, p);
         }
-        float sum = hc_load_vector_regs<T, VPT, INJECT_BITS>(xb, xv);
-        for (int row = 0; row < IRPT; ++row) {
-            float q;
-            if (b < NB - 1) {
-                q = hc_qdot<VPT, INJECT_BITS>(
-                    wp + (irow0 + row) * IROW_BYTES,
-                    xv,
-                    float(sp[(irow0 + row) * GROUPS]),
-                    float(bp[(irow0 + row) * GROUPS]),
-                    sum);
-            } else {
-                q = hc_qdot_safe<VPT, INJECT_BITS>(
-                    wp + (irow0 + row) * IROW_BYTES,
-                    xv,
-                    float(sp[(irow0 + row) * GROUPS]),
-                    float(bp[(irow0 + row) * GROUPS]),
-                    sum);
+        if (int(tg) == b % QUADS) {
+            // One writer per block (every threadgroup computes the same values).
+            for (int i = 0; i < VPT; ++i) {
+                const int p = k + int(lane) * VPT + i;
+                if (RESIDUAL) {
+                    hidden[size_t(tok) * K + p] = hb[q][i];
+                }
+                normed[size_t(tok) * K + p] = xb[i];
             }
+        }
+        float sum = hc_load_vector_regs<T, VPT, DOWN_BITS>(xb, xv);
+        const device uint8_t* wp = (const device uint8_t*)down_w
+            + out_row * ROW_BYTES + int(lane) * PPT * BP + k * BP / PF;
+        const device T* sp = down_s + out_row * GROUPS + int(lane) / SCALE_STEP + k / 64;
+        const device T* bp = down_b + out_row * GROUPS + int(lane) / SCALE_STEP + k / 64;
+        for (int row = 0; row < RPT; ++row) {
+            const float qv = PFW
+                ? hc_qdot_regs<VPT, DOWN_BITS>(
+                      wq[PFW ? q : 0][PFW ? row : 0], xv, wsc[PFW ? q : 0][PFW ? row : 0],
+                      wbi[PFW ? q : 0][PFW ? row : 0], sum)
+                : hc_qdot<VPT, DOWN_BITS>(
+                      wp + row * ROW_BYTES, xv, float(sp[row * GROUPS]), float(bp[row * GROUPS]), sum);
             if (sg == 0) {
-                result[row] += q;
+                result[row] += qv;
             } else {
-                staged_q[(row * (NB - NE) + (b - NE)) * 32 + int(lane)] = q;
+                staged_q[(row * (NB - NQ) + (b - NQ)) * 32 + int(lane)] = qv;
             }
         }
     }
     if (sg == 0) {
-        for (int row = 0; row < IRPT; ++row) {
+        for (int row = 0; row < RPT; ++row) {
             lead_q[row * 32 + int(lane)] = result[row];
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg >= uint(IRPT)) return;
+    if (sg >= uint(RPT)) return;
     {
         const int row = int(sg);
         float acc = lead_q[row * 32 + int(lane)];
-        for (int b = NE; b < NB; ++b) {
-            acc += staged_q[(row * (NB - NE) + (b - NE)) * 32 + int(lane)];
+        for (int b = NQ; b < NB; ++b) {
+            acc += staged_q[(row * (NB - NQ) + (b - NQ)) * 32 + int(lane)];
         }
         acc = simd_sum(acc);
-        if (lane == 0) combined[size_t(tok) * \(rows + 4) + \(rows) + irow0 + row] = T(acc);
+        if (lane == 0) combined[size_t(tok) * \(rows + 4) + out_row + row] = T(acc);
     }
-    """
+    return;
+}
+
+constexpr int IPF = hc_pack_factor<INJECT_BITS>();
+constexpr int IBP = hc_bytes_per_pack<INJECT_BITS>();
+constexpr int IROW_BYTES = K * IBP / IPF;
+constexpr int VPT = IPF;
+constexpr int BLOCK = VPT * 32;
+constexpr int SCALE_STEP = 64 / VPT;
+constexpr int NB = K / BLOCK;
+constexpr int NE = NB / SPLIT;
+static_assert(VPT == 4 && H % BLOCK == 0 && (H / BLOCK) % NE == 0,
+    "HC fold: one norm thread an inject lane, a SIMD group's blocks in one stream");
+// This SIMD group's NE blocks lie in one stream (H / BLOCK blocks a stream).
+const int s = (int(sg) * NE * BLOCK) / H;
+T hb[NE][VPT];
+for (int e = 0; e < NE; ++e) {
+    const int b = int(sg) * NE + e;
+    const int k = b * BLOCK;
+    float total = 0.0f;
+    for (int i = 0; i < VPT; ++i) {
+        const int p = k + int(lane) * VPT + i;
+        hb[e][i] = hc_stream_value<T, RESIDUAL>(hyper_row, branch_row, inject_row, H, s, p - s * H);
+        float y = static_cast<float>(hb[e][i]);
+        float sq = y * y;
+        total = sq + total;
+    }
+    // Lane l is thread l of the block's virtual SIMD group.
+    const float partial = simd_sum(total);
+    if (lane == 0) {
+        hc_part[s * NSIMD + (b % (H / BLOCK))] = partial;
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+float r;
+{
+    float value = (lane < uint(NSIMD)) ? hc_part[s * NSIMD + int(lane)] : 0.0f;
+    float sum = simd_sum(value);
+    float mean = sum * inv[0];
+    float shifted = mean + eps[0];
+    r = metal::precise::rsqrt(shifted);
+}
+float result[4] = {0.0f};
+float xv[VPT];
+T xb[VPT];
+for (int e = 0; e < NE; ++e) {
+    const int b = int(sg) * NE + e;
+    const int k = b * BLOCK;
+    const device uint8_t* wp = (const device uint8_t*)inject_w
+        + int(lane) * IBP + k * IBP / IPF;
+    const device T* sp = inject_s + int(lane) / SCALE_STEP + k / 64;
+    const device T* bp = inject_b + int(lane) / SCALE_STEP + k / 64;
+    for (int i = 0; i < VPT; ++i) {
+        const int p = k + int(lane) * VPT + i;
+        xb[i] = hc_normed_value<T, WT>(hb[e][i], r, weight, p);
+    }
+    float sum = hc_load_vector_regs<T, VPT, INJECT_BITS>(xb, xv);
+    for (int row = 0; row < IRPT; ++row) {
+        float q;
+        if (b < NB - 1) {
+            q = hc_qdot<VPT, INJECT_BITS>(
+                wp + (irow0 + row) * IROW_BYTES,
+                xv,
+                float(sp[(irow0 + row) * GROUPS]),
+                float(bp[(irow0 + row) * GROUPS]),
+                sum);
+        } else {
+            q = hc_qdot_safe<VPT, INJECT_BITS>(
+                wp + (irow0 + row) * IROW_BYTES,
+                xv,
+                float(sp[(irow0 + row) * GROUPS]),
+                float(bp[(irow0 + row) * GROUPS]),
+                sum);
+        }
+        if (sg == 0) {
+            result[row] += q;
+        } else {
+            staged_q[(row * (NB - NE) + (b - NE)) * 32 + int(lane)] = q;
+        }
+    }
+}
+if (sg == 0) {
+    for (int row = 0; row < IRPT; ++row) {
+        lead_q[row * 32 + int(lane)] = result[row];
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (sg >= uint(IRPT)) return;
+{
+    const int row = int(sg);
+    float acc = lead_q[row * 32 + int(lane)];
+    for (int b = NE; b < NB; ++b) {
+        acc += staged_q[(row * (NB - NE) + (b - NE)) * 32 + int(lane)];
+    }
+    acc = simd_sum(acc);
+    if (lane == 0) combined[size_t(tok) * \(rows + 4) + \(rows) + irow0 + row] = T(acc);
+}
+"""
 }
 
 /// The folded wide launch (`Qwen4ExpHCFold`) at 8 down rows a threadgroup

@@ -181,20 +181,20 @@ final class Qwen4ExpEmbedRows: @unchecked Sendable {
         inputNames: ["ids", "w", "scales", "biases"],
         outputNames: ["out"],
         source: """
-                const uint e = thread_position_in_grid.x;
-                const uint t = thread_position_in_grid.y;
-                int64_t row = int64_t(ids[t]);
-                if (row < 0) row += VOCAB;
-                if (row < 0 || row >= VOCAB) {
-                    out[int64_t(t) * WIDTH + e] = T(0);
-                    return;
-                }
-                const device uint8_t* wb = (const device uint8_t*)w;
-                const T scale = scales[row * GROUPS + e / GS];
-                const T bias = biases[row * GROUPS + e / GS];
-                uint8_t d = wb[row * WIDTH + e];
-                out[int64_t(t) * WIDTH + e] = scale * d + bias;
-            """,
+    const uint e = thread_position_in_grid.x;
+    const uint t = thread_position_in_grid.y;
+    int64_t row = int64_t(ids[t]);
+    if (row < 0) row += VOCAB;
+    if (row < 0 || row >= VOCAB) {
+        out[int64_t(t) * WIDTH + e] = T(0);
+        return;
+    }
+    const device uint8_t* wb = (const device uint8_t*)w;
+    const T scale = scales[row * GROUPS + e / GS];
+    const T bias = biases[row * GROUPS + e / GS];
+    uint8_t d = wb[row * WIDTH + e];
+    out[int64_t(t) * WIDTH + e] = scale * d + bias;
+""",
         ensureRowContiguous: true)
 
     private static let chunk = MLXFast.metalKernel(
@@ -202,17 +202,17 @@ final class Qwen4ExpEmbedRows: @unchecked Sendable {
         inputNames: ["ids", "w", "scales", "biases"],
         outputNames: ["out"],
         source: """
-                const uint e=thread_position_in_grid.x*V, t=thread_position_in_grid.y;
-                int64_t r=int64_t(ids[t]);
-                if(r<0)r+=VOCAB;
-                device T* d=out+int64_t(t)*WIDTH*COPIES+e;
-                if(r<0||r>=VOCAB) { for(uint z=0;z<COPIES;++z)for(uint j=0;j<V;++j)d[z*WIDTH+j]=T(0);return; }
-                const T a=scales[r*GROUPS+e/GS], b=biases[r*GROUPS+e/GS];
-                const device uchar* p=(const device uchar*)w + r*WIDTH +e;
-                _Pragma("clang loop unroll(full)") for(uint j=0;j<V;++j){
-                  const T f=a*p[j]+b;
-                  _Pragma("clang loop unroll(full)") for(uint z=0;z<COPIES;++z)d[z*WIDTH+j]=f;
-                }
-            """,
+    const uint e=thread_position_in_grid.x*V, t=thread_position_in_grid.y;
+    int64_t r=int64_t(ids[t]);
+    if(r<0)r+=VOCAB;
+    device T* d=out+int64_t(t)*WIDTH*COPIES+e;
+    if(r<0||r>=VOCAB) { for(uint z=0;z<COPIES;++z)for(uint j=0;j<V;++j)d[z*WIDTH+j]=T(0);return; }
+    const T a=scales[r*GROUPS+e/GS], b=biases[r*GROUPS+e/GS];
+    const device uchar* p=(const device uchar*)w + r*WIDTH +e;
+    _Pragma("clang loop unroll(full)") for(uint j=0;j<V;++j){
+      const T f=a*p[j]+b;
+      _Pragma("clang loop unroll(full)") for(uint z=0;z<COPIES;++z)d[z*WIDTH+j]=f;
+    }
+""",
         ensureRowContiguous: true)
 }

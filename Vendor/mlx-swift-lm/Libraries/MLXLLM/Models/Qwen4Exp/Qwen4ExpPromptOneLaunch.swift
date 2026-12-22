@@ -198,55 +198,55 @@ enum Qwen4ExpPromptOneLaunch {
     private static let tiles = MLXFast.metalKernel(
         name: "qwen4_prompt_one_launch", inputNames: ["x", "w"], outputNames: ["y"],
         source: """
-            using Frag = typename BaseNAXFrag::template dtype_frag_t<T>;
-            constexpr uint Q = uint(K / PARTS), H = uint(16 * TM), W = uint(32 * TN);
-            const uint sg = simdgroup_index_in_threadgroup;
-            const uint t = sg / uint(PARTS), part = sg % uint(PARTS);
-            const uint dm = (t / uint(TN)) * 16u, dn = (t % uint(TN)) * 32u;
-            const uint m0 = threadgroup_position_in_grid.y * H + dm;
-            const uint n0 = threadgroup_position_in_grid.x * W + dn;
-            const short2 co = BaseNAXFrag::get_coord();
-            const uint cx = uint(co.x), cy = uint(co.y);
-            NAXTile<float, 1, 2> tile;
-            tile.clear();
-            const uint from = part * Q;
-            #pragma clang loop unroll_count(4)
-            for (uint off = from; off < from + Q; off += 16u) {
-              Frag a, b[2];
-              _Pragma("clang loop unroll(full)") for (uint v = 0; v < 2u; ++v) {
-                const vec<T, 4> av = *(const device vec<T, 4>*)(x + (m0 + cy + v * 8u) * uint(K) + off + cx);
-                for (uint c = 0; c < 4u; ++c) a[4u * v + c] = av[c];
-                _Pragma("clang loop unroll(full)") for (uint l = 0; l < 2u; ++l) {
-                  const vec<T, 4> bv = *(const device vec<T, 4>*)(w + (n0 + l * 16u + cy + v * 8u) * uint(K) + off + cx);
-                  for (uint c = 0; c < 4u; ++c) b[l][4u * v + c] = bv[c];
-                }
-              }
-              BaseNAXFrag::mma(tile.frag_at(0, 0), tile.frag_at(0, 1), a, metal::bool_constant<false>{},
-                  b[0], b[1], metal::bool_constant<true>{});
-            }
-            // Parts 1 ... PARTS - 1 of the whole threadgroup, H rows of W columns each.
-            threadgroup float park[(PARTS - 1) * 16 * TM * 32 * TN];
-            if (part > 0u) {
-              _Pragma("clang loop unroll(full)") for (uint l = 0; l < 2u; ++l)
-              _Pragma("clang loop unroll(full)") for (uint v = 0; v < 2u; ++v) {
-                const uint at = ((part - 1u) * H + dm + cy + v * 8u) * W + dn + l * 16u + cx;
-                thread const auto& f = tile.frag_at(0, l);
-                *(threadgroup float4*)(park + at) = float4(f[4u * v], f[4u * v + 1u], f[4u * v + 2u], f[4u * v + 3u]);
-              }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (part == 0u) {
-              _Pragma("clang loop unroll(full)") for (uint l = 0; l < 2u; ++l)
-              _Pragma("clang loop unroll(full)") for (uint v = 0; v < 2u; ++v) {
-                const uint r = cy + v * 8u, c = l * 16u + cx;
-                thread const auto& f = tile.frag_at(0, l);
-                float4 sum = 0.0f + float4(f[4u * v], f[4u * v + 1u], f[4u * v + 2u], f[4u * v + 3u]);
-                _Pragma("clang loop unroll(full)") for (uint q = 0; q < uint(PARTS - 1); ++q)
-                  sum += *(const threadgroup float4*)(park + (q * H + dm + r) * W + dn + c);
-                *(device vec<T, 4>*)(y + (m0 + r) * uint(N) + n0 + c) = vec<T, 4>(sum);
-              }
-            }
-            """,
+using Frag = typename BaseNAXFrag::template dtype_frag_t<T>;
+constexpr uint Q = uint(K / PARTS), H = uint(16 * TM), W = uint(32 * TN);
+const uint sg = simdgroup_index_in_threadgroup;
+const uint t = sg / uint(PARTS), part = sg % uint(PARTS);
+const uint dm = (t / uint(TN)) * 16u, dn = (t % uint(TN)) * 32u;
+const uint m0 = threadgroup_position_in_grid.y * H + dm;
+const uint n0 = threadgroup_position_in_grid.x * W + dn;
+const short2 co = BaseNAXFrag::get_coord();
+const uint cx = uint(co.x), cy = uint(co.y);
+NAXTile<float, 1, 2> tile;
+tile.clear();
+const uint from = part * Q;
+#pragma clang loop unroll_count(4)
+for (uint off = from; off < from + Q; off += 16u) {
+  Frag a, b[2];
+  _Pragma("clang loop unroll(full)") for (uint v = 0; v < 2u; ++v) {
+    const vec<T, 4> av = *(const device vec<T, 4>*)(x + (m0 + cy + v * 8u) * uint(K) + off + cx);
+    for (uint c = 0; c < 4u; ++c) a[4u * v + c] = av[c];
+    _Pragma("clang loop unroll(full)") for (uint l = 0; l < 2u; ++l) {
+      const vec<T, 4> bv = *(const device vec<T, 4>*)(w + (n0 + l * 16u + cy + v * 8u) * uint(K) + off + cx);
+      for (uint c = 0; c < 4u; ++c) b[l][4u * v + c] = bv[c];
+    }
+  }
+  BaseNAXFrag::mma(tile.frag_at(0, 0), tile.frag_at(0, 1), a, metal::bool_constant<false>{},
+      b[0], b[1], metal::bool_constant<true>{});
+}
+// Parts 1 ... PARTS - 1 of the whole threadgroup, H rows of W columns each.
+threadgroup float park[(PARTS - 1) * 16 * TM * 32 * TN];
+if (part > 0u) {
+  _Pragma("clang loop unroll(full)") for (uint l = 0; l < 2u; ++l)
+  _Pragma("clang loop unroll(full)") for (uint v = 0; v < 2u; ++v) {
+    const uint at = ((part - 1u) * H + dm + cy + v * 8u) * W + dn + l * 16u + cx;
+    thread const auto& f = tile.frag_at(0, l);
+    *(threadgroup float4*)(park + at) = float4(f[4u * v], f[4u * v + 1u], f[4u * v + 2u], f[4u * v + 3u]);
+  }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (part == 0u) {
+  _Pragma("clang loop unroll(full)") for (uint l = 0; l < 2u; ++l)
+  _Pragma("clang loop unroll(full)") for (uint v = 0; v < 2u; ++v) {
+    const uint r = cy + v * 8u, c = l * 16u + cx;
+    thread const auto& f = tile.frag_at(0, l);
+    float4 sum = 0.0f + float4(f[4u * v], f[4u * v + 1u], f[4u * v + 2u], f[4u * v + 3u]);
+    _Pragma("clang loop unroll(full)") for (uint q = 0; q < uint(PARTS - 1); ++q)
+      sum += *(const threadgroup float4*)(park + (q * H + dm + r) * W + dn + c);
+    *(device vec<T, 4>*)(y + (m0 + r) * uint(N) + n0 + c) = vec<T, 4>(sum);
+  }
+}
+""",
         header: MiMoV26NAXMetalSources.mlxHeader
             + "\nusing namespace metal;\nusing namespace mlx::steel;\n",
         ensureRowContiguous: true)
@@ -257,41 +257,41 @@ enum Qwen4ExpPromptOneLaunch {
         name: "qwen4_prompt_one_launch_column", inputNames: ["x", "w", "scales", "biases"],
         outputNames: ["y"],
         source: """
-            typedef metal::simdgroup_matrix<float, 8, 8> mat_t;
-            constexpr int K = 2048, P = 32, EACH = P / SG;
-            const uint sg = simdgroup_index_in_threadgroup, l = thread_index_in_simdgroup;
-            const short lane = short(l), qid = lane / 4;
-            const short fm = (qid & 4) + ((lane / 2) % 4), fn = (qid & 2) * 2 + (lane % 2) * 2;
-            threadgroup float park[P * 8];
-            const uint row0 = threadgroup_position_in_grid.x * 8u;
-            const device T* xr = x + size_t(row0 + uint(fm)) * size_t(K) + size_t(fn);
-            const device uchar* wb = (const device uchar*)w;
-            for (int e = 0; e < EACH; e++) {
-              const int part = int(sg) * EACH + e, k0 = part * 64;
-              const float s = float(scales[part]), b = float(biases[part]);
-              float2 C = float2(0.0f);
-              _Pragma("clang loop unroll(full)")
-              for (int kk = 0; kk < 64; kk += 8) {
-                const int k = k0 + kk;
-                const float2 A = float2(float(xr[k]), float(xr[k + 1]));
-                float2 B = float2(0.0f);
-                if (fn == 0) B[0] = float(static_cast<T>(s * float(wb[k + int(fm)]) + b));
-                mat_t Am, Bm, Cm, Dm;
-                reinterpret_cast<thread float2&>(Am.thread_elements()) = A;
-                reinterpret_cast<thread float2&>(Bm.thread_elements()) = B;
-                reinterpret_cast<thread float2&>(Cm.thread_elements()) = C;
-                simdgroup_multiply_accumulate(Dm, Am, Bm, Cm);
-                C = reinterpret_cast<thread float2&>(Dm.thread_elements());
-              }
-              if (fn == 0) park[part * 8 + int(fm)] = C[0];
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (sg == 0u && l < 8u) {
-              float total = 0.0f;
-              for (int p = 0; p < P; p++) total += park[p * 8 + int(l)];
-              y[row0 + l] = static_cast<T>(total);
-            }
-            """,
+typedef metal::simdgroup_matrix<float, 8, 8> mat_t;
+constexpr int K = 2048, P = 32, EACH = P / SG;
+const uint sg = simdgroup_index_in_threadgroup, l = thread_index_in_simdgroup;
+const short lane = short(l), qid = lane / 4;
+const short fm = (qid & 4) + ((lane / 2) % 4), fn = (qid & 2) * 2 + (lane % 2) * 2;
+threadgroup float park[P * 8];
+const uint row0 = threadgroup_position_in_grid.x * 8u;
+const device T* xr = x + size_t(row0 + uint(fm)) * size_t(K) + size_t(fn);
+const device uchar* wb = (const device uchar*)w;
+for (int e = 0; e < EACH; e++) {
+  const int part = int(sg) * EACH + e, k0 = part * 64;
+  const float s = float(scales[part]), b = float(biases[part]);
+  float2 C = float2(0.0f);
+  _Pragma("clang loop unroll(full)")
+  for (int kk = 0; kk < 64; kk += 8) {
+    const int k = k0 + kk;
+    const float2 A = float2(float(xr[k]), float(xr[k + 1]));
+    float2 B = float2(0.0f);
+    if (fn == 0) B[0] = float(static_cast<T>(s * float(wb[k + int(fm)]) + b));
+    mat_t Am, Bm, Cm, Dm;
+    reinterpret_cast<thread float2&>(Am.thread_elements()) = A;
+    reinterpret_cast<thread float2&>(Bm.thread_elements()) = B;
+    reinterpret_cast<thread float2&>(Cm.thread_elements()) = C;
+    simdgroup_multiply_accumulate(Dm, Am, Bm, Cm);
+    C = reinterpret_cast<thread float2&>(Dm.thread_elements());
+  }
+  if (fn == 0) park[part * 8 + int(fm)] = C[0];
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (sg == 0u && l < 8u) {
+  float total = 0.0f;
+  for (int p = 0; p < P; p++) total += park[p * 8 + int(l)];
+  y[row0 + l] = static_cast<T>(total);
+}
+""",
         header: "#include <metal_stdlib>\n#include <metal_simdgroup_matrix>\nusing namespace metal;\n",
         ensureRowContiguous: true)
 }
