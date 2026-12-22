@@ -14,6 +14,7 @@
 // 69 - 8 i + 31 + 16 times, and the sum of their sizes is at most the product of the two norms. The row factor is the norm times 11 - max(i, 1),
 // the column factor the norm times the rest of the weight; both are rounded up.
 //
+// From `974daa50` (ercumentyildirim), as written there but for the barrier in front of the open scores: another lane writes them again.
 // `DARKBLOOM_QWEN4_SETTLED_ROUTER=0`: the present launch. Load log: `[qwen4-settled-router]`.
 import Foundation
 import MLX
@@ -61,7 +62,7 @@ enum Qwen4ExpSettledRouter {
     /// `gates`: all layers. After `Qwen4ExpRouterGEMV.prepareFoldedRouter`, before anything that traces the block.
     static func prepare(_ gates: [Linear]) {
         lock.withLock { sites.removeAll(); plans.removeAll() }
-        let widths = Qwen4ExpSettledQ8.widths.filter { CBv2CopiedWide.widths.contains($0) }, shape = Qwen4ExpSettledShared.shape
+        let widths = Qwen4ExpSettledQ8.widths.filter { CBv2CopiedWide.widths.contains($0) }, shape = Qwen4ExpSettledQ8.query
         guard Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_ROUTER"), !gates.isEmpty,
             !widths.isEmpty, Device.defaultDevice().deviceType == .gpu,
             gates.allSatisfy({
@@ -178,7 +179,7 @@ enum Qwen4ExpSettledRouter {
         bool alike = true;
         EACH {
           const auto at = d.get_multidimensional_index(uint16_t(4 * c));
-          ni[c] = ushort(at[0]); mi[c] = ushort(at[1]); tot[c] = 0.0f;
+          ni[c] = ushort(at[0]); mi[c] = ushort(at[1]); tot[c] = 0.0f; alike = alike && (ni[c] & 3u) == 0u;
           ALL for (uint16_t j = 1; j < 4; ++j) { const auto to = d.get_multidimensional_index(uint16_t(4 * c + j)); alike = alike && uint(to[0]) == ni[c] + j && uint(to[1]) == mi[c]; }
         }
         _Pragma("clang loop unroll(disable)")
@@ -217,7 +218,8 @@ enum Qwen4ExpSettledRouter {
             left |= (bit.x | bit.y | bit.z | bit.w) << (4u * c);
           }
         }
-        // The open ones in the engine's order, one after the other.
+        // The open ones in the engine's order, one after the other. Another lane has written each of them already.
+        simdgroup_barrier(mem_flags::mem_device);
         while (true) {
           const uint first = simd_min(left != 0u ? lane : 32u);
           if (first == 32u) break;

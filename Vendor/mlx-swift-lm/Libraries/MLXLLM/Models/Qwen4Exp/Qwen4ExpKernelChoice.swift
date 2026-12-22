@@ -147,8 +147,8 @@ enum Qwen4ExpKernelChoice {
         "HC window projection rows=2": true,
         "HC window projection rows=3": true,
         "HC window projection rows=4": true,
-        // From `a389043d` (Meganpark980320), as are the two marked below: three unrelated launches at once do not show what the smaller groups
-        // save at the barrier behind each mixer launch; switched from request to request inside one load they are faster.
+        // Three unrelated launches at once don't show what the smaller groups save at the barrier behind each mixer launch. Switched
+        // from request to request inside one load, 3 and 4 rows this way take 2.6 ms less of 619 (28 of 28 pairs).
         "HC window 4p rows=3": true,
         "HC window 4p rows=4": true,
         "paired HC upmix rows=2": false,
@@ -178,10 +178,6 @@ enum Qwen4ExpKernelChoice {
         "settled query 128": true,
         "wide QSA accel 104 keys": false,
         "wide QSA accel 128 keys": false,
-        // For the two- and three-row folded lane kernel without a separate activation pass,
-        // the packed coefficients were about 13% slower at the median on the M5 Max.
-        "expert front sb20i vs dense rows=2 prep=none": false,
-        "expert front sb20i vs dense rows=3 prep=none": false,
         // From `f205f1dc` (bellum19): only the key fragments let the query and its gate serve apart, and in two of six loads there they lost
         // the race on the median. In our loads they always won it.
         "wide QSA accel 104 key fragments": true,
@@ -200,7 +196,7 @@ enum Qwen4ExpKernelChoice {
         "expert tail parallelR2 vs split rows=2": true,
         "expert tail parallelR2 vs split rows=3": true,
         "expert tail parallelR2 vs split rows=4": true,
-        // Median ratio 1.008 over 61 loads (0.972 to 1.042); the pair keeps a packed bank of 5.6 GiB.
+        // Median ratio 1.008 over 61 loads (0.972 to 1.042). A stray win keeps a packed bank of 5.6 GiB and gains nothing.
         "paired routed down rows 24": false,
         "mtp fuse inputs T=1": true,
         "mtp fuse inputs T=4": true,
@@ -283,6 +279,11 @@ enum Qwen4ExpKernelChoice {
         "draft Q4 rescore fused t8 tail=false confidence=true k=16": true,
         "draft Q4 rescore fused t8 tail=true confidence=false k=16": true,
         "draft Q4 rescore fused t8 tail=true confidence=true k=16": true,
+        // One tile a group hands the rescore a finer candidate set than eight, so the two draft
+        // differently: about one narrow prompt in four then takes a round more or less. The race
+        // kept eight tiles in 12 % of loads, in 32 % of loads without a pipeline cache.
+        "draft Q4 rescore fused t1 vs t8 tail=true confidence=false k=16": true,
+        "draft Q4 rescore fused t1 vs t8 tail=true confidence=true k=16": true,
         "draft Q4 rescore fused panel_t1 vs t8 tail=false confidence=false k=16": false,
         "draft Q4 rescore fused panel_t1 vs t8 tail=false confidence=true k=16": false,
         "draft Q4 rescore fused panel_t1 vs t8 tail=true confidence=false k=16": false,
@@ -302,7 +303,8 @@ enum Qwen4ExpKernelChoice {
         "draft Q4 rescore fused panel_t1 vs t1 tail=false confidence=true k=16": false,
         "mtp fullseq direct sdpa W=1": true,
         "mtp fuse mlp_residual+final_hc T=1": true,
-        // From `a389043d`: one launch fewer each. The race evaluates three samples together, so it hardly sees the wait between two launches.
+        // One launch fewer each. The race evaluates three samples together, so it hardly sees the wait between two launches:
+        // ratios of 0.98 and 0.977 around its line, won in half of 330 loads.
         "mtp fuse embed+inputs T=1": true,
         "mtp fuse embed+inputs T=4": true,
         "index query norm+rope 0-tg fast vs baseline": true,
@@ -428,6 +430,9 @@ enum Qwen4ExpKernelChoice {
         // rows, 199 -> 193 at 104, against the packets with fractional codes.
         "routed down on the matrix units 104": true,
         "routed down on the matrix units 128": true,
+        // From `28eeea71`: gate, up and activation of all routed experts in one launch. Every check still runs, only the race is skipped.
+        "routed front replay 104": true,
+        "routed front replay 128": true,
         // Dense Q8 and KVI fragments: the default tile.
         "wide KVI fragments 104 p1q4": true,
         "wide KVI fragments 128 p2q2": true,
@@ -670,20 +675,48 @@ enum Qwen4ExpKernelChoice {
         "wide grouped pkt_r4s4n8 vs incumbent tail 24": false,
         "wide grouped rotated tail 104": false,
         "wide grouped rotated tail 128": true,
-        // The race's made-up rows leave far more outputs undecided than the rows of a real window do, and forming those is what the sum pays for.
-        "open outputs in the slot sum 104": true,
-        "open outputs in the slot sum 128": true,
+        // Medians over 299 to 310 loads on two machines, whose race noise alone turned the choice in 7 to 45 % of loads: 0.973, 0.984, 0.993;
+        // the two orders of tiles and packets 1.004 and 1.007 over 132, won by noise in one load of four.
+        "rotated fractional tail on uneven routes 104": true,
+        "gdn paired store rows=128": true,
+        "gdn paired store rows=24": true,
+        "routed down tiles-first 104": false,
+        "routed down tiles-first 128": false,
+        // Of 300 loads the first won in 37 and the second in 20 of 213, at medians of 1.01 and 1.00 of the launches beside the older query. Then the
+        // settled query of 24 rows, chosen after them, did not serve, or its keys did not. The third lost in 16, and without it there are no fragments.
+        "wide QSA fragments 24": false,
+        "wide QSA accel 24 key fragments": false,
+        "wide QSA accel 24 keys": false,
+        "wide KVI fragments 24 p3q1": true,
+        // 0.980 and 0.982 over 155 loads, lost in 2 and 15. The tiles that close their own values need it; against it, 32 columns never won.
+        "routed front unified nt64 104": true,
+        "routed front unified nt64 128": true,
+        "routed front unified nt32 104": false,
+        "routed front unified nt32 128": false,
+        // 0.982 and 0.972, faster in 20 loads of 20, the nearest to its cutoff of 0.993 at 0.988.
+        "settled shared gate and up 104": true,
+        "settled shared gate and up 128": true,
         "wide shared stream 104": false,
         "wide shared stream 128": false,
         "wide shared stream 24": false,
+        // The recurrence's folds, after `e682b63a` (bellum19), who saw one of them lose a load at 2.2. Here they won 99 loads of 99, medians 0.931, 0.918,
+        // 0.899, 0.910 and 0.795.
+        "gdn fold split k1-3/s4": true,
+        "gdn fold split k4-8/s2": true,
+        "gdn fold split k9-16/s2": true,
+        "gdn quad fold 6": true,
+        "gdn quad fold 12": true,
+        // Races whose noise turned the choice in 2 to 10 % of 99 loads: 0.898, 0.899, 0.932, 0.971, 0.971 and 1.030.
+        "draft Q4 staged tail=true confidence=false vs stock": true,
+        "draft Q4 staged tail=true confidence=true vs stock": true,
+        "GDN prompt XOR T=512 lanes=ilp-k0-tg8 vs 8": true,
+        "plane head v3 fp16+f16 rows=3": true,
+        "rotated fractional tail on uneven routes 128": true,
+        "expert tail cold parallelR2+sb20i vs parallelR2 rows=2": false,
+        // 0.900 and 0.826, faster in 10 loads of 10.
+        "settled router 104": true,
+        "settled router 128": true,
     ]
-
-    /// The fixed choices from `f205f1dc` (bellum19) that go back to their race. `DARKBLOOM_QWEN4_QSA_KEYS_FIXED=0`: the key fragments;
-    /// `DARKBLOOM_QWEN4_FRONT_DENSE_SHORT=0`: the coefficients of two and three rows.
-    private static let unpinned: Set<String> = Set(
-        (Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_QSA_KEYS_FIXED") ? [] : ["wide QSA accel 104 key fragments", "wide QSA accel 128 key fragments"])
-            + (Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FRONT_DENSE_SHORT")
-                ? [] : ["expert front sb20i vs dense rows=2 prep=none", "expert front sb20i vs dense rows=3 prep=none"]))
 
     static func preferAlternative(
         _ label: String, outputs: Int, timeGraphConstruction: Bool = true,
@@ -695,7 +728,7 @@ enum Qwen4ExpKernelChoice {
                 Data("[qwen4-kernel-choice] \(label) forced \(force.pick ? "selected" : "original")\n".utf8))
             return force.pick
         }
-        if let pinned = pins[label], !unpinned.contains(label) {
+        if let pinned = pins[label] {
             FileHandle.standardError.write(
                 Data("[qwen4-kernel-choice] \(label) pinned \(pinned ? "selected" : "original")\n".utf8))
             return pinned

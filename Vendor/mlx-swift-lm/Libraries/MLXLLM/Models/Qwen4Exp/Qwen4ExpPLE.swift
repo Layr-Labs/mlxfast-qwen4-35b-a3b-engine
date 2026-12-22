@@ -2138,7 +2138,6 @@ final class Qwen4ExpPLELayer: Module {
     /// different key/value bits than serial decode.
     private func project(_ embeddings: MLXArray) -> (rawKeys: MLXArray, values: MLXArray) {
         if let pair = Qwen4ExpVerifyFold8.projectPair(embeddings, keyProj, valueProj) { return pair }
-        if let pair = Qwen4ExpSettledQ8.embedded(keyProj, valueProj, embeddings) { return pair }
         return (Qwen4ExpAffineQMM.apply(keyProj, embeddings), Qwen4ExpAffineQMM.apply(valueProj, embeddings))
     }
 

@@ -326,22 +326,6 @@ extension PagedKVPool {
         return !["0", "false", "no", "off"].contains(raw ?? "")
     }()
 
-    /// The partial submission of a standalone prompt pass (1 = the first) behind
-    /// which the deferred fill is encoded instead of ahead of the pass's graph.
-    /// No layer reads or writes K/V before the first attention layer, so the
-    /// model's first command buffers no longer wait for the segment's allocation.
-    /// The page allocation then waits for that submission's work, so it must end
-    /// at least one submission before the first attention layer: 1 ... 3; anything
-    /// else counts as off. The same zeros, grant checks and growth path. A pass
-    /// that submits nothing early fills ahead of its graph as before, and
-    /// `allocatePage` still fills first if the pass never got that far.
-    /// `DARKBLOOM_CBV2_STEPPER_FILL_AFTER`, read once; off by default.
-    static let stepperFillAfter: Int = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_STEPPER_FILL_AFTER"]
-        let value = raw.flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 0
-        return (1 ... 3).contains(value) ? value : 0
-    }()
-
     func flushLazyStepperPrefill() {
         guard lazyStepperPrefillPending else { return }
         lazyStepperPrefillPending = false

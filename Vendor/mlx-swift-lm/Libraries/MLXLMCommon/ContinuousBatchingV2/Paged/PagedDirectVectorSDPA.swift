@@ -1597,6 +1597,7 @@ enum PagedDirectVectorSDPA {
     // maximum, o + f v where it is not, f the step's exp. It scales the 32 sums, adds them in a tree and divides by S, the same chain
     // over ones. Written out, the numerator is a sum of w(key) v(key), each w a product of the factors behind its key.
     //
+    // The layout, the weights over S and the test behind the gate's factor are from `ed83fcf2` (ercumentyildirim).
     // Here one launch forms the same factors, the same S and each w; the matrix units add up w v in their own order; and an output
     // counts only if everything the two orders can lose leaves its bf16, times the gate, the same. The last launch repeats the original chain
     // for the rest.

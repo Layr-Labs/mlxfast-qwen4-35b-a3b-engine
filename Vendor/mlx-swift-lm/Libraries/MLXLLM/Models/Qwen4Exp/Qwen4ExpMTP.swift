@@ -4991,27 +4991,16 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
             requestState: requestState, width: width, remaining: remaining, stopTokens: stopTokens,
             bonus: nil,
             choices: { copy, drafts in
-                windows = copy.openingWindows(
-                    drafts: drafts, width: width, minLength: Qwen4ExpMTPContextCopy.maximumMatch,
-                    margin: Self.wideSeamMargin, most: most
+                windows = (Qwen4ExpCopyPrefix.openingLeadAnyBonus
+                    ? copy.windowsBehindOpening(
+                        drafts: drafts, width: width, margin: Self.wideSeamMargin, most: most,
+                        omissionFirst: Self.omitCopyToken && (requestState as? RequestState)?.delayedPrime == true)
+                    : copy.openingWindows(
+                        drafts: drafts, width: width, minLength: Qwen4ExpMTPContextCopy.maximumMatch,
+                        margin: Self.wideSeamMargin, most: most)
                 ).filter { !$0.contains(where: stopTokens.contains) }
             })
         return windows
-    }
-
-    /// `DARKBLOOM_QWEN4_MTP_OPENING_LEAD_OMISSION=0`: the opening's lead is built for the plain continuation alone.
-    static let openingLeadOmission = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_OPENING_LEAD_OMISSION")
-
-    package func predictWindowsAfterOmission(
-        requestState: any CBv2MTPRequestState, width: Int, stopTokens: Set<Int>
-    ) -> [[Int]] {
-        guard Self.openingLeadOmission, Self.omitCopyToken, width <= Self.postBreakMaximumWidth,
-            let state = requestState as? RequestState, !state.isReleased,
-            state.delayedPrime, state.delayedCurrent != nil, state.delayedWindows.isEmpty,
-            let copy = state.contextCopy, copy.count == state.committedHostEnd
-        else { return [] }
-        return copy.windowsAfterOmission(drafts: state.roundCopy, width: width, margin: Self.wideSeamMargin)
-            .filter { !$0.contains(where: stopTokens.contains) }
     }
 
     /// `bonus`: the opening's bonus, read. Only the projected opening takes it:
@@ -5095,6 +5084,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
             else { return nil }
             return window
         }
+        // One of the windows for any bonus instead (`choices`).
+        if projectedOpening, Qwen4ExpCopyPrefix.openingLeadAnyBonus { return nil }
         guard opens, !early, let next = copy.wideContinuation(after: state.roundCopy, width: width),
             !next.contains(where: stopTokens.contains)
         else { return nil }

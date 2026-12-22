@@ -942,7 +942,7 @@ extension Qwen4ExpPairExperts {
     static var wideWindows: Int { CBv2CopiedWide.widths.first.map { $0 / 4 } ?? 0 }
     private static let wideLock = NSLock()
     nonisolated(unsafe) private static var wideSelected:
-        [Int: (front: Launch, tail: Launch, sb: Bool, sb20i: Bool, route: Launch?, sums: Launch?, sharedFour: Launch?, settled: Qwen4ExpSettledShared.Plan?)] = [:]
+        [Int: (front: Launch, tail: Launch, sb: Bool, sb20i: Bool, route: Launch?, sums: Launch?, sharedFour: Launch?, settled: Qwen4ExpSettledGateUp.Plan?)] = [:]
     nonisolated(unsafe) static var wideServed = 0
 
     static func wideIsServed(windows: Int) -> Bool {
@@ -991,31 +991,31 @@ extension Qwen4ExpPairExperts {
         return f.count == 5 ? f : nil
     }
 
-    /// `runWideFront` with the shared expert's gate and up projections on the matrix units, in three launches. MLX sets a barrier before a launch
-    /// that reads what was written since the last one, so the order is: the route, and beside it what the product reads of `x`; the product, the
-    /// routed front and the tail's packets (`cut`); then the product's open outputs, and beside them the tail.
+    /// `runWideFront` with the shared expert's gate and up settled on the matrix units. The rows' pass and the lane sums run beside the route, the
+    /// product beside the routed experts: as many barriers as before. `bound`: the layer's tables, looked up before a trace.
     private static func runSettledFront(
-        _ front: Launch, route: Launch, sums: Launch?, settled: Qwen4ExpSettledShared.Plan, tables: [MLXArray], cut: Launch?,
+        _ front: Launch, route: Launch, sums: Launch?, settled: Qwen4ExpSettledGateUp.Plan, bound: [MLXArray]?,
         banks: ExpertBanks, x: MLXArray, logits: MLXArray
-    ) -> (outputs: [MLXArray], packets: [MLXArray]?)? {
+    ) -> [MLXArray]? {
         let routed = banks.routed.gateUp, r = route([logits])
         guard r.count == 2 else { return nil }
         // The input of a compiled trace has no stream of its own: a reshape puts it on this one.
-        var late: MLXArray = depends(input: x.reshaped([settled.w, 2048]).reshaped([1, settled.w, 2048]), dependencies: [r[0]])
-        var laneSums = [MLXArray]()
+        let late: MLXArray = depends(input: x.reshaped([settled.w, 2048]).reshaped([1, settled.w, 2048]), dependencies: [r[0]])
+        guard let ready = settled.prep(late) else { return nil }
+        var a = [x]
+        for q in [banks.gate, banks.up, banks.gateLogit] { a += [q.weight, q.scales, q.biases] }
+        var own = [x, routed.weight, routed.scales, routed.biases]
+        var before = ready
         if let sums {
-            laneSums = sums([late])
-            guard laneSums.count == 1 else { return nil }
-            late = depends(input: late, dependencies: laneSums)
+            guard let s = sums([depends(input: late, dependencies: [ready[0]])]).first else { return nil }
+            own.append(s)
+            before[0] = depends(input: ready[0], dependencies: [s])
         }
-        let read = settled.prep(late), logit = [banks.gateLogit.weight, banks.gateLogit.scales, banks.gateLogit.biases]
-        guard let started = settled.start(read, x, tables, logit: logit) else { return nil }
-        let ids: MLXArray = depends(input: r[0], dependencies: [started[0]])
-        let yr = front([x, routed.weight, routed.scales, routed.biases, ids] + laneSums)
+        guard let sh = settled.apply(ready: before, a, bound: bound) else { return nil }
+        own.insert(depends(input: r[0], dependencies: [sh[0]]), at: 4)
+        let yr = front(own)
         guard yr.count == 1 else { return nil }
-        let packets = cut.map { $0([ids]) }
-        guard let done = settled.finish(depends(inputs: started, dependencies: yr + (packets?.prefix(1) ?? [])), read, x, tables) else { return nil }
-        return ([done[0], done[1], depends(input: yr[0], dependencies: [done[0]]), r[0], r[1]], packets)
+        return [sh[0], sh[1], yr[0], r[0], r[1]]
     }
 
     // Only the activation is traced. Resolve the immutable coefficient
@@ -1024,7 +1024,8 @@ extension Qwen4ExpPairExperts {
     struct TracePlans {
         var front: Qwen4ExpWideGroupFront.Launches?
         var tail: Qwen4ExpWideGroupTail.Launches?
-        var shared: [MLXArray]?
+        /// The settled shared gate and up where `front` is nil: the plan, and the layer's tables.
+        var shared: (plan: Qwen4ExpSettledGateUp.Plan, bound: [MLXArray]?)?
     }
 
     static func plansForTrace(_ block: Qwen35SparseMoeBlock, rows: Int) -> TracePlans? {
@@ -1041,9 +1042,15 @@ extension Qwen4ExpPairExperts {
                 let routed = banks.routed.gateUp
                 plan.accel?.bound = accel.table(routed.weight, routed.scales, routed.biases)
             }
+            if plan.replay?.without.contains(ObjectIdentifier(block)) == true { plan.replay = nil }
+            if let replay = plan.replay {
+                let routed = banks.routed.gateUp
+                plan.replay?.bound = replay.bank(routed.weight, routed.scales, routed.biases)
+            }
             if var matrix = plan.matrix {
                 let g = banks.gate, u = banks.up
                 matrix.bound = matrix.lookup([g.weight, g.scales, g.biases, u.weight, u.scales, u.biases])
+                matrix.settledBound = matrix.settled?.table(g.weight, g.scales, g.biases)
                 plan.matrix = matrix
             }
             front = plan
@@ -1051,31 +1058,31 @@ extension Qwen4ExpPairExperts {
         if var matrix = tail?.matrix {
             let d = banks.down
             matrix.bound = matrix.lookup(d.weight, d.scales, d.biases)
+            let ends = matrix.settled?.product.table(d.weight, d.scales, d.biases)
+            matrix.settled?.bound = ends
             tail?.matrix = matrix
-            if var whole = tail?.slotSum {
-                whole.bound = whole.tables.lookup(d.weight, d.scales, d.biases)
-                tail?.slotSum = whole
-            }
         }
-        let g = banks.gate, u = banks.up
-        let shared = wideLock.withLock({ wideSelected[rows / 4]?.settled })?.tables.lookup([g.weight, g.scales, g.biases, u.weight, u.scales, u.biases])
+        if let whole = tail?.whole { tail?.whole?.bound = whole.plan.table(banks.down.weight, banks.down.scales, banks.down.biases) }
+        let g = banks.gate
+        let shared = wideLock.withLock { wideSelected[rows / 4]?.settled }.map { (plan: $0, bound: $0.table(g.weight, g.scales, g.biases)) }
         return TracePlans(front: front, tail: tail, shared: shared)
     }
 
     /// Preserve the full activation through router, front and tail. This
     /// path is published only after checking scores and expert outputs.
     static func wideExperts(
-        _ block: Qwen35SparseMoeBlock, _ x: MLXArray, plans: TracePlans? = nil, trial: Qwen4ExpSettledShared.Plan? = nil
+        _ block: Qwen35SparseMoeBlock, _ x: MLXArray, plans: TracePlans? = nil, sink: Qwen4ExpSettledQ8.Sink? = nil
     ) -> [MLXArray]? {
         let rows = x.ndim == 3 ? x.dim(1) : 0
         guard live, rows >= 24, rows % 4 == 0, x.shape == [1, rows, 2048], x.dtype == .bfloat16,
             let sel = wideLock.withLock({ wideSelected[rows / 4] }),
-            let banks = ExpertBanks(block)
+            let banks = ExpertBanks(block),
+            let logits = Qwen4ExpSettledRouter.serve(block.gate, x) ?? Qwen4ExpRouterGEMV.applyWide(block.gate, x)
         else { return nil }
-        guard let logits = Qwen4ExpSettledRouter.serve(block.gate, x) ?? Qwen4ExpRouterGEMV.applyWide(block.gate, x) else { return nil }
         let f: [MLXArray]
         var packets: [MLXArray]?
         var cut: Qwen4ExpAccelFront.Routed?
+        let shared: (plan: Qwen4ExpSettledGateUp.Plan, bound: [MLXArray]?)? = plans != nil ? plans!.shared : sel.settled.map { ($0, nil) }
         if let gf = plans?.front ?? Qwen4ExpWideGroupFront.served(rows: rows) {
             var inputs = [x]
             for q in [banks.gate, banks.up, banks.gateLogit] { inputs += [q.weight, q.scales, q.biases] }
@@ -1085,15 +1092,10 @@ extension Qwen4ExpPairExperts {
             f = grouped.outputs
             packets = grouped.packets
             cut = grouped.routed
-        } else if let settled = trial ?? sel.settled, let route = sel.route, sel.sharedFour != nil {
-            let g = banks.gate, u = banks.up
-            guard let tables = plans?.shared ?? settled.tables.lookup([g.weight, g.scales, g.biases, u.weight, u.scales, u.biases]),
-                let own = runSettledFront(
-                    sel.front, route: route, sums: sel.sums, settled: settled, tables: tables,
-                    cut: (plans?.tail ?? Qwen4ExpWideGroupTail.served(rows: rows))?.route, banks: banks, x: x, logits: logits)
-            else { return nil }
-            f = own.outputs
-            packets = own.packets
+        } else if let shared, let route = sel.route, sel.sharedFour != nil {
+            guard let sf = runSettledFront(
+                sel.front, route: route, sums: sel.sums, settled: shared.plan, bound: shared.bound, banks: banks, x: x, logits: logits) else { return nil }
+            f = sf
         } else {
             guard let sf = runWideFront(sel.front, route: sel.route, sums: sel.sums, sharedFour: sel.sharedFour, banks: banks, x: x, logits: logits) else { return nil }
             f = sf
@@ -1119,7 +1121,7 @@ extension Qwen4ExpPairExperts {
             .flatMap {
                 Qwen4ExpWideGroupTail.run(
                     $0, tailInputs, packets: packets, routed: cut,
-                    original: sel.sb20i ? (banks.routed.down.scales, banks.routed.down.biases) : nil)
+                    original: sel.sb20i ? (banks.routed.down.scales, banks.routed.down.biases) : nil, sink: sink)
             }.map { [$0] } ?? sel.tail(tailInputs)
         guard out.count == 1 else { return nil }
         return [out[0].reshaped(1, rows, 2048)]
@@ -1134,9 +1136,8 @@ extension Qwen4ExpPairExperts {
         var gateUpCoefficients: Qwen4ExpWideGroupFront.Coefficients?
         var rowTiles: Qwen4ExpWideGroupFront.RowTiles?
         var accelTables: Qwen4ExpAccelFront.Tables?
-        var sharedTables: Qwen4ExpSettledShared.Tables?
         var accelTailTables: Qwen4ExpAccelTail.Tables?
-        var slotSumTables: Qwen4ExpSlotSum.Tables?
+        var settledGateUpTables: Qwen4ExpSettledGateUp.Table?
         var packedDown: Qwen4ExpWideGroupTail.DownPairs?
         let experts = model.layers.map(\.mlp)
         let frontBank = Qwen4ExpWideWindow.MatrixBank.sharedBank(experts, down: false)
@@ -1258,7 +1259,7 @@ extension Qwen4ExpPairExperts {
                     let sf = sel.front, sr = sel.route, ss = sel.sums, ssh4 = sel.sharedFour
                     Qwen4ExpWideGroupFront.prepare(
                         model.layers.map(\.mlp), rows: rows, resident: &gateUpCoefficients,
-                        rowTiles: &rowTiles, accelTables: &accelTables, sharedTables: &sharedTables, sharedBank: frontBank,
+                        rowTiles: &rowTiles, accelTables: &accelTables, sharedBank: frontBank,
                         stock: { a in
                             if let route = sr, let sh4 = ssh4 {
                                 let r = route([a[13]])
@@ -1290,13 +1291,32 @@ extension Qwen4ExpPairExperts {
                         let own = Qwen4ExpAccelFront.tailCut == Qwen4ExpAccelFront.frontCut
                             ? nil : Qwen4ExpAccelFront.routeLaunch(rows: rows, Qwen4ExpAccelFront.tailCut)
                         Qwen4ExpWideGroupTail.accelerate(experts, rows: rows, cut: own ?? route, tables: &accelTailTables)
-                        Qwen4ExpWideGroupTail.settleSlotSum(experts, rows: rows, cut: own ?? route, tables: &slotSumTables)
                         if Qwen4ExpWideGroupTail.served(rows: rows)?.accel != nil { Qwen4ExpWideGroupFront.setTailRoute(own, rows: rows) }
+                        Qwen4ExpWideGroupTail.settle(experts, rows: rows, cut: own ?? route)
+                        Qwen4ExpWideGroupFront.settleShared(experts, rows: rows, tables: &settledGateUpTables)
+                        Qwen4ExpWideGroupFront.closeOnTiles(experts, rows: rows)
+                        Qwen4ExpWideGroupFront.joinTailRows(experts, rows: rows)
+                    }
+                    // Last, on top of the front as it is: the routed experts in one launch. It goes again if a whole block differs, before what follows.
+                    let replays = Qwen4ExpWideGroupFront.serveReplay(
+                        experts, rows: rows, panels: model.layers.map { $0.promptPanels.up },
+                        stock: { i, x, logits in
+                            ExpertBanks(experts[i]).flatMap {
+                                runWideFront(sel.front, route: sel.route, sums: sel.sums, sharedFour: sel.sharedFour, banks: $0, x: x, logits: logits)
+                            }
+                        })
+                    if replays {
+                        for l in model.layers { l.wideExperts.reset(windows: n) }
+                        if attempt({ try wideMatches(layers, windows: n) ? true : nil }) != true { Qwen4ExpWideGroupFront.dropReplay(rows: rows) }
                     }
                     if Qwen4ExpWideGroupFront.served(rows: rows) != nil {
                         for l in model.layers { l.wideExperts.reset(windows: n) }
                         var groupedOK = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
-                        if !groupedOK, Qwen4ExpWideGroupTail.dropSlotSum(rows: rows) {
+                        if !groupedOK, Qwen4ExpWideGroupFront.dropJoinedRows(rows: rows) {
+                            for l in model.layers { l.wideExperts.reset(windows: n) }
+                            groupedOK = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
+                        }
+                        if !groupedOK, Qwen4ExpWideGroupFront.dropSettledShared(rows: rows) {
                             for l in model.layers { l.wideExperts.reset(windows: n) }
                             groupedOK = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
                         }
@@ -1316,8 +1336,14 @@ extension Qwen4ExpPairExperts {
                         }
                     }
                 }
-                if let frontBank, let text = settleShared(model, layers, windows: n, bank: frontBank, tables: &sharedTables) {
-                    FileHandle.standardError.write(Data("[qwen4-wide-experts] \(rows) rows: shared expert on the matrix units: \(text)\n".utf8))
+                settleShared(experts, layers, windows: n, tables: &settledGateUpTables) { for l in model.layers { l.wideExperts.reset(windows: n) } }
+                if Qwen4ExpWideGroupTail.settleWhole(experts, rows: rows) {
+                    for l in model.layers { l.wideExperts.reset(windows: n) }
+                    if attempt({ try wideMatches(layers, windows: n) ? true : nil }) != true {
+                        Qwen4ExpWideGroupTail.dropWhole(rows: rows)
+                        report.append("\(rows) settled shared down differs")
+                    }
+                    for l in model.layers { l.wideExperts.reset(windows: n) }
                 }
                 _ = attempt { try warmWideTraces(model.layers, windows: n) ? true : nil }
                 if useSB { anySB = true }; if tailSB20 { anySB20i = true }
@@ -1336,77 +1362,43 @@ extension Qwen4ExpPairExperts {
         FileHandle.standardError.write(Data("[qwen4-wide-experts] (sb20i=\(anySB20i), sb=\(anySB)) \(report.joined(separator: ", "))\n".utf8))
         return (anySB, anySB20i)
     }
-    /// `Qwen4ExpSettledShared` beside the present routed front. Every layer is compared with the present launch, both outputs, bit for bit, on all
-    /// kinds of `Qwen4ExpSettledQ8.probes`; then the two are raced in the whole experts' block. Returns what the load log says of it.
+    /// The shared expert's gate and up settled beside the present routed front. It serves once every layer gives the present launch's bits on every
+    /// kind of input, and whole blocks theirs.
     private static func settleShared(
-        _ model: Qwen4ExpTextModelInner, _ layers: [Qwen4ExpDecoderLayer], windows n: Int, bank: Qwen4ExpWideWindow.MatrixBank,
-        tables: inout Qwen4ExpSettledShared.Tables?
-    ) -> String? {
-        typealias Settled = Qwen4ExpSettledShared
+        _ blocks: [Qwen35SparseMoeBlock], _ layers: [Qwen4ExpDecoderLayer], windows n: Int, tables: inout Qwen4ExpSettledGateUp.Table?, reset: () -> Void
+    ) {
+        typealias Settled = Qwen4ExpSettledGateUp
         let rows = 4 * n
-        guard let tall = Settled.fewRows[rows], Qwen4ExpWideGroupFront.served(rows: rows) == nil,
+        guard let tile = Settled.few[rows], tile == 24 ? Settled.nearest24 : Settled.nearest, Qwen4ExpWideGroupFront.served(rows: rows) == nil,
             let sel = wideLock.withLock({ wideSelected[n] }), sel.route != nil, let present = sel.sharedFour
-        else { return nil }
-        let blocks = model.layers.map(\.mlp)
-        let all: [[MLXArray]] = blocks.compactMap { ExpertBanks($0) }.map { b in
-            [b.gate, b.up, b.gateLogit].flatMap { q -> [MLXArray] in [q.weight, q.scales, q.biases] }
-        }
-        guard all.count == blocks.count else { return "no banks" }
-        var note = "error"
+        else { return }
+        var note = "a launch failed"
         let made = attempt { () -> Settled.Plan? in
-            if tables == nil { tables = try Settled.Tables.make(all.map { Array($0[0 ..< 6]) }, bank) }
-            guard let tables, let plan = Settled.makePlan(rows, tables, rows: tall) else { note = "no launch"; return nil }
-            let kinds = Qwen4ExpSettledQ8.probes(w: rows, Settled.shape), ids = MLXArray.zeros([rows, 8], dtype: .uint32)
-            try checkedEval(kinds.map(\.x) + [ids])
-            for (i, a) in all.enumerated() {
-                var equal = [MLXArray]()
-                guard let t = tables.lookup(Array(a[0 ..< 6])) else { note = "no table"; return nil }
-                for kind in kinds {
-                    let want = present([kind.x] + a + (Qwen4ExpWideGroupFront.besideFront ? [ids] : [])), read = plan.prep(kind.x)
-                    guard want.count == 2, let started = plan.start(read, kind.x, t, logit: Array(a[6 ..< 9])),
-                        let got = plan.finish(started, read, kind.x, t)
-                    else { note = "no output"; return nil }
-                    equal += zip(want, got).map(Qwen4ExpSettledQ8.alike)
-                }
-                try checkedEval(equal)
-                if let j = equal.firstIndex(where: { !$0.item(Bool.self) }) {
-                    note = "layer \(i) differs on \(kinds[j / 2].name), \(plan.form)"
-                    return nil
-                }
+            if tables == nil {
+                guard let all = Settled.layers(blocks) else { note = "a layer has another shape or range"; return nil }
+                tables = try Settled.pack(all)
             }
-            note = "\(plan.form) bit-exact on \(all.count) layers"
+            guard let table = tables else { note = "no room"; return nil }
+            let fronts: [[MLXArray]] = blocks.compactMap { ExpertBanks($0) }.map { b in
+                [b.gate, b.up, b.gateLogit].flatMap { q -> [MLXArray] in [q.weight, q.scales, q.biases] }
+            }
+            guard fronts.count == blocks.count else { note = "banks unavailable"; return nil }
+            let ids = Qwen4ExpWideGroupFront.besideFront ? [MLXArray.zeros([rows, 8], dtype: .uint32)] : []
+            guard let plan = try Settled.plan(w: rows, fronts: fronts, tables: table, tile: tile, present: { a in present(a + ids) }) else { note = "a layer differs"; return nil }
             return plan
         }
-        guard let plan = made else { return note }
-        let cold = (0 ..< min(12, blocks.count)).map { i in
-            (block: blocks[(2 * i + 1) * blocks.count / (2 * min(12, blocks.count))],
-             x: (MLXRandom.normal([1, rows, 2048], key: MLXRandom.key(UInt64(0x5762_0000 + i))) * Float(0.5)).asType(.bfloat16))
-        }
-        let zero = MLXArray(Float(0)).asType(.bfloat16), chain = min(6, cold.count)
-        let won = attempt {
-            try checkedEval(cold.map(\.x))
-            return try Qwen4ExpKernelChoice.preferAlternative(
-                "settled shared gate/up \(plan.form) \(rows) in the block", outputs: chain, timeGraphConstruction: false, trials: 16, cutoff: 0.995
-            ) { alt, i in
-                var out = [MLXArray]()
-                for step in 0 ..< chain {
-                    let it = cold[(i * chain + step) % cold.count]
-                    let x: MLXArray = out.last.map { it.x + $0[0..., 0..., 0 ..< 1] * zero } ?? it.x
-                    guard let y = wideExperts(it.block, x, trial: alt ? plan : nil)?.first else { return [] }
-                    out.append(y)
-                }
-                return out
+        if let made {
+            wideLock.withLock { wideSelected[n]?.settled = made }
+            reset()
+            if attempt({ try wideMatches(layers, windows: n) ? true : nil }) == true {
+                note = "tiles of \(tile) rows, bit-exact on \(blocks.count) layers, serves"
+            } else {
+                wideLock.withLock { wideSelected[n]?.settled = nil }
+                note = "a whole block differs"
             }
-        } == true
-        guard won else { return note + ", slower" }
-        wideLock.withLock { wideSelected[n]?.settled = plan }
-        for l in model.layers { l.wideExperts.reset(windows: n) }
-        guard attempt({ try wideMatches(layers, windows: n) ? true : nil }) == true else {
-            wideLock.withLock { wideSelected[n]?.settled = nil }
-            for l in model.layers { l.wideExperts.reset(windows: n) }
-            return note + ", the block differs"
+            reset()
         }
-        return note + ", selected"
+        Settled.say("W=\(rows): \(note)")
     }
 
     private static func wideMatches(_ layers: [Qwen4ExpDecoderLayer], windows n: Int) throws -> Bool {
@@ -1451,6 +1443,12 @@ extension Qwen4ExpPairExperts {
             }
             guard let out = first else { return false }
             try checkedEval(out)
+            if Qwen4ExpWideGroupTail.absorbs(4 * n) {
+                let sink = Qwen4ExpSettledQ8.sink(for: out[0], size: MLXArray(Float(1)), one: true, 0xC00 + i)
+                try checkedEval([sink.hyper, sink.injection])
+                guard let y = l.wideExperts.run(l.mlp, x, sink: sink) else { return false }
+                try checkedEval(y)
+            }
         }
         return true
     }
@@ -1458,29 +1456,33 @@ extension Qwen4ExpPairExperts {
 final class Qwen4ExpWideBlock: @unchecked Sendable {
     private let lock = NSLock()
     private var compiled: [Int: @Sendable ([MLXArray]) -> [MLXArray]] = [:]
-    func run(_ block: Qwen35SparseMoeBlock, _ x: MLXArray) -> [MLXArray]? {
+    /// `sink`: the residual the block's output goes into, where nothing else reads it.
+    func run(_ block: Qwen35SparseMoeBlock, _ x: MLXArray, sink: Qwen4ExpSettledQ8.Sink? = nil) -> [MLXArray]? {
         let n = x.ndim == 3 ? x.dim(1) / 4 : 0
         guard n >= 6, Qwen4ExpPairExperts.wideIsServed(windows: n), Qwen4ExpCompiledMoE.isEnabled, Qwen4ExpFusions.isEnabled,
             SwitchGLUSortScope.minimumAssignments == nil || Qwen4ExpWideWindow.rows == 4 * n,
             !CBv2ForwardShapeObservation.isActive, x.shape == [1, 4 * n, 2048], x.dtype == .bfloat16
         else { return nil }
-        let out = trace(block, windows: n)([x])
+        var out = [MLXArray]()
+        if let sink, sink.fits(4 * n) { out = trace(block, windows: n, sink: true)([x, sink.hyper, sink.injection]) }
+        if out.count != 1 { out = trace(block, windows: n)([x]) }
         guard out.count == 1 else { return nil }
         Qwen4ExpPairExperts.wideServed += 1; return out
     }
     /// Drops the traces of one width, or of all. The other widths' selections did not change.
     func reset(windows n: Int? = nil) {
-        lock.withLock { if let n { compiled[n] = nil } else { compiled = [:] } }
+        lock.withLock { if let n { compiled[n] = nil; compiled[-n] = nil } else { compiled = [:] } }
     }
     func traced(windows n: Int) -> Bool { lock.withLock { compiled[n] != nil } }
-    private func trace(_ block: Qwen35SparseMoeBlock, windows n: Int) -> @Sendable ([MLXArray]) -> [MLXArray] {
+    /// The trace with a sink has the key `-n`.
+    private func trace(_ block: Qwen35SparseMoeBlock, windows n: Int, sink: Bool = false) -> @Sendable ([MLXArray]) -> [MLXArray] {
         lock.withLock {
-            if let f = compiled[n] { return f }
+            if let f = compiled[sink ? -n : n] { return f }
             let plans = Qwen4ExpPairExperts.plansForTrace(block, rows: 4 * n)
             nonisolated(unsafe) let body = compile(inputs: [], outputs: []) { [unowned block] (a: [MLXArray]) -> [MLXArray] in
-                Qwen4ExpPairExperts.wideExperts(block, a[0], plans: plans) ?? []
+                Qwen4ExpPairExperts.wideExperts(block, a[0], plans: plans, sink: a.count == 3 ? .init(hyper: a[1], injection: a[2]) : nil) ?? []
             }
-            let r: @Sendable ([MLXArray]) -> [MLXArray] = { body($0) }; compiled[n] = r; return r
+            let r: @Sendable ([MLXArray]) -> [MLXArray] = { body($0) }; compiled[sink ? -n : n] = r; return r
         }
     }
 }
