@@ -1492,11 +1492,12 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
     private static let mergeTiles = Qwen4ExpPrefillMoE.flag(
         "DARKBLOOM_QWEN4_PFMOE_PANEL_MERGE")
     /// Cold-race `SB20` (-755 MB across 40L) with `MERGE` (`m64`) and `FRACTION` inside `panelTournament`.
-    /// Off unless `DARKBLOOM_QWEN4_PFMOE_PANEL_SB20=1`: this race runs on the even and the skewed
+    /// On unless `DARKBLOOM_QWEN4_PFMOE_PANEL_SB20=0`: this race runs on the even and the skewed
     /// route, where SB20 wins gate/up in some loads, and the winner then gains nothing from
-    /// `TILES_FIRST`. On M5 Max the loads that served it had the slower prompt pass.
-    private static let tournamentSB20 =
-        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PFMOE_PANEL_SB20"] == "1"
+    /// `TILES_FIRST`. db779ead had turned this off by default; this restores the a257c190/71c53ae6
+    /// default-on flag() form so the cold race decides per load (loss = plain panel, no-op).
+    private static let tournamentSB20 = Qwen4ExpPrefillMoE.flag(
+        "DARKBLOOM_QWEN4_PFMOE_PANEL_SB20")
 
     private static func buildSB20Lut(_ scales: MLXArray, _ biases: MLXArray) throws -> MLXArray {
         let st = max(1, scales.size / 65536)
