@@ -422,6 +422,41 @@ final class Qwen4ExpMTPContextCopy {
         return selected.dropFirst(depth).map(Int.init)
     }
 
+    /// The windows `openingWindow` may be asked for once the bonus is known, before it is: for each bonus that a long source which
+    /// continues with `drafts` names, the newest such source's `width` tokens from that bonus on, as the planner takes them.
+    /// Newest first, at most `most`.
+    func openingWindows(drafts: [Int], width: Int, minLength: Int, margin: Int, most: Int) -> [[Int]] {
+        let tail = tokens.count - 1
+        let depth = drafts.count
+        let lookahead = depth + width
+        guard quiet == 0, minLength >= Self.enterMatch, tail >= minLength, width > 0, margin >= 0, depth >= 6,
+            let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])]
+        else { return [] }
+        // As `openingWindow`: a common start in repeated rows is weak evidence.
+        if let matches = index[Self.key(Int32(drafts[0]), Int32(drafts[1]), Int32(drafts[2]))], matches.count >= 3 {
+            if matches.count > Self.candidates { return [] }
+            let common = matches.lazy.map(Int.init).filter { end in
+                end + 3 < self.tokens.count && (1 ... 3).allSatisfy { Int(self.tokens[end + $0]) == drafts[2 + $0] }
+            }.count
+            if common >= 3 { return [] }
+        }
+        var windows = [[Int]](), seen = 0, bonuses = Set<Int32>()
+        for raw in ends.reversed() where Int(raw) < tail {
+            let end = Int(raw)
+            seen += 1
+            if seen > Self.candidates || windows.count == most { break }
+            var length = 3
+            while end >= length && tokens[end - length] == tokens[tail - length] { length += 1 }
+            guard length >= minLength, end + 1 + depth <= tail,
+                drafts.indices.allSatisfy({ Int(tokens[end + 1 + $0]) == drafts[$0] }),
+                bonuses.insert(tokens[end + 1 + depth]).inserted,
+                (tail - end) - length - 2 >= lookahead + margin
+            else { continue }
+            windows.append(tokens[(end + 1 + depth) ... (end + lookahead)].map(Int.init))
+        }
+        return windows
+    }
+
     /// Pre-carry mirror of `unambiguousOpening`: called at the end of prompt
     /// prefill (one token before the carry is appended). Matches `minLength`
     /// and `requiredRun` one token earlier and checks the identical post-carry

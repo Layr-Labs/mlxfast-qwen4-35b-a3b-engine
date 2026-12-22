@@ -4912,6 +4912,14 @@ extension Qwen4ExpHCFused {
         }
     }
 
+    /// Load only: the residual `hyper + branch * injection` as `applyWide` makes it.
+    static func wideInjected(hyper: MLXArray, branch: MLXArray, injection: MLXArray) -> MLXArray? {
+        let w = hyper.dim(1), sums = launchCacheLock.withLock { wideHCSets[w]?.sums } ?? wideSumsEnabled
+        let (inv, eps) = decodeConstants(hidden: 2048, eps: 1e-6, short: false)
+        return wideNormLaunch(tokens: w, weight: .bfloat16, residual: true, sums: sums)(
+            [hyper, branch, injection, MLXArray.zeros([8192], dtype: .bfloat16), eps, inv]).first
+    }
+
     private static let normWithSums = MLXFast.metalKernel(
         name: "qwen4_hc_wide_norm_sums",
         inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv"],
@@ -5414,8 +5422,9 @@ else {
     /// `DARKBLOOM_QWEN4_WIDE_HC_CHAINED=0`: the down launch stays with the set that won the race of whole sets.
     static let wideHCChained = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_HC_CHAINED")
 
-    /// Load only: microseconds a mixer for each set, the median of 16 samples in alternating order. A sample is one evaluation of all
-    /// mixers, each waiting for the one before (its input plus zero times one of that one's outputs), as a round runs them (after bdf51c17).
+    /// Load only: microseconds a mixer for each set, the mean of the 4 fastest of 16 samples (from `f205f1dc`, bellum19). The GPU runs a sample at one of two speeds about
+    /// a fifth apart, whatever the set, and stays with one for a while: a median compares speeds and not sets. The order is alternated and
+    /// starts at another set each time, so that no set keeps its neighbours. A sample is one evaluation of all mixers, each waiting for the one before (its input plus zero times one of that one's outputs), as a round runs them (after bdf51c17).
     private static func chainedTimes(
         _ sets: [WideSet], mixers: [Qwen4ExpGatedResidual], inputs: [(MLXArray, MLXArray, MLXArray)]
     ) -> [Double]? {
@@ -5436,13 +5445,18 @@ else {
         return try? withError { fault -> [Double] in
             var all = [[Double]](repeating: [], count: sets.count)
             for t in -1 ..< 16 {
-                for k in t % 2 == 0 ? Array(sets.indices) : sets.indices.reversed() {
+                let turn = sets.indices.map { ($0 + max(t, 0) / 2) % sets.count }
+                for k in t % 2 == 0 ? turn : turn.reversed() {
                     let us = try sample(sets[k])
                     try fault.check()
                     if t >= 0 { all[k].append(us) }
                 }
             }
-            return all.map { let s = $0.sorted(); return (s[s.count / 2 - 1] + s[s.count / 2]) / 2 }
+            if Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_LAUNCH_LOG"] != nil {
+                let text = all.map { let s = $0.sorted(); return String(format: "%.1f/%.1f/%.1f/%.1f", s[0], s[4], s[8], s[15]) }.joined(separator: " ")
+                FileHandle.standardError.write(Data("[qwen4-chained] min/q1/median/max us: \(text)\n".utf8))
+            }
+            return all.map { $0.sorted().prefix(4).reduce(0, +) / 4 }
         }
     }
 
@@ -5664,7 +5678,7 @@ else {
             } else if !passed.isEmpty {
                 let xs = mk(w, 2, 0x5748_5000)
                 // The matrix-unit up projection, where it would serve, in every timed set.
-                let raceTiles: Qwen4ExpAccelUp.Plan? = w == 24 ? nil : upTables.flatMap { Qwen4ExpAccelUp.makePlan(rows: w, tables: $0) }.flatMap { p in
+                let raceTiles: Qwen4ExpAccelUp.Plan? = upTables.flatMap { Qwen4ExpAccelUp.makePlan(rows: w, tables: $0) }.flatMap { p in
                     passed.first(where: { !$0.set.sums }).flatMap { p.differs(banked, inputs: samples.map { $0.0 }, reference: $0.set.up) == nil ? p : nil }
                 }
                 func sweep(_ set: WideSet?) -> Double {
@@ -5813,7 +5827,7 @@ else {
             // and 51.6 at 32, 104 and 128 rows in every serial run, and races at load have picked slower kernels by chance.
             // The single product first; the two products where it is off or fails a check.
             for single in [true, false] {
-                guard w != 24, let base = chosen, base.set.tiles == nil, let upTables,
+                guard let base = chosen, base.set.tiles == nil, let upTables,
                     let tiles = Qwen4ExpAccelUp.makePlan(rows: w, tables: upTables, single: single),
                     let plain = passed.first(where: { !$0.set.sums })?.set.up
                 else { continue }
@@ -5825,35 +5839,23 @@ else {
             }
             // The same up in larger tiles and in several small ones: each checked as the one above, then all race as a round runs them. A tile has to
             // be 1 % faster than the small one, whole mixers against whole mixers.
-            // Of the tiles beside each other two mixers are checked before the race, and all of them before one serves.
             var upForms = [Qwen4ExpAccelUp.Plan]()
-            var upProof: ((Qwen4ExpAccelUp.Plan) -> String?)?
             if let base = chosen, let small = base.set.tiles, small.single, let upTables, let plain = passed.first(where: { !$0.set.sums })?.set.up {
-                var arms = [(name: base.name, set: base.set)], verdicts = [Qwen4ExpAccelUp.Tile: String]()
-                let whole = Qwen4ExpAccelUp.largeTiles + Qwen4ExpAccelUp.togetherTiles(w), inputs = samples.map { $0.0 }
-                func proof(_ plan: Qwen4ExpAccelUp.Plan) -> String? {
-                    if plan.tile == .small || whole.contains(plan.tile) { return nil }  // checked before the race
-                    if verdicts[plan.tile] == nil { verdicts[plan.tile] = plan.differs(banked, inputs: inputs, reference: plain) ?? "" }
-                    return verdicts[plan.tile].flatMap { $0.isEmpty ? nil : $0 }
-                }
-                upProof = proof
-                for tile in whole + Qwen4ExpAccelUp.besideTiles(w) {
+                var arms = [(name: base.name, set: base.set)]
+                for tile in Qwen4ExpAccelUp.largeTiles + Qwen4ExpAccelUp.togetherTiles(w) {
                     guard let tiles = Qwen4ExpAccelUp.makePlan(rows: w, tables: upTables, single: true, tile: tile) else { continue }
                     var set = base.set
                     set.tiles = tiles
-                    let mixers = whole.contains(tile) ? banked : Array(banked.prefix(2))
-                    if let fault = tiles.differs(mixers, inputs: inputs, reference: plain) ?? (exact(set) == nil ? "the whole mixer differs" : nil) {
+                    if let fault = tiles.differs(banked, inputs: samples.map { $0.0 }, reference: plain) ?? (exact(set) == nil ? "the whole mixer differs" : nil) {
                         Qwen4ExpAccelUp.say("\(w) rows, \(tile.name): not used, \(fault)")
                     } else {
                         arms.append((name: base.name + "_" + tile.name, set: set))
                     }
                 }
                 if let times = chainedTimes(arms.map(\.set), mixers: cold, inputs: mk(w, 2, 0x5748_5000)) {
-                    let given = Qwen4ExpAccelUp.togetherForced ? arms.firstIndex { $0.set.tiles?.tile.several == true } : nil
-                    var serves = given ?? 0
-                    for i in times.indices.sorted(by: { times[$0] < times[$1] }) where given == nil && times[i] < 0.99 * times[0] {
-                        if let tiles = arms[i].set.tiles, proof(tiles) == nil { serves = i; break }
-                    }
+                    let best = times.indices.min(by: { times[$0] < times[$1] }) ?? 0
+                    let given = Qwen4ExpAccelUp.togetherForced ? arms.firstIndex { ($0.set.tiles?.tile.together ?? 1) > 1 } : nil
+                    let serves = given ?? (times[best] < 0.99 * times[0] ? best : 0)
                     chosen = arms[serves]
                     upForms = arms.compactMap(\.set.tiles)
                     Qwen4ExpAccelUp.say("\(w) rows, us a mixer: " + zip(arms, times).map { String(format: "%@ %.1f", $0.set.tiles?.tile.name ?? "", $1) }.joined(separator: ", ")
@@ -5862,17 +5864,31 @@ else {
             }
             // The race above also times each set's own up launch, which the matrix units then replace, and one mixer an evaluation, which is
             // mostly the host's round trip. So the down launches race once more, as they serve: with that up, all mixers one after the other.
-            if wideHCChained, wideHCMode == "race", let picked = chosen, picked.set.tiles != nil, picked.set.down != nil {
+            // A scalar winner can use an up tile without providing the extra sums
+            // required by the fragment and deferred down projections. Build those
+            // alternatives on a checked summed set and keep the winner as control.
+            func chainBase(_ pick: WideSet) -> WideSet? {
+                if pick.down != nil { return pick }
+                guard w == 104 || w == 128, let tiles = pick.tiles,
+                    var host = passed.first(where: { $0.set.sums && $0.set.down != nil })?.set
+                else { return nil }
+                host.tiles = tiles
+                return exact(host) == nil ? nil : host
+            }
+            if wideHCChained, wideHCMode == "race", let picked = chosen,
+                let tiles = picked.set.tiles, let host = chainBase(picked.set)
+            {
                 var arms = [picked]
                 // A rescheduled small-tile down (iwantaname21) has the small tiles' shape but another
                 // launch order: the plain small tiles still race against it.
                 let rescheduled = ["small_fragments_tuned", "small_fragments_grouped"].contains { picked.name.hasPrefix($0) }
-                for name in ["both_fragments", "small_fragments"] {
+                for name in ["both_fragments", "small_fragments", "down_fragments"] {
                     guard let other = passed.first(where: { $0.name == name }), let down = other.set.down,
                         rescheduled || !arms.contains(where: { $0.set.down?.shape == down.shape })
                     else { continue }
-                    var set = picked.set
+                    var set = host
                     set.down = down
+                    if picked.set.down == nil && exact(set) == nil { continue }
                     arms.append((name: name + "+up_tiles", set: set))
                 }
                 // The rescheduled small-tile downs race here as well, each checked whole on the set that serves now.
@@ -5886,16 +5902,16 @@ else {
                 }
                 if let matrix {
                     if w == 104 || w == 128, let down = WideDown.make(w, bank: matrix, tile: (1, 2)) {
-                        if down.agrees(banked, inputs: samples.map { $0.0 }, using: picked.set.proj) {
-                            var set = picked.set
+                        if down.agrees(banked, inputs: samples.map { $0.0 }, using: host.proj) {
+                            var set = host
                             set.down = down
                             if exact(set) != nil { arms.append((name: "down_1x2+up_tiles", set: set)) }
                         } else { report.append("down_1x2 mismatch") }
                     }
-                    for (p, q, parts) in WideLate.shapes[w] ?? [] {
+                    for (p, q, parts) in (WideLate.shapes[w] ?? []) where tiles.single {
                         let name = "late_\(p)x\(q)_\(parts)"
                         guard let late = WideLate.make(w, bank: matrix, p: p, q: q, parts: parts) else { report.append("\(name) not built"); continue }
-                        var set = picked.set
+                        var set = host
                         set.late = late
                         set.lateOnly = true
                         // Every mixer against the set that serves now, then the whole mixer against the 4-row reference as above.
@@ -5997,28 +6013,6 @@ else {
                     }
                 }
             }
-            // The front that serves against itself with another launch for the injection, which runs beside the product.
-            if let now = chosen, let front = now.set.front, let other = front.injectingByColumn() {
-                let xs = mk(w, 2, 0x5748_5000)
-                let streams = cold.enumerated().compactMap { i, m in
-                    Qwen4ExpHCFront.recordedLike(m, xs[i % 2].0).map { ($0, xs[i % 2].1, xs[i % 2].2) }
-                }
-                eval(streams.map { $0.0 })
-                var present = now.set, set = now.set
-                present.lateOnly = true
-                set.lateOnly = true
-                set.front = other
-                if let fault = frontFault(other, now.set, mixers: banked, inputs: [samples[0].0] + Qwen4ExpHCFront.probes(w), branch: samples[0].1, inject: samples[0].2)
-                    ?? (exact(set) == nil ? "the whole mixer differs" : nil)
-                {
-                    Qwen4ExpHCFront.say("W=\(w), injection by column: not used, \(fault)")
-                } else if streams.count == cold.count, let times = chainedTimes([present, set], mixers: cold, inputs: streams) {
-                    let serves = times[1] < 0.995 * times[0]
-                    set.lateOnly = false
-                    if serves { chosen = (name: now.name + "+inject4", set: set) }
-                    Qwen4ExpHCFront.say(String(format: "W=%d, injection by column: bit-exact, %.1f us a mixer against %.1f, ", w, times[1], times[0]) + (serves ? "serves" : "stays out"))
-                }
-            }
             // In a round this front makes the rows pass of the up projection, so the checked forms of the up race once more behind it, on the streams
             // of the front's race. The fastest serves.
             if let now = chosen, now.set.front != nil, let present = now.set.tiles?.tile, upForms.count > 1, !Qwen4ExpAccelUp.togetherForced {
@@ -6033,26 +6027,18 @@ else {
                     set.lateOnly = true
                     return set
                 }
-                if streams.count == cold.count, let times = chainedTimes(sets, mixers: cold, inputs: streams) {
-                    var name = present.name, faults = [String]()
-                    for i in times.indices.sorted(by: { times[$0] < times[$1] }) {
-                        let form = upForms[i]
-                        if form.tile == present { break }
-                        if let fault = upProof?(form) ?? (exact(sets[i]) == nil ? "the whole mixer differs" : nil) {
-                            faults.append("; \(form.tile.name) not used, \(fault)")
-                            continue
-                        }
-                        var set = sets[i]
-                        set.lateOnly = false
-                        name = form.tile.name
-                        chosen = (name: now.name + "+up(\(name))", set: set)
-                        break
-                    }
+                if streams.count == cold.count, let times = chainedTimes(sets, mixers: cold, inputs: streams),
+                    let best = times.indices.min(by: { times[$0] < times[$1] })
+                {
+                    var set = sets[best]
+                    let other = upForms[best].tile != present, serves = !other || exact(set) != nil
+                    set.lateOnly = false
+                    if other, serves { chosen = (name: now.name + "+up(\(upForms[best].tile.name))", set: set) }
                     Qwen4ExpAccelUp.say("\(w) rows behind the front, us a mixer: " + zip(upForms, times).map { String(format: "%@ %.1f", $0.tile.name, $1) }.joined(separator: ", ")
-                        + "; \(name) serves" + faults.joined())
+                        + "; \(serves ? upForms[best].tile.name : present.name) serves" + (serves ? "" : ", the fastest differs"))
                 }
             }
-            // The opening round has no matrix-unit up yet. Its sets race once more, all mixers chained, and each set with a fragment down launch also
+            // The opening round has no matrix-unit up. Its sets race once more, all mixers chained, and each set with a fragment down launch also
             // with the unrolled one in 3x1 tiles.
             if wideHCChained, wideHCMode == "race", WideDown.unrolledEnabled, w == 24, let matrix, let picked = chosen, picked.set.tiles == nil {
                 let hosts = passed.filter { $0.set.down != nil && $0.set.sums }
@@ -6069,21 +6055,6 @@ else {
                 if let times = chainedTimes(arms.map(\.set), mixers: cold, inputs: mk(w, 2, 0x5748_5000)) {
                     for (arm, t) in zip(arms, times) { report.append(String(format: "%@ chained %.1f us", arm.name, t)) }
                     if let k = times.indices.min(by: { times[$0] < times[$1] }) { chosen = arms[k] }
-                }
-            }
-            // Then the matrix-unit up on top of the winner, against it.
-            if wideHCMode == "race", w == 24, Qwen4ExpAccelUp.opening, let base = chosen, base.set.tiles == nil, let upTables,
-                let tiles = Qwen4ExpAccelUp.makePlan(rows: w, tables: upTables, single: true), let plain = passed.first(where: { !$0.set.sums })?.set.up
-            {
-                var set = base.set
-                set.tiles = tiles
-                if let fault = tiles.differs(banked, inputs: samples.map { $0.0 }, reference: plain) ?? (exact(set) == nil ? "the whole mixer differs" : nil) {
-                    Qwen4ExpAccelUp.say("\(w) rows: not used, \(fault)")
-                } else if let times = chainedTimes([base.set, set], mixers: cold, inputs: mk(w, 2, 0x5748_5000)) {
-                    let serves = times[1] < 0.99 * times[0]
-                    Qwen4ExpAccelUp.say("\(w) rows: bit-exact on \(banked.count) mixers, " + String(format: "%.1f us a mixer against %.1f, ", times[1], times[0])
-                        + (serves ? "serves" : "present launches stay"))
-                    if serves { chosen = (name: base.name + "+up_tiles", set: set) }
                 }
             }
             launchCacheLock.withLock { wideHCSets[w] = chosen?.set }

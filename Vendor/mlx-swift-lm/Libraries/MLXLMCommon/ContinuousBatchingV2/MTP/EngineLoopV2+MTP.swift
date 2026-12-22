@@ -548,7 +548,8 @@ extension EngineLoopV2 {
                     }
                 }
             }
-            if CBv2LateOpeningLead.enabled, step.openingLead == nil, pendingMTPCopyPrefix == nil,
+            if CBv2LateOpeningLead.enabled || ((mtp.model as? any CBv2MTPCopyPrefixTargetProviding)?.cbv2MTPOpeningLeadChoices ?? 0) > 0,
+                step.openingLead == nil, pendingMTPCopyPrefix == nil,
                 let verify = graph.verify, verify.rows.count == 1, !adjacent.started,
                 let opening = CBv2CopiedWide.opening, verify.k + 1 == opening,
                 !verify.hasAcceptMask, verify.constraintLogits == nil, verify.logprobs == nil,
@@ -562,8 +563,8 @@ extension EngineLoopV2 {
                 targetProvider.cbv2MTPCopyPrefixEnabled,
                 targetProvider.cbv2MTPWideLeadLayers == 1,
                 let server = mtp.model as? any CBv2MTPWideVerifyServing,
-                (mtp.drafter as? any CBv2MTPCopyPrefixPredicting) != nil,
-                verify.rows[0].assistantState != nil,
+                let predictor = mtp.drafter as? any CBv2MTPCopyPrefixPredicting,
+                let assistantState = verify.rows[0].assistantState,
                 let record = scheduler.record(for: verify.rows[0].id),
                 !record.cancelRequested, !record.isPaused,
                 record.request.tokenConstraint == nil,
@@ -574,7 +575,7 @@ extension EngineLoopV2 {
                 record.request.sampling.logitBias.isEmpty,
                 !CBv2MTPVerifyPenalties.appliesAny(record.request.sampling),
                 let kvState = kvStates[verify.rows[0].id],
-                recurrentStates[verify.rows[0].id] != nil,
+                let recurrentState = recurrentStates[verify.rows[0].id],
                 // The widest width that fits after the opening, as the planner tries them: 104 only.
                 CBv2CopiedWide.widths.first(where: { width in
                     CBv2CopiedWide.fits(
@@ -584,12 +585,50 @@ extension EngineLoopV2 {
                         && server.cbv2ServesWideVerify(width: width, position: Self.positionOffset(kvState))
                 }) == 104
             {
-                step.lateOpening = CBv2LateOpeningLead(
-                    requestID: verify.rows[0].id, width: 104,
-                    expectedPosition: Self.positionOffset(kvState),
-                    sortMinimumAssignments: CBv2CopiedWide.sortMinimumAssignments(
-                        rows: 1, width: 104, drafter: mtp.drafter.verifySortMinimumAssignments),
-                    after: verify.targetTokens)
+                let sortMinimumAssignments = CBv2CopiedWide.sortMinimumAssignments(
+                    rows: 1, width: 104, drafter: mtp.drafter.verifySortMinimumAssignments)
+                // The sources part at the bonus or behind it. Its first layer runs right behind the opening all the same, for the
+                // window that starts with the bonus the GPU finds; nothing of it is adopted before the host has read that bonus.
+                let choices = targetProvider.cbv2MTPOpeningLeadChoices
+                let windows = choices > 0
+                    ? predictor.predictOpeningLeadWindows(
+                        requestState: assistantState, width: 104,
+                        remaining: record.request.maxTokens - record.generatedTokenCount - (verify.k + 1),
+                        stopTokens: record.request.stopTokens, most: choices) : []
+                if !windows.isEmpty,
+                    let detachedEvaluation = recurrentState.makeDetachedFullAcceptPrefixEvaluation(
+                        layerIndices: CBv2MTPCopyPrefixScope.$opensWide.withValue(true) {
+                            targetProvider.cbv2MTPWideLeadStateIndices
+                        }),
+                    (try? requireNativeWork()) != nil,
+                    let prefix = CBv2MTPCopyPrefixScope.$opensWide.withValue(true, operation: {
+                        targetProvider.cbv2BuildMTPOpeningLead(
+                            requestID: verify.rows[0].id, windows: windows,
+                            expectedPosition: Self.positionOffset(kvState),
+                            detachedEvaluation: detachedEvaluation,
+                            sortMinimumAssignments: sortMinimumAssignments, after: verify.targetTokens)
+                    })
+                {
+                    if let handle = retainNativeWork(prefix.aheadRoots, owners: [prefix]) {
+                        step.nativeRootIDs.append(handle)
+                    }
+                    do {
+                        try withError { fault in
+                            asyncEval(prefix.aheadRoots)
+                            try fault.check()
+                        }
+                        _ = try? nativeWorkSubmitted()
+                        step.openingLead = prefix
+                    } catch {
+                        // Not started: the next round runs from layer 0.
+                    }
+                } else if CBv2LateOpeningLead.enabled {
+                    step.lateOpening = CBv2LateOpeningLead(
+                        requestID: verify.rows[0].id, width: 104,
+                        expectedPosition: Self.positionOffset(kvState),
+                        sortMinimumAssignments: sortMinimumAssignments,
+                        after: verify.targetTokens)
+                }
             }
             shapes?.attach()
             return step
