@@ -73,6 +73,11 @@ enum Qwen4ExpWideGroupFront {
         let bank: Qwen4ExpWideWindow.MatrixBank
         let prep: Launch, dot: Launch
         var bound: [MLXArray]?
+        var settled: Qwen4ExpSettledQ8.SharedFrontPlan?
+
+        var prepCount: Int { settled != nil ? 5 : 2 }
+
+        func pack(_ x: MLXArray) -> [MLXArray] { settled?.prep(x) ?? prep([x]) }
 
         func lookup(_ a: [MLXArray]) -> [MLXArray]? {
             guard bank.stream == .default, a.count == 6,
@@ -83,10 +88,14 @@ enum Qwen4ExpWideGroupFront {
             return gate + up
         }
 
-        func apply(_ x: MLXArray, _ a: [MLXArray]) -> [MLXArray]? { apply(prep([x]), x, a) }
+        func apply(_ x: MLXArray, _ a: [MLXArray]) -> [MLXArray]? { apply(pack(x), x, a) }
 
-        /// `packed`: what `prep` made of `x`.
+        /// `packed`: what `pack` made of `x`.
         func apply(_ packed: [MLXArray], _ x: MLXArray, _ a: [MLXArray]) -> [MLXArray]? {
+            if let settled {
+                guard x.dtype == .bfloat16 else { return nil }
+                return settled.apply(packed, x, a)
+            }
             guard bank.stream == .default, x.dtype == .bfloat16,
                 let weights = bound ?? lookup(Array(a[1 ... 6])), weights.count == 4
             else { return nil }
@@ -327,6 +336,7 @@ enum Qwen4ExpWideGroupFront {
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var selected = [Int: Launches]()
+    nonisolated(unsafe) private static var cachedSharedFrontTables: [Qwen4ExpWideWindow.MatrixBank.Key: Qwen4ExpSettledQ8.SharedFrontLayer]?
 
     /// The grouped launches serving `rows` rows, if selected at load.
     static func served(rows: Int) -> Launches? { lock.withLock { selected[rows] } }
@@ -607,8 +617,8 @@ enum Qwen4ExpWideGroupFront {
         // The shared expert's activations, ready for its product.
         var ready = [MLXArray](), scoresInput = logits
         if place == .router, let matrix = l.matrix {
-            ready = matrix.prep([after([logits])])
-            guard ready.count == 2 else { return nil }
+            ready = matrix.pack(after([logits]))
+            guard ready.count == matrix.prepCount else { return nil }
             scoresInput = depends(input: logits, dependencies: [ready[0]])
         }
         let rs = l.router([scoresInput])
@@ -617,7 +627,7 @@ enum Qwen4ExpWideGroupFront {
         var routed: Qwen4ExpAccelFront.Routed?, tailRouted: Qwen4ExpAccelFront.Routed?
         func cut(_ ids: MLXArray) -> [MLXArray] {
             guard let accel = l.accel, table != nil else { return l.route([ids]) }
-            routed = accel.routed(ids)
+            routed = accel.routed(ids, prefetchGate: a[1], prefetchUp: a[4])
             if let route = l.tailRoute {
                 // Beside the front's: what comes next waits for both, so the second one adds no barrier of its own.
                 guard let own = routed, let other = Qwen4ExpAccelFront.routed(route, ids) else { return [] }
@@ -652,8 +662,8 @@ enum Qwen4ExpWideGroupFront {
                 scaled = l.prep([x])
                 guard scaled.count == 2 else { return nil }
                 if place == .tiles || place == .finish {
-                    ready = matrix.prep([after([packets[0]])])
-                    guard ready.count == 2 else { return nil }
+                    ready = matrix.pack(after([packets[0]]))
+                    guard ready.count == matrix.prepCount else { return nil }
                 }
             }
             if shared.isEmpty, place == .graph, routed == nil {
@@ -1273,6 +1283,111 @@ enum Qwen4ExpWideGroupFront {
                     if uniWon {
                         best = trial
                         tags = [tags[0], "unified_nt\(nt)"]
+                    }
+                }
+            }
+            if Qwen4ExpAccelFront.routePrefetchEnabled, let curAccel = best.accel {
+                let isUni = curAccel.unified
+                let chosenNT = tags.contains("unified_nt32") ? 32 : 64
+                if let pfPlan = Qwen4ExpAccelFront.makePlan(
+                    rows: rows, tables: tables, cut: bestCut, unified64: isUni, columns: chosenNT, prefetchRoute: true)
+                {
+                    var trial = best
+                    trial.accel = pfPlan
+                    if (try? matches(trial, stock, banks, rows: rows)) == true {
+                        let incumbent = best
+                        var lastPF: MLXArray?, callsPF = 0
+                        let pfWon = (try? Qwen4ExpKernelChoice.preferAlternative(
+                            "front route 32-TG SLC prefetch \(rows)", outputs: 5,
+                            timeGraphConstruction: false, trials: 16, cutoff: 0.992
+                        ) { alt, i in
+                            var a = cases[(callsPF / 6 * 3 + i) % cases.count]
+                            callsPF += 1
+                            if i > 0, let lastPF {
+                                a[0] = a[0] + lastPF
+                                a[13] = a[13] + lastPF
+                            }
+                            guard let out = run(alt ? trial : incumbent, a) else { return [] }
+                            lastPF = out[2][0, 0] * zero
+                            return out
+                        }) ?? false
+                        try fault.check()
+                        if pfWon {
+                            best = trial
+                            tags.append("route_slc_prefetch")
+                        }
+                    }
+                }
+            }
+            if Qwen4ExpSettledQ8.sharedFront.enabled, let curMatrix = best.matrix {
+                let sfTables = lock.withLock { cachedSharedFrontTables } ?? {
+                    let built = Qwen4ExpSettledQ8.makeSharedFrontTables(blocks)
+                    if let built { lock.withLock { cachedSharedFrontTables = built } }
+                    return built
+                }()
+                if let sfTables, let baseSF = Qwen4ExpSettledQ8.makeSharedFrontPlan(rows: rows, layers: sfTables) {
+                    func verifySF(_ sfPlan: Qwen4ExpSettledQ8.SharedFrontPlan) -> Bool {
+                        var trial = best
+                        var m = curMatrix
+                        m.settled = sfPlan
+                        trial.matrix = m
+                        guard (try? matches(trial, stock, banks, rows: rows)) == true else { return false }
+                        for (i, bank) in all.enumerated() {
+                            for (j, (route, scale)) in kinds.enumerated() {
+                                var a = frontInputs(bank, rows: rows, route: route, seed: 0x4746_7100 + 8 * i + j, scale: scale)
+                                if j == 1 { a[0] = contiguous((a[0].asType(.float32) * tall).asType(.bfloat16)) }
+                                guard let want = run(best, a), let got = run(trial, a),
+                                    (try? Qwen4ExpExpertFront.matches(want, got)) == true
+                                else { return false }
+                            }
+                        }
+                        return true
+                    }
+                    func raceSF(_ sfPlan: Qwen4ExpSettledQ8.SharedFrontPlan, against inc: Launches, label: String, cutoff: Double) -> Bool {
+                        var trial = inc
+                        var m = curMatrix
+                        m.settled = sfPlan
+                        trial.matrix = m
+                        var lastSF: MLXArray?, callsSF = 0
+                        return (try? Qwen4ExpKernelChoice.preferAlternative(
+                            label, outputs: 5, timeGraphConstruction: false, trials: 16, cutoff: cutoff
+                        ) { alt, i in
+                            var a = cases[(callsSF / 6 * 3 + i) % cases.count]
+                            callsSF += 1
+                            if i > 0, let lastSF {
+                                a[0] = a[0] + lastSF
+                                a[13] = a[13] + lastSF
+                            }
+                            guard let out = run(alt ? trial : inc, a) else { return [] }
+                            lastSF = out[2][0, 0] * zero
+                            return out
+                        }) ?? false
+                    }
+                    if verifySF(baseSF), raceSF(baseSF, against: best, label: "settled shared front \(rows)", cutoff: 0.992) {
+                        var bestSF = baseSF
+                        var bestL = best
+                        var m = curMatrix; m.settled = bestSF; bestL.matrix = m
+                        if rows != Qwen4ExpSettledQ8.small {
+                            var tiles: (rows: Int, side: Int)? = nil
+                            for group in [(4, 1), (2, 2)] {
+                                if let alt = Qwen4ExpSettledQ8.makeSharedFrontPlan(rows: rows, layers: sfTables, group: group),
+                                    verifySF(alt),
+                                    raceSF(alt, against: bestL, label: "settled shared front \(rows) \(group.0)x\(group.1)", cutoff: 0.992)
+                                {
+                                    bestSF = alt; tiles = group
+                                    var m2 = curMatrix; m2.settled = bestSF; bestL.matrix = m2
+                                }
+                            }
+                            if let altR = Qwen4ExpSettledQ8.makeSharedFrontPlan(rows: rows, layers: sfTables, group: tiles, registers: true),
+                                verifySF(altR),
+                                raceSF(altR, against: bestL, label: "settled shared front \(rows) reg", cutoff: 0.992)
+                            {
+                                bestSF = altR
+                                var m3 = curMatrix; m3.settled = bestSF; bestL.matrix = m3
+                            }
+                        }
+                        best = bestL
+                        tags.append("settled_shared_front(\(bestSF.plan.tiles))")
                     }
                 }
             }

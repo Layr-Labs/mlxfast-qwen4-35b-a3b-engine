@@ -90,6 +90,21 @@ enum Qwen4ExpSettledQ8 {
         name: "query", k: 2048, n: 8192, label: "_query", sets: 4, join: 4, tiles: [104: 7, 128: registers ? 4 : 2],
         column: "(((o) & 4095u) * 2u - ((o) & 255u) + ((o) >> 12u) * 256u)", passes: [0 ..< 256], together: 1, lists: [shared ? (turns ? 256 : 1024) : 0],
         enabled: Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_QUERY"))
+    /// QSA k_proj (512) + v_proj (512) + indexer_proj (128) = 1152 outputs, sharing `rows([x])` with `query`.
+    static let kvi = Shape(
+        name: "QSA kvi", k: 2048, n: 1152, label: "_kvi", sets: 4, join: 4, tiles: [104: 7, 128: 2],
+        column: "(o)", passes: [0 ..< 36], together: 1, lists: [shared ? (turns ? 128 : 256) : 0],
+        enabled: Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_KVI"))
+    /// MoE shared expert gate (512) + up (512) = 1024 outputs (Q8 g128 expanded to g64 exact).
+    static let sharedFront = Shape(
+        name: "shared front", k: 2048, n: 1024, label: "_sf", sets: 4, join: 4, tiles: [104: 7, 128: 2],
+        column: "(o)", passes: [0 ..< 32], together: 1, lists: [shared ? (turns ? 256 : 512) : 0],
+        enabled: Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_SHARED_FRONT"))
+    /// MoE shared expert down (K=512 -> N=2048, Q8 g128 expanded to g64 exact).
+    static let sharedDown = Shape(
+        name: "shared down", k: 512, n: 2048, label: "_sd", sets: 4, join: 2, tiles: [104: 7, 128: 2],
+        column: "(o)", passes: [0 ..< 64], together: 1, lists: [shared ? (turns ? 256 : 512) : 0],
+        enabled: Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_SHARED_DOWN"))
 
     // MARK: Launches of one width
 
@@ -121,6 +136,20 @@ enum Qwen4ExpSettledQ8 {
         private func pass(_ i: Int, _ p: [MLXArray], _ x: MLXArray, _ bank: [MLXArray]) -> MLXArray? {
             let y = again[i](p + [x, bank[1], bank[2], bank[0]])
             return y.count == 1 ? y[0] : nil
+        }
+
+        /// Run the projection reusing precomputed `r = rows([x])` (`[xp, gx, lim, sp, wild]`).
+        func applyWithRows(
+            _ r: [MLXArray], _ x: MLXArray, _ bank: [MLXArray], _ tables: [MLXArray]
+        ) -> MLXArray? {
+            guard r.count == 5, tables.count == 3 else { return nil }
+            if again.isEmpty {
+                return product([r[0], r[1], r[2]] + tables + [r[3], r[4]]).first
+            }
+            guard again.count == 1, bank.count == 3 else { return nil }
+            let p = product([r[0], r[1], r[2]] + tables)
+            guard p.count == 2 else { return nil }
+            return pass(0, [p[0], p[1], r[4], r[3]], x, bank)
         }
 
         /// The whole projection in one array. `bank`: weight, scales, biases. `tables`: as `makeTables` returns them.
@@ -176,7 +205,7 @@ enum Qwen4ExpSettledQ8 {
                 name: "qwen4_settled_rows", inputNames: ["x"], outputNames: ["xp", "gx", "lim", "sp", "wild"], source: rowsSource,
                 header: plain, ensureRowContiguous: true
             ).prepare(
-                template: [("K", k), ("W", w), ("R", block)] + bound, grid: (k / 8, rows, 1), threadGroup: (256, 1, 1),
+                template: [("K", k), ("W", w), ("R", block)] + bound, grid: (k / 8, rows, 1), threadGroup: (min(k / 8, 256), 1, 1),
                 outputShapes: [[rows * k], [rows * groups], [rows * shape.factors], [w, k / 8], [rows, k / 256]],
                 outputDTypes: [.bfloat16, .float32, .bfloat16, .float32, .uint8]),
             product: one ? MLXFast.metalKernel(
@@ -238,7 +267,7 @@ enum Qwen4ExpSettledQ8 {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var states = [String: State]()  // by shape
 
-    static func reset() { lock.withLock { states.removeAll() } }
+    static func reset() { lock.withLock { states.removeAll(); kviLayers.removeAll(); kviPlans.removeAll() } }
 
     private static func find(_ shape: Shape, _ q: QuantizedLinear, _ biases: MLXArray, _ w: Int) -> (Layer, Plan)? {
         guard let (layer, plan) = lock.withLock({ () -> (Layer, Plan)? in
@@ -262,7 +291,12 @@ enum Qwen4ExpSettledQ8 {
 
     /// The query at 24 rows with the launches for the keys beside it, or nil: `Qwen4ExpAccelQ8.serve` goes on.
     static func smallQuery(_ q: QuantizedLinear, _ biases: MLXArray, _ x: MLXArray, beside: Beside) -> (MLXArray, [MLXArray])? {
-        guard smallQueryBeside, x.dim(1) == small, let (layer, plan) = find(query, q, biases, small), let y = plan.whole(x, layer.tables, beside) else { return nil }
+        guard smallQueryBeside, x.dim(1) == small, let (layer, plan) = find(query, q, biases, small) else { return nil }
+        if let (kLayer, kPlan) = findKVI(q, small), let y = runQueryWithKVIWhole(plan, layer, kPlan, kLayer, x) {
+            Qwen4ExpServedLog.note(.q8, "settled, kvi shared rows", (query.k, query.n, small))
+            return y
+        }
+        guard let y = plan.whole(x, layer.tables, beside) else { return nil }
         Qwen4ExpServedLog.note(.q8, "settled, keys beside", (query.k, query.n, small))
         return y
     }
@@ -281,8 +315,14 @@ enum Qwen4ExpSettledQ8 {
     static func queryApart(
         _ q: QuantizedLinear, _ biases: MLXArray, _ x: MLXArray, beside: Beside
     ) -> (parts: [MLXArray], beside: [MLXArray])? {
-        guard let (layer, plan) = find(query, q, biases, x.dim(1)),
-            let y = plan.query(x, [q.weight, q.scales, biases], layer.tables, beside) else { return nil }
+        guard let (layer, plan) = find(query, q, biases, x.dim(1)) else { return nil }
+        if let (kLayer, kPlan) = findKVI(q, x.dim(1)),
+            let y = runQueryWithKVIApart(plan, layer, kPlan, kLayer, x, [q.weight, q.scales, biases])
+        {
+            Qwen4ExpServedLog.note(.q8, "settled, query+kvi shared rows", (query.k, query.n, x.dim(1)))
+            return (Array(y[..<2]), Array(y[2...]))
+        }
+        guard let y = plan.query(x, [q.weight, q.scales, biases], layer.tables, beside) else { return nil }
         Qwen4ExpServedLog.note(.q8, "settled, query and gate", (query.k, query.n, x.dim(1)))
         return (Array(y[..<2]), Array(y[2...]))
     }
@@ -962,18 +1002,19 @@ enum Qwen4ExpSettledQ8 {
           float sum = 0.0f; \\
           const uint from = COLUMN(From + n), at = from * uint(K / 64) + (lane >> 3u); \\
           _Pragma("clang loop unroll(full)") \\
-          for (uint i0 = 0; i0 < P; i0 += 8u) { \\
-            uint2 ww[8]; \\
-            float s1[8], b1[8]; \\
+          constexpr uint Step = P < 8u ? P : 8u; \\
+          for (uint i0 = 0; i0 < P; i0 += Step) { \\
+            uint2 ww[Step]; \\
+            float s1[Step], b1[Step]; \\
             _Pragma("clang loop unroll(full)") \\
-            for (uint a = 0; a < 8u; ++a) { \\
+            for (uint a = 0; a < Step; ++a) { \\
               const uint i = i0 + a; \\
               ww[a] = *(const device uint2*)((const device uchar*)codes + from * uint(K) + i * 256u + 8u * lane); \\
               s1[a] = float(sc[at + 4u * i]); \\
               b1[a] = float(bi[at + 4u * i]); \\
             } \\
             _Pragma("clang loop unroll(full)") \\
-            for (uint a = 0; a < 8u; ++a) { \\
+            for (uint a = 0; a < Step; ++a) { \\
               const uint i = i0 + a; \\
               const uint2 wv = ww[a]; \\
               const float4 e = float4(as_type<bfloat4>(xw[i].xy)), f = float4(as_type<bfloat4>(xw[i].zw)); \\
@@ -1006,7 +1047,7 @@ enum Qwen4ExpSettledQ8 {
         const uint lane = thread_index_in_simdgroup, me = thread_position_in_threadgroup.x, sid = me >> 5u;
         const uint m = threadgroup_position_in_grid.x % uint(W), first = threadgroup_position_in_grid.x / uint(W) * uint(SPAN);
         constexpr uint P = uint(K / 256), Wide = uint(WORDS) * 32u, From = uint(FIRST) * 32u, Own = uint(SPAN) / 128u;      // outputs a lane looks after
-        static_assert(Own >= 1u && Own <= 16u && SPAN % 128 == 0 && K % 1024 == 0, "layout");
+        static_assert(Own >= 1u && Own <= 16u && SPAN % 128 == 0 && K % 512 == 0, "layout");
         threadgroup uint4 xt[K / 8];
         threadgroup float st[K / 8];
         threadgroup ushort list[SPAN];
@@ -1077,12 +1118,13 @@ enum Qwen4ExpSettledQ8 {
         const bool odd = simd_any(lane < P && wild[m * P + (lane < P ? lane : 0u)] != 0);
         // Four outputs: 32 lanes, K / 256 fused octets each. Four steps of codes and coefficients are read ahead.
         #define FORM(STEP) \\
+          constexpr uint Step = P < 4u ? P : 4u; \\
           _Pragma("clang loop unroll(disable)") \\
-          for (uint i0 = 0; i0 < P; i0 += 4u) { \\
-            uint4 xw[4]; \\
-            uint2 ww[4][4]; \\
-            float sm[4], scale[4][4], bias[4][4]; \\
-            ALL for (uint i = 0; i < 4u; ++i) { \\
+          for (uint i0 = 0; i0 < P; i0 += Step) { \\
+            uint4 xw[Step]; \\
+            uint2 ww[4][Step]; \\
+            float sm[Step], scale[4][Step], bias[4][Step]; \\
+            ALL for (uint i = 0; i < Step; ++i) { \\
               xw[i] = xt[(i0 + i) * 32u + lane]; \\
               sm[i] = st[(i0 + i) * 32u + lane]; \\
               ALL for (uint b = 0; b < 4u; ++b) { \\
@@ -1092,7 +1134,7 @@ enum Qwen4ExpSettledQ8 {
                 bias[b][i] = float(bi[at]); \\
               } \\
             } \\
-            ALL for (uint i = 0; i < 4u; ++i) { \\
+            ALL for (uint i = 0; i < Step; ++i) { \\
               const uint a = i; \\
               const float4 e = float4(as_type<bfloat4>(xw[i].xy)), f = float4(as_type<bfloat4>(xw[i].zw)); \\
               ALL for (uint b = 0; b < 4u; ++b) { \\
@@ -1137,4 +1179,326 @@ enum Qwen4ExpSettledQ8 {
           if (lane < 4u && b0 + lane < total) y[m * Wide + to[lane]] = bfloat(v);
         }
         """
+
+    // MARK: - QSA K+V+Idx (shared rows with query), Shared Expert Front, and Shared Expert Down
+
+    struct KVILayer {
+        let qLinear: QuantizedLinear
+        let bank: [MLXArray]    // concatenated [1152, 512] w, [1152, 32] s, [1152, 32] b
+        let tables: [MLXArray]  // cs, co, caps
+    }
+    nonisolated(unsafe) private static var kviLayers = [ObjectIdentifier: KVILayer]()
+    nonisolated(unsafe) private static var kviPlans = [Int: Plan]()
+
+    private static func findKVI(_ q: QuantizedLinear, _ w: Int) -> (KVILayer, Plan)? {
+        lock.withLock {
+            guard let plan = kviPlans[w], let layer = kviLayers[ObjectIdentifier(q)] else { return nil }
+            return (layer, plan)
+        }
+    }
+
+    private static func sliceKVI(_ y: MLXArray) -> [MLXArray] {
+        [y[0..., 0..., 0 ..< 512], y[0..., 0..., 512 ..< 1024], y[0..., 0..., 1024 ..< 1152]]
+    }
+
+    private static func runQueryWithKVIWhole(
+        _ qPlan: Plan, _ qLayer: Layer, _ kPlan: Plan, _ kLayer: KVILayer, _ x: MLXArray
+    ) -> (MLXArray, [MLXArray])? {
+        guard qPlan.again.isEmpty, kPlan.again.isEmpty, x.dtype == .bfloat16, x.shape == [1, qPlan.w, query.k] else { return nil }
+        let r = qPlan.rows([x])
+        guard r.count == 5,
+            let qy = qPlan.product([r[0], r[1], r[2]] + qLayer.tables + [r[3], r[4]]).first
+        else { return nil }
+        let rk = [depends(input: r[0], dependencies: [qy]), r[1], r[2], r[3], r[4]]
+        guard let ky = kPlan.applyWithRows(rk, x, kLayer.bank, kLayer.tables) else { return nil }
+        return (qy, sliceKVI(ky))
+    }
+
+    private static func runQueryWithKVIApart(
+        _ qPlan: Plan, _ qLayer: Layer, _ kPlan: Plan, _ kLayer: KVILayer, _ x: MLXArray, _ qBank: [MLXArray]
+    ) -> [MLXArray]? {
+        guard qPlan.again.count == 1, kPlan.again.count == 1, x.dtype == .bfloat16, x.shape == [1, qPlan.w, query.k] else { return nil }
+        let r = qPlan.rows([x])
+        guard r.count == 5 else { return nil }
+        let qp = qPlan.product([r[0], r[1], r[2]] + qLayer.tables)
+        guard qp.count == 2 else { return nil }
+        let rk = [depends(input: r[0], dependencies: qp), r[1], r[2], r[3], r[4]]
+        guard let ky = kPlan.applyWithRows(rk, x, kLayer.bank, kLayer.tables) else { return nil }
+        let qWait = depends(inputs: qp, dependencies: [ky])
+        guard let qy = qPlan.again[0]([qWait[0], qWait[1], r[4], r[3], x, qBank[1], qBank[2], qBank[0]]).first else { return nil }
+        return [qy[0..., 0..., 0 ..< 4096], qy[0..., 0..., 4096 ..< 8192]] + sliceKVI(ky)
+    }
+
+    /// Prepare `SettledQ8.kvi` for all 10 QSA layers (reusing `query`'s `rows([x])`), bit-verified and raced against `KeyFragments`.
+    static func prepareKVI(_ all: [Qwen4ExpAttention], besides: (Qwen4ExpAttention, Int) -> Beside?) {
+        guard kvi.enabled, !all.isEmpty, Device.defaultDevice().deviceType == .gpu else { return }
+        let qState = lock.withLock { states[query.name] }
+        guard let qState, !qState.plans.isEmpty else { return }
+        let make = makeTables(kvi)
+        var built = [(attn: Qwen4ExpAttention, qLayer: Layer, kLayer: KVILayer)]()
+        for a in all {
+            guard let qLin = a.qProj as? QuantizedLinear, let qLayer = qState.layers[ObjectIdentifier(qLin)],
+                let kLin = a.kProj as? QuantizedLinear, let vLin = a.vProj as? QuantizedLinear,
+                let iLin = a.indexer.denseKeyOnlyLinear() as? QuantizedLinear,
+                let kb = kLin.biases, let vb = vLin.biases, let ib = iLin.biases,
+                kLin.bits == 8, kLin.groupSize == 64, vLin.bits == 8, vLin.groupSize == 64,
+                iLin.bits == 8, iLin.groupSize == 64,
+                kLin.weight.shape == [512, 512], vLin.weight.shape == [512, 512], iLin.weight.shape == [128, 512]
+            else { return }
+            let w = contiguous(concatenated([kLin.weight, vLin.weight, iLin.weight], axis: 0))
+            let s = contiguous(concatenated([kLin.scales, vLin.scales, iLin.scales], axis: 0))
+            let b = contiguous(concatenated([kb, vb, ib], axis: 0))
+            let inside = [s, b].map { v -> MLXArray in
+                let sz: MLXArray = abs(v.asType(.float32))
+                return ((sz .== 0) .|| ((sz .>= Float(0x1p-40)) .&& (sz .<= Float(256)))).all()
+            }
+            let t = make([w, s, b])
+            guard t.count == 3, (try? checkedEval(t + inside)) != nil, inside.allSatisfy({ $0.item(Bool.self) }) else { return }
+            built.append((a, qLayer, KVILayer(qLinear: qLin, bank: [w, s, b], tables: t)))
+        }
+        var wonPlans = [Int: Plan]()
+        let widthsToTry = qState.plans.keys.sorted()
+        for w in widthsToTry {
+            guard let qPlan = qState.plans[w] else { continue }
+            let isWhole = (w == small)
+            let basePlan = makePlan(kvi, w: w)
+            let kinds = probes(w: w, kvi)
+            guard (try? checkedEval(kinds.map(\.x))) != nil else { continue }
+            func runCand(_ kPlan: Plan, _ item: (attn: Qwen4ExpAttention, qLayer: Layer, kLayer: KVILayer), _ x: MLXArray) -> [MLXArray] {
+                if isWhole {
+                    guard let res = runQueryWithKVIWhole(qPlan, item.qLayer, kPlan, item.kLayer, x) else { return [] }
+                    return [res.0] + res.1
+                } else {
+                    return runQueryWithKVIApart(qPlan, item.qLayer, kPlan, item.kLayer, x, item.qLayer.bank) ?? []
+                }
+            }
+            func runRef(_ item: (attn: Qwen4ExpAttention, qLayer: Layer, kLayer: KVILayer), _ x: MLXArray) -> [MLXArray] {
+                guard let beside = item.qLayer.beside[w] ?? besides(item.attn, w) else { return [] }
+                if isWhole {
+                    guard let res = qPlan.whole(x, item.qLayer.tables, beside) else { return [] }
+                    return [res.0] + res.1
+                } else {
+                    return qPlan.query(x, item.qLayer.bank, item.qLayer.tables, beside) ?? []
+                }
+            }
+            func exact(_ kPlan: Plan) -> Bool {
+                for item in built {
+                    guard (item.qLayer.beside[w] ?? besides(item.attn, w)) != nil else { return false }
+                    var eq = [MLXArray]()
+                    for kind in kinds {
+                        let ref = runRef(item, kind.x), got = runCand(kPlan, item, kind.x)
+                        guard !ref.isEmpty, ref.count == got.count else { return false }
+                        eq += zip(ref, got).map(alike)
+                    }
+                    guard (try? checkedEval(eq)) != nil, eq.allSatisfy({ $0.item(Bool.self) }) else { return false }
+                }
+                return true
+            }
+            guard exact(basePlan) else {
+                FileHandle.standardError.write(Data("[qwen4-settled-q8] QSA kvi \(w) rows: MISMATCH, fragment stays\n".utf8))
+                continue
+            }
+            let xs = (0 ..< 2).map { i in contiguous((MLXRandom.normal([1, w, kvi.k], key: MLXRandom.key(UInt64(0x5351_7000 + w * 4 + i))) * Float(0.25)).asType(.bfloat16)) }
+            let zero = MLXArray(Float(0)).asType(.bfloat16)
+            guard (try? checkedEval(xs + [zero])) != nil else { continue }
+            func racePair(_ cand: Plan, against other: Plan?) -> Bool {
+                (try? Qwen4ExpKernelChoice.preferAlternative(
+                    "settled QSA kvi \(w)" + (other.map { " \(cand.tiles) vs \($0.tiles)" } ?? ""),
+                    outputs: 5 * 2, trials: 12, cutoff: other == nil ? 0.985 : 0.99
+                ) { alt, t in
+                    var out = [MLXArray](), last: MLXArray?
+                    for j in 0 ..< 5 {
+                        let item = built[(5 * t + j) % built.count]
+                        let x = last.map { xs[j % 2] + $0[0, 0, 0] * zero } ?? xs[j % 2]
+                        let y = alt ? runCand(cand, item, x) : (other.map { runCand($0, item, x) } ?? runRef(item, x))
+                        guard let end = y.last else { return [] }
+                        last = depends(input: end, dependencies: Array(y.dropLast()))
+                        out += [y[0], last!]
+                    }
+                    return out
+                }) ?? false
+            }
+            guard racePair(basePlan, against: nil) else {
+                FileHandle.standardError.write(Data("[qwen4-settled-q8] QSA kvi \(w) rows: bit-exact, fragment kept\n".utf8))
+                continue
+            }
+            var best = basePlan
+            if !isWhole {
+                var tiles: (rows: Int, side: Int)? = nil
+                for group in extraTiles {
+                    let alt = makePlan(kvi, w: w, group: group)
+                    if exact(alt), racePair(alt, against: best) { best = alt; tiles = group }
+                }
+                if registers {
+                    let alt = makePlan(kvi, w: w, group: tiles, registers: true)
+                    if exact(alt), racePair(alt, against: best) { best = alt }
+                }
+            }
+            wonPlans[w] = best
+            FileHandle.standardError.write(Data("[qwen4-settled-q8] QSA kvi \(w) rows: bit-exact, serves in \(best.tiles)\n".utf8))
+        }
+        if !wonPlans.isEmpty {
+            lock.withLock {
+                kviLayers = Dictionary(uniqueKeysWithValues: built.map { (ObjectIdentifier($0.kLayer.qLinear), $0.kLayer) })
+                kviPlans = wonPlans
+            }
+        }
+    }
+
+    // MARK: - Shared Expert Front (K=2048 -> N=1024, 40 MoE layers)
+
+    struct SharedFrontLayer {
+        let bank: [MLXArray]    // [1024, 512] uint32, [1024, 32] bf16, [1024, 32] bf16
+        let tables: [MLXArray]  // cs, co, caps
+    }
+
+    struct SharedFrontPlan {
+        let plan: Plan
+        let epi: Launch
+        let layers: [Bank.Key: SharedFrontLayer]
+        var bound: SharedFrontLayer?
+
+        func lookup(_ a: [MLXArray]) -> SharedFrontLayer? {
+            guard a.count >= 6, let k = Bank.key(a[0], a[1], a[2]) else { return nil }
+            return layers[k]
+        }
+
+        func prep(_ x: MLXArray) -> [MLXArray] { plan.rows([x]) }
+
+        func apply(_ packed: [MLXArray], _ x: MLXArray, _ a: [MLXArray]) -> [MLXArray]? {
+            guard packed.count == 5, let layer = bound ?? lookup(Array(a[1 ... 6])),
+                let gu = plan.applyWithRows(packed, x, layer.bank, layer.tables)
+            else { return nil }
+            let out = epi([gu, x, a[7], a[8], a[9]])
+            return out.count == 2 ? out : nil
+        }
+    }
+
+    private static let sharedFrontEpiKernel: MLXFast.MLXFastKernel? = {
+        guard let base = Qwen4ExpExpertFront.wideGroupedHeader() else { return nil }
+        return MLXFast.metalKernel(
+            name: "qwen4_settled_shared_front_epi",
+            inputNames: ["gu", "raw", "w_l", "s_l", "b_l"],
+            outputNames: ["y", "yl"],
+            source: """
+                const uint row = threadgroup_position_in_grid.y;
+                const uint sg = simdgroup_index_in_threadgroup;
+                const uint lane = thread_index_in_simdgroup;
+                const uint idx = sg * 32u + lane;
+                const bfloat4 g = *(const device bfloat4*)(gu + row * 1024u + idx * 4u);
+                const bfloat4 u = *(const device bfloat4*)(gu + row * 1024u + 512u + idx * 4u);
+                const bfloat4 sv = bfloat4(
+                    Qwen4SharedSigmoid()(g[0]), Qwen4SharedSigmoid()(g[1]),
+                    Qwen4SharedSigmoid()(g[2]), Qwen4SharedSigmoid()(g[3]));
+                const bfloat4 gv = g * sv;
+                *(device bfloat4*)(y + row * 512u + idx * 4u) = gv * u;
+                if (sg == 0u) {
+                  float logit[4] = {};
+                  qwen4_qmv_rows<bfloat, 8, 64, PPT2, 2048, 1>(
+                      raw + row * 2048u, w_l, s_l, b_l, 0, lane, logit);
+                  const float r = simd_sum(logit[0]);
+                  if (lane == 0u) yl[row] = bfloat(r);
+                }
+                """,
+            header: base,
+            ensureRowContiguous: true)
+    }()
+
+    static func makeSharedFrontTables(_ blocks: [Qwen35SparseMoeBlock]) -> [Bank.Key: SharedFrontLayer]? {
+        guard sharedFront.enabled, !blocks.isEmpty, Device.defaultDevice().deviceType == .gpu else { return nil }
+        let make = makeTables(sharedFront)
+        var out = [Bank.Key: SharedFrontLayer]()
+        for block in blocks {
+            guard let g = Qwen4ExpMoEDecodeFolds.qmvPacking(block.sharedExpert.gateProj, rows: 4),
+                let u = Qwen4ExpMoEDecodeFolds.qmvPacking(block.sharedExpert.upProj, rows: 4),
+                g.bits == 8, u.bits == 8, g.groupSize == 128, u.groupSize == 128,
+                g.weight.shape == [512, 512], u.weight.shape == [512, 512],
+                let key = Bank.key(g.weight, g.scales, g.biases)
+            else { return nil }
+            let gs64 = repeated(g.scales, count: 2, axis: 1)
+            let gb64 = repeated(g.biases, count: 2, axis: 1)
+            let us64 = repeated(u.scales, count: 2, axis: 1)
+            let ub64 = repeated(u.biases, count: 2, axis: 1)
+            let w = contiguous(concatenated([g.weight, u.weight], axis: 0))
+            let s = contiguous(concatenated([gs64, us64], axis: 0))
+            let b = contiguous(concatenated([gb64, ub64], axis: 0))
+            let inside = [s, b].map { v -> MLXArray in
+                let sz: MLXArray = abs(v.asType(.float32))
+                return ((sz .== 0) .|| ((sz .>= Float(0x1p-40)) .&& (sz .<= Float(256)))).all()
+            }
+            let t = make([w, s, b])
+            guard t.count == 3, (try? checkedEval(t + inside)) != nil, inside.allSatisfy({ $0.item(Bool.self) }) else { return nil }
+            out[key] = SharedFrontLayer(bank: [w, s, b], tables: t)
+        }
+        return out
+    }
+
+    static func makeSharedFrontPlan(
+        rows w: Int, layers: [Bank.Key: SharedFrontLayer], group: (rows: Int, side: Int)? = nil, registers: Bool = false
+    ) -> SharedFrontPlan? {
+        guard sharedFront.enabled, w == small || widths.contains(w), let epiK = sharedFrontEpiKernel else { return nil }
+        let packs = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
+        let epi = epiK.prepare(
+            template: [("PPT2", packs)],
+            grid: (128, w, 1), threadGroup: (128, 1, 1),
+            outputShapes: [[1, w, 512], [1, w, 1]], outputDTypes: [.bfloat16, .bfloat16])
+        return SharedFrontPlan(plan: makePlan(sharedFront, w: w, group: group, registers: registers), epi: epi, layers: layers)
+    }
+
+    // MARK: - Shared Expert Down (K=512 -> N=2048, 40 MoE layers)
+
+    struct SharedDownLayer {
+        let bank: [MLXArray]    // [2048, 128] uint32, [2048, 8] bf16, [2048, 8] bf16
+        let tables: [MLXArray]  // cs, co, caps
+    }
+
+    struct SharedDownPlan {
+        let plan: Plan
+        let layers: [Bank.Key: SharedDownLayer]
+        var bound: SharedDownLayer?
+
+        func lookup(_ w: MLXArray, _ s: MLXArray, _ b: MLXArray) -> SharedDownLayer? {
+            guard let k = Bank.key(w, s, b) else { return nil }
+            return layers[k]
+        }
+
+        func prep(_ x: MLXArray) -> [MLXArray] { plan.rows([x.reshaped([1, plan.w, 512])]) }
+
+        func apply(_ packed: [MLXArray], _ x: MLXArray, _ a: [MLXArray]) -> MLXArray? {
+            guard packed.count == 5, let layer = bound ?? lookup(a[1], a[2], a[3]),
+                let y = plan.applyWithRows(packed, x.reshaped([1, plan.w, 512]), layer.bank, layer.tables)
+            else { return nil }
+            return y.reshaped([plan.w, 2048])
+        }
+    }
+
+    static func makeSharedDownTables(_ blocks: [Qwen35SparseMoeBlock]) -> [Bank.Key: SharedDownLayer]? {
+        guard sharedDown.enabled, !blocks.isEmpty, Device.defaultDevice().deviceType == .gpu else { return nil }
+        let make = makeTables(sharedDown)
+        var out = [Bank.Key: SharedDownLayer]()
+        for block in blocks {
+            guard let d = Qwen4ExpMoEDecodeFolds.qmvPacking(block.sharedExpert.downProj, rows: 4),
+                d.bits == 8, d.groupSize == 128, d.weight.shape == [2048, 128],
+                let key = Bank.key(d.weight, d.scales, d.biases)
+            else { return nil }
+            let s64 = contiguous(repeated(d.scales, count: 2, axis: 1))
+            let b64 = contiguous(repeated(d.biases, count: 2, axis: 1))
+            let inside = [s64, b64].map { v -> MLXArray in
+                let sz: MLXArray = abs(v.asType(.float32))
+                return ((sz .== 0) .|| ((sz .>= Float(0x1p-40)) .&& (sz .<= Float(256)))).all()
+            }
+            let t = make([d.weight, s64, b64])
+            guard t.count == 3, (try? checkedEval(t + inside)) != nil, inside.allSatisfy({ $0.item(Bool.self) }) else { return nil }
+            out[key] = SharedDownLayer(bank: [d.weight, s64, b64], tables: t)
+        }
+        return out
+    }
+
+    static func makeSharedDownPlan(
+        rows w: Int, layers: [Bank.Key: SharedDownLayer], group: (rows: Int, side: Int)? = nil, registers: Bool = false
+    ) -> SharedDownPlan? {
+        guard sharedDown.enabled, w == small || widths.contains(w) else { return nil }
+        return SharedDownPlan(plan: makePlan(sharedDown, w: w, group: group, registers: registers), layers: layers)
+    }
+
 }
