@@ -279,6 +279,11 @@ enum Qwen4ExpKernelChoice {
         "draft Q4 rescore fused t8 tail=false confidence=true k=16": true,
         "draft Q4 rescore fused t8 tail=true confidence=false k=16": true,
         "draft Q4 rescore fused t8 tail=true confidence=true k=16": true,
+        // One tile a group hands the rescore a finer candidate set than eight, so the two draft
+        // differently: about one narrow prompt in four then takes a round more or less. The race
+        // kept eight tiles in 12 % of loads, in 32 % of loads without a pipeline cache.
+        "draft Q4 rescore fused t1 vs t8 tail=true confidence=false k=16": true,
+        "draft Q4 rescore fused t1 vs t8 tail=true confidence=true k=16": true,
         "draft Q4 rescore fused panel_t1 vs t8 tail=false confidence=false k=16": false,
         "draft Q4 rescore fused panel_t1 vs t8 tail=false confidence=true k=16": false,
         "draft Q4 rescore fused panel_t1 vs t8 tail=true confidence=false k=16": false,
@@ -667,6 +672,27 @@ enum Qwen4ExpKernelChoice {
         "wide grouped pkt_r4s4n8 vs incumbent tail 24": false,
         "wide grouped rotated tail 104": false,
         "wide grouped rotated tail 128": true,
+        // Medians over 299 to 310 loads on two machines, whose race noise alone turned the choice in 7 to 45 % of loads: 0.973, 0.984, 0.993;
+        // the two orders of tiles and packets 1.004 and 1.007 over 132, won by noise in one load of four.
+        "rotated fractional tail on uneven routes 104": true,
+        "gdn paired store rows=128": true,
+        "gdn paired store rows=24": true,
+        "routed down tiles-first 104": false,
+        "routed down tiles-first 128": false,
+        // Of 300 loads the first won in 37 and the second in 20 of 213, at medians of 1.01 and 1.00 of the launches beside the older query. Then the
+        // settled query of 24 rows, chosen after them, did not serve, or its keys did not. The third lost in 16, and without it there are no fragments.
+        "wide QSA fragments 24": false,
+        "wide QSA accel 24 key fragments": false,
+        "wide QSA accel 24 keys": false,
+        "wide KVI fragments 24 p3q1": true,
+        // 0.980 and 0.982 over 155 loads, lost in 2 and 15. The tiles that close their own values need it; against it, 32 columns never won.
+        "routed front unified nt64 104": true,
+        "routed front unified nt64 128": true,
+        "routed front unified nt32 104": false,
+        "routed front unified nt32 128": false,
+        // 0.982 and 0.972, faster in 20 loads of 20, the nearest to its cutoff of 0.993 at 0.988.
+        "settled shared gate and up 104": true,
+        "settled shared gate and up 128": true,
         "wide shared stream 104": false,
         "wide shared stream 128": false,
         "wide shared stream 24": false,
