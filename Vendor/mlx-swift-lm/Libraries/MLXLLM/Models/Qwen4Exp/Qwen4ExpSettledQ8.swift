@@ -188,13 +188,14 @@ enum Qwen4ExpSettledQ8 {
 		/// The outputs of the second pass, where `product` leaves them out.
 		fileprivate var later: Launch? = nil
 		var inParts: Bool { again.count == 2 }
+        private static func packed(_ shape: Shape) -> [MLXArray]? { shape.name == output.name ? ready?.rows : nil }
 
 		/// What the passes read: v and the open outputs, rows out of range, octet sums. `beside`: as in `Qwen4ExpAccelQ8.Plan.together`.
 		private func start(
 			_ x: MLXArray, _ bank: [MLXArray], _ tables: [MLXArray], _ beside: Beside? = nil, sink: Sink? = nil, keys: Keys? = nil
 		) -> (read: [MLXArray], beside: [MLXArray])? {
 			guard absorbing == (sink != nil), sink?.fits(w) ?? true, x.dtype == .bfloat16, x.shape == [1, w, shape.k], bank.count == 3, tables.count == 3 else { return nil }
-			var r = rows([x])  // blocks, group sums, row factors, octet sums, rows out of range
+            var r = Self.packed(shape) ?? rows([x])  // blocks, group sums, row factors, octet sums, rows out of range
 			guard r.count == 5 else { return nil }
 			let first = keys == nil ? beside?.first(x) ?? [] : []
 			if !first.isEmpty { r = depends(inputs: r, dependencies: first) }
@@ -233,7 +234,7 @@ enum Qwen4ExpSettledQ8 {
 		/// The one launch of 24 rows behind its rows pass, with others beside the two.
 		func whole(_ x: MLXArray, _ tables: [MLXArray], _ beside: Beside? = nil, sink: Sink? = nil, keys: Keys? = nil) -> (y: MLXArray, beside: [MLXArray])? {
 			guard absorbing == (sink != nil), sink?.fits(w) ?? true, again.isEmpty, x.dtype == .bfloat16, x.shape == [1, w, shape.k], tables.count == 3 else { return nil }
-			var r = rows([x])
+            var r = Self.packed(shape) ?? rows([x])
 			guard r.count == 5 else { return nil }
 			let first = keys == nil ? beside?.first(x) ?? [] : []
 			if !first.isEmpty { r = depends(inputs: r, dependencies: first) }
@@ -387,6 +388,18 @@ enum Qwen4ExpSettledQ8 {
 			}, later: split ? product(shape.passes[1], after: true) : nil)
 	}
 
+    struct Ready: @unchecked Sendable { let rows: [MLXArray] }
+    /// Set around the projection of the recurrence's output where the norm's launch has made what `Plan.rows` makes of it.
+    @TaskLocal static var ready: Ready?
+
+    /// The rows pass of the plans that serve the output at `w` rows, for a launch that takes it in: the pass itself, its text, template and rows.
+    /// Nil without such a plan.
+    static func outputRows(_ w: Int) -> (pass: Launch, source: String, template: [(String, any KernelTemplateArg)], rows: Int, groups: Int, factors: Int)? {
+        let all = lock.withLock { [states[output.name]?.plans[w], states[output.name]?.absorbing[w]].compactMap { $0 } }
+        guard let plan = all.first else { return nil }
+        let block = w == small ? w : 16, rows = (w + block - 1) / block * block
+        return (plan.rows, rowsSource, [("K", output.k), ("W", w), ("R", block), ("JOIN", output.join)], rows, output.groups, output.factors)
+    }
 	// MARK: Tables, once a layer
 
 	static func makeTables(_ shape: Shape) -> Launch {

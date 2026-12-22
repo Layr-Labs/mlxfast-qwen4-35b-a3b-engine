@@ -137,6 +137,8 @@ enum Qwen4ExpAccelFront {
 		var place: MLXArray
 		/// What the tail's rows pass makes, where the front's last launch has made it already.
 		var prepared = [MLXArray]()
+        /// The routed experts' front was one launch (`Qwen4ExpReplayFront`).
+        var replayed = false
 	}
 
 	struct Plan {

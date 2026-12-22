@@ -18,309 +18,309 @@ import MLX
 import MLXLMCommon
 
 enum Qwen4ExpPrefillMoEAhead {
-	enum Mode: Int, Sendable { case base64 = 0, bn128Reg, bn128Deep, bn128TgpX, bn256TgpX }
+    enum Mode: Int, Sendable { case base64 = 0, bn128Reg, bn128Deep, bn128TgpX, bn256TgpX }
 
-	struct Spec: Sendable {
-		let ahead: Int, early: Bool, mode: Mode, gx: Int
-		var name: String {
-			let sfx = gx == 64 ? "-gx64" : ""
-			switch mode {
-			case .base64: return "\(ahead)\(early ? "e" : "")c\(sfx)"
-			case .bn128Reg: return "bn128-reg\(sfx)"
-			case .bn128Deep: return "bn128-\(ahead)ec\(sfx)"
-			case .bn128TgpX: return "bn128-tgpx\(sfx)"
-			case .bn256TgpX: return "bn256-tgpx\(sfx)"
-			}
-		}
-	}
+    struct Spec: Sendable {
+        let ahead: Int, early: Bool, mode: Mode, gx: Int
+        var name: String {
+            let sfx = gx == 64 ? "-gx64" : ""
+            switch mode {
+            case .base64: return "\(ahead)\(early ? "e" : "")c\(sfx)"
+            case .bn128Reg: return "bn128-reg\(sfx)"
+            case .bn128Deep: return "bn128-\(ahead)ec\(sfx)"
+            case .bn128TgpX: return "bn128-tgpx\(sfx)"
+            case .bn256TgpX: return "bn256-tgpx\(sfx)"
+            }
+        }
+    }
 
-	static let master = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_AHEAD")
-	private static let v2Override: String? = {
-		let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PFMOE_AHEAD_V2"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-		return (r == nil || r!.isEmpty) ? nil : r
-	}()
+    static let master = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_AHEAD")
+    private static let v2Override: String? = {
+        let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PFMOE_AHEAD_V2"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return (r == nil || r!.isEmpty) ? nil : r
+    }()
 
-	private static func parse(_ key: String, _ fallback: String) -> Spec? {
-		guard master else { return nil }
-		let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_" + key]?
-			.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-		var s = (raw == nil || raw!.isEmpty) ? fallback : raw!
-		if ["0", "false", "off", "no"].contains(s) { return nil }
-		if s.hasSuffix("c") { s.removeLast() }
-		let early = s.hasSuffix("e")
-		if early { s.removeLast() }
-		guard let kAhead = Int(s), (1 ... 3).contains(kAhead) else {
-			log("\(key): unsupported spec '\(raw ?? fallback)'")
-			return nil
-		}
-		return Spec(ahead: kAhead, early: early, mode: .base64, gx: 64)
-	}
+    private static func parse(_ key: String, _ fallback: String) -> Spec? {
+        guard master else { return nil }
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_" + key]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var s = (raw == nil || raw!.isEmpty) ? fallback : raw!
+        if ["0", "false", "off", "no"].contains(s) { return nil }
+        if s.hasSuffix("c") { s.removeLast() }
+        let early = s.hasSuffix("e")
+        if early { s.removeLast() }
+        guard let kAhead = Int(s), (1 ... 3).contains(kAhead) else {
+            log("\(key): unsupported spec '\(raw ?? fallback)'")
+            return nil
+        }
+        return Spec(ahead: kAhead, early: early, mode: .base64, gx: 64)
+    }
 
-	private static let upBase = parse("PFMOE_AHEAD_UP", "3ec")
-	private static let downBase = parse("PFMOE_AHEAD_DOWN", "1ec")
+    private static let upBase = parse("PFMOE_AHEAD_UP", "3ec")
+    private static let downBase = parse("PFMOE_AHEAD_DOWN", "1ec")
 
-	private static func candidates(gateUp: Bool) -> [Spec] {
-		guard let base = gateUp ? upBase : downBase else { return [] }
-		if let ov = v2Override {
-			if ["0", "false", "off", "no"].contains(ov) { return [base] }
-			if ov == "bn128_reg" { return [Spec(ahead: 1, early: true, mode: .bn128Reg, gx: 64)] }
-			if ov == "bn128_deep" {
-				return [Spec(ahead: gateUp ? 3 : 2, early: true, mode: .bn128Deep, gx: 64)]
-			}
-			if ov == "bn128_tgpx" || ov == "force" {
-				return [Spec(ahead: 1, early: true, mode: .bn128TgpX, gx: 64)]
-			}
-			if ov == "bn256_tgpx" {
-				return [Spec(ahead: 1, early: true, mode: .bn256TgpX, gx: 64)]
-			}
-		}
-		return [
-			base,
-			Spec(ahead: 1, early: true, mode: .bn128Reg, gx: 64),
-			Spec(ahead: gateUp ? 3 : 2, early: true, mode: .bn128Deep, gx: 64),
-			Spec(ahead: 1, early: true, mode: .bn128TgpX, gx: 64),
-			Spec(ahead: 1, early: true, mode: .bn128Reg, gx: 8),
-			Spec(ahead: 1, early: true, mode: .bn128TgpX, gx: 8),
-			Spec(ahead: 1, early: true, mode: .bn256TgpX, gx: 64),
-			Spec(ahead: 1, early: true, mode: .bn256TgpX, gx: 8),
-		]
-	}
+    private static func candidates(gateUp: Bool) -> [Spec] {
+        guard let base = gateUp ? upBase : downBase else { return [] }
+        if let ov = v2Override {
+            if ["0", "false", "off", "no"].contains(ov) { return [base] }
+            if ov == "bn128_reg" { return [Spec(ahead: 1, early: true, mode: .bn128Reg, gx: 64)] }
+            if ov == "bn128_deep" {
+                return [Spec(ahead: gateUp ? 3 : 2, early: true, mode: .bn128Deep, gx: 64)]
+            }
+            if ov == "bn128_tgpx" || ov == "force" {
+                return [Spec(ahead: 1, early: true, mode: .bn128TgpX, gx: 64)]
+            }
+            if ov == "bn256_tgpx" {
+                return [Spec(ahead: 1, early: true, mode: .bn256TgpX, gx: 64)]
+            }
+        }
+        return [
+            base,
+            Spec(ahead: 1, early: true, mode: .bn128Reg, gx: 64),
+            Spec(ahead: gateUp ? 3 : 2, early: true, mode: .bn128Deep, gx: 64),
+            Spec(ahead: 1, early: true, mode: .bn128TgpX, gx: 64),
+            Spec(ahead: 1, early: true, mode: .bn128Reg, gx: 8),
+            Spec(ahead: 1, early: true, mode: .bn128TgpX, gx: 8),
+            Spec(ahead: 1, early: true, mode: .bn256TgpX, gx: 64),
+            Spec(ahead: 1, early: true, mode: .bn256TgpX, gx: 8),
+        ]
+    }
 
-	private static let lock = NSLock()
-	nonisolated(unsafe) private static var served: (up: Spec?, down: Spec?) = (nil, nil)
-	nonisolated(unsafe) private static var passing: (up: [Bool], down: [Bool]) = ([], [])
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var served: (up: Spec?, down: Spec?) = (nil, nil)
+    nonisolated(unsafe) private static var passing: (up: [Bool], down: [Bool]) = ([], [])
 
-	private static func log(_ message: String) {
-		FileHandle.standardError.write(Data("[qwen4-pfmoe-ahead] \(message)\n".utf8))
-	}
+    private static func log(_ message: String) {
+        FileHandle.standardError.write(Data("[qwen4-pfmoe-ahead] \(message)\n".utf8))
+    }
 
-	static func disable() {
-		lock.withLock { served = (nil, nil) }
-	}
+    static func disable() {
+        lock.withLock { served = (nil, nil) }
+    }
 
-	static func begin() {
-		let uc = candidates(gateUp: true).count
-		let dc = candidates(gateUp: false).count
-		lock.withLock {
-			served = (nil, nil)
-			passing = ([Bool](repeating: true, count: uc), [Bool](repeating: true, count: dc))
-		}
-	}
+    static func begin() {
+        let uc = candidates(gateUp: true).count
+        let dc = candidates(gateUp: false).count
+        lock.withLock {
+            served = (nil, nil)
+            passing = ([Bool](repeating: true, count: uc), [Bool](repeating: true, count: dc))
+        }
+    }
 
-	/// 0-ULP bit comparison against `want` (`REG_FAST` / register kernel) on one route & bank.
-	static func compare(
-		_ want: MLXArray, x: MLXArray, sorted: Qwen4ExpPrefillMoE.Sorted, rowMap: MLXArray?,
-		bank: Qwen4ExpSparseMoePrefill.Bank, gateUp: Bool
-	) {
-		let specs = candidates(gateUp: gateUp)
-		guard !specs.isEmpty else { return }
-		for (idx, spec) in specs.enumerated() {
-			let active = lock.withLock { gateUp ? passing.up[idx] : passing.down[idx] }
-			guard active else { continue }
-			let same = (try? withError { fault -> Bool in
-				let got = run(
-					spec, x: x, sorted: sorted, rowMap: rowMap, weight: bank.weight,
-					scales: bank.scales, biases: bank.biases, gateUp: gateUp)
-				try fault.check()
-				CBv2DeferredHostFill.resolveBeforeEvaluation()
-				try checkedEval(want, got)
-				return want.shape == got.shape && Qwen4ExpPrefillMoE.sameBits(want, got)
-			}) ?? false
-			if !same {
-				lock.withLock {
-					if gateUp { passing.up[idx] = false } else { passing.down[idx] = false }
-				}
-			}
-		}
-	}
+    /// 0-ULP bit comparison against `want` (`REG_FAST` / register kernel) on one route & bank.
+    static func compare(
+        _ want: MLXArray, x: MLXArray, sorted: Qwen4ExpPrefillMoE.Sorted, rowMap: MLXArray?,
+        bank: Qwen4ExpSparseMoePrefill.Bank, gateUp: Bool
+    ) {
+        let specs = candidates(gateUp: gateUp)
+        guard !specs.isEmpty else { return }
+        for (idx, spec) in specs.enumerated() {
+            let active = lock.withLock { gateUp ? passing.up[idx] : passing.down[idx] }
+            guard active else { continue }
+            let same = (try? withError { fault -> Bool in
+                let got = run(
+                    spec, x: x, sorted: sorted, rowMap: rowMap, weight: bank.weight,
+                    scales: bank.scales, biases: bank.biases, gateUp: gateUp)
+                try fault.check()
+                CBv2DeferredHostFill.resolveBeforeEvaluation()
+                try checkedEval(want, got)
+                return want.shape == got.shape && Qwen4ExpPrefillMoE.sameBits(want, got)
+            }) ?? false
+            if !same {
+                lock.withLock {
+                    if gateUp { passing.up[idx] = false } else { passing.down[idx] = false }
+                }
+            }
+        }
+    }
 
-	struct RaceProbe {
-		let gateUp: Bool
-		let x: MLXArray
-		let sorted: Qwen4ExpPrefillMoE.Sorted
-		let rowMap: MLXArray?
-		let bank: Qwen4ExpSparseMoePrefill.Bank
-		var promptLike = false
-	}
+    struct RaceProbe {
+        let gateUp: Bool
+        let x: MLXArray
+        let sorted: Qwen4ExpPrefillMoE.Sorted
+        let rowMap: MLXArray?
+        let bank: Qwen4ExpSparseMoePrefill.Bank
+        var promptLike = false
+    }
 
-	static func coldRace(
-		pairs: Int = 12, cutoff: Double = 0.985, run: (Bool) throws -> [MLXArray]
-	) throws -> (won: Bool, ratio: Double) {
-		for alt in [false, true] {
-			let o = try run(alt); guard !o.isEmpty else { return (false, 1.0) }; try checkedEval(o)
-		}
-		var rs = [Double](); rs.reserveCapacity(pairs)
-		for t in 0 ..< pairs {
-			let af = t % 2 == 1
-			func smp(_ alt: Bool) throws -> Double? {
-				let o = try run(alt); guard !o.isEmpty else { return nil }
-				let t0 = DispatchTime.now().uptimeNanoseconds; try checkedEval(o)
-				let dt = DispatchTime.now().uptimeNanoseconds - t0; return dt == 0 ? nil : Double(dt)
-			}
-			guard let a = try smp(af), let b = try smp(!af) else { return (false, 1.0) }
-			rs.append(af ? a / b : b / a)
-		}
-		let r = rs.sorted()[pairs / 2]; return (r < cutoff, r)
-	}
+    static func coldRace(
+        pairs: Int = 12, cutoff: Double = 0.985, run: (Bool) throws -> [MLXArray]
+    ) throws -> (won: Bool, ratio: Double) {
+        for alt in [false, true] {
+            let o = try run(alt); guard !o.isEmpty else { return (false, 1.0) }; try checkedEval(o)
+        }
+        var rs = [Double](); rs.reserveCapacity(pairs)
+        for t in 0 ..< pairs {
+            let af = t % 2 == 1
+            func smp(_ alt: Bool) throws -> Double? {
+                let o = try run(alt); guard !o.isEmpty else { return nil }
+                let t0 = DispatchTime.now().uptimeNanoseconds; try checkedEval(o)
+                let dt = DispatchTime.now().uptimeNanoseconds - t0; return dt == 0 ? nil : Double(dt)
+            }
+            guard let a = try smp(af), let b = try smp(!af) else { return (false, 1.0) }
+            rs.append(af ? a / b : b / a)
+        }
+        let r = rs.sorted()[pairs / 2]; return (r < cutoff, r)
+    }
 
-	private static func evalIncumbent(_ p: RaceProbe) -> MLXArray {
-		if let y = Qwen4ExpPromptExpertForms.launch(
-			x: p.x, sorted: p.sorted, rowMap: p.rowMap,
-			weight: p.bank.weight, scales: p.bank.scales, biases: p.bank.biases, gateUp: p.gateUp)
-		{ return y }
-		return Qwen4ExpPrefillMoERegFast.launch(
-			x: p.x, sorted: p.sorted, rowMap: p.rowMap,
-			weight: p.bank.weight, scales: p.bank.scales, biases: p.bank.biases,
-			swiGLU: p.gateUp, tileMajor: false)
-	}
+    private static func evalIncumbent(_ p: RaceProbe) -> MLXArray {
+        if let y = Qwen4ExpPromptExpertForms.launch(
+            x: p.x, sorted: p.sorted, rowMap: p.rowMap,
+            weight: p.bank.weight, scales: p.bank.scales, biases: p.bank.biases, gateUp: p.gateUp)
+        { return y }
+        return Qwen4ExpPrefillMoERegFast.launch(
+            x: p.x, sorted: p.sorted, rowMap: p.rowMap,
+            weight: p.bank.weight, scales: p.bank.scales, biases: p.bank.biases,
+            swiGLU: p.gateUp, tileMajor: false)
+    }
 
-	/// Cold-race every 0-ULP-verified candidate across random + skewed full-512 routes
-	/// (`570 MB` up / `286 MB` down >> M5 Max SLC, `pairs: 12, cutoff: 0.985`).
-	static func finish(_ ok: Bool, probes: [RaceProbe]) {
-		guard ok else { lock.withLock { served = (nil, nil) }; return }
-		let forcedV2 = v2Override != nil && !["0", "false", "off", "no"].contains(v2Override!)
-		var chosenUp: Spec?, chosenDown: Spec?
-		for gateUp in [true, false] {
-			var ps = [RaceProbe]()
-			for p in probes where p.gateUp == gateUp { ps.append(p) }
-			let specs = candidates(gateUp: gateUp)
-			let flags = lock.withLock { gateUp ? passing.up : passing.down }
-			guard !ps.isEmpty, !specs.isEmpty else { continue }
-			var best: Spec?, bestName = "incumbent", notes = [String]()
-			for (idx, spec) in specs.enumerated() {
-				guard idx < flags.count && flags[idx] else { notes.append("\(spec.name)=bad"); continue }
-				if forcedV2 { best = spec; bestName = spec.name; notes.append("\(spec.name)=forced"); break }
-				let res = try? withError { fault -> (won: Bool, ratio: Double) in
-					let r = try coldRace(pairs: 12, cutoff: 0.985) { alt in
-						var outs = [MLXArray](); outs.reserveCapacity(ps.count)
-						for p in ps {
-							if let sp = alt ? spec : best {
-								outs.append(run(
-									sp, x: p.x, sorted: p.sorted, rowMap: p.rowMap,
-									weight: p.bank.weight, scales: p.bank.scales,
-									biases: p.bank.biases, gateUp: gateUp))
-							} else { outs.append(evalIncumbent(p)) }
-						}
-						try fault.check(); return outs
-					}
-					try fault.check(); return r
-				}
-				if let res {
-					notes.append(String(format: "%@=%.4f", spec.name, res.ratio))
-					if res.won { best = spec; bestName = spec.name }
-				}
-			}
-			if gateUp { chosenUp = best } else { chosenDown = best }
-			log("\(gateUp ? "up" : "down") (\(ps.count) cold): winner=\(bestName) [\(notes.joined(separator: ", "))]")
-		}
-		lock.withLock { served = (chosenUp, chosenDown) }
-	}
+    /// Cold-race every 0-ULP-verified candidate across random + skewed full-512 routes
+    /// (`570 MB` up / `286 MB` down >> M5 Max SLC, `pairs: 12, cutoff: 0.985`).
+    static func finish(_ ok: Bool, probes: [RaceProbe]) {
+        guard ok else { lock.withLock { served = (nil, nil) }; return }
+        let forcedV2 = v2Override != nil && !["0", "false", "off", "no"].contains(v2Override!)
+        var chosenUp: Spec?, chosenDown: Spec?
+        for gateUp in [true, false] {
+            var ps = [RaceProbe]()
+            for p in probes where p.gateUp == gateUp { ps.append(p) }
+            let specs = candidates(gateUp: gateUp)
+            let flags = lock.withLock { gateUp ? passing.up : passing.down }
+            guard !ps.isEmpty, !specs.isEmpty else { continue }
+            var best: Spec?, bestName = "incumbent", notes = [String]()
+            for (idx, spec) in specs.enumerated() {
+                guard idx < flags.count && flags[idx] else { notes.append("\(spec.name)=bad"); continue }
+                if forcedV2 { best = spec; bestName = spec.name; notes.append("\(spec.name)=forced"); break }
+                let res = try? withError { fault -> (won: Bool, ratio: Double) in
+                    let r = try coldRace(pairs: 12, cutoff: 0.985) { alt in
+                        var outs = [MLXArray](); outs.reserveCapacity(ps.count)
+                        for p in ps {
+                            if let sp = alt ? spec : best {
+                                outs.append(run(
+                                    sp, x: p.x, sorted: p.sorted, rowMap: p.rowMap,
+                                    weight: p.bank.weight, scales: p.bank.scales,
+                                    biases: p.bank.biases, gateUp: gateUp))
+                            } else { outs.append(evalIncumbent(p)) }
+                        }
+                        try fault.check(); return outs
+                    }
+                    try fault.check(); return r
+                }
+                if let res {
+                    notes.append(String(format: "%@=%.4f", spec.name, res.ratio))
+                    if res.won { best = spec; bestName = spec.name }
+                }
+            }
+            if gateUp { chosenUp = best } else { chosenDown = best }
+            log("\(gateUp ? "up" : "down") (\(ps.count) cold): winner=\(bestName) [\(notes.joined(separator: ", "))]")
+        }
+        lock.withLock { served = (chosenUp, chosenDown) }
+    }
 
-	static func launch(
-		x: MLXArray, sorted: Qwen4ExpPrefillMoE.Sorted, rowMap: MLXArray?,
-		weight: MLXArray, scales: MLXArray, biases: MLXArray, gateUp: Bool
-	) -> MLXArray? {
-		guard let spec = lock.withLock({ gateUp ? served.up : served.down }) else { return nil }
-		return run(
-			spec, x: x, sorted: sorted, rowMap: rowMap, weight: weight, scales: scales,
-			biases: biases, gateUp: gateUp)
-	}
+    static func launch(
+        x: MLXArray, sorted: Qwen4ExpPrefillMoE.Sorted, rowMap: MLXArray?,
+        weight: MLXArray, scales: MLXArray, biases: MLXArray, gateUp: Bool
+    ) -> MLXArray? {
+        guard let spec = lock.withLock({ gateUp ? served.up : served.down }) else { return nil }
+        return run(
+            spec, x: x, sorted: sorted, rowMap: rowMap, weight: weight, scales: scales,
+            biases: biases, gateUp: gateUp)
+    }
 
-	private static func run(
-		_ spec: Spec, x: MLXArray, sorted: Qwen4ExpPrefillMoE.Sorted, rowMap: MLXArray?,
-		weight: MLXArray, scales: MLXArray, biases: MLXArray, gateUp: Bool
-	) -> MLXArray {
-		let n = weight.dim(1)
-		let k = weight.dim(2) * 8
-		let gx = spec.gx
-		let inputs = [
-			x.reshaped([-1, k]), weight, scales, biases, sorted.tiles, sorted.tileCount,
-			rowMap ?? sorted.ids,
-		]
-		let outShape = [[sorted.ids.size, 1, gateUp ? n / 2 : n]]
-		if spec.mode == .base64 {
-			let groups = (sorted.maxTiles + gx - 1) / gx * (n / 64)
-			return kernel(
-				inputs,
-				template: [
-					("T", x.dtype), ("ROW_MAP", rowMap != nil), ("EPI", gateUp),
-					("N_C", n), ("K_C", k), ("AHEAD", spec.ahead), ("EARLY", spec.early), ("GX", gx),
-				],
-				grid: (gx * 32, groups * 2, 1), threadGroup: (32, 2, 1),
-				outputShapes: outShape, outputDTypes: [x.dtype])[0]
-		}
-		if spec.mode == .bn256TgpX {
-			let groups = (sorted.maxTiles + gx - 1) / gx * (n / 256)
-			return tgpX256Kernel(
-				inputs,
-				template: [
-					("T", x.dtype), ("ROW_MAP", rowMap != nil), ("EPI", gateUp),
-					("N_C", n), ("K_C", k), ("GX", gx),
-				],
-				grid: (gx * 32, groups * 8, 1), threadGroup: (32, 8, 1),
-				outputShapes: outShape, outputDTypes: [x.dtype])[0]
-		}
-		let groups = (sorted.maxTiles + gx - 1) / gx * (n / 128)
-		let kObj = spec.mode == .bn128TgpX ? tgpXKernel : (spec.mode == .bn128Reg ? bn128RegKernel : bn128DeepKernel)
-		var tmpl: [(String, any KernelTemplateArg)] = [
-			("T", x.dtype), ("ROW_MAP", rowMap != nil), ("EPI", gateUp),
-			("N_C", n), ("K_C", k), ("GX", gx),
-		]
-		if spec.mode == .bn128Deep { tmpl.append(("AHEAD", spec.ahead)) }
-		return kObj(
-			inputs, template: tmpl,
-			grid: (gx * 32, groups * 4, 1), threadGroup: (32, 4, 1),
-			outputShapes: outShape, outputDTypes: [x.dtype])[0]
-	}
+    private static func run(
+        _ spec: Spec, x: MLXArray, sorted: Qwen4ExpPrefillMoE.Sorted, rowMap: MLXArray?,
+        weight: MLXArray, scales: MLXArray, biases: MLXArray, gateUp: Bool
+    ) -> MLXArray {
+        let n = weight.dim(1)
+        let k = weight.dim(2) * 8
+        let gx = spec.gx
+        let inputs = [
+            x.reshaped([-1, k]), weight, scales, biases, sorted.tiles, sorted.tileCount,
+            rowMap ?? sorted.ids,
+        ]
+        let outShape = [[sorted.ids.size, 1, gateUp ? n / 2 : n]]
+        if spec.mode == .base64 {
+            let groups = (sorted.maxTiles + gx - 1) / gx * (n / 64)
+            return kernel(
+                inputs,
+                template: [
+                    ("T", x.dtype), ("ROW_MAP", rowMap != nil), ("EPI", gateUp),
+                    ("N_C", n), ("K_C", k), ("AHEAD", spec.ahead), ("EARLY", spec.early), ("GX", gx),
+                ],
+                grid: (gx * 32, groups * 2, 1), threadGroup: (32, 2, 1),
+                outputShapes: outShape, outputDTypes: [x.dtype])[0]
+        }
+        if spec.mode == .bn256TgpX {
+            let groups = (sorted.maxTiles + gx - 1) / gx * (n / 256)
+            return tgpX256Kernel(
+                inputs,
+                template: [
+                    ("T", x.dtype), ("ROW_MAP", rowMap != nil), ("EPI", gateUp),
+                    ("N_C", n), ("K_C", k), ("GX", gx),
+                ],
+                grid: (gx * 32, groups * 8, 1), threadGroup: (32, 8, 1),
+                outputShapes: outShape, outputDTypes: [x.dtype])[0]
+        }
+        let groups = (sorted.maxTiles + gx - 1) / gx * (n / 128)
+        let kObj = spec.mode == .bn128TgpX ? tgpXKernel : (spec.mode == .bn128Reg ? bn128RegKernel : bn128DeepKernel)
+        var tmpl: [(String, any KernelTemplateArg)] = [
+            ("T", x.dtype), ("ROW_MAP", rowMap != nil), ("EPI", gateUp),
+            ("N_C", n), ("K_C", k), ("GX", gx),
+        ]
+        if spec.mode == .bn128Deep { tmpl.append(("AHEAD", spec.ahead)) }
+        return kObj(
+            inputs, template: tmpl,
+            grid: (gx * 32, groups * 4, 1), threadGroup: (32, 4, 1),
+            outputShapes: outShape, outputDTypes: [x.dtype])[0]
+    }
 
-	private static let kernel = MLXFast.metalKernel(
-		name: "qwen4_pfmoe_ahead_nax",
-		inputNames: ["x", "w", "scales", "biases", "tiles", "tile_count", "row_map"],
-		outputNames: ["y"],
-		source: source,
-		header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header,
-		ensureRowContiguous: true, mathMode: .safe)
+    private static let kernel = MLXFast.metalKernel(
+        name: "qwen4_pfmoe_ahead_nax",
+        inputNames: ["x", "w", "scales", "biases", "tiles", "tile_count", "row_map"],
+        outputNames: ["y"],
+        source: source,
+        header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header,
+        ensureRowContiguous: true, mathMode: .safe)
 
-	private static let bn128RegKernel = MLXFast.metalKernel(
-		name: "qwen4_pfmoe_ahead_bn128_reg",
-		inputNames: ["x", "w", "scales", "biases", "tiles", "tile_count", "row_map"],
-		outputNames: ["y"],
-		source: "const uint32_t tc = tile_count[0]; qwen4_ahead::run_bn128_reg<T, ROW_MAP, EPI, N_C, K_C, GX>(x, w, scales, biases, tiles, tc, row_map, y, threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);",
-		header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header + bn128Header,
-		ensureRowContiguous: true, mathMode: .safe)
+    private static let bn128RegKernel = MLXFast.metalKernel(
+        name: "qwen4_pfmoe_ahead_bn128_reg",
+        inputNames: ["x", "w", "scales", "biases", "tiles", "tile_count", "row_map"],
+        outputNames: ["y"],
+        source: "const uint32_t tc = tile_count[0]; qwen4_ahead::run_bn128_reg<T, ROW_MAP, EPI, N_C, K_C, GX>(x, w, scales, biases, tiles, tc, row_map, y, threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);",
+        header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header + bn128Header,
+        ensureRowContiguous: true, mathMode: .safe)
 
-	private static let bn128DeepKernel = MLXFast.metalKernel(
-		name: "qwen4_pfmoe_ahead_bn128_deep",
-		inputNames: ["x", "w", "scales", "biases", "tiles", "tile_count", "row_map"],
-		outputNames: ["y"],
-		source: "const uint32_t tc = tile_count[0]; qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 128, AHEAD, true, GX>(x, w, scales, biases, tiles, tc, row_map, y, threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);",
-		header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header,
-		ensureRowContiguous: true, mathMode: .safe)
+    private static let bn128DeepKernel = MLXFast.metalKernel(
+        name: "qwen4_pfmoe_ahead_bn128_deep",
+        inputNames: ["x", "w", "scales", "biases", "tiles", "tile_count", "row_map"],
+        outputNames: ["y"],
+        source: "const uint32_t tc = tile_count[0]; qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 128, AHEAD, true, GX>(x, w, scales, biases, tiles, tc, row_map, y, threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);",
+        header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header,
+        ensureRowContiguous: true, mathMode: .safe)
 
-	private static let tgpXKernel = MLXFast.metalKernel(
-		name: "qwen4_pfmoe_ahead_bn128_tgpx",
-		inputNames: ["x", "w", "scales", "biases", "tiles", "tile_count", "row_map"],
-		outputNames: ["y"],
-		source: "threadgroup T Xs[2 * 32 * 72]; const uint32_t tc = tile_count[0]; qwen4_ahead::run_bn128_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX>(x, w, scales, biases, tiles, tc, row_map, y, Xs, threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);",
-		header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header + bn128Header,
-		ensureRowContiguous: true, mathMode: .safe)
+    private static let tgpXKernel = MLXFast.metalKernel(
+        name: "qwen4_pfmoe_ahead_bn128_tgpx",
+        inputNames: ["x", "w", "scales", "biases", "tiles", "tile_count", "row_map"],
+        outputNames: ["y"],
+        source: "threadgroup T Xs[2 * 32 * 72]; const uint32_t tc = tile_count[0]; qwen4_ahead::run_bn128_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX>(x, w, scales, biases, tiles, tc, row_map, y, Xs, threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);",
+        header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header + bn128Header,
+        ensureRowContiguous: true, mathMode: .safe)
 
-	private static let tgpX256Kernel = MLXFast.metalKernel(
-		name: "qwen4_pfmoe_ahead_bn256_tgpx",
-		inputNames: ["x", "w", "scales", "biases", "tiles", "tile_count", "row_map"],
-		outputNames: ["y"],
-		source: "threadgroup T Xs[2 * 32 * 72]; const uint32_t tc = tile_count[0]; qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX>(x, w, scales, biases, tiles, tc, row_map, y, Xs, threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);",
-		header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header + bn128Header + bn256Header,
-		ensureRowContiguous: true, mathMode: .safe)
+    private static let tgpX256Kernel = MLXFast.metalKernel(
+        name: "qwen4_pfmoe_ahead_bn256_tgpx",
+        inputNames: ["x", "w", "scales", "biases", "tiles", "tile_count", "row_map"],
+        outputNames: ["y"],
+        source: "threadgroup T Xs[2 * 32 * 72]; const uint32_t tc = tile_count[0]; qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX>(x, w, scales, biases, tiles, tc, row_map, y, Xs, threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);",
+        header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header + bn128Header + bn256Header,
+        ensureRowContiguous: true, mathMode: .safe)
 
-	private static let source = """
+    private static let source = """
 const uint32_t tc = tile_count[0];
 qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, EARLY, GX>(
   x, w, scales, biases, tiles, tc, row_map, y,
   threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
 """
 
-	private static let header = #"""
+    private static let header = #"""
 using namespace metal;
 using namespace mlx::steel;
 namespace qwen4_ahead {
@@ -735,7 +735,7 @@ METAL_FUNC void run_tile(
 
 """#
 
-	private static let bn128Header = #"""
+    private static let bn128Header = #"""
 namespace qwen4_ahead {
 template <typename T, typename CT>
 METAL_FUNC void st_epi16(thread const CT& cf, device T* yb, int NO, short2 sc, int roff, int rows) {
@@ -951,9 +951,9 @@ METAL_FUNC void run_bn128_tgpx(
 
 """#
 
-	/// `BN=256` (`8` SGs/TG, 1 coalesced `uint4` x-load/thread, `9,216 B` TGP, `2 TGs/core`)
-	/// with compile-time `kF=1` vs `kF=2` specialization (`104 GPR, 0 B spill` on `g17s`).
-	private static let bn256Header = #"""
+    /// `BN=256` (`8` SGs/TG, 1 coalesced `uint4` x-load/thread, `9,216 B` TGP, `2 TGs/core`)
+    /// with compile-time `kF=1` vs `kF=2` specialization (`104 GPR, 0 B spill` on `g17s`).
+    private static let bn256Header = #"""
 namespace qwen4_ahead {
 template <typename T, bool EPI, int N_C, int K_C, short kF, bool PANEL = false, bool BYTES = false, bool SB20 = false>
 METAL_FUNC void bn256_tgpx_loop(
@@ -1104,10 +1104,10 @@ METAL_FUNC void run_bn256_tgpx(
 // Shared by BN=64 (`b3674e6f`) and BN=256 (`tgpx`, 4x fewer x reads).
 // Kill/override: `DARKBLOOM_QWEN4_PFMOE_PANELS=0|race|force|bn256`.
 extension Qwen4ExpPrefillMoEAhead {
-	private static let packKernel = MLXFast.metalKernel(
-		name: "qwen4_pack_prompt_panels",
-		inputNames: ["w", "scales", "biases"], outputNames: ["panels"],
-		source: """
+    private static let packKernel = MLXFast.metalKernel(
+        name: "qwen4_pack_prompt_panels",
+        inputNames: ["w", "scales", "biases"], outputNames: ["panels"],
+        source: """
 const uint lane = thread_index_in_simdgroup;
 const uint g = threadgroup_position_in_grid.y;
 const uint e = threadgroup_position_in_grid.z;
@@ -1135,13 +1135,13 @@ for (int h = 0; h < 2; ++h) {
     *(device packed_uint4*)(dst + 32 + h * 128 + lane * 4) = packed_uint4(out);
 }
 """,
-		header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header,
-		ensureRowContiguous: true, mathMode: .safe)
+        header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header,
+        ensureRowContiguous: true, mathMode: .safe)
 
-	private static let checkKernel = MLXFast.metalKernel(
-		name: "qwen4_check_prompt_panels",
-		inputNames: ["w", "scales", "biases", "panels"], outputNames: ["bad"],
-		source: """
+    private static let checkKernel = MLXFast.metalKernel(
+        name: "qwen4_check_prompt_panels",
+        inputNames: ["w", "scales", "biases", "panels"], outputNames: ["bad"],
+        source: """
 const uint l = thread_index_in_simdgroup;
 const uint g = threadgroup_position_in_grid.y;
 const uint e = threadgroup_position_in_grid.z;
@@ -1181,7 +1181,7 @@ const uint any_bad = uint(simd_any(mismatch));
 if (l == 0u) bad[index] = any_bad;
 """, ensureRowContiguous: true)
 
-	private static let sb20FindHeader = """
+    private static let sb20FindHeader = """
 inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, thread uint& p, thread uint& nb) {
   if (((sv ^ cv) & 0x8000u) == 0u) return false;
   const uint t = ((cv & 0x7F80u) << 16u) | (sv & 0x7F80u);
@@ -1192,10 +1192,10 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
 }
 """
 
-	private static let flagSB20Kernel = MLXFast.metalKernel(
-		name: "qwen4_flag_prompt_panels_sb20",
-		inputNames: ["w", "scales", "biases", "lut"], outputNames: ["cnt"],
-		source: """
+    private static let flagSB20Kernel = MLXFast.metalKernel(
+        name: "qwen4_flag_prompt_panels_sb20",
+        inputNames: ["w", "scales", "biases", "lut"], outputNames: ["cnt"],
+        source: """
 threadgroup uint tl[32];
 const uint lane = thread_index_in_simdgroup, g = threadgroup_position_in_grid.y, e = threadgroup_position_in_grid.z;
 tl[lane] = lut[lane]; simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -1210,13 +1210,13 @@ const uint miss = panel_sb20i_find(sv, cv, tl, p, nb) ? 0u : 1u;
 const uint sum = simd_sum(miss);
 if (lane == 0u) cnt[e * (N_C / 32) * (K_C / 64) + g] = int(sum);
 """,
-		header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header + "\n" + sb20FindHeader,
-		ensureRowContiguous: true, mathMode: .safe)
+        header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header + "\n" + sb20FindHeader,
+        ensureRowContiguous: true, mathMode: .safe)
 
-	private static let packSB20Kernel = MLXFast.metalKernel(
-		name: "qwen4_pack_prompt_panels_sb20",
-		inputNames: ["w", "scales", "biases", "lut", "eb"], outputNames: ["panels", "meta"],
-		source: """
+    private static let packSB20Kernel = MLXFast.metalKernel(
+        name: "qwen4_pack_prompt_panels_sb20",
+        inputNames: ["w", "scales", "biases", "lut", "eb"], outputNames: ["panels", "meta"],
+        source: """
 threadgroup uint tl[32], tp[32], tnb[32];
 const uint lane = thread_index_in_simdgroup, g = threadgroup_position_in_grid.y, e = threadgroup_position_in_grid.z;
 tl[lane] = lut[lane]; simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -1261,13 +1261,13 @@ for (int h = 0; h < 2; ++h) {
     *(device uint4*)(dst + 20 + h * 128 + lane * 4) = out;
 }
 """,
-		header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header + "\n" + sb20FindHeader,
-		ensureRowContiguous: true, mathMode: .safe)
+        header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header + "\n" + sb20FindHeader,
+        ensureRowContiguous: true, mathMode: .safe)
 
-	private static let checkSB20Kernel = MLXFast.metalKernel(
-		name: "qwen4_check_prompt_panels_sb20",
-		inputNames: ["w", "scales", "biases", "panels", "meta"], outputNames: ["bad"],
-		source: """
+    private static let checkSB20Kernel = MLXFast.metalKernel(
+        name: "qwen4_check_prompt_panels_sb20",
+        inputNames: ["w", "scales", "biases", "panels", "meta"], outputNames: ["bad"],
+        source: """
 const uint l = thread_index_in_simdgroup, g = threadgroup_position_in_grid.y, e = threadgroup_position_in_grid.z;
 const uint stripe = g / (K_C / 64), kb = g % (K_C / 64), index = e * (N_C / 32) * (K_C / 64) + g;
 const device uint* p = panels + index * 276u;
@@ -1301,11 +1301,11 @@ for (uint r = 0; r < 4; ++r) {
 const uint any_bad = uint(simd_any(mismatch));
 if (l == 0u) bad[index] = any_bad;
 """,
-		header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header,
-		ensureRowContiguous: true, mathMode: .safe)
+        header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header,
+        ensureRowContiguous: true, mathMode: .safe)
 
-	/// `TILES_FIRST`: one line of threadgroups, every tile's first 64 columns, then every tile's next 64. The kernels then see strips of one tile.
-	private static let panelOrder = """
+    /// `TILES_FIRST`: one line of threadgroups, every tile's first 64 columns, then every tile's next 64. The kernels then see strips of one tile.
+    private static let panelOrder = """
 uint3 tg = threadgroup_position_in_grid;
 if (TILES_FIRST) {
   const uint count = tile_count[0], blocks = uint(N_C) / 64u;
@@ -1319,760 +1319,767 @@ if (TILES_FIRST) {
     const uint tile = pair - band * count;
     tg = uint3(0u, tile * blocks + (band << 1u) + (tg.y & 1u), 0u);
   } else {
-    tg = uint3(0u, (tg.y % count) * blocks + tg.y / count, 0u);
+    // Group 288 gate/up tiles or 256 down tiles. Reverse alternate strips
+    // of the down projection, including the last partial strip.
+    constexpr uint span = EPI ? 288u : 256u;
+    const uint base = tg.y / (span * blocks) * span;
+    const uint h = min(span, count - base), rem = tg.y - base * blocks;
+    const uint col = rem / h, off = rem - col * h;
+    const uint tile = base + ((!EPI && (col & 1u)) ? h - 1u - off : off);
+    tg = uint3(0u, tile * blocks + col, 0u);
   }
 }
 """
 
-	private static let panelSB20Kernel = MLXFast.metalKernel(
-		name: "qwen4_pfmoe_panels_sb20_nax",
-		inputNames: ["x", "panels", "meta", "tiles", "tile_count", "row_map"], outputNames: ["y"],
-		source: """
+    private static let panelSB20Kernel = MLXFast.metalKernel(
+        name: "qwen4_pfmoe_panels_sb20_nax",
+        inputNames: ["x", "panels", "meta", "tiles", "tile_count", "row_map"], outputNames: ["y"],
+        source: """
 \(panelOrder)
 qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTES, true, false, FRACTION>(
     x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y,
     tg, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, meta);
 """,
-		header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header,
-		ensureRowContiguous: true, mathMode: .safe)
+        header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header,
+        ensureRowContiguous: true, mathMode: .safe)
 
-	/// `panelMergedKernel` with `SB20` lossless 20-bit scale/bias compression (-4.17% = -755 MB DRAM across 40L) + `FRACTION` + `TILES_FIRST`.
-	private static let panelMergedSB20Kernel = MLXFast.metalKernel(
-		name: "qwen4_pfmoe_panels_merged_sb20_nax",
-		inputNames: ["x", "panels", "meta", "tiles", "tile_count", "row_map"], outputNames: ["y"],
-		source: """
+    /// `panelMergedKernel` with `SB20` lossless 20-bit scale/bias compression (-4.17% = -755 MB DRAM across 40L) + `FRACTION` + `TILES_FIRST`.
+    private static let panelMergedSB20Kernel = MLXFast.metalKernel(
+        name: "qwen4_pfmoe_panels_merged_sb20_nax",
+        inputNames: ["x", "panels", "meta", "tiles", "tile_count", "row_map"], outputNames: ["y"],
+        source: """
 \(panelOrder)
 qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTES, true, true, FRACTION>(
     x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y,
     tg, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, meta);
 """,
-		header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header,
-		ensureRowContiguous: true, mathMode: .safe)
+        header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header,
+        ensureRowContiguous: true, mathMode: .safe)
 
-	private static let panel256SB20Kernel = MLXFast.metalKernel(
-		name: "qwen4_pfmoe_panels_bn256_sb20_nax",
-		inputNames: ["x", "panels", "meta", "tiles", "tile_count", "row_map"], outputNames: ["y"],
-		source: """
+    private static let panel256SB20Kernel = MLXFast.metalKernel(
+        name: "qwen4_pfmoe_panels_bn256_sb20_nax",
+        inputNames: ["x", "panels", "meta", "tiles", "tile_count", "row_map"], outputNames: ["y"],
+        source: """
 threadgroup T Xs[2 * 32 * 72];
 qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES, true>(
     x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y, Xs,
     threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, meta);
 """,
-		header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header + bn128Header + bn256Header,
-		ensureRowContiguous: true, mathMode: .safe)
+        header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header + bn128Header + bn256Header,
+        ensureRowContiguous: true, mathMode: .safe)
 
-	private static let stripHeader =
-		Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PANEL_STRIP")
-		? "#define QWEN4_PANEL_STRIP 1\n" : ""
+    private static let stripHeader =
+        Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PANEL_STRIP")
+        ? "#define QWEN4_PANEL_STRIP 1\n" : ""
 
-	private static let panelKernel = MLXFast.metalKernel(
-		name: "qwen4_pfmoe_panels_nax",
-		inputNames: ["x", "panels", "tiles", "tile_count", "row_map"], outputNames: ["y"],
-		source: """
+    private static let panelKernel = MLXFast.metalKernel(
+        name: "qwen4_pfmoe_panels_nax",
+        inputNames: ["x", "panels", "tiles", "tile_count", "row_map"], outputNames: ["y"],
+        source: """
 \(panelOrder)
 qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTES, false, false, FRACTION, ONE_ROW>(
     x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y,
     tg, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
 """,
-		header: MiMoV26NAXMetalSources.mlxHeader + "\n" + stripHeader + header,
-		ensureRowContiguous: true, mathMode: .safe)
+        header: MiMoV26NAXMetalSources.mlxHeader + "\n" + stripHeader + header,
+        ensureRowContiguous: true, mathMode: .safe)
 
-	// Unroll two 64-column blocks together and issue a load in
-	// both halves. Clamp the last (unused) prefetch within its panel.
-	private static let pairedKHeader = header.replacingOccurrences(
-		of: "STEEL_PRAGMA_NO_UNROLL\n  for (int kb =",
-		with: "_Pragma(\"clang loop unroll_count(2)\")\n  for (int kb ="
-	).replacingOccurrences(
-		of: "if (kb + AHEAD < K_it) loader.fetch(q[AHEAD - 1], kb + AHEAD);",
-		with: "loader.fetch(q[AHEAD - 1], min(kb + AHEAD, K_it - 1));")
-	private static let pairedKEnabled = Qwen4ExpPrefillMoE.flag(
-		"DARKBLOOM_QWEN4_PFMOE_PAIRED_K")
+    // Unroll two 64-column blocks together and issue a load in
+    // both halves. Clamp the last (unused) prefetch within its panel.
+    private static let pairedKHeader = header.replacingOccurrences(
+        of: "STEEL_PRAGMA_NO_UNROLL\n  for (int kb =",
+        with: "_Pragma(\"clang loop unroll_count(2)\")\n  for (int kb ="
+    ).replacingOccurrences(
+        of: "if (kb + AHEAD < K_it) loader.fetch(q[AHEAD - 1], kb + AHEAD);",
+        with: "loader.fetch(q[AHEAD - 1], min(kb + AHEAD, K_it - 1));")
+    private static let pairedKEnabled = Qwen4ExpPrefillMoE.flag(
+        "DARKBLOOM_QWEN4_PFMOE_PAIRED_K")
 
-	private static let pairedKKernel = MLXFast.metalKernel(
-		name: "qwen4_pfmoe_panels_paired_k",
-		inputNames: ["x", "panels", "tiles", "tile_count", "row_map"], outputNames: ["y"],
-		source: """
+    private static let pairedKKernel = MLXFast.metalKernel(
+        name: "qwen4_pfmoe_panels_paired_k",
+        inputNames: ["x", "panels", "tiles", "tile_count", "row_map"], outputNames: ["y"],
+        source: """
 \(panelOrder)
 qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTES, false, false, FRACTION>(
     x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y,
     tg, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
 """,
-		header: MiMoV26NAXMetalSources.mlxHeader + "\n" + pairedKHeader,
-		ensureRowContiguous: true, mathMode: .safe)
+        header: MiMoV26NAXMetalSources.mlxHeader + "\n" + pairedKHeader,
+        ensureRowContiguous: true, mathMode: .safe)
 
-	/// `panelKernel` with an expert's tiles taken two at a time: up to 64 rows
-	/// for one walk over its weights. Same products, same K order, same bits.
-	private static let panelMergedKernel = MLXFast.metalKernel(
-		name: "qwen4_pfmoe_panels_merged_nax",
-		inputNames: ["x", "panels", "tiles", "tile_count", "row_map"], outputNames: ["y"],
-		source: """
+    /// `panelKernel` with an expert's tiles taken two at a time: up to 64 rows
+    /// for one walk over its weights. Same products, same K order, same bits.
+    private static let panelMergedKernel = MLXFast.metalKernel(
+        name: "qwen4_pfmoe_panels_merged_nax",
+        inputNames: ["x", "panels", "tiles", "tile_count", "row_map"], outputNames: ["y"],
+        source: """
 \(panelOrder)
 qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTES, false, true, FRACTION>(
     x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y,
     tg, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
 """,
-		header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header,
-		ensureRowContiguous: true, mathMode: .safe)
+        header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header,
+        ensureRowContiguous: true, mathMode: .safe)
 
-	private static let panel256Kernel = MLXFast.metalKernel(
-		name: "qwen4_pfmoe_panels_bn256_nax",
-		inputNames: ["x", "panels", "tiles", "tile_count", "row_map"], outputNames: ["y"],
-		source: """
+    private static let panel256Kernel = MLXFast.metalKernel(
+        name: "qwen4_pfmoe_panels_bn256_nax",
+        inputNames: ["x", "panels", "tiles", "tile_count", "row_map"], outputNames: ["y"],
+        source: """
 threadgroup T Xs[2 * 32 * 72];
 qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES>(
     x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y, Xs,
     threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
 """,
-		header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header + bn128Header + bn256Header,
-		ensureRowContiguous: true, mathMode: .safe)
+        header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header + bn128Header + bn256Header,
+        ensureRowContiguous: true, mathMode: .safe)
 
-	typealias Bank = Qwen4ExpSparseMoePrefill.Bank
+    typealias Bank = Qwen4ExpSparseMoePrefill.Bank
 
-	struct Panel {
-		let bank: Bank
-		let data: MLXArray
-		let meta: MLXArray?
-		let gateUp: Bool
-		let ahead: Int
-		let bytePairs: Bool
-		let bn256: Bool
-		let gx: Int
-		var pairedK = false
-		var merged = false
-		var fractional = false
-		var tilesFirst = false  // one line instead of strips of `gx` tiles
-		var tilePairs = false
-		var oneRow = false  // an expert's last row, when it is alone in its 16-row step, on the normal cores
+    struct Panel {
+        let bank: Bank
+        let data: MLXArray
+        let meta: MLXArray?
+        let gateUp: Bool
+        let ahead: Int
+        let bytePairs: Bool
+        let bn256: Bool
+        let gx: Int
+        var pairedK = false
+        var merged = false
+        var fractional = false
+        var tilesFirst = false  // one line instead of strips of `gx` tiles
+        var tilePairs = false
+        var oneRow = false  // an expert's last row, when it is alone in its 16-row step, on the normal cores
 
-		var sb20: Bool { meta != nil }
-		var label: String {
-			let s = sb20 ? "-s20" : (pairedK ? "-k2" : "")
-			return bn256
-				? "bn256-gx\(gx)-b\(bytePairs ? 1 : 0)\(s)"
-				: "bn64-gx\(gx)-a\(ahead)-b\(bytePairs ? 1 : 0)\(s)\(merged ? "-m64" : "")\(fractional ? "-frac" : "")\(tilePairs ? "-tf2" : (tilesFirst ? "-tf" : ""))\(oneRow ? "-one" : "")"
-		}
+        var sb20: Bool { meta != nil }
+        var label: String {
+            let s = sb20 ? "-s20" : (pairedK ? "-k2" : "")
+            return bn256
+                ? "bn256-gx\(gx)-b\(bytePairs ? 1 : 0)\(s)"
+                : "bn64-gx\(gx)-a\(ahead)-b\(bytePairs ? 1 : 0)\(s)\(merged ? "-m64" : "")\(fractional ? "-frac" : "")\(tilePairs ? "-tf2" : (tilesFirst ? "-tf" : ""))\(oneRow ? "-one" : "")"
+        }
 
-		func project(_ x: MLXArray, _ sorted: Qwen4ExpPrefillMoE.Sorted, _ rowMap: MLXArray?)
-			-> MLXArray
-		{
-			let n = bank.weight.dim(1), k = bank.weight.dim(2) * 8
-			let outShape = [[sorted.ids.size, 1, gateUp ? n / 2 : n]]
-			let inputs = meta.map {
-				[x.reshaped([-1, k]), data, $0, sorted.tiles, sorted.tileCount, rowMap ?? sorted.ids]
-			} ?? [x.reshaped([-1, k]), data, sorted.tiles, sorted.tileCount, rowMap ?? sorted.ids]
-			if bn256 {
-				let groups = (sorted.maxTiles + gx - 1) / gx * (n / 256)
-				return (sb20 ? panel256SB20Kernel : panel256Kernel)(
-					inputs,
-					template: [
-						("T", DType.bfloat16), ("ROW_MAP", rowMap != nil), ("EPI", gateUp),
-						("N_C", n), ("K_C", k), ("GX", gx), ("BYTES", bytePairs),
-					],
-					grid: (gx * 32, groups * 8, 1), threadGroup: (32, 8, 1),
-					outputShapes: outShape, outputDTypes: [.bfloat16])[0]
-			}
-			let gx = tilesFirst ? 1 : self.gx
-			let groups = (sorted.maxTiles + gx - 1) / gx * (n / 64)
-			let kernel = sb20 ? (merged ? panelMergedSB20Kernel : panelSB20Kernel) : (merged ? panelMergedKernel : (pairedK ? pairedKKernel : panelKernel))
-			return kernel(
-				inputs,
-				template: [
-					("T", DType.bfloat16), ("ROW_MAP", rowMap != nil), ("EPI", gateUp),
-					("N_C", n), ("K_C", k), ("AHEAD", ahead), ("GX", gx), ("BYTES", bytePairs),
-					("FRACTION", fractional), ("TILES_FIRST", tilesFirst), ("TILE_PAIRS", tilePairs), ("ONE_ROW", oneRow),
-				],
-				grid: (gx * 32, groups * 2, 1), threadGroup: (32, 2, 1),
-				outputShapes: outShape, outputDTypes: [.bfloat16])[0]
-		}
+        func project(_ x: MLXArray, _ sorted: Qwen4ExpPrefillMoE.Sorted, _ rowMap: MLXArray?)
+            -> MLXArray
+        {
+            let n = bank.weight.dim(1), k = bank.weight.dim(2) * 8
+            let outShape = [[sorted.ids.size, 1, gateUp ? n / 2 : n]]
+            let inputs = meta.map {
+                [x.reshaped([-1, k]), data, $0, sorted.tiles, sorted.tileCount, rowMap ?? sorted.ids]
+            } ?? [x.reshaped([-1, k]), data, sorted.tiles, sorted.tileCount, rowMap ?? sorted.ids]
+            if bn256 {
+                let groups = (sorted.maxTiles + gx - 1) / gx * (n / 256)
+                return (sb20 ? panel256SB20Kernel : panel256Kernel)(
+                    inputs,
+                    template: [
+                        ("T", DType.bfloat16), ("ROW_MAP", rowMap != nil), ("EPI", gateUp),
+                        ("N_C", n), ("K_C", k), ("GX", gx), ("BYTES", bytePairs),
+                    ],
+                    grid: (gx * 32, groups * 8, 1), threadGroup: (32, 8, 1),
+                    outputShapes: outShape, outputDTypes: [.bfloat16])[0]
+            }
+            let gx = tilesFirst ? 1 : self.gx
+            let groups = (sorted.maxTiles + gx - 1) / gx * (n / 64)
+            let kernel = sb20 ? (merged ? panelMergedSB20Kernel : panelSB20Kernel) : (merged ? panelMergedKernel : (pairedK ? pairedKKernel : panelKernel))
+            return kernel(
+                inputs,
+                template: [
+                    ("T", DType.bfloat16), ("ROW_MAP", rowMap != nil), ("EPI", gateUp),
+                    ("N_C", n), ("K_C", k), ("AHEAD", ahead), ("GX", gx), ("BYTES", bytePairs),
+                    ("FRACTION", fractional), ("TILES_FIRST", tilesFirst), ("TILE_PAIRS", tilePairs), ("ONE_ROW", oneRow),
+                ],
+                grid: (gx * 32, groups * 2, 1), threadGroup: (32, 2, 1),
+                outputShapes: outShape, outputDTypes: [.bfloat16])[0]
+        }
 
-		func matches(_ other: Bank) -> Bool {
-			bank.weight === other.weight && bank.scales === other.scales && bank.biases === other.biases
-		}
-	}
+        func matches(_ other: Bank) -> Bool {
+            bank.weight === other.weight && bank.scales === other.scales && bank.biases === other.biases
+        }
+    }
 
-	final class Panels {
-		var up: Panel?
-		var down: Panel?
-	}
+    final class Panels {
+        var up: Panel?
+        var down: Panel?
+    }
 
-	// The panel layout is unchanged. Walk a larger cohort of expert
-	// tiles before stepping to the next set of 64 output columns.
-	private static func panelWidth(gateUp: Bool) -> Int {
-		let key = gateUp ? "DARKBLOOM_QWEN4_PANEL_GRID_UP" : "DARKBLOOM_QWEN4_PANEL_GRID_DOWN"
-		if let raw = Qwen4ExpEnvironment.snapshot[key], let value = Int(raw),
-			(1 ... 384).contains(value)
-		{ return value }
-		return 384
-	}
+    // The panel layout is unchanged. Walk a larger cohort of expert
+    // tiles before stepping to the next set of 64 output columns.
+    private static func panelWidth(gateUp: Bool) -> Int {
+        let key = gateUp ? "DARKBLOOM_QWEN4_PANEL_GRID_UP" : "DARKBLOOM_QWEN4_PANEL_GRID_DOWN"
+        if let raw = Qwen4ExpEnvironment.snapshot[key], let value = Int(raw),
+            (1 ... 384).contains(value)
+        { return value }
+        return 384
+    }
 
-	private static let panelsMode: String = {
-		let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PFMOE_PANELS"]?
-			.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "force"
-		if ["0", "false", "off", "no"].contains(r) { return "off" }
-		return ["bn256", "force", "sb20", "race"].contains(r) ? r : "force"
-	}()
+    private static let panelsMode: String = {
+        let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PFMOE_PANELS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "force"
+        if ["0", "false", "off", "no"].contains(r) { return "off" }
+        return ["bn256", "force", "sb20", "race"].contains(r) ? r : "force"
+    }()
 
-	private static let panelUpGX: Int = {
-		let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PFMOE_PANEL_UP_GX"]?
-			.trimmingCharacters(in: .whitespacesAndNewlines)
-		guard let raw, let v = Int(raw), [8, 16, 32].contains(v) else { return 8 }
-		return v
-	}()
+    private static let panelUpGX: Int = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PFMOE_PANEL_UP_GX"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let raw, let v = Int(raw), [8, 16, 32].contains(v) else { return 8 }
+        return v
+    }()
 
-	private static let panelTournament = Qwen4ExpPrefillMoE.flag(
-		"DARKBLOOM_QWEN4_PFMOE_PANEL_TOURNAMENT")
-	/// The routed down projection serves `bn64-gx384-a1-b0` without a race once its
-	/// bit check passes. The merged and two-ahead forms won that race by chance in
-	/// about one load of five, and every prompt pass was then slower.
-	/// `DARKBLOOM_QWEN4_PFMOE_PANEL_PIN_DOWN=0` races them again.
-	private static let pinDownPanel = Qwen4ExpPrefillMoE.flag(
-		"DARKBLOOM_QWEN4_PFMOE_PANEL_PIN_DOWN")
-	/// Gate/up serves `bn64-gx384-a1-b0-frac`, tiles first, without a race once its bit check
-	/// passes. Two races chose between it and the plain nibbles, and plain won in 17 of 131
-	/// loads. In eight of nine pairs of loads the prompt pass was then 0.3 to 0.6 ms longer.
-	/// `DARKBLOOM_QWEN4_PFMOE_PANEL_PIN_UP=0` races them again.
-	private static let pinUpPanel = Qwen4ExpPrefillMoE.flag(
-		"DARKBLOOM_QWEN4_PFMOE_PANEL_PIN_UP")
-	/// The gate/up launch's strip width, reach and nibble form race on the route shaped
-	/// like a prompt's. On the even and the skewed route one tile a strip wins, on a
-	/// prompt's the long strip does. `DARKBLOOM_QWEN4_PFMOE_PANEL_PROMPT_RACE=0` races
-	/// them on those two again.
-	private static let racePanelOnPrompt = Qwen4ExpPrefillMoE.flag(
-		"DARKBLOOM_QWEN4_PFMOE_PANEL_PROMPT_RACE")
-	/// The panel launch that serves, once more with its threadgroups in one line, tiles first, when that wins on the route shaped like a prompt's.
-	/// `DARKBLOOM_QWEN4_PFMOE_TILES_FIRST=0`: the strips stay.
-	private static let tilesFirstEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_TILES_FIRST")
-	/// The same line with two neighbouring output blocks of each tile in turn: for the down projection, once its bits match. Its race at load
-	/// was a draw (0.98 to 1.02), but alternating prompt by prompt inside one load the whole prompt pass is 0.055 ms shorter with it (57 pairs,
-	/// standard error 0.008), and 0.052 ms longer with it in gate/up. `DARKBLOOM_QWEN4_PFMOE_TILE_PAIRS=0`: no; `race`: as the race says, both.
-	private static let tilePairsMode =
-		(Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PFMOE_TILE_PAIRS"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-	private static let tilePairsEnabled = !["0", "false", "off", "no"].contains(tilePairsMode)
-	// As in 89f2fb2b, keep the unit-stride gate/up grid once verified.
-	// The second (two-column) traversal must still win on its own.
-	private static let holdRow = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_TILES_FIRST_EVEN")
-	/// Two 32-row tiles of one expert in one launch when that wins its load race.
-	private static let mergeTiles = Qwen4ExpPrefillMoE.flag(
-		"DARKBLOOM_QWEN4_PFMOE_PANEL_MERGE")
-	/// Cold-race `SB20` (-755 MB across 40L) with `MERGE` (`m64`) and `FRACTION` inside `panelTournament`.
-	/// Off unless `DARKBLOOM_QWEN4_PFMOE_PANEL_SB20=1`: this race runs on the even and the skewed
-	/// route, where SB20 wins gate/up in some loads, and the winner then gains nothing from
-	/// `TILES_FIRST`. On M5 Max the loads that served it had the slower prompt pass.
-	private static let tournamentSB20 =
-		Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PFMOE_PANEL_SB20"] == "1"
+    private static let panelTournament = Qwen4ExpPrefillMoE.flag(
+        "DARKBLOOM_QWEN4_PFMOE_PANEL_TOURNAMENT")
+    /// The routed down projection serves `bn64-gx384-a1-b0` without a race once its
+    /// bit check passes. The merged and two-ahead forms won that race by chance in
+    /// about one load of five, and every prompt pass was then slower.
+    /// `DARKBLOOM_QWEN4_PFMOE_PANEL_PIN_DOWN=0` races them again.
+    private static let pinDownPanel = Qwen4ExpPrefillMoE.flag(
+        "DARKBLOOM_QWEN4_PFMOE_PANEL_PIN_DOWN")
+    /// Gate/up serves `bn64-gx384-a1-b0-frac`, tiles first, without a race once its bit check
+    /// passes. Two races chose between it and the plain nibbles, and plain won in 17 of 131
+    /// loads. In eight of nine pairs of loads the prompt pass was then 0.3 to 0.6 ms longer.
+    /// `DARKBLOOM_QWEN4_PFMOE_PANEL_PIN_UP=0` races them again.
+    private static let pinUpPanel = Qwen4ExpPrefillMoE.flag(
+        "DARKBLOOM_QWEN4_PFMOE_PANEL_PIN_UP")
+    /// The gate/up launch's strip width, reach and nibble form race on the route shaped
+    /// like a prompt's. On the even and the skewed route one tile a strip wins, on a
+    /// prompt's the long strip does. `DARKBLOOM_QWEN4_PFMOE_PANEL_PROMPT_RACE=0` races
+    /// them on those two again.
+    private static let racePanelOnPrompt = Qwen4ExpPrefillMoE.flag(
+        "DARKBLOOM_QWEN4_PFMOE_PANEL_PROMPT_RACE")
+    /// The panel launch that serves, once more with its threadgroups in one line, tiles first, when that wins on the route shaped like a prompt's.
+    /// `DARKBLOOM_QWEN4_PFMOE_TILES_FIRST=0`: the strips stay.
+    private static let tilesFirstEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_TILES_FIRST")
+    /// The same line with two neighbouring output blocks of each tile in turn: for the down projection, once its bits match. Its race at load
+    /// was a draw (0.98 to 1.02), but alternating prompt by prompt inside one load the whole prompt pass is 0.055 ms shorter with it (57 pairs,
+    /// standard error 0.008), and 0.052 ms longer with it in gate/up. `DARKBLOOM_QWEN4_PFMOE_TILE_PAIRS=0`: no; `race`: as the race says, both.
+    private static let tilePairsMode =
+        (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PFMOE_TILE_PAIRS"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    private static let tilePairsEnabled = !["0", "false", "off", "no"].contains(tilePairsMode)
+    // As in 89f2fb2b, keep the unit-stride gate/up grid once verified.
+    // The second (two-column) traversal must still win on its own.
+    private static let holdRow = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_TILES_FIRST_EVEN")
+    /// Two 32-row tiles of one expert in one launch when that wins its load race.
+    private static let mergeTiles = Qwen4ExpPrefillMoE.flag(
+        "DARKBLOOM_QWEN4_PFMOE_PANEL_MERGE")
+    /// Cold-race `SB20` (-755 MB across 40L) with `MERGE` (`m64`) and `FRACTION` inside `panelTournament`.
+    /// Off unless `DARKBLOOM_QWEN4_PFMOE_PANEL_SB20=1`: this race runs on the even and the skewed
+    /// route, where SB20 wins gate/up in some loads, and the winner then gains nothing from
+    /// `TILES_FIRST`. On M5 Max the loads that served it had the slower prompt pass.
+    private static let tournamentSB20 =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PFMOE_PANEL_SB20"] == "1"
 
-	private static func buildSB20Lut(_ scales: MLXArray, _ biases: MLXArray) throws -> MLXArray {
-		let st = max(1, scales.size / 65536)
-		let sS = scales.view(dtype: .uint16).reshaped(-1)[.stride(by: st)]
-		let sC = biases.view(dtype: .uint16).reshaped(-1)[.stride(by: st)]
-		try checkedEval([sS, sC])
-		let ss = sS.asArray(UInt16.self), cs = sC.asArray(UInt16.self)
-		var h = [UInt32: Int](), lh = [UInt32](repeating: 0xFFFF_FFFF, count: 32)
-		for i in 0 ..< ss.count {
-			let sv = UInt32(ss[i]), cv = UInt32(cs[i])
-			if ((sv ^ cv) & 0x8000) != 0 { h[((cv & 0x7F80) << 16) | (sv & 0x7F80), default: 0] += 1 }
-		}
-		for sl in 0 ..< 31 where (sl & 15) != 15 && !h.isEmpty {
-			var bk: UInt32 = 0, bv = -1
-			for (k, v) in h where v > bv || (v == bv && k < bk) { bk = k; bv = v }
-			lh[sl] = bk; h.removeValue(forKey: bk)
-		}
-		return MLXArray(lh)
-	}
+    private static func buildSB20Lut(_ scales: MLXArray, _ biases: MLXArray) throws -> MLXArray {
+        let st = max(1, scales.size / 65536)
+        let sS = scales.view(dtype: .uint16).reshaped(-1)[.stride(by: st)]
+        let sC = biases.view(dtype: .uint16).reshaped(-1)[.stride(by: st)]
+        try checkedEval([sS, sC])
+        let ss = sS.asArray(UInt16.self), cs = sC.asArray(UInt16.self)
+        var h = [UInt32: Int](), lh = [UInt32](repeating: 0xFFFF_FFFF, count: 32)
+        for i in 0 ..< ss.count {
+            let sv = UInt32(ss[i]), cv = UInt32(cs[i])
+            if ((sv ^ cv) & 0x8000) != 0 { h[((cv & 0x7F80) << 16) | (sv & 0x7F80), default: 0] += 1 }
+        }
+        for sl in 0 ..< 31 where (sl & 15) != 15 && !h.isEmpty {
+            var bk: UInt32 = 0, bv = -1
+            for (k, v) in h where v > bv || (v == bv && k < bk) { bk = k; bv = v }
+            lh[sl] = bk; h.removeValue(forKey: bk)
+        }
+        return MLXArray(lh)
+    }
 
-	private static func packSB20(_ bank: Bank, gateUp: Bool, bytePairs: Bool) throws -> (MLXArray, MLXArray)? {
-		let n = gateUp ? 1024 : 2048, k = gateUp ? 2048 : 512
-		guard bank.bits == 4, bank.groupSize == 64, bank.weight.dtype == .uint32,
-			bank.weight.shape == [256, n, k / 8], bank.scales.dtype == .bfloat16,
-			bank.biases.dtype == .bfloat16, bank.scales.shape == [256, n, k / 64],
-			bank.biases.shape == bank.scales.shape
-		else { return nil }
-		let groups = n / 32 * (k / 64), src = [bank.weight, bank.scales, bank.biases]
-		let lut = try buildSB20Lut(bank.scales, bank.biases)
-		let template: [(String, any KernelTemplateArg)] = [
-			("T", DType.bfloat16), ("EPI", gateUp), ("N_C", n), ("K_C", k),
-		]
-		guard let cnt = flagSB20Kernel(
-			src + [lut], template: template, grid: (32, groups, 256), threadGroup: (32, 1, 1),
-			outputShapes: [[256, groups]], outputDTypes: [.int32]).first
-		else { return nil }
-		let tot = cnt.sum(), eb = cumsum(cnt.reshaped([-1]), axis: 0, inclusive: false).asType(.uint32)
-		try checkedEval([tot, eb])
-		let nE = tot.item(Int.self)
-		guard nE >= 0, nE <= 65536 else { return nil }
-		let packed = packSB20Kernel(
-			src + [lut, eb], template: template + [("BYTES", bytePairs)],
-			grid: (32, groups, 256), threadGroup: (32, 1, 1),
-			outputShapes: [[256, groups, 276], [32 + max(1, nE)]], outputDTypes: [.uint32, .uint32])
-		guard packed.count == 2 else { return nil }
-		let check = checkSB20Kernel(
-			src + packed, template: template + [("BYTES", bytePairs)],
-			grid: (32, groups, 256), threadGroup: (32, 1, 1),
-			outputShapes: [[256, groups]], outputDTypes: [.uint32])
-		guard check.count == 1 else { return nil }
-		let errors = check[0].sum()
-		try checkedEval(packed + [errors])
-		return errors.item(UInt32.self) == 0 ? (packed[0], packed[1]) : nil
-	}
+    private static func packSB20(_ bank: Bank, gateUp: Bool, bytePairs: Bool) throws -> (MLXArray, MLXArray)? {
+        let n = gateUp ? 1024 : 2048, k = gateUp ? 2048 : 512
+        guard bank.bits == 4, bank.groupSize == 64, bank.weight.dtype == .uint32,
+            bank.weight.shape == [256, n, k / 8], bank.scales.dtype == .bfloat16,
+            bank.biases.dtype == .bfloat16, bank.scales.shape == [256, n, k / 64],
+            bank.biases.shape == bank.scales.shape
+        else { return nil }
+        let groups = n / 32 * (k / 64), src = [bank.weight, bank.scales, bank.biases]
+        let lut = try buildSB20Lut(bank.scales, bank.biases)
+        let template: [(String, any KernelTemplateArg)] = [
+            ("T", DType.bfloat16), ("EPI", gateUp), ("N_C", n), ("K_C", k),
+        ]
+        guard let cnt = flagSB20Kernel(
+            src + [lut], template: template, grid: (32, groups, 256), threadGroup: (32, 1, 1),
+            outputShapes: [[256, groups]], outputDTypes: [.int32]).first
+        else { return nil }
+        let tot = cnt.sum(), eb = cumsum(cnt.reshaped([-1]), axis: 0, inclusive: false).asType(.uint32)
+        try checkedEval([tot, eb])
+        let nE = tot.item(Int.self)
+        guard nE >= 0, nE <= 65536 else { return nil }
+        let packed = packSB20Kernel(
+            src + [lut, eb], template: template + [("BYTES", bytePairs)],
+            grid: (32, groups, 256), threadGroup: (32, 1, 1),
+            outputShapes: [[256, groups, 276], [32 + max(1, nE)]], outputDTypes: [.uint32, .uint32])
+        guard packed.count == 2 else { return nil }
+        let check = checkSB20Kernel(
+            src + packed, template: template + [("BYTES", bytePairs)],
+            grid: (32, groups, 256), threadGroup: (32, 1, 1),
+            outputShapes: [[256, groups]], outputDTypes: [.uint32])
+        guard check.count == 1 else { return nil }
+        let errors = check[0].sum()
+        try checkedEval(packed + [errors])
+        return errors.item(UInt32.self) == 0 ? (packed[0], packed[1]) : nil
+    }
 
-	private static func pack(_ bank: Bank, gateUp: Bool, bytePairs: Bool) throws -> MLXArray? {
-		let n = gateUp ? 1024 : 2048, k = gateUp ? 2048 : 512
-		guard bank.bits == 4, bank.groupSize == 64, bank.weight.dtype == .uint32,
-			bank.weight.shape == [256, n, k / 8], bank.scales.dtype == .bfloat16,
-			bank.biases.dtype == .bfloat16, bank.scales.shape == [256, n, k / 64],
-			bank.biases.shape == bank.scales.shape
-		else { return nil }
-		let groups = n / 32 * (k / 64)
-		let template: [(String, any KernelTemplateArg)] = [
-			("EPI", gateUp), ("N_C", n), ("K_C", k), ("BYTES", bytePairs),
-		]
-		let src = [bank.weight, bank.scales, bank.biases]
-		let packed = packKernel(
-			src, template: template + [("T", DType.bfloat16)],
-			grid: (32, groups, 256), threadGroup: (32, 1, 1),
-			outputShapes: [[256, groups, 288]], outputDTypes: [.uint32])
-		guard packed.count == 1 else { return nil }
-		let check = checkKernel(
-			src + packed, template: template,
-			grid: (32, groups, 256), threadGroup: (32, 1, 1),
-			outputShapes: [[256, groups]], outputDTypes: [.uint32])
-		guard check.count == 1 else { return nil }
-		let errors = check[0].sum()
-		try checkedEval(errors)
-		return errors.item(UInt32.self) == 0 ? packed[0] : nil
-	}
+    private static func pack(_ bank: Bank, gateUp: Bool, bytePairs: Bool) throws -> MLXArray? {
+        let n = gateUp ? 1024 : 2048, k = gateUp ? 2048 : 512
+        guard bank.bits == 4, bank.groupSize == 64, bank.weight.dtype == .uint32,
+            bank.weight.shape == [256, n, k / 8], bank.scales.dtype == .bfloat16,
+            bank.biases.dtype == .bfloat16, bank.scales.shape == [256, n, k / 64],
+            bank.biases.shape == bank.scales.shape
+        else { return nil }
+        let groups = n / 32 * (k / 64)
+        let template: [(String, any KernelTemplateArg)] = [
+            ("EPI", gateUp), ("N_C", n), ("K_C", k), ("BYTES", bytePairs),
+        ]
+        let src = [bank.weight, bank.scales, bank.biases]
+        let packed = packKernel(
+            src, template: template + [("T", DType.bfloat16)],
+            grid: (32, groups, 256), threadGroup: (32, 1, 1),
+            outputShapes: [[256, groups, 288]], outputDTypes: [.uint32])
+        guard packed.count == 1 else { return nil }
+        let check = checkKernel(
+            src + packed, template: template,
+            grid: (32, groups, 256), threadGroup: (32, 1, 1),
+            outputShapes: [[256, groups]], outputDTypes: [.uint32])
+        guard check.count == 1 else { return nil }
+        let errors = check[0].sum()
+        try checkedEval(errors)
+        return errors.item(UInt32.self) == 0 ? packed[0] : nil
+    }
 
-	private static func supportsFractions(_ bank: Bank) throws -> Bool {
-		let safe = all(MLX.abs(bank.scales) .< Float(0x1p100))
-		try checkedEval(safe)
-		return safe.item(Bool.self)
-	}
+    private static func supportsFractions(_ bank: Bank) throws -> Bool {
+        let safe = all(MLX.abs(bank.scales) .< Float(0x1p100))
+        try checkedEval(safe)
+        return safe.item(Bool.self)
+    }
 
-	private static func choosePanel(_ probes: [RaceProbe], gateUp: Bool) throws -> Panel? {
-		guard probes.count == 4, let bank = probes.first?.bank else { return nil }
-		func original(_ p: RaceProbe) -> MLXArray { evalIncumbent(p) }
-		let reference = probes.map(original)
-		try checkedEval(reference)
-		let timed = probes.filter { $0.sorted.ids.size == 512 * 8 && !$0.promptLike }
-		let promptLike = probes.filter(\.promptLike)
-		guard timed.count == 2, promptLike.count == 1 else { return nil }
-		// After every other choice, so it runs against whatever strip and form won.
-		func ordered(_ winner: Panel) throws -> Panel {
-			guard tilesFirstEnabled, !winner.bn256 else { return winner }
-			func compete(_ current: Panel, _ trial: Panel) throws -> Panel {
-				for (p, want) in zip(probes, reference) {
-					let got = trial.project(p.x, p.sorted, p.rowMap)
-					try checkedEval(got)
-					guard Qwen4ExpPrefillMoE.sameBits(want, got) else {
-						log("panels \(trial.label) gateUp=\(gateUp) mismatch")
-						return current
-					}
-				}
-				if gateUp && !trial.tilePairs && holdRow {
-					log("panels \(trial.label) gateUp=true bit-exact, tiles first")
-					return trial
-				}
-				if !gateUp && holdRow && tilePairsMode != "race" {
-					log("panels \(trial.label) gateUp=false bit-exact, " + (trial.tilePairs ? "pairs of tiles" : "tiles first"))
-					return trial
-				}
-				let r = try coldRace(pairs: 24, cutoff: 0.99) { useAlt in
-					promptLike.map { (useAlt ? trial : current).project($0.x, $0.sorted, $0.rowMap) }
-				}
-				log(String(format: "panels %@ vs %@ gateUp=%@ ratio=%.4f", trial.label, current.label, "\(gateUp)", r.ratio))
-				return r.won ? trial : current
-			}
-			var row = winner
-			row.tilesFirst = true
-			let current = try compete(winner, row)
-			guard tilePairsEnabled, !gateUp || !holdRow || tilePairsMode == "race" else { return current }
-			var paired = row
-			paired.tilePairs = true
-			return (try? withError { try compete(current, paired) }) ?? current
-		}
-		let formats: [Bool] = panelsMode == "sb20" ? [true] : (panelsMode == "race" ? [false, true] : [false])
-		var best: Panel?
-		for sb20 in formats {
-			for bytePairs in [false, true] {
-				let packedPair: (MLXArray, MLXArray?)?
-				if sb20 {
-					packedPair = try packSB20(bank, gateUp: gateUp, bytePairs: bytePairs).map { ($0.0, $0.1) }
-				} else {
-					packedPair = try pack(bank, gateUp: gateUp, bytePairs: bytePairs).map { ($0, nil) }
-				}
-				guard let (data, meta) = packedPair else { continue }
-				var cands = [Panel]()
-				if panelsMode == "bn256" || panelsMode == "sb20" {
-					cands.append(Panel(bank: bank, data: data, meta: meta, gateUp: gateUp, ahead: 1, bytePairs: bytePairs, bn256: true, gx: 32))
-				} else {
-					for ahead in [1, 2, 3] {
-						cands.append(Panel(bank: bank, data: data, meta: meta, gateUp: gateUp, ahead: ahead, bytePairs: bytePairs, bn256: false, gx: panelWidth(gateUp: gateUp)))
-					}
-					for gx in [8, 32] {
-						cands.append(Panel(bank: bank, data: data, meta: meta, gateUp: gateUp, ahead: 1, bytePairs: bytePairs, bn256: true, gx: gx))
-					}
-				}
-				for candidate in cands {
-					var exact = true
-					for (p, want) in zip(probes, reference) {
-						let got = candidate.project(p.x, p.sorted, p.rowMap)
-						try checkedEval(got)
-						if !Qwen4ExpPrefillMoE.sameBits(want, got) { exact = false; break }
-					}
-					guard exact else {
-						log("panels \(candidate.label) gateUp=\(gateUp) mismatch")
-						continue
-					}
-					if panelsMode == "force" || panelsMode == "bn256" || panelsMode == "sb20" {
-						if panelsMode == "force", panelTournament, !candidate.bn256 {
-							// Bit-exact on every probe just above. If it was not, a later
-							// candidate is here and the races below decide as before.
-							func checkExact(_ p: Panel) throws -> Bool {
-								for (pr, want) in zip(probes, reference) {
-									let got = p.project(pr.x, pr.sorted, pr.rowMap)
-									try checkedEval(got)
-									if !Qwen4ExpPrefillMoE.sameBits(want, got) { return false }
-								}
-								return true
-							}
-							// Lossless 20-bit panel compression (-755 MB across 40L): race
-							// SB20 forms of the winner (and of the pinned down panel).
-							func sb20Race(_ start: Panel) throws -> Panel {
-								guard tournamentSB20,
-									let (sbData, sbMeta) = try packSB20(
-										bank, gateUp: gateUp, bytePairs: start.bytePairs)
-								else { return start }
-								var w = start
-								let canFrac = !w.bytePairs && ((try? supportsFractions(bank)) == true)
-								var sbCands: [Panel] = []
-								if mergeTiles {
-									for a in [1, 2] {
-										var p = Panel(
-											bank: bank, data: sbData, meta: sbMeta, gateUp: gateUp,
-											ahead: a, bytePairs: w.bytePairs, bn256: false,
-											gx: w.gx, merged: true)
-										p.fractional = canFrac && w.fractional
-										sbCands.append(p)
-									}
-								}
-								var pUnmerged = Panel(
-									bank: bank, data: sbData, meta: sbMeta, gateUp: gateUp,
-									ahead: w.ahead, bytePairs: w.bytePairs, bn256: false,
-									gx: w.gx, merged: false)
-								pUnmerged.fractional = canFrac && w.fractional
-								sbCands.append(pUnmerged)
-								sbCands.append(Panel(
-									bank: bank, data: sbData, meta: sbMeta, gateUp: gateUp,
-									ahead: 1, bytePairs: w.bytePairs, bn256: true, gx: 32))
-								for alt in sbCands {
-									guard try checkExact(alt) else {
-										log("panels \(alt.label) gateUp=\(gateUp) mismatch")
-										continue
-									}
-									let raceProbes = (alt.merged != w.merged)
-										? promptLike
-										: (w.merged ? (timed + promptLike) : timed)
-									let r = try coldRace(pairs: 16, cutoff: 0.99) { useAlt in
-										let p = useAlt ? alt : w
-										return raceProbes.map { p.project($0.x, $0.sorted, $0.rowMap) }
-									}
-									log(String(
-										format: "panels %@ vs %@ gateUp=%@ ratio=%.4f",
-										alt.label, w.label, "\(gateUp)", r.ratio))
-									if r.won { w = alt }
-								}
-								return w
-							}
-							// Changing the weight format changes which grid wins. Compare
-							// the finalists after choosing their grids. Otherwise the plain
-							// panel can lose before its contiguous grid has ever run.
-							func finalist(_ selected: Panel) throws -> Panel {
-								let winner = try ordered(selected)
-								guard tilesFirstEnabled, !candidate.bytePairs, !candidate.bn256,
-									!candidate.sb20, winner.sb20 || winner.fractional || !winner.tilesFirst
-								else { return winner }
-								var plain = candidate
-								plain.tilesFirst = true
-								guard try checkExact(plain) else { return winner }
-								let match = try coldRace(pairs: 16, cutoff: 1.0) { alternate in
-									let p = alternate ? plain : winner
-									return promptLike.map { p.project($0.x, $0.sorted, $0.rowMap) }
-								}
-								log(String(format: "final panels %@ vs %@ gateUp=%@ ratio=%.4f",
-										   plain.label, winner.label, "\(gateUp)", match.ratio))
-								return match.won ? plain : winner
-							}
-							if pinDownPanel, !gateUp, candidate.label == "bn64-gx384-a1-b0" {
-								let pinned = try sb20Race(candidate)
-								log("panels \(pinned.label) gateUp=false bit-exact, pinned")
-								return try finalist(pinned)
-							}
-							if pinUpPanel, gateUp, !tournamentSB20, candidate.label == "bn64-gx384-a1-b0",
-								try supportsFractions(bank)
-							{
-								var pinned = candidate
-								pinned.fractional = true
-								if try checkExact(pinned) {
-									log("panels \(pinned.label) gateUp=true bit-exact, pinned")
-									return try ordered(pinned)
-								}
-								log("panels \(pinned.label) gateUp=true mismatch")
-							}
-							var winner = candidate
-							let onPrompt = gateUp && racePanelOnPrompt
-							let raced = onPrompt ? promptLike : timed
-							let racePairs = onPrompt ? 24 : 12
-							for gx in [1, 2, 4, 8, 16] where gx != winner.gx {
-								let alt = Panel(
-									bank: bank, data: data, meta: meta, gateUp: gateUp,
-									ahead: winner.ahead, bytePairs: bytePairs, bn256: false, gx: gx)
-								if try checkExact(alt) {
-									let r = try coldRace(pairs: racePairs, cutoff: 0.99) { useAlt in
-										let p = useAlt ? alt : winner
-										return raced.map { p.project($0.x, $0.sorted, $0.rowMap) }
-									}
-									log(String(
-										format: "panels %@ gx=%d vs gx=%d gateUp=%@ ratio=%.4f",
-										alt.label, alt.gx, winner.gx, "\(gateUp)", r.ratio))
-									if r.won { winner = alt }
-								}
-							}
-							for ahead in [2] where ahead != winner.ahead {
-								let alt = Panel(
-									bank: bank, data: data, meta: meta, gateUp: gateUp,
-									ahead: ahead, bytePairs: bytePairs, bn256: false, gx: winner.gx)
-								if try checkExact(alt) {
-									let r = try coldRace(pairs: racePairs, cutoff: 0.99) { useAlt in
-										let p = useAlt ? alt : winner
-										return raced.map { p.project($0.x, $0.sorted, $0.rowMap) }
-									}
-									log(String(
-										format: "panels %@ gx=%d vs %@ gateUp=%@ ratio=%.4f",
-										alt.label, alt.gx, winner.label, "\(gateUp)", r.ratio))
-									if r.won { winner = alt }
-								}
-							}
-							if !winner.bytePairs,
-								let bpData = try pack(bank, gateUp: gateUp, bytePairs: true)
-							{
-								let alt = Panel(
-									bank: bank, data: bpData, meta: nil, gateUp: gateUp,
-									ahead: winner.ahead, bytePairs: true, bn256: false,
-									gx: winner.gx)
-								if try checkExact(alt) {
-									let r = try coldRace(pairs: racePairs, cutoff: 0.99) { useAlt in
-										let p = useAlt ? alt : winner
-										return raced.map { p.project($0.x, $0.sorted, $0.rowMap) }
-									}
-									log(String(
-										format: "panels %@ gx=%d vs %@ gateUp=%@ ratio=%.4f",
-										alt.label, alt.gx, winner.label, "\(gateUp)", r.ratio))
-									if r.won { winner = alt }
-								}
-							}
-							if pairedKEnabled && !winner.sb20 && !winner.bytePairs {
-								let alt = Panel(
-									bank: bank, data: winner.data, meta: nil, gateUp: gateUp,
-									ahead: 1, bytePairs: false, bn256: false, gx: winner.gx, pairedK: true)
-								if try checkExact(alt) {
-									let r = try coldRace(pairs: 18, cutoff: 0.99) { useAlt in
-										let p = useAlt ? alt : winner
-										return timed.map { p.project($0.x, $0.sorted, $0.rowMap) }
-									}
-									log(String(
-										format: "panels %@ vs %@ gateUp=%@ ratio=%.4f",
-										alt.label, winner.label, "\(gateUp)", r.ratio))
-									if r.won { winner = alt }
-								}
-							}
-							// A merged tile holds four accumulators. Fewer weight
-							// slots read ahead leave registers for them.
-							for ahead in (mergeTiles && !winner.sb20 ? [1, 2, 3] : []) {
-								let alt = Panel(
-									bank: bank, data: winner.data, meta: nil, gateUp: gateUp,
-									ahead: ahead, bytePairs: winner.bytePairs, bn256: false,
-									gx: winner.gx, merged: true)
-								guard try checkExact(alt) else {
-									log("panels \(alt.label) gateUp=\(gateUp) mismatch")
-									continue
-								}
-								// Raced on the route shaped like a prompt's: the
-								// others hold few experts past 32 rows.
-								let r = try coldRace(pairs: 16, cutoff: 0.99) { useAlt in
-									let p = useAlt ? alt : winner
-									return promptLike.map { p.project($0.x, $0.sorted, $0.rowMap) }
-								}
-								log(String(
-									format: "panels %@ vs %@ gateUp=%@ ratio=%.4f",
-									alt.label, winner.label, "\(gateUp)", r.ratio))
-								if r.won { winner = alt }
-							}
-							if !winner.bytePairs, !winner.sb20, try supportsFractions(bank) {
-								var trial = winner
-								trial.fractional = true
-								if try checkExact(trial) {
-									let set = timed + promptLike
-									let r = try coldRace(pairs: 20, cutoff: 0.995) { useAlt in
-										let p = useAlt ? trial : winner
-										return set.map { p.project($0.x, $0.sorted, $0.rowMap) }
-									}
-									log(String(format: "panels %@ gateUp=%@ ratio=%.4f",
-											   trial.label, "\(gateUp)", r.ratio))
-									if r.won { winner = trial }
-								}
-							}
-							winner = try sb20Race(winner)
-							winner = try finalist(winner)
-							log("panels \(winner.label) gx=\(winner.gx) gateUp=\(gateUp) forced")
-							return winner
-						}
-						if panelsMode == "force", gateUp, !candidate.bn256, candidate.gx != panelUpGX {
-							let alt = Panel(
-								bank: bank, data: data, meta: meta, gateUp: gateUp,
-								ahead: candidate.ahead, bytePairs: bytePairs, bn256: false, gx: panelUpGX)
-							var altExact = true
-							for (p, want) in zip(probes, reference) {
-								let got = alt.project(p.x, p.sorted, p.rowMap)
-								try checkedEval(got)
-								if !Qwen4ExpPrefillMoE.sameBits(want, got) { altExact = false; break }
-							}
-							if altExact {
-								let r = try coldRace(cutoff: 0.99) { useAlt in
-									timed.map { p in (useAlt ? alt : candidate).project(p.x, p.sorted, p.rowMap) }
-								}
-								log(String(format: "panels %@ gx=%d vs gx=%d ratio=%.4f", alt.label, alt.gx, candidate.gx, r.ratio))
-								if r.won { return alt }
-							}
-						}
-						log("panels \(candidate.label) gateUp=\(gateUp) forced")
-						return candidate
-					}
-					let result = try coldRace(cutoff: best == nil ? 0.97 : 0.985) { alt in
-						timed.map { p in (alt ? candidate : best)?.project(p.x, p.sorted, p.rowMap) ?? original(p) }
-					}
-					log(String(format: "panels %@ gateUp=%@ vs %@ ratio=%.4f", candidate.label, "\(gateUp)", best?.label ?? "incumbent", result.ratio))
-					if result.won { best = candidate }
-				}
-			}
-		}
-		return best
-	}
+    private static func choosePanel(_ probes: [RaceProbe], gateUp: Bool) throws -> Panel? {
+        guard probes.count == 4, let bank = probes.first?.bank else { return nil }
+        func original(_ p: RaceProbe) -> MLXArray { evalIncumbent(p) }
+        let reference = probes.map(original)
+        try checkedEval(reference)
+        let timed = probes.filter { $0.sorted.ids.size == 512 * 8 && !$0.promptLike }
+        let promptLike = probes.filter(\.promptLike)
+        guard timed.count == 2, promptLike.count == 1 else { return nil }
+        // After every other choice, so it runs against whatever strip and form won.
+        func ordered(_ winner: Panel) throws -> Panel {
+            guard tilesFirstEnabled, !winner.bn256 else { return winner }
+            func compete(_ current: Panel, _ trial: Panel) throws -> Panel {
+                for (p, want) in zip(probes, reference) {
+                    let got = trial.project(p.x, p.sorted, p.rowMap)
+                    try checkedEval(got)
+                    guard Qwen4ExpPrefillMoE.sameBits(want, got) else {
+                        log("panels \(trial.label) gateUp=\(gateUp) mismatch")
+                        return current
+                    }
+                }
+                if gateUp && !trial.tilePairs && holdRow {
+                    log("panels \(trial.label) gateUp=true bit-exact, tiles first")
+                    return trial
+                }
+                if !gateUp && holdRow && tilePairsMode != "race" {
+                    log("panels \(trial.label) gateUp=false bit-exact, " + (trial.tilePairs ? "pairs of tiles" : "tiles first"))
+                    return trial
+                }
+                let r = try coldRace(pairs: 24, cutoff: 0.99) { useAlt in
+                    promptLike.map { (useAlt ? trial : current).project($0.x, $0.sorted, $0.rowMap) }
+                }
+                log(String(format: "panels %@ vs %@ gateUp=%@ ratio=%.4f", trial.label, current.label, "\(gateUp)", r.ratio))
+                return r.won ? trial : current
+            }
+            var row = winner
+            row.tilesFirst = true
+            let current = try compete(winner, row)
+            guard tilePairsEnabled, !gateUp || !holdRow || tilePairsMode == "race" else { return current }
+            var paired = row
+            paired.tilePairs = true
+            return (try? withError { try compete(current, paired) }) ?? current
+        }
+        let formats: [Bool] = panelsMode == "sb20" ? [true] : (panelsMode == "race" ? [false, true] : [false])
+        var best: Panel?
+        for sb20 in formats {
+            for bytePairs in [false, true] {
+                let packedPair: (MLXArray, MLXArray?)?
+                if sb20 {
+                    packedPair = try packSB20(bank, gateUp: gateUp, bytePairs: bytePairs).map { ($0.0, $0.1) }
+                } else {
+                    packedPair = try pack(bank, gateUp: gateUp, bytePairs: bytePairs).map { ($0, nil) }
+                }
+                guard let (data, meta) = packedPair else { continue }
+                var cands = [Panel]()
+                if panelsMode == "bn256" || panelsMode == "sb20" {
+                    cands.append(Panel(bank: bank, data: data, meta: meta, gateUp: gateUp, ahead: 1, bytePairs: bytePairs, bn256: true, gx: 32))
+                } else {
+                    for ahead in [1, 2, 3] {
+                        cands.append(Panel(bank: bank, data: data, meta: meta, gateUp: gateUp, ahead: ahead, bytePairs: bytePairs, bn256: false, gx: panelWidth(gateUp: gateUp)))
+                    }
+                    for gx in [8, 32] {
+                        cands.append(Panel(bank: bank, data: data, meta: meta, gateUp: gateUp, ahead: 1, bytePairs: bytePairs, bn256: true, gx: gx))
+                    }
+                }
+                for candidate in cands {
+                    var exact = true
+                    for (p, want) in zip(probes, reference) {
+                        let got = candidate.project(p.x, p.sorted, p.rowMap)
+                        try checkedEval(got)
+                        if !Qwen4ExpPrefillMoE.sameBits(want, got) { exact = false; break }
+                    }
+                    guard exact else {
+                        log("panels \(candidate.label) gateUp=\(gateUp) mismatch")
+                        continue
+                    }
+                    if panelsMode == "force" || panelsMode == "bn256" || panelsMode == "sb20" {
+                        if panelsMode == "force", panelTournament, !candidate.bn256 {
+                            // Bit-exact on every probe just above. If it was not, a later
+                            // candidate is here and the races below decide as before.
+                            func checkExact(_ p: Panel) throws -> Bool {
+                                for (pr, want) in zip(probes, reference) {
+                                    let got = p.project(pr.x, pr.sorted, pr.rowMap)
+                                    try checkedEval(got)
+                                    if !Qwen4ExpPrefillMoE.sameBits(want, got) { return false }
+                                }
+                                return true
+                            }
+                            // Lossless 20-bit panel compression (-755 MB across 40L): race
+                            // SB20 forms of the winner (and of the pinned down panel).
+                            func sb20Race(_ start: Panel) throws -> Panel {
+                                guard tournamentSB20,
+                                    let (sbData, sbMeta) = try packSB20(
+                                        bank, gateUp: gateUp, bytePairs: start.bytePairs)
+                                else { return start }
+                                var w = start
+                                let canFrac = !w.bytePairs && ((try? supportsFractions(bank)) == true)
+                                var sbCands: [Panel] = []
+                                if mergeTiles {
+                                    for a in [1, 2] {
+                                        var p = Panel(
+                                            bank: bank, data: sbData, meta: sbMeta, gateUp: gateUp,
+                                            ahead: a, bytePairs: w.bytePairs, bn256: false,
+                                            gx: w.gx, merged: true)
+                                        p.fractional = canFrac && w.fractional
+                                        sbCands.append(p)
+                                    }
+                                }
+                                var pUnmerged = Panel(
+                                    bank: bank, data: sbData, meta: sbMeta, gateUp: gateUp,
+                                    ahead: w.ahead, bytePairs: w.bytePairs, bn256: false,
+                                    gx: w.gx, merged: false)
+                                pUnmerged.fractional = canFrac && w.fractional
+                                sbCands.append(pUnmerged)
+                                sbCands.append(Panel(
+                                    bank: bank, data: sbData, meta: sbMeta, gateUp: gateUp,
+                                    ahead: 1, bytePairs: w.bytePairs, bn256: true, gx: 32))
+                                for alt in sbCands {
+                                    guard try checkExact(alt) else {
+                                        log("panels \(alt.label) gateUp=\(gateUp) mismatch")
+                                        continue
+                                    }
+                                    let raceProbes = (alt.merged != w.merged)
+                                        ? promptLike
+                                        : (w.merged ? (timed + promptLike) : timed)
+                                    let r = try coldRace(pairs: 16, cutoff: 0.99) { useAlt in
+                                        let p = useAlt ? alt : w
+                                        return raceProbes.map { p.project($0.x, $0.sorted, $0.rowMap) }
+                                    }
+                                    log(String(
+                                        format: "panels %@ vs %@ gateUp=%@ ratio=%.4f",
+                                        alt.label, w.label, "\(gateUp)", r.ratio))
+                                    if r.won { w = alt }
+                                }
+                                return w
+                            }
+                            // Changing the weight format changes which grid wins. Compare
+                            // the finalists after choosing their grids. Otherwise the plain
+                            // panel can lose before its contiguous grid has ever run.
+                            func finalist(_ selected: Panel) throws -> Panel {
+                                let winner = try ordered(selected)
+                                guard tilesFirstEnabled, !candidate.bytePairs, !candidate.bn256,
+                                    !candidate.sb20, winner.sb20 || winner.fractional || !winner.tilesFirst
+                                else { return winner }
+                                var plain = candidate
+                                plain.tilesFirst = true
+                                guard try checkExact(plain) else { return winner }
+                                let match = try coldRace(pairs: 16, cutoff: 1.0) { alternate in
+                                    let p = alternate ? plain : winner
+                                    return promptLike.map { p.project($0.x, $0.sorted, $0.rowMap) }
+                                }
+                                log(String(format: "final panels %@ vs %@ gateUp=%@ ratio=%.4f",
+                                           plain.label, winner.label, "\(gateUp)", match.ratio))
+                                return match.won ? plain : winner
+                            }
+                            if pinDownPanel, !gateUp, candidate.label == "bn64-gx384-a1-b0" {
+                                let pinned = try sb20Race(candidate)
+                                log("panels \(pinned.label) gateUp=false bit-exact, pinned")
+                                return try finalist(pinned)
+                            }
+                            if pinUpPanel, gateUp, !tournamentSB20, candidate.label == "bn64-gx384-a1-b0",
+                                try supportsFractions(bank)
+                            {
+                                var pinned = candidate
+                                pinned.fractional = true
+                                if try checkExact(pinned) {
+                                    log("panels \(pinned.label) gateUp=true bit-exact, pinned")
+                                    return try ordered(pinned)
+                                }
+                                log("panels \(pinned.label) gateUp=true mismatch")
+                            }
+                            var winner = candidate
+                            let onPrompt = gateUp && racePanelOnPrompt
+                            let raced = onPrompt ? promptLike : timed
+                            let racePairs = onPrompt ? 24 : 12
+                            for gx in [1, 2, 4, 8, 16] where gx != winner.gx {
+                                let alt = Panel(
+                                    bank: bank, data: data, meta: meta, gateUp: gateUp,
+                                    ahead: winner.ahead, bytePairs: bytePairs, bn256: false, gx: gx)
+                                if try checkExact(alt) {
+                                    let r = try coldRace(pairs: racePairs, cutoff: 0.99) { useAlt in
+                                        let p = useAlt ? alt : winner
+                                        return raced.map { p.project($0.x, $0.sorted, $0.rowMap) }
+                                    }
+                                    log(String(
+                                        format: "panels %@ gx=%d vs gx=%d gateUp=%@ ratio=%.4f",
+                                        alt.label, alt.gx, winner.gx, "\(gateUp)", r.ratio))
+                                    if r.won { winner = alt }
+                                }
+                            }
+                            for ahead in [2] where ahead != winner.ahead {
+                                let alt = Panel(
+                                    bank: bank, data: data, meta: meta, gateUp: gateUp,
+                                    ahead: ahead, bytePairs: bytePairs, bn256: false, gx: winner.gx)
+                                if try checkExact(alt) {
+                                    let r = try coldRace(pairs: racePairs, cutoff: 0.99) { useAlt in
+                                        let p = useAlt ? alt : winner
+                                        return raced.map { p.project($0.x, $0.sorted, $0.rowMap) }
+                                    }
+                                    log(String(
+                                        format: "panels %@ gx=%d vs %@ gateUp=%@ ratio=%.4f",
+                                        alt.label, alt.gx, winner.label, "\(gateUp)", r.ratio))
+                                    if r.won { winner = alt }
+                                }
+                            }
+                            if !winner.bytePairs,
+                                let bpData = try pack(bank, gateUp: gateUp, bytePairs: true)
+                            {
+                                let alt = Panel(
+                                    bank: bank, data: bpData, meta: nil, gateUp: gateUp,
+                                    ahead: winner.ahead, bytePairs: true, bn256: false,
+                                    gx: winner.gx)
+                                if try checkExact(alt) {
+                                    let r = try coldRace(pairs: racePairs, cutoff: 0.99) { useAlt in
+                                        let p = useAlt ? alt : winner
+                                        return raced.map { p.project($0.x, $0.sorted, $0.rowMap) }
+                                    }
+                                    log(String(
+                                        format: "panels %@ gx=%d vs %@ gateUp=%@ ratio=%.4f",
+                                        alt.label, alt.gx, winner.label, "\(gateUp)", r.ratio))
+                                    if r.won { winner = alt }
+                                }
+                            }
+                            if pairedKEnabled && !winner.sb20 && !winner.bytePairs {
+                                let alt = Panel(
+                                    bank: bank, data: winner.data, meta: nil, gateUp: gateUp,
+                                    ahead: 1, bytePairs: false, bn256: false, gx: winner.gx, pairedK: true)
+                                if try checkExact(alt) {
+                                    let r = try coldRace(pairs: 18, cutoff: 0.99) { useAlt in
+                                        let p = useAlt ? alt : winner
+                                        return timed.map { p.project($0.x, $0.sorted, $0.rowMap) }
+                                    }
+                                    log(String(
+                                        format: "panels %@ vs %@ gateUp=%@ ratio=%.4f",
+                                        alt.label, winner.label, "\(gateUp)", r.ratio))
+                                    if r.won { winner = alt }
+                                }
+                            }
+                            // A merged tile holds four accumulators. Fewer weight
+                            // slots read ahead leave registers for them.
+                            for ahead in (mergeTiles && !winner.sb20 ? [1, 2, 3] : []) {
+                                let alt = Panel(
+                                    bank: bank, data: winner.data, meta: nil, gateUp: gateUp,
+                                    ahead: ahead, bytePairs: winner.bytePairs, bn256: false,
+                                    gx: winner.gx, merged: true)
+                                guard try checkExact(alt) else {
+                                    log("panels \(alt.label) gateUp=\(gateUp) mismatch")
+                                    continue
+                                }
+                                // Raced on the route shaped like a prompt's: the
+                                // others hold few experts past 32 rows.
+                                let r = try coldRace(pairs: 16, cutoff: 0.99) { useAlt in
+                                    let p = useAlt ? alt : winner
+                                    return promptLike.map { p.project($0.x, $0.sorted, $0.rowMap) }
+                                }
+                                log(String(
+                                    format: "panels %@ vs %@ gateUp=%@ ratio=%.4f",
+                                    alt.label, winner.label, "\(gateUp)", r.ratio))
+                                if r.won { winner = alt }
+                            }
+                            if !winner.bytePairs, !winner.sb20, try supportsFractions(bank) {
+                                var trial = winner
+                                trial.fractional = true
+                                if try checkExact(trial) {
+                                    let set = timed + promptLike
+                                    let r = try coldRace(pairs: 20, cutoff: 0.995) { useAlt in
+                                        let p = useAlt ? trial : winner
+                                        return set.map { p.project($0.x, $0.sorted, $0.rowMap) }
+                                    }
+                                    log(String(format: "panels %@ gateUp=%@ ratio=%.4f",
+                                               trial.label, "\(gateUp)", r.ratio))
+                                    if r.won { winner = trial }
+                                }
+                            }
+                            winner = try sb20Race(winner)
+                            winner = try finalist(winner)
+                            log("panels \(winner.label) gx=\(winner.gx) gateUp=\(gateUp) forced")
+                            return winner
+                        }
+                        if panelsMode == "force", gateUp, !candidate.bn256, candidate.gx != panelUpGX {
+                            let alt = Panel(
+                                bank: bank, data: data, meta: meta, gateUp: gateUp,
+                                ahead: candidate.ahead, bytePairs: bytePairs, bn256: false, gx: panelUpGX)
+                            var altExact = true
+                            for (p, want) in zip(probes, reference) {
+                                let got = alt.project(p.x, p.sorted, p.rowMap)
+                                try checkedEval(got)
+                                if !Qwen4ExpPrefillMoE.sameBits(want, got) { altExact = false; break }
+                            }
+                            if altExact {
+                                let r = try coldRace(cutoff: 0.99) { useAlt in
+                                    timed.map { p in (useAlt ? alt : candidate).project(p.x, p.sorted, p.rowMap) }
+                                }
+                                log(String(format: "panels %@ gx=%d vs gx=%d ratio=%.4f", alt.label, alt.gx, candidate.gx, r.ratio))
+                                if r.won { return alt }
+                            }
+                        }
+                        log("panels \(candidate.label) gateUp=\(gateUp) forced")
+                        return candidate
+                    }
+                    let result = try coldRace(cutoff: best == nil ? 0.97 : 0.985) { alt in
+                        timed.map { p in (alt ? candidate : best)?.project(p.x, p.sorted, p.rowMap) ?? original(p) }
+                    }
+                    log(String(format: "panels %@ gateUp=%@ vs %@ ratio=%.4f", candidate.label, "\(gateUp)", best?.label ?? "incumbent", result.ratio))
+                    if result.won { best = candidate }
+                }
+            }
+        }
+        return best
+    }
 
-	static func preparePanels(_ layers: [Qwen4ExpDecoderLayer], probes: [RaceProbe]) {
-		for layer in layers { layer.promptPanels.up = nil; layer.promptPanels.down = nil }
-		guard master, panelsMode != "off",
-			Qwen4ExpPrefillMoERegFast.enabled, !Qwen4ExpPackedScales.promptEnabled,
-			!layers.isEmpty, Device.defaultDevice().deviceType == .gpu
-		else { return }
-		let bytes = layers.count * 256 * 3 * 2048 * 512 / 64 * 36
-		let ram = Int(ProcessInfo.processInfo.physicalMemory)
-		guard bytes <= ram / 5,
-			Memory.activeMemory + bytes + (16 << 30) <= min(ram, Memory.memoryLimit)
-		else { return }
-		for gateUp in [true, false] {
-			guard let winner = try? withError({
-				try choosePanel(probes.filter { $0.gateUp == gateUp }, gateUp: gateUp)
-			}) else { continue }
-			var installed = 0
-			for layer in layers {
-				guard let banks = Qwen4ExpSparseMoePrefill.expertBanks(layer.mlp.switchMLP) else { continue }
-				let bank = gateUp ? banks.gateUp : banks.down
-				var panel: Panel
-				if winner.matches(bank) {
-					panel = winner
-				} else if winner.sb20,
-					let (data, meta) = try? withError({ try packSB20(bank, gateUp: gateUp, bytePairs: winner.bytePairs) })
-				{
-					panel = Panel(bank: bank, data: data, meta: meta, gateUp: gateUp, ahead: winner.ahead, bytePairs: winner.bytePairs, bn256: winner.bn256, gx: winner.gx, merged: winner.merged)
-					if winner.fractional {
-						panel.fractional = (try? withError { try supportsFractions(bank) }) == true
-					}
-				} else {
-					guard let data = try? withError({ try pack(bank, gateUp: gateUp, bytePairs: winner.bytePairs) }) else { break }
-					panel = Panel(bank: bank, data: data, meta: nil, gateUp: gateUp, ahead: winner.ahead, bytePairs: winner.bytePairs, bn256: winner.bn256, gx: winner.gx, pairedK: winner.pairedK, merged: winner.merged)
-					if winner.fractional {
-						panel.fractional = (try? withError { try supportsFractions(bank) }) == true
-					}
-				}
-				panel.tilesFirst = winner.tilesFirst
-				panel.tilePairs = winner.tilePairs
-				if gateUp { layer.promptPanels.up = panel } else { layer.promptPanels.down = panel }
-				installed += 1
-			}
-			log("panels \(winner.label) gateUp=\(gateUp) installed=\(installed)")
-		}
-		serveOneRow(layers, probes)
-	}
+    static func preparePanels(_ layers: [Qwen4ExpDecoderLayer], probes: [RaceProbe]) {
+        for layer in layers { layer.promptPanels.up = nil; layer.promptPanels.down = nil }
+        guard master, panelsMode != "off",
+            Qwen4ExpPrefillMoERegFast.enabled, !Qwen4ExpPackedScales.promptEnabled,
+            !layers.isEmpty, Device.defaultDevice().deviceType == .gpu
+        else { return }
+        let bytes = layers.count * 256 * 3 * 2048 * 512 / 64 * 36
+        let ram = Int(ProcessInfo.processInfo.physicalMemory)
+        guard bytes <= ram / 5,
+            Memory.activeMemory + bytes + (16 << 30) <= min(ram, Memory.memoryLimit)
+        else { return }
+        for gateUp in [true, false] {
+            guard let winner = try? withError({
+                try choosePanel(probes.filter { $0.gateUp == gateUp }, gateUp: gateUp)
+            }) else { continue }
+            var installed = 0
+            for layer in layers {
+                guard let banks = Qwen4ExpSparseMoePrefill.expertBanks(layer.mlp.switchMLP) else { continue }
+                let bank = gateUp ? banks.gateUp : banks.down
+                var panel: Panel
+                if winner.matches(bank) {
+                    panel = winner
+                } else if winner.sb20,
+                    let (data, meta) = try? withError({ try packSB20(bank, gateUp: gateUp, bytePairs: winner.bytePairs) })
+                {
+                    panel = Panel(bank: bank, data: data, meta: meta, gateUp: gateUp, ahead: winner.ahead, bytePairs: winner.bytePairs, bn256: winner.bn256, gx: winner.gx, merged: winner.merged)
+                    if winner.fractional {
+                        panel.fractional = (try? withError { try supportsFractions(bank) }) == true
+                    }
+                } else {
+                    guard let data = try? withError({ try pack(bank, gateUp: gateUp, bytePairs: winner.bytePairs) }) else { break }
+                    panel = Panel(bank: bank, data: data, meta: nil, gateUp: gateUp, ahead: winner.ahead, bytePairs: winner.bytePairs, bn256: winner.bn256, gx: winner.gx, pairedK: winner.pairedK, merged: winner.merged)
+                    if winner.fractional {
+                        panel.fractional = (try? withError { try supportsFractions(bank) }) == true
+                    }
+                }
+                panel.tilesFirst = winner.tilesFirst
+                panel.tilePairs = winner.tilePairs
+                if gateUp { layer.promptPanels.up = panel } else { layer.promptPanels.down = panel }
+                installed += 1
+            }
+            log("panels \(winner.label) gateUp=\(gateUp) installed=\(installed)")
+        }
+        serveOneRow(layers, probes)
+    }
 
-	/// Gate/up: an expert's last row, when it is alone in its 16-row step (29 of 359 steps a layer on real prompts), on the normal cores, which wait for the
-	/// matrix unit there. Its sums are the unit's own, term by term. That order was measured, Apple documents none, so every layer's bank is compared with
-	/// the launch that serves: every expert with 1 row and with 17, on plain rows, on rows with exponents 2^-20 to 2^20 and on rows with values so small
-	/// that the launch must leave them to the matrix unit. One bit anywhere and no layer uses it. `DARKBLOOM_QWEN4_PFMOE_ONE_ROW=0`: no; `force`: without the race.
-	private static let oneRowMode =
-		(Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PFMOE_ONE_ROW"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    /// Gate/up: an expert's last row, when it is alone in its 16-row step (29 of 359 steps a layer on real prompts), on the normal cores, which wait for the
+    /// matrix unit there. Its sums are the unit's own, term by term. That order was measured, Apple documents none, so every layer's bank is compared with
+    /// the launch that serves: every expert with 1 row and with 17, on plain rows, on rows with exponents 2^-20 to 2^20 and on rows with values so small
+    /// that the launch must leave them to the matrix unit. One bit anywhere and no layer uses it. `DARKBLOOM_QWEN4_PFMOE_ONE_ROW=0`: no; `force`: without the race.
+    private static let oneRowMode =
+        (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PFMOE_ONE_ROW"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
-	private static func serveOneRow(_ layers: [Qwen4ExpDecoderLayer], _ probes: [RaceProbe]) {
-		guard !["0", "false", "off", "no"].contains(oneRowMode),
-			let prompt = probes.first(where: { $0.gateUp && $0.promptLike }), prompt.x.shape == [512, 2048], prompt.sorted.tileRows == 32
-		else { return }
-		let start = DispatchTime.now().uptimeNanoseconds, panels = layers.compactMap { $0.promptPanels.up }
-		guard let first = panels.first, panels.allSatisfy({ $0.label == first.label && !$0.sb20 && !$0.merged && !$0.pairedK && !$0.bn256 }) else { return }
-		func alone(_ panel: Panel) -> Panel {
-			var p = panel
-			p.oneRow = true
-			return p
-		}
-		func say(_ text: String) {
-			log("one row alone on the normal cores, \(first.label): \(text), \((DispatchTime.now().uptimeNanoseconds - start) / 1_000_000) ms")
-		}
-		do {
-			let serves = try withError { fault -> Bool in
-				let spread = (prompt.x.asType(.float32) * MLXArray((0 ..< 2048).map { Float(sign: .plus, exponent: $0 * 37 % 41 - 20, significand: 1) })).asType(.bfloat16)
-				let tiny = (spread.asType(.float32) * MLXArray((0 ..< 2048).map { $0 % 7 == 3 ? Float(0x1p-110) : 1 })).asType(.bfloat16)
-				// Scales and biases 0 or 2^-40 ... 2^40, by their bits: a weight, scale * code + bias, is then 0 or 2^-48 ... 2^44.
-				let sizes = panels.flatMap { [$0.bank.scales, $0.bank.biases] }.map { part -> MLXArray in
-					let bits = part.view(dtype: .uint16).asType(.int32) & 0x7fff
-					return all((bits .== 0) .|| ((bits .>= 0x2b80) .&& (bits .<= 0x5380)))
-				}
-				try checkedEval([spread, tiny] + sizes)
-				guard sizes.allSatisfy({ $0.item(Bool.self) }) else {
-					say("scales out of range, off")
-					return false
-				}
-				for turn in 0 ..< 4 {
-					// Quarters of the experts with 1, 1, 17 and 45 rows; every quarter takes every part.
-					var flat = [UInt32](repeating: 0, count: 4096), i = 0
-					for e in 0 ..< 256 {
-						for _ in 0 ..< [1, 1, 17, 45][(e / 64 + turn) % 4] {
-							flat[i % 512 * 8 + i / 512] = UInt32(e)
-							i += 1
-						}
-					}
-					let ids = MLXArray(flat), order = argSort(ids)
-					guard let sorted = Qwen4ExpPrefillMoE.sort(
-						flat: ids, tileRows: 32, reference: { (ids[order], argSort(order), order.floorDivide(8).asType(.uint32)) })
-					else { return false }
-					for x in [prompt.x, spread, tiny] {
-						for (n, panel) in panels.enumerated() {
-							let want = panel.project(x, sorted, sorted.rowMap), got = alone(panel).project(x, sorted, sorted.rowMap)
-							try checkedEval(want, got)
-							try fault.check()
-							guard Qwen4ExpPrefillMoE.sameBits(want, got) else {
-								say("layer \(n) differs, off")
-								return false
-							}
-						}
-					}
-				}
-				let r = try coldRace(pairs: 40, cutoff: 0.998) { alternate in
-					[(alternate ? alone(first) : first).project(prompt.x, prompt.sorted, prompt.rowMap)]
-				}
-				try fault.check()
-				let on = r.won || oneRowMode == "force"
-				say(String(format: "same bits in %d layers on 12 routes, ratio %.4f, ", panels.count, r.ratio) + (on ? "serves" : "stays out"))
-				return on
-			}
-			if serves { for layer in layers { layer.promptPanels.up?.oneRow = true } }
-		} catch { say("failed, off") }
-	}
+    private static func serveOneRow(_ layers: [Qwen4ExpDecoderLayer], _ probes: [RaceProbe]) {
+        guard !["0", "false", "off", "no"].contains(oneRowMode),
+            let prompt = probes.first(where: { $0.gateUp && $0.promptLike }), prompt.x.shape == [512, 2048], prompt.sorted.tileRows == 32
+        else { return }
+        let start = DispatchTime.now().uptimeNanoseconds, panels = layers.compactMap { $0.promptPanels.up }
+        guard let first = panels.first, panels.allSatisfy({ $0.label == first.label && !$0.sb20 && !$0.merged && !$0.pairedK && !$0.bn256 }) else { return }
+        func alone(_ panel: Panel) -> Panel {
+            var p = panel
+            p.oneRow = true
+            return p
+        }
+        func say(_ text: String) {
+            log("one row alone on the normal cores, \(first.label): \(text), \((DispatchTime.now().uptimeNanoseconds - start) / 1_000_000) ms")
+        }
+        do {
+            let serves = try withError { fault -> Bool in
+                let spread = (prompt.x.asType(.float32) * MLXArray((0 ..< 2048).map { Float(sign: .plus, exponent: $0 * 37 % 41 - 20, significand: 1) })).asType(.bfloat16)
+                let tiny = (spread.asType(.float32) * MLXArray((0 ..< 2048).map { $0 % 7 == 3 ? Float(0x1p-110) : 1 })).asType(.bfloat16)
+                // Scales and biases 0 or 2^-40 ... 2^40, by their bits: a weight, scale * code + bias, is then 0 or 2^-48 ... 2^44.
+                let sizes = panels.flatMap { [$0.bank.scales, $0.bank.biases] }.map { part -> MLXArray in
+                    let bits = part.view(dtype: .uint16).asType(.int32) & 0x7fff
+                    return all((bits .== 0) .|| ((bits .>= 0x2b80) .&& (bits .<= 0x5380)))
+                }
+                try checkedEval([spread, tiny] + sizes)
+                guard sizes.allSatisfy({ $0.item(Bool.self) }) else {
+                    say("scales out of range, off")
+                    return false
+                }
+                for turn in 0 ..< 4 {
+                    // Quarters of the experts with 1, 1, 17 and 45 rows; every quarter takes every part.
+                    var flat = [UInt32](repeating: 0, count: 4096), i = 0
+                    for e in 0 ..< 256 {
+                        for _ in 0 ..< [1, 1, 17, 45][(e / 64 + turn) % 4] {
+                            flat[i % 512 * 8 + i / 512] = UInt32(e)
+                            i += 1
+                        }
+                    }
+                    let ids = MLXArray(flat), order = argSort(ids)
+                    guard let sorted = Qwen4ExpPrefillMoE.sort(
+                        flat: ids, tileRows: 32, reference: { (ids[order], argSort(order), order.floorDivide(8).asType(.uint32)) })
+                    else { return false }
+                    for x in [prompt.x, spread, tiny] {
+                        for (n, panel) in panels.enumerated() {
+                            let want = panel.project(x, sorted, sorted.rowMap), got = alone(panel).project(x, sorted, sorted.rowMap)
+                            try checkedEval(want, got)
+                            try fault.check()
+                            guard Qwen4ExpPrefillMoE.sameBits(want, got) else {
+                                say("layer \(n) differs, off")
+                                return false
+                            }
+                        }
+                    }
+                }
+                let r = try coldRace(pairs: 40, cutoff: 0.998) { alternate in
+                    [(alternate ? alone(first) : first).project(prompt.x, prompt.sorted, prompt.rowMap)]
+                }
+                try fault.check()
+                let on = r.won || oneRowMode == "force"
+                say(String(format: "same bits in %d layers on 12 routes, ratio %.4f, ", panels.count, r.ratio) + (on ? "serves" : "stays out"))
+                return on
+            }
+            if serves { for layer in layers { layer.promptPanels.up?.oneRow = true } }
+        } catch { say("failed, off") }
+    }
 }
