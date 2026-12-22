@@ -667,7 +667,8 @@ enum Qwen4ExpWideGroupTail {
                     return run(alt ? candidate : prior, a, packets: r.all, routed: r).map { [$0] } ?? []
                 }
                 try fault.check()
-                note = "bit-exact on \(all.count) layers, \(won ? "selected" : "slower")"
+                let shape = Qwen4ExpAccelFront.tailCut
+                note = "cut \(shape.least)/\(shape.split), bit-exact on \(all.count) layers, \(won ? "selected" : "slower")"
                 return won ? candidate : nil
             }
         } catch {

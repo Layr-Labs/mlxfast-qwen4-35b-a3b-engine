@@ -2085,12 +2085,22 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
                         }
                     }
                     let form = candidate.fragment == nil ? "keys" : "key fragments"
+                    // As `Qwen4ExpAccelQ8.chained`: at 24 rows each sample's calls run one after the other, as in a round.
+                    let chain = Qwen4ExpAccelQ8.chained(w)
+                    var last: MLXArray?
                     let selected = try Qwen4ExpKernelChoice.preferAlternative(
                         "wide QSA accel \(w) \(form)", outputs: 4, timeGraphConstruction: true,
                         trials: 14, cutoff: 0.985
                     ) { alt, i in
-                        let a = all[i % all.count], x = xs[i % 3]
-                        return alt ? (candidate.apply(a, x) ?? []) : present(a, x)
+                        if i == 0 { last = nil }
+                        let a = all[i % all.count]
+                        let x = chain ? (last.map { xs[i % 3] + $0 } ?? xs[i % 3]) : xs[i % 3]
+                        let y = alt ? (candidate.apply(a, x) ?? []) : present(a, x)
+                        // After the query and the keys both: either may be the launch that finishes last.
+                        if chain, let head = y.first, let tail = y.last {
+                            last = Qwen4ExpAccelQ8.link(after: head) + Qwen4ExpAccelQ8.link(after: tail)
+                        }
+                        return y
                     }
                     try fault.check()
                     return selected
