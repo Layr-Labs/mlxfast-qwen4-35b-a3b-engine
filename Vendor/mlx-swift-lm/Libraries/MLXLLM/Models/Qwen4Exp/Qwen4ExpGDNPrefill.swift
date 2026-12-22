@@ -1132,6 +1132,9 @@ private struct PromptDelta {
 
     private typealias Launch = MLXFast.MLXFastKernel.Launch
     private static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_PROMPT_XOR")
+    // The first half of the recurrence can overlap a second projection.
+    // Timing the recurrence alone misses the benefit of leaving room for it.
+    private static let preferTwoRows = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_HALF_TWO_ROWS")
     private static let ilpEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_PROMPT_ILP")
     /// Two value rows per lane (`mrSource`): one k/q load and widening serves
     /// both rows. Kill: DARKBLOOM_QWEN4_GDN_PROMPT_MR=0.
@@ -1259,6 +1262,21 @@ private struct PromptDelta {
                     }))
                 }
             }
+            // Share four iterations of the loop body, with a single row
+            // per lane. Test after the alternatives that share K and Q.
+            if ilpEnabled, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_PROMPT_ILP4") {
+                candidates.append(("ilp4-n0-tg4", {
+                    stripKernel.prepare(
+                        template: [("T", DType.bfloat16), ("STEPS", t), ("KEEP_ZERO", false)],
+                        grid: (32, 32, 32), threadGroup: (32, 4, 1),
+                        outputShapes: [[1, t, 32, 128], [1, 32, 128, 128]],
+                        outputDTypes: [.bfloat16, .float32])
+                }))
+            }
+            if preferTwoRows, t == 256, let i = candidates.firstIndex(where: { $0.0 == "mr2-n0-tg4" }) {
+                let last = candidates.remove(at: i)
+                candidates.append(last)
+            }
             for cand in candidates {
                 let lanes = cand.label
                 do {
@@ -1277,7 +1295,8 @@ private struct PromptDelta {
                                 return nil
                             }
                         }
-                        let pinned = lanes == "ilp-n0-tg32" && tg32Mode == "1"
+                        let pinned = (lanes == "ilp-n0-tg32" && tg32Mode == "1")
+                            || (preferTwoRows && t == 256 && lanes == "mr2-n0-tg4" && tg32Mode != "1")
                         if pinned {
                             let msg = "T=\(t) lanes=\(lanes) bit-exact, pinned over \(prior)"
                             FileHandle.standardError.write(Data("[qwen4-gdn-prompt-xor] \(msg)\n".utf8))
@@ -1367,6 +1386,13 @@ private struct PromptDelta {
         name: "qwen4_gdn_prompt_xor_ilp",
         inputNames: ["q", "k", "v", "g", "beta", "state_in"],
         outputNames: ["y", "state_out"], source: ilpSource,
+        header: ilpHeader,
+        ensureRowContiguous: true, mathMode: .safe)
+
+    private static let stripKernel = MLXFast.metalKernel(
+        name: "qwen4_gdn_prompt_xor_strip",
+        inputNames: ["q", "k", "v", "g", "beta", "state_in"],
+        outputNames: ["y", "state_out"], source: ilpSource.replacingOccurrences(of: "unroll_count(8)", with: "unroll_count(4)"),
         header: ilpHeader,
         ensureRowContiguous: true, mathMode: .safe)
 
