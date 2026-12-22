@@ -4189,8 +4189,10 @@ extension Qwen4ExpHCFused {
         typealias Bank = Qwen4ExpWideWindow.MatrixBank
         let bank: Bank
         let width: Int
-        let shape: [Int]  // rows and columns of a tile, in blocks of eight
+        let shape: [Int]  // rows and columns of a tile, in blocks of eight (plus split factor when > 1)
         let launch: MLXFast.MLXFastKernel.Launch
+        /// A split launch's own per-tile arrival counters and partial sums (inputs it writes).
+        var state: [MLXArray] = []
 
         func callAsFunction(_ a: [MLXArray]) -> [MLXArray]? {
             guard bank.stream == .default, a.count == 8,
@@ -4198,7 +4200,7 @@ extension Qwen4ExpHCFused {
                 a[7].shape == [width, 1024], a[7].dtype == .float32,
                 let key = Bank.key(a[1], a[2], a[3]), let table = bank.entries[key]
             else { return nil }
-            return launch([a[0], table[0], table[1], a[4], a[5], a[6], a[7]])
+            return launch([a[0], table[0], table[1], a[4], a[5], a[6], a[7]] + state)
         }
 
         static func prepare(_ mixers: [Qwen4ExpGatedResidual], up: Bool = false) -> Bank? {
@@ -4268,14 +4270,192 @@ extension Qwen4ExpHCFused {
                 + sumsDefine + wideLaneHeader, ensureRowContiguous: true)
 
         /// The same statements with the injection rows' loop unrolled by four (after bdf51c17).
+        private static let unrolledHeader = "#include <metal_simdgroup_matrix>\n#define HC_DOWN_FRAGMENTS 1\n"
+            + sumsDefine + wideLaneHeader.replacingOccurrences(of: "unroll(disable)", with: "unroll_count(4)")
         static let unrolledKernel = MLXFast.metalKernel(
             name: "qwen4_hc_down_fragments_u4",
             inputNames: ["x", "w", "params", "inject_w", "inject_s", "inject_b", "sums"],
             outputNames: ["combined", "act", "act_sums"], source: Bank.dotSource,
-            header: "#include <metal_simdgroup_matrix>\n#define HC_DOWN_FRAGMENTS 1\n"
-                + sumsDefine + wideLaneHeader.replacingOccurrences(of: "unroll(disable)", with: "unroll_count(4)"), ensureRowContiguous: true)
+            header: unrolledHeader, ensureRowContiguous: true)
         /// `DARKBLOOM_QWEN4_HC_DOWN_UNROLLED=0`: not offered.
         static let unrolledEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_DOWN_UNROLLED")
+        /// `DARKBLOOM_QWEN4_HC_DOWN_SPLITK=0` omits the split-K down launches (bdf51c17);
+        /// `=force` selects the first bit-exact split launch at each width without timing it.
+        static let splitEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_DOWN_SPLITK")
+        static let splitForced = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_DOWN_SPLITK"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "force"
+        /// Split-K down candidates offered in the chained race: (p, q, s) = p x q output tiles of 8 x 8,
+        /// s threadgroups per tile (settled #901 bdf51c17 shapes first).
+        static let splitShapes: [Int: [(Int, Int, Int)]] = [
+            104: [(1, 2, 4), (1, 2, 8)],
+            128: [(1, 2, 8), (1, 2, 4)],
+        ]
+
+        // S threadgroups share one output tile, each with 8/S of its SIMD groups. Every SIMD
+        // group runs the loop of `dotSource` unchanged: its own channel blocks and four partial
+        // sums. The tile's last threadgroup to arrive adds the eight group sums in the order of
+        // `dotSource`, writes the outputs and sets the tile's counter back to zero.
+        private static let splitHead = """
+            constexpr int Seg = 1, Out = P*Q, G = 8/S;
+            static_assert(W%(8*P)==0 && N%(8*Q)==0 && P*Q<=4 && K%256==0 && (S==2 || S==4 || S==8), "layout");
+            const uint lane = thread_index_in_simdgroup;
+            const uint sgi = simdgroup_index_in_threadgroup;
+            constexpr uint injectGroups = (W+4*G-1)/(4*G);
+            const uint group = threadgroup_position_in_grid.y;
+            if (group < injectGroups) {
+                const uint t = (group*uint(G) + sgi)*4u;
+                if (t < W) {
+                    hc_lane_project<T,4,256,4,4>(x, inject_w, inject_s, inject_b,
+                        combined, act, sums, act_sums, 0u, t, lane);
+                }
+                return;
+            }
+            const uint tile = (group - injectGroups) / uint(S);
+            const uint slice = (group - injectGroups) % uint(S);
+            const uint sid = slice*uint(G) + sgi;
+            const uint xi = (tile%(W/(8*P)))*P;
+            const uint wi = (tile/(W/(8*P)))*Q;
+
+            """
+        private static let splitJoin = """
+
+            threadgroup float2 parts[G*Out*32];
+            threadgroup uint tile_last;
+            coherent(device) device float2* partial = (coherent(device) device float2*)(scratch);
+            device atomic_uint* arrived = (device atomic_uint*)(counters);
+            #pragma clang loop unroll(full)
+            for (int o=0; o<Out; ++o) {
+                const float2 lo = acc[o][0] + acc[o][1];
+                const float2 hi = acc[o][2] + acc[o][3];
+                parts[(sgi*Out+o)*32+lane] = lo+hi;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma clang loop unroll(full)
+            for (int o=0; o<Out; ++o) {
+                if (uint(o) % uint(G) != sgi) continue;
+                float2 p[4];
+                #pragma clang loop unroll(full)
+                for (int g=0; g<G; g++) p[g] = parts[(g*Out+o)*32+lane];
+                float2 v = p[0];
+                if constexpr (G == 4) v = (p[0]+p[1]) + (p[2]+p[3]);
+                else if constexpr (G == 2) v = p[0]+p[1];
+                partial[((tile*uint(S) + slice)*uint(Out) + uint(o))*32u + lane] = v;
+            }
+            atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+            threadgroup_barrier(mem_flags::mem_device);
+            if (sgi == 0u && lane == 0u)
+                tile_last = atomic_fetch_add_explicit(&arrived[tile], 1u, memory_order_relaxed) == uint(S-1) ? 1u : 0u;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tile_last == 0u) return;
+            atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+            #pragma clang loop unroll(full)
+            for (int o=0; o<Out; ++o) {
+                if (uint(o) % uint(G) != sgi) continue;
+                float2 sv[8];
+                #pragma clang loop unroll(full)
+                for (int s=0; s<S; s++) sv[s] = partial[((tile*uint(S) + uint(s))*uint(Out) + uint(o))*32u + lane];
+                float2 lo, hi;
+                if constexpr (S == 2) { lo = sv[0]; hi = sv[1]; }
+                else if constexpr (S == 4) { lo = sv[0]+sv[1]; hi = sv[2]+sv[3]; }
+                else { lo = (sv[0]+sv[1]) + (sv[2]+sv[3]); hi = (sv[4]+sv[5]) + (sv[6]+sv[7]); }
+                const uint row = (xi+uint(o)/Q)*8u+i;
+                const uint col = (wi+uint(o)%Q)*8u+j;
+
+            """
+        private static let splitTail = """
+
+            }
+            if (sgi == 0u && lane == 0u) atomic_store_explicit(&arrived[tile], 0u, memory_order_relaxed);
+            """
+        /// `dotSource`'s loop and output statements between the split's own lines; nil when
+        /// either piece is missing.
+        static let splitKernel: MLXFast.MLXFastKernel? = {
+            let dot = Bank.dotSource
+            guard let a = dot.range(of: "const uint i = ((lane/4)&4)+((lane/2)%4);"),
+                let b = dot.range(of: "// First two stages of the original butterfly", range: a.upperBound ..< dot.endIndex),
+                let c = dot.range(of: "const bfloat2 value = bfloat2(lo+hi);", range: b.upperBound ..< dot.endIndex),
+                let d = dot.range(of: "#elif defined(Q8_ORDERED_MIX)", range: c.upperBound ..< dot.endIndex)
+            else { return nil }
+            let source = splitHead + String(dot[a.lowerBound ..< b.lowerBound]) + splitJoin
+                + String(dot[c.lowerBound ..< d.lowerBound]) + splitTail
+            return MLXFast.metalKernel(
+                name: "qwen4_hc_down_split",
+                inputNames: ["x", "w", "params", "inject_w", "inject_s", "inject_b", "sums", "counters", "scratch"],
+                outputNames: ["combined", "act", "act_sums"], source: source,
+                header: unrolledHeader, ensureRowContiguous: true, mutableInputs: ["counters", "scratch"])
+        }()
+
+        /// The split launch for `w` rows: `p` x `q` tiles, `s` threadgroups per tile, its own
+        /// counters and partial sums (the launches that share them run one after another).
+        static func makeSplit(_ w: Int, bank: Bank, p: Int, q: Int, s: Int) -> WideDown? {
+            guard splitEnabled, let kernel = splitKernel, bank.k == 8192, bank.n == 256,
+                w >= 24, w <= 128, w % (8 * p) == 0, 256 % (8 * q) == 0, p * q <= 4, [2, 4, 8].contains(s)
+            else { return nil }
+            let g = 8 / s, tiles = (w / (8 * p)) * (256 / (8 * q))
+            let launch = kernel.prepare(
+                template: [("T", DType.bfloat16), ("W", w), ("K", 8192), ("N", 256), ("P", p), ("Q", q), ("S", s)],
+                grid: (32, ((w + 4 * g - 1) / (4 * g) + s * tiles) * g, 1), threadGroup: (32, g, 1),
+                outputShapes: [[1, w, 260], [1, w, 256], [w, 32]],
+                outputDTypes: [.bfloat16, .bfloat16, .float32])
+            let state = [MLXArray([UInt32](repeating: 0, count: tiles)),
+                         MLXArray([Float](repeating: 0, count: tiles * s * p * q * 64))]
+            return WideDown(bank: bank, width: w, shape: [p, q, s], launch: launch, state: state)
+        }
+
+        /// The down launch's inputs for each mixer: the normalized input and its sums, evaluated.
+        static func arguments(_ mixers: [Qwen4ExpGatedResidual], inputs: [MLXArray], width: Int) -> [[MLXArray]]? {
+            guard !inputs.isEmpty,
+                let sample = mixers.compactMap({ $0.blockInjectWeight as? QuantizedLinear }).first
+            else { return nil }
+            var all = [[MLXArray]]()
+            for (i, m) in mixers.enumerated() {
+                guard let q = m.inputMixWeightDown as? QuantizedLinear, let b = q.biases else { return nil }
+                let inj = m.blockInjectWeight as? QuantizedLinear ?? sample
+                guard inj.bits == 8, inj.groupSize == 64, inj.mode == .affine,
+                    inj.weight.shape == [4, 2048], inj.weight.dtype == .uint32,
+                    inj.scales.shape == [4, 128], inj.scales.dtype == .bfloat16,
+                    let bias = inj.biases, bias.shape == inj.scales.shape, bias.dtype == .bfloat16
+                else { return nil }
+                let x = inputs[i % inputs.count]
+                let gamma = m.hcNorm.weight
+                let norm = wideNormLaunch(tokens: width, weight: gamma.dtype, residual: false, sums: true)
+                let (inv, eps) = decodeConstants(hidden: 2048, eps: m.hcNorm.eps, short: false)
+                let n = norm([x, x, x, gamma, eps, inv])
+                guard n.count == 3 else { return nil }
+                all.append([n[1], q.weight, q.scales, b, inj.weight, inj.scales, bias, n[2]])
+            }
+            eval(all.flatMap { [$0[0], $0[7]] })
+            return all
+        }
+
+        /// Every mixer's launch in one evaluation, as decode issues them, each compared bit for
+        /// bit with the scalar launch; then no tile may be left counted.
+        func agreesAtOnce(_ mixers: [Qwen4ExpGatedResidual], inputs: [MLXArray],
+                          using scalar: MLXFast.MLXFastKernel.Launch) -> Bool {
+            let pass = try? withError { fault -> Bool in
+                guard let args = Self.arguments(mixers, inputs: inputs, width: width) else { return false }
+                let next = args.compactMap { self($0) }
+                guard next.count == args.count, next.allSatisfy({ $0.count == 3 }) else { return false }
+                try checkedEval(next.flatMap { $0 })
+                try fault.check()
+                for (a, n) in zip(args, next) {
+                    let old = scalar(a)
+                    guard old.count == 3 else { return false }
+                    let equal = old.indices.map { j in
+                        let dt: DType = j == 2 ? .uint32 : .uint16
+                        return arrayEqual(old[j].view(dtype: dt), n[j].view(dtype: dt))
+                    }
+                    try checkedEval(equal)
+                    try fault.check()
+                    if !equal.allSatisfy({ $0.item(Bool.self) }) { return false }
+                }
+                return idle
+            }
+            return pass == true
+        }
+
+        /// No tile left counted: a split launch's counters all read zero.
+        var idle: Bool { state.first.map { $0.asArray(UInt32.self).allSatisfy { $0 == 0 } } ?? true }
 
         /// `small`: the 1x4 (24 rows) or 1x1 (104 and 128 rows) output tiles of the extra
         /// `small_fragments` candidate; otherwise the original tiles.
@@ -5321,28 +5501,47 @@ else {
             }
             // The race above also times each set's own up launch, which the matrix units then replace, and one mixer an evaluation, which is
             // mostly the host's round trip. So the down launches race once more, as they serve: with that up, all mixers one after the other.
-            if wideHCChained, wideHCMode == "race", let picked = chosen, picked.set.tiles != nil, picked.set.down != nil {
+            if wideHCChained, wideHCMode == "race", let picked = chosen, picked.set.tiles != nil,
+                let host = picked.set.down != nil ? picked : passed.first(where: { $0.set.down != nil && $0.set.sums })
+            {
+                var baseSet = host.set
+                baseSet.tiles = picked.set.tiles
                 var arms = [picked]
+                if host.name != picked.name { arms.append((name: host.name + "+up_tiles", set: baseSet)) }
                 for name in ["both_fragments", "small_fragments"] {
                     guard let other = passed.first(where: { $0.name == name }), let down = other.set.down,
                         !arms.contains(where: { $0.set.down?.shape == down.shape })
                     else { continue }
-                    var set = picked.set
+                    var set = baseSet
                     set.down = down
                     arms.append((name: name + "+up_tiles", set: set))
                 }
                 if let matrix {
                     if w == 104 || w == 128, let down = WideDown.make(w, bank: matrix, tile: (1, 2)) {
-                        if down.agrees(banked, inputs: samples.map { $0.0 }, using: picked.set.proj) {
-                            var set = picked.set
+                        if down.agrees(banked, inputs: samples.map { $0.0 }, using: baseSet.proj) {
+                            var set = baseSet
                             set.down = down
                             if exact(set) != nil { arms.append((name: "down_1x2+up_tiles", set: set)) }
                         } else { report.append("down_1x2 mismatch") }
                     }
+                    if WideDown.splitEnabled, let shapes = WideDown.splitShapes[w] {
+                        for (p, q, s) in shapes {
+                            let name = "down_\(p)x\(q)_split\(s)"
+                            guard let down = WideDown.makeSplit(w, bank: matrix, p: p, q: q, s: s) else { continue }
+                            var set = baseSet
+                            set.down = down
+                            guard down.agrees(banked, inputs: samples.map { $0.0 }, using: baseSet.proj),
+                                down.agreesAtOnce(banked, inputs: samples.map { $0.0 }, using: baseSet.proj),
+                                exact(set) != nil, down.idle
+                            else { report.append("\(name) mismatch"); continue }
+                            report.append("\(name) exact on \(banked.count) mixers")
+                            arms.append((name: name + "+up_tiles", set: set))
+                        }
+                    }
                     for (p, q, parts) in WideLate.shapes[w] ?? [] {
                         let name = "late_\(p)x\(q)_\(parts)"
                         guard let late = WideLate.make(w, bank: matrix, p: p, q: q, parts: parts) else { report.append("\(name) not built"); continue }
-                        var set = picked.set
+                        var set = baseSet
                         set.late = late
                         set.lateOnly = true
                         // Every mixer against the set that serves now, then the whole mixer against the 4-row reference as above.
@@ -5350,7 +5549,7 @@ else {
                             for (i, m) in banked.enumerated() {
                                 let x = samples[i % samples.count].0
                                 let inject = m.blockInjectWeight as? QuantizedLinear ?? mixers.lazy.compactMap { $0.blockInjectWeight as? QuantizedLinear }.first
-                                guard let a = applyWide(m, hyper: x, pending: nil, using: picked.set, injection: inject),
+                                guard let a = applyWide(m, hyper: x, pending: nil, using: baseSet, injection: inject),
                                     let b = applyWide(m, hyper: x, pending: nil, using: set, injection: inject)
                                 else { return false }
                                 let equal = [arrayEqual(a.1.view(dtype: .uint16), b.1.view(dtype: .uint16)), arrayEqual(a.2.view(dtype: .uint16), b.2.view(dtype: .uint16))]
@@ -5366,11 +5565,15 @@ else {
                         arms.append((name: name + "+up_tiles", set: set))
                     }
                 }
-                if WideLate.mode == "force", let late = arms.first(where: { $0.set.late != nil }) {
+                if WideDown.splitForced, let splitArm = arms.first(where: { $0.set.down?.shape.count == 3 }) {
+                    chosen = splitArm
+                } else if WideLate.mode == "force", let late = arms.first(where: { $0.set.late != nil }) {
                     chosen = late
                 } else if let times = chainedTimes(arms.map(\.set), mixers: cold, inputs: mk(w, 2, 0x5748_5000)) {
                     for (arm, t) in zip(arms, times) { report.append(String(format: "%@ chained %.1f us", arm.name, t)) }
-                    if let k = times.indices.min(by: { times[$0] < times[$1] }) { chosen = arms[k] }
+                    if let k = times.indices.filter({ arms[$0].set.down?.idle ?? true }).min(by: { times[$0] < times[$1] }) {
+                        chosen = arms[k]
+                    }
                 }
             }
             // The opening round has no matrix-unit up. Its sets race once more, all mixers chained, and each set with a fragment down launch also
