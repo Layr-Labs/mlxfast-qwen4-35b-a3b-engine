@@ -959,6 +959,7 @@ extension Qwen4ExpPairExperts {
             guard r.count == 2 else { return nil }
             var shIn = [x]
             for q in [banks.gate, banks.up, banks.gateLogit] { shIn += [q.weight, q.scales, q.biases] }
+            if Qwen4ExpWideGroupFront.besideFront { shIn.append(r[0]) }
             let sh = sharedFour(shIn)
             guard sh.count == 2 else { return nil }
             var rIn = [x, routed.weight, routed.scales, routed.biases, r[0]]
@@ -1217,7 +1218,7 @@ extension Qwen4ExpPairExperts {
                             if let route = sr, let sh4 = ssh4 {
                                 let r = route([a[13]])
                                 guard r.count == 2 else { return [] }
-                                let sh = sh4(Array(a[0 ..< 10]))
+                                let sh = sh4(Array(a[0 ..< 10]) + (Qwen4ExpWideGroupFront.besideFront ? [r[0]] : []))
                                 guard sh.count == 2 else { return [] }
                                 var rIn = [a[0], a[10], a[11], a[12], r[0]]
                                 if let sums = ss {
