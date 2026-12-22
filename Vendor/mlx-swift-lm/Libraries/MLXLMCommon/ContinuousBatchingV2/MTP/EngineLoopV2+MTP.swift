@@ -500,12 +500,26 @@ extension EngineLoopV2 {
                         targetProvider.cbv2MTPWideLeadStateIndices
                     }),
                 (try? requireNativeWork()) != nil,
+                // The bonus may lie a few tokens further on in the source than the plain continuation: the GPU then takes the
+                // window that starts with the bonus it found.
+                case let omissions = opening && targetProvider.cbv2MTPOpeningLeadChoices > 0
+                    ? predictor.predictWindowsAfterOmission(
+                        requestState: assistantState, width: width, stopTokens: record.request.stopTokens)
+                        .filter({ $0.count == width && $0.first != nextTokens.first })
+                    : [],
                 let prefix = CBv2MTPCopyPrefixScope.$opensWide.withValue(opening, operation: {
-                    targetProvider.cbv2BuildMTPWideLead(
+                    omissions.isEmpty ? targetProvider.cbv2BuildMTPWideLead(
                         requestID: verify.rows[0].id,
                         tokens: nextTokens,
                         expectedPosition: Self.positionOffset(kvState),
                         detachedEvaluation: detachedEvaluation,
+                        sortMinimumAssignments: CBv2CopiedWide.sortMinimumAssignments(
+                            rows: 1, width: width,
+                            drafter: mtp.drafter.verifySortMinimumAssignments),
+                        after: verify.targetTokens)
+                    : targetProvider.cbv2BuildMTPOpeningLead(
+                        requestID: verify.rows[0].id, windows: [nextTokens] + omissions,
+                        expectedPosition: Self.positionOffset(kvState), detachedEvaluation: detachedEvaluation,
                         sortMinimumAssignments: CBv2CopiedWide.sortMinimumAssignments(
                             rows: 1, width: width,
                             drafter: mtp.drafter.verifySortMinimumAssignments),

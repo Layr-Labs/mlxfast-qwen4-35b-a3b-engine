@@ -14,7 +14,10 @@ import MLXNN
 ///   27 MB) is gone through once per row tile. 0: today's path. 1024 is MLX's
 ///   order from this file's kernel (no bank has that many blocks), a control.
 /// - `DARKBLOOM_QWEN4_PREFILL_DENSE_BANKS`: which banks, a comma list of
-///   `gdn_in`, `gdn_out`, `qsa_q`, `qsa_o` (default: all four).
+///   `gdn_in`, `gdn_out`, `qsa_q`, `qsa_o`, `ple_key`, `ple_value`, `qsa_k`, `qsa_v` (default: all). `ple_key` and `ple_value` are
+///   the per-layer embedding's projections; they stay on MLX's product unless `DARKBLOOM_QWEN4_PREFILL_DENSE_PLE=1`. `qsa_k` and `qsa_v`
+///   are the attention's keys and values: MLX takes two launches each there, the second behind a barrier, so the values' product ran
+///   behind the query instead of beside it. `DARKBLOOM_QWEN4_PREFILL_DENSE_KV=0` leaves them on it.
 /// - `DARKBLOOM_QWEN4_PREFILL_DENSE_BCF`: `0|off` keeps the 18.4 KiB staged
 ///   kernel; `auto` (default) bit-checks and cold-races bank-conflict-free
 ///   `r4_xor` 16 KiB (`DB=true`) and 8 KiB (`DB=false`) NAX kernels per bank
@@ -59,15 +62,20 @@ enum Qwen4ExpPrefillDense {
     }
 
     enum Kind: Int, CaseIterable {
-        case gdnIn, gdnOut, qsaQ, qsaO
+        case gdnIn, gdnOut, qsaQ, qsaO, pleKey, pleValue, qsaK, qsaV
 
-        var name: String { ["gdn_in", "gdn_out", "qsa_q", "qsa_o"][rawValue] }
-        var k: Int { [2048, 4096, 2048, 4096][rawValue] }
-        var n: Int { [12352, 2048, 8192, 2048][rawValue] }
+        var name: String { ["gdn_in", "gdn_out", "qsa_q", "qsa_o", "ple_key", "ple_value", "qsa_k", "qsa_v"][rawValue] }
+        var k: Int { [2048, 4096, 2048, 4096, 2048, 2048, 2048, 2048][rawValue] }
+        var n: Int { [12352, 2048, 8192, 2048, 8192, 2048, 512, 512][rawValue] }
+        /// The equal runs of K that MLX sums apart in fp32 and adds in a second launch: `qmm_nax_k_partitions` for 512 rows and 512
+        /// columns. One run for the wider banks.
+        var runs: Int { self == .qsaK || self == .qsaV ? 4 : 1 }
+        /// Served by the launch over resident bf16 weights or not at all, so there is nothing to race.
+        var residentOnly: Bool { rawValue >= Kind.pleKey.rawValue }
     }
     private static let kinds: Set<String> = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PREFILL_DENSE_BANKS"]
-            ?? "gdn_in,gdn_out,qsa_q,qsa_o"
+            ?? "gdn_in,gdn_out,qsa_q,qsa_o,ple_key,ple_value,qsa_k,qsa_v"
         let names = raw.lowercased().split(separator: ",").map {
             $0.trimmingCharacters(in: .whitespaces)
         }
@@ -133,6 +141,15 @@ enum Qwen4ExpPrefillDense {
             let small = smallInputGroups && kind == .gdnIn && rows <= 8 * sm
             let sg = kind.k == 2048 && !small ? 4 : 2
             if rows % (sm * sg) == 0 {
+                if kind.runs > 1 {
+                    return directRuns(
+                        [x, expanded], template: [
+                            ("T", x.dtype), ("K", kind.k), ("N", kind.n),
+                            ("SM", sm), ("SN", 32), ("SG", sg), ("RUNS", kind.runs),
+                        ], grid: (32 * sg * (kind.n / 32), rows / (sm * sg), 1),
+                        threadGroup: (32 * sg, 1, 1), outputShapes: [[rows, kind.n]],
+                        outputDTypes: [x.dtype])[0]
+                }
                 if qsaBandsEnabled, kind == .qsaO || (kind == .qsaQ && !qsaWideBand) {
                     return directBanded(
                         [x, expanded], template: [
@@ -174,7 +191,7 @@ enum Qwen4ExpPrefillDense {
 
     // MARK: Load
 
-    static func prepare(gdn: [Qwen35GatedDeltaNet], attention: [Qwen4ExpAttention]) {
+    static func prepare(gdn: [Qwen35GatedDeltaNet], attention: [Qwen4ExpAttention], ple: [Qwen4ExpPLELayer] = []) {
         guard active else { return }
         let start = DispatchTime.now().uptimeNanoseconds
         // The fused in-projection is private to its layer: a call of
@@ -196,6 +213,14 @@ enum Qwen4ExpPrefillDense {
         jobs += gdn.map { (.gdnOut, $0.outProj) }
         jobs += attention.map { (.qsaQ, $0.qProj) }
         jobs += attention.map { (.qsaO, $0.oProj) }
+        if ["1", "on", "true"].contains(Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PREFILL_DENSE_PLE"] ?? "") {
+            jobs += ple.map { (.pleKey, $0.keyProj) }
+            jobs += ple.map { (.pleValue, $0.valueProj) }
+        }
+        if Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PREFILL_DENSE_KV") {
+            jobs += attention.map { (.qsaK, $0.kProj) }
+            jobs += attention.map { (.qsaV, $0.vProj) }
+        }
 
         var next = [ObjectIdentifier: Bank]()
         var byKind = [Kind: [(Linear, QuantizedLinear)]]()
@@ -210,6 +235,17 @@ enum Qwen4ExpPrefillDense {
         var chosenVariant = [Kind: Variant]()
         for kind in Kind.allCases {
             guard let list = byKind[kind], !list.isEmpty else { continue }
+            if kind.residentOnly {
+                for (linear, q) in list {
+                    if let expanded = predecode(kind, q, linear: linear) {
+                        next[ObjectIdentifier(linear)] = (kind, q, .stock, expanded, nil)
+                        same[kind, default: 0] += 1
+                    } else {
+                        different[kind, default: 0] += 1
+                    }
+                }
+                continue
+            }
             let picked = selectVariant(kind: kind, banks: list)
             chosenVariant[kind] = picked
             for (linear, q) in list {
@@ -399,6 +435,29 @@ enum Qwen4ExpPrefillDense {
     private static let direct = MLXFast.metalKernel(
         name: "qwen4_prompt_dense_direct", inputNames: ["x", "w"], outputNames: ["y"],
         source: directSource, header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n",
+        ensureRowContiguous: true)
+
+    // The same tile with K in RUNS equal runs, each summed from zero and added in order: MLX's split product and its sum in one launch.
+    // Without its two anchors in `directSource` it is that launch, whose bits differ, and the check at load keeps MLX's.
+    private static let directRuns = MLXFast.metalKernel(
+        name: "qwen4_prompt_dense_runs", inputNames: ["x", "w"], outputNames: ["y"],
+        source: directSource.replacingOccurrences(of: """
+            tile.clear();
+            #pragma clang loop unroll_count(4)
+            for (uint off=0; off<uint(K); off+=16u) {
+            """, with: """
+            NAXTile<float, SM / 16, SN / 16> sum;
+            sum.clear();
+            for (uint run=0; run<uint(RUNS); run++) {
+            tile.clear();
+            #pragma clang loop unroll_count(4)
+            for (uint off=run*(uint(K)/RUNS); off<(run+1)*(uint(K)/RUNS); off+=16u) {
+            """).replacingOccurrences(of: "tile.store(y+m0*N+n0,N);", with: """
+            _Pragma("clang loop unroll(full)") for (int f=0; f<(SM/16)*(SN/16); f++) sum.val_frags[f] += tile.val_frags[f];
+            }
+            sum.store(y+m0*N+n0,N);
+            """),
+        header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n",
         ensureRowContiguous: true)
 
     // Preserve the flat BF16 weights and K loop. Only the order of output tiles changes:
@@ -899,6 +958,7 @@ extension Qwen4ExpTextModel {
         guard Qwen4ExpPrefillDense.active else { return }
         Qwen4ExpPrefillDense.prepare(
             gdn: model.layers.compactMap(\.linearAttn),
-            attention: model.layers.compactMap(\.selfAttn))
+            attention: model.layers.compactMap(\.selfAttn),
+            ple: model.layers.compactMap(\.ple))
     }
 }
