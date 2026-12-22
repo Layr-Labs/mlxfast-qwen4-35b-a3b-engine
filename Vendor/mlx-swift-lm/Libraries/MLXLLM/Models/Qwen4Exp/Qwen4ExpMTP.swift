@@ -4991,14 +4991,27 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
             requestState: requestState, width: width, remaining: remaining, stopTokens: stopTokens,
             bonus: nil,
             choices: { copy, drafts in
-                let long = Qwen4ExpMTPContextCopy.maximumMatch, margin = Self.wideSeamMargin
-                windows = (Qwen4ExpCopyPrefix.openingLeadAhead == 4
-                    ? copy.openingWindowsNearby(drafts: drafts, width: width, minLength: long, margin: margin, most: most)
-                    : copy.openingWindows(drafts: drafts, width: width, minLength: long, margin: margin, most: most)
+                windows = copy.openingWindows(
+                    drafts: drafts, width: width, minLength: Qwen4ExpMTPContextCopy.maximumMatch,
+                    margin: Self.wideSeamMargin, most: most
                 ).filter { !$0.contains(where: stopTokens.contains) }
             })
-        if windows.isEmpty { Qwen4ExpCopyPrefix.recordOpeningLead(.notLaid) }
         return windows
+    }
+
+    /// `DARKBLOOM_QWEN4_MTP_OPENING_LEAD_OMISSION=0`: the opening's lead is built for the plain continuation alone.
+    static let openingLeadOmission = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_OPENING_LEAD_OMISSION")
+
+    package func predictWindowsAfterOmission(
+        requestState: any CBv2MTPRequestState, width: Int, stopTokens: Set<Int>
+    ) -> [[Int]] {
+        guard Self.openingLeadOmission, Self.omitCopyToken, width <= Self.postBreakMaximumWidth,
+            let state = requestState as? RequestState, !state.isReleased,
+            state.delayedPrime, state.delayedCurrent != nil, state.delayedWindows.isEmpty,
+            let copy = state.contextCopy, copy.count == state.committedHostEnd
+        else { return [] }
+        return copy.windowsAfterOmission(drafts: state.roundCopy, width: width, margin: Self.wideSeamMargin)
+            .filter { !$0.contains(where: stopTokens.contains) }
     }
 
     /// `bonus`: the opening's bonus, read. Only the projected opening takes it:
@@ -5086,8 +5099,6 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
             !next.contains(where: stopTokens.contains)
         else { return nil }
         if projectedOpening {
-            // `predictOpeningLeadWindows` names this window too, and others beside it.
-            guard Qwen4ExpCopyPrefix.openingLeadAhead != 4 else { return nil }
             // Validate the current drafts, the predicted bonus and the entire next
             // window against the same seam. Adoption still requires the real tokens.
             guard seamOpens, let source = copy.unambiguousOpening(

@@ -291,6 +291,37 @@ final class Qwen4ExpMTPContextCopy {
         return tokens[(at + 1)...(at + depth)].map(Int.init)
     }
 
+    /// The windows `continuationAfterOmission` names behind an opening whose `drafts` hold, before its bonus is known: `width`
+    /// source tokens from each of the `realignWindow` tokens on that follow the plain continuation, where that token as the bonus
+    /// would name its place. Read under that rule's own conditions, one opening earlier.
+    func windowsAfterOmission(drafts: [Int], width: Int, margin: Int) -> [[Int]] {
+        guard quiet == 0, width > Self.minimumCopy, margin >= 0,
+            Self.resumeEnabled, Self.generalResumeEnabled, Self.realignEnabled,
+            Self.realignLongEnabled, Self.localResume,
+            let anchor = lastLongAnchor, anchor.length == Self.maximumMatch,
+            anchor.targetEnd == tokens.count - 1, anchor.sourceEnd >= Self.maximumMatch - 1
+        else { return [] }
+        let first = anchor.sourceEnd + drafts.count + 1
+        let last = first + Self.realignWindow
+        guard last + width < anchor.targetEnd,
+            tokens[(anchor.sourceEnd + 1) ..< first].elementsEqual(drafts, by: { Int($0) == $1 })
+        else { return [] }
+        var source = anchor.sourceEnd
+        var target = anchor.targetEnd
+        while source >= 0, tokens[source] == tokens[target] {
+            source -= 1
+            target -= 1
+        }
+        guard anchor.targetEnd - target >= Self.realignLongMinMatch else { return [] }
+        let near = tokens[max(0, first - Self.realignWindow) ... last]
+        return ((first + 1) ... last).compactMap { at in
+            guard at + width + 1 + margin <= target,
+                near.lazy.filter({ $0 == self.tokens[at] }).count == 1
+            else { return nil }
+            return tokens[at ..< at + width].map(Int.init)
+        }
+    }
+
     /// Only a verbatim match ending at the current carry counts, never a resume's credit.
     func continuousSource(depth: Int) -> ArraySlice<Int32>? {
         guard let a = lastLongAnchor, a.targetEnd == tokens.count - 1,
@@ -455,64 +486,6 @@ final class Qwen4ExpMTPContextCopy {
             windows.append(tokens[(end + 1 + depth) ... (end + lookahead)].map(Int.init))
         }
         return windows
-    }
-
-    /// `openingWindows`, and those with which the copy can go on where the bonus is not its source's next token but stands near it:
-    /// up to `realignWindow` tokens further on (`continuationAfterOmission`, `realignedProposal`), or as far back as a realigned copy
-    /// still counts as a long one at once (`noteRealigned`). Each has the room `openingWindows` asks for.
-    /// One window for each first token, the likeliest first: the source's next token; a token that stands only once nearby and ahead,
-    /// which the omission rule takes without the head; the other sources' next tokens; then a token with several places, where the
-    /// head decides, at the nearest place ahead, or else the nearest one behind. Of places that the same token follows too the head
-    /// can only mean the nearest one, so the others are none.
-    func openingWindowsNearby(drafts: [Int], width: Int, minLength: Int, margin: Int, most: Int) -> [[Int]] {
-        let straight = openingWindows(drafts: drafts, width: width, minLength: minLength, margin: margin, most: most)
-        guard !straight.isEmpty, Self.realignEnabled, Self.realignLongEnabled, Self.resumeEnabled, Self.generalResumeEnabled,
-            let source = openingSource(drafts: drafts, minLength: minLength)
-        else { return straight }
-        let tail = tokens.count - 1
-        let next = source.end + 1 + drafts.count
-        // How far on a window may start before it comes too close to the start of the repeat.
-        let room = (tail - source.end) - source.length - 2 - margin - drafts.count - width
-        guard room > 0, next + Self.realignWindow < tail else { return straight }
-        let ahead = (next + 1) ... (next + Self.realignWindow)
-        let behind = max(0, next - Self.realignWindow) ..< next
-        let back = max(0, next + Self.generalResumeTightSourceRange.lowerBound - 1) ..< next
-        let single = ahead.filter { place in
-            let token = tokens[place]
-            return token != tokens[next] && !tokens[behind].contains(token)
-                && tokens[ahead].reduce(0, { $0 + ($1 == token ? 1 : 0) }) == 1
-        }
-        func window(_ place: Int) -> [Int]? {
-            let nearer = (behind.lowerBound ... ahead.upperBound).contains { other in
-                tokens[other] == tokens[place] && tokens[other + 1] == tokens[place + 1]
-                    && (abs(other - next), other) < (abs(place - next), place)
-            }
-            return !nearer && place - next <= room ? tokens[place ..< place + width].map(Int.init) : nil
-        }
-        var candidates = [straight[0]]
-        candidates += single.compactMap(window)
-        candidates += straight.dropFirst()
-        candidates += ahead.compactMap(window)
-        candidates += back.reversed().compactMap(window)
-        var bonuses = Set<Int>()
-        return Array(candidates.filter { bonuses.insert($0[0]).inserted }.prefix(most))
-    }
-
-    /// The newest source of `minLength` tokens or more that continues with `drafts`: its last matched token, and the match's length.
-    private func openingSource(drafts: [Int], minLength: Int) -> (end: Int, length: Int)? {
-        let tail = tokens.count - 1
-        guard tail >= 2, let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])] else { return nil }
-        for raw in ends.reversed().lazy.filter({ Int($0) < tail }).prefix(Self.candidates) {
-            let end = Int(raw)
-            var length = 3
-            while end >= length && tokens[end - length] == tokens[tail - length] { length += 1 }
-            if length >= minLength, end + drafts.count < tail,
-                drafts.indices.allSatisfy({ Int(tokens[end + 1 + $0]) == drafts[$0] })
-            {
-                return (end, length)
-            }
-        }
-        return nil
     }
 
     /// Pre-carry mirror of `unambiguousOpening`: called at the end of prompt
