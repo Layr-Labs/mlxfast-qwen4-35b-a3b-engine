@@ -421,6 +421,9 @@ enum Qwen4ExpKernelChoice {
     /// Read after the bit comparison, like every pin.
     /// Kill: `DARKBLOOM_QWEN4_ROUND_PINS=0`.
     private static let roundCalibrated: [String: Bool] = [
+        // The shared expert's tiles beside the routed front, 24 and 32 rows. The race runs four independent layers and can't show
+        // that they fill the front's wait: forced on against off, a 24-row round took 0.4 ms less of 23.9 (1+1 loads).
+        "wide32 front sep_route_sh4 vs sep_route": true,
         "compact grouped vs stock front 24": false,
         "folded router rows 104": true,
         "folded router rows 128": true,

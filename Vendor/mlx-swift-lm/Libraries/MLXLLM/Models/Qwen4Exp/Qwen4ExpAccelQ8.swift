@@ -25,6 +25,7 @@
 // DARKBLOOM_QWEN4_SINGLE_DOT=0 leaves the two-product choice in place.
 // Its tile is 16x32 with one SIMD group; DARKBLOOM_QWEN4_WIDE_Q8_SINGLE_TILES (default 16x64x2 at 104, then 32x64x4 and 64x32x2) adds tiles, each
 // checked at load as the 16-row one is and raced against the winner so far; =0 keeps the 16-row tile alone.
+// The attention query at 104 rows chooses its tile once more with the keys beside it (`chooseQueryTile`).
 //
 // Buffers, W tokens, K inputs, N outputs (row-contiguous):
 //   rows:    x bf16 [1, W, K]
@@ -319,7 +320,16 @@ enum Qwen4ExpAccelQ8 {
     /// Load only: whether a sample runs the output projections on the matrix units, whatever serves.
     @TaskLocal private static var trialOut: Bool?
 
-    static func reset() { lock.withLock { sites.removeAll(); plans.removeAll(); partsServed.removeAll(); outServed.removeAll() } }
+    /// The single tiles of the attention query at 104 rows that passed the bit check, whichever won in `prepare`: `chooseQueryTile` times
+    /// them again with the keys beside the product, which changes the order. The projection alone is fastest as 32x64x4; from the layer's
+    /// input to its scores 64x32x2 takes 274 us, 32x64x4 281 and 16x32x1 294 (recorded inputs).
+    nonisolated(unsafe) private static var queryTiles = [Int: [Plan]]()
+    /// Load only: the place in `queryTiles` of the tile a sample runs, whatever serves.
+    @TaskLocal private static var trialTile: Int?
+
+    static func reset() {
+        lock.withLock { sites.removeAll(); plans.removeAll(); partsServed.removeAll(); outServed.removeAll(); queryTiles.removeAll() }
+    }
     static func serveParts(_ widths: Set<Int>) { lock.withLock { partsServed = widths } }
     static func plans(_ w: Int, k: Int, n: Int) -> Bool { lock.withLock { plans[[w, k, n]] != nil } }
 
@@ -332,6 +342,7 @@ enum Qwen4ExpAccelQ8 {
     static func serve(
         _ q: QuantizedLinear, _ biases: MLXArray, _ x: MLXArray, k: Int, n: Int, beside: Beside?
     ) -> (MLXArray, [MLXArray])? {
+        if let y = Qwen4ExpSettledQ8.serve(q, biases, x, k: k, n: n, beside: beside) { return y }
         if k == 4096, !(trialOut ?? lock.withLock { outServed.contains(x.dim(1)) }) { return nil }
         guard let (site, plan) = find(q, biases, x, k: k, n: n) else { return nil }
         guard let y = plan.together(x, site.table, beside) else { return nil }
@@ -343,8 +354,9 @@ enum Qwen4ExpAccelQ8 {
     static func apart(
         _ q: QuantizedLinear, _ biases: MLXArray, _ x: MLXArray, k: Int, n: Int, checking: Bool
     ) -> (parts: [MLXArray], late: Late?)? {
-        guard partsEnabled, n == 12_352, checking || lock.withLock({ partsServed.contains(x.dim(1)) }),
-            let (site, plan) = find(q, biases, x, k: k, n: n),
+        guard partsEnabled, n == 12_352, checking || lock.withLock({ partsServed.contains(x.dim(1)) }) else { return nil }
+        if let y = Qwen4ExpSettledQ8.apart(q, biases, x, k: k, n: n) { return (y.parts, lateEnabled ? y.late : nil) }
+        guard let (site, plan) = find(q, biases, x, k: k, n: n),
             let y = plan.apart(x, site.table, nil, lastFirst: !lateEnabled) else { return nil }
         Qwen4ExpServedLog.note(.q8, "matrix units, in parts", (k, n, x.dim(1)))
         return (y.parts, lateEnabled ? y.late : nil)
@@ -354,7 +366,9 @@ enum Qwen4ExpAccelQ8 {
     static func queryApart(
         _ q: QuantizedLinear, _ biases: MLXArray, _ x: MLXArray, k: Int, n: Int, beside: Beside
     ) -> (parts: [MLXArray], late: Late, beside: [MLXArray])? {
-        guard queryPartsEnabled, n == 8192, let (site, plan) = find(q, biases, x, k: k, n: n) else { return nil }
+        if trialTile == nil, let y = Qwen4ExpSettledQ8.queryApart(q, biases, x, k: k, n: n, beside: beside) { return y }
+        guard queryPartsEnabled, n == 8192, let (site, served) = find(q, biases, x, k: k, n: n) else { return nil }
+        let plan = trialTile.flatMap { i in lock.withLock { queryTiles[x.dim(1)]?[i] } } ?? served
         return plan.apart(x, site.table, beside, lastFirst: false)
     }
 
@@ -410,7 +424,7 @@ enum Qwen4ExpAccelQ8 {
             return made
         }
         guard let made, made.count == all.count else { return say("no table: a layer is outside the checked range") }
-        var kept = [[Int]: Plan]()
+        var kept = [[Int]: Plan](), exactTiles = [Int: [Plan]]()
         for w in widths where served.contains(w) {
             let alone = k == 4096   // the output projections: the single product or nothing
             if alone, !partWidths.contains(w) || !checkDirect || !checkedSixteen { continue }
@@ -556,6 +570,7 @@ enum Qwen4ExpAccelQ8 {
                     // race keeps 0.97 and 16 trials as before.
                     let wideTile = singleTiles.contains(slim) && w == 128 && ts == TileSpec(mt: 32, nt: 64, sg: 4)
                     let margin = ts == slim ? 0.987 : (wideTile ? 0.98 : 0.97)
+                    var exact = false
                     let faster = (try? withError { fault -> Bool in
                         guard try direct.placesAgree(xs[0], first.table) else { return false }
                         func parts(_ candidate: Plan, _ i: Int, _ x: MLXArray) -> [MLXArray] {
@@ -578,6 +593,7 @@ enum Qwen4ExpAccelQ8 {
                             try fault.check()
                             guard same.allSatisfy({ $0.item(Bool.self) }) else { return false }
                         }
+                        exact = true
                         return try Qwen4ExpKernelChoice.preferAlternative(
                             "wide Q8 direct \(w) \(k)x\(n) \(direct.label) vs \(prior.label)", outputs: 4 * plan.parts.count,
                             timeGraphConstruction: false, trials: ts == slim || wideTile ? 32 : 16,
@@ -589,6 +605,7 @@ enum Qwen4ExpAccelQ8 {
                         }
                     }) ?? false
                     if faster { winner = direct }
+                    if exact, single, w == 104, n == 8192 { exactTiles[w, default: []].append(direct) }
                 }
                 kept[[w, k, n]] = winner
                 say("W=\(w) \(three ? "three integers" : alone ? "single" : "mixed") \(winner.label) -> \(alone ? "bit-exact, to be timed" : "serves")")
@@ -597,7 +614,38 @@ enum Qwen4ExpAccelQ8 {
             }
         }
         guard !kept.isEmpty else { return }
-        lock.withLock { sites.merge(made) { $1 }; plans.merge(kept) { $1 } }
+        lock.withLock { sites.merge(made) { $1 }; plans.merge(kept) { $1 }; queryTiles.merge(exactTiles) { $1 } }
+    }
+
+    /// Load only. The tiles of the attention query at `w` against each other as a round runs them. `run` makes the query, the gate and
+    /// the keys of four layers in a chain. `check` compares what then serves on every layer; if it fails, the tile before serves again.
+    static func chooseQueryTile(_ w: Int, outputs: Int, check: () -> Bool, run: (Int) throws -> [MLXArray]) {
+        let (tiles, served) = lock.withLock { (queryTiles[w] ?? [], plans[[w, 2048, 8192]]) }
+        // Only among the single tiles: another winner of `prepare` stays.
+        guard let served, served.single, let before = tiles.firstIndex(where: { $0.label == served.label }) else { return }
+        var best = before
+        for i in tiles.indices where i != best {
+            let won = (try? withError { fault -> Bool in
+                let won = try Qwen4ExpKernelChoice.preferAlternative(
+                    "wide QSA tile \(w) \(tiles[i].label) vs \(tiles[best].label)", outputs: outputs, timeGraphConstruction: false,
+                    trials: 16, cutoff: 0.985
+                ) { alt, t in try $trialTile.withValue(alt ? i : best) { try run(t) } }
+                try fault.check()
+                return won
+            }) ?? false
+            if won { best = i }
+        }
+        var note = "as before"
+        if best != before {
+            lock.withLock { plans[[w, 2048, 8192]] = tiles[best] }
+            note = "bit-exact on every layer"
+            if !check() {
+                lock.withLock { plans[[w, 2048, 8192]] = served }
+                note = "\(tiles[best].label) MISMATCH"
+                best = before
+            }
+        }
+        FileHandle.standardError.write(Data("[qwen4-accel-q8] 2048x8192 W=\(w) beside the keys: \(tiles[best].label) serves, \(note)\n".utf8))
     }
 
     /// Load only. The output projections at `w` against the present kernel. `run` projects a step's results as a round does. Nothing runs
@@ -722,10 +770,10 @@ enum Qwen4ExpAccelQ8 {
         (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_Q8_SINGLE_EVEN"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
     static func wideSingleCutoff(w: Int, n: Int, tile: TileSpec?, prior: Plan, otherwise: Double = 0.97) -> Double {
         guard singleEven, w == 104, n == 12_352, prior.single else { return otherwise }
-        // The second case is akki-rock05's (4c99c0dd): the next wider tile on equal terms with the 16x64x2 one.
-        let even = (prior.label.hasPrefix("16x32s1") && tile == TileSpec(mt: 64, nt: 32, sg: 2))
-            || (prior.label.hasPrefix("16x64s2") && tile == TileSpec(mt: 32, nt: 64, sg: 4))
-        return even ? 1.0 : otherwise
+        if prior.label.hasPrefix("16x32s1"), tile == TileSpec(mt: 64, nt: 32, sg: 2) { return 1.0 }
+        if prior.label.hasPrefix("16x64s2"),
+            tile == TileSpec(mt: 32, nt: 64, sg: 4) || tile == TileSpec(mt: 64, nt: 32, sg: 2) { return 1.0 }
+        return otherwise
     }
     /// More tiles for the single product, `MTxNTxSG` apart by commas, each checked at load as the 16-row one and raced against the
     /// winner so far: `DARKBLOOM_QWEN4_WIDE_Q8_SINGLE_TILES=0` keeps the 16x32 tile alone.
@@ -862,7 +910,9 @@ enum Qwen4ExpAccelQ8 {
                 // banks share the row across four groups, smaller ones across two.
                 let large = n == 12352
                 let groups = pooled && !large ? 2 : 4
-                let columns = 512
+                let poolSpan = Int(Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_Q8_POOL_SPAN"] ?? "")
+                    .flatMap { $0 >= 128 && $0 <= 2048 && $0 % 128 == 0 ? $0 : nil } ?? 512
+                let columns = pooled ? poolSpan : 512
                 return ((pooled || strideList) ? strideKernel : listKernel).prepare(
                     template: [("K", k), ("N", part.count), ("W", w), ("LOW", part.low), ("SKIP", part.skip), ("GAP", part.gap),
                         ("TAKE", pooled ? 2 : 4), ("SGS", groups), ("SPAN", columns)],
