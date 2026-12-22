@@ -385,6 +385,10 @@ guard let wide = bank.wide[width] else { return nil }
 if let w32 = bank.split?.runWide32(mixed, bank.sources, seedTokens: Route.normalizedSeeds(seedTokens, rows: width)) {
 return (w32[0], w32[1], nil)
 }
+if let i8 = i8Screen(width) {
+let out = i8.run(mixed, bank.sources, seedTokens: seedTokens)
+if out.count == 3 { return (out[0], out[1], out[2]) }
+}
 guard let screen = wide.screen(mixed, launch: wide.runScan) else { return nil }
 let out = wide.run(screen, bank.sources, seedTokens: seedTokens)
 guard out.count == 3 else { return nil }
@@ -424,6 +428,7 @@ _ linear: Linear, limit: Int, splitBasis: () -> MLXArray? = { nil },
 full: @escaping (MLXArray) -> MLXArray
 ) {
 lock.withLock { checked = nil }
+Self.i8Reset()
 guard Self.enabled, Device.defaultDevice().deviceType == .gpu,
 let head = linear as? QuantizedLinear,
 ObjectIdentifier(type(of: head)) == ObjectIdentifier(QuantizedLinear.self),
@@ -2730,7 +2735,11 @@ concatenated(probes8[(g * planes) ..< ((g + 1) * planes)], axis: 1)
 let current: Bank = { var b = bank; b.wide = wide; return b }()
 let faster = groups > 0 && ((try? withError { error -> Bool in
 let r = try Qwen4ExpKernelChoice.preferAlternative(
-"plane head wide \(rows) direct vs \(rows % 32 == 0 ? "32-row slices" : "chunks")", outputs: 2, trials: 12, cutoff: 0.985
+// With an INT8 screen installed the 104-row direct launch is another kernel: its own (unpinned) label, so the FP4
+// pin ("plane head wide 104 direct vs chunks": false) does not decide for it. 64/96/128 keep their pinned labels:
+// an INT8 screen is installed only where it beat that same direct launch.
+"plane head wide \(rows) direct\(rows % 32 != 0 && i8Screen(rows) != nil ? " i8" : "") vs \(rows % 32 == 0 ? "32-row slices" : "chunks")",
+outputs: 2, trials: 12, cutoff: 0.985
 ) { alt, i in
 guard let r = serveWide(current, inputs[i % groups], seedTokens: nil, direct: alt) else { return [] }
 return [r.tokens, r.nonFinite]
@@ -2738,10 +2747,10 @@ return [r.tokens, r.nonFinite]
 try error.check()
 return r
 }) ?? false)
-if !faster { wide[rows] = nil }
+if !faster { wide[rows] = nil; i8Drop(rows) }
 let scanTag = rows > 32 ? " scan=\(scanWideLabel(rows))" : ""
 Qwen4ExpWideWindows.report(
-"plane head wide \(rows) serve", faster ? "direct\(scanTag)" : "slices")
+"plane head wide \(rows) serve", faster ? "direct\(scanTag)\(i8Screen(rows) != nil ? " i8" : "")" : "slices")
 }
 return wide
 }
@@ -2813,6 +2822,15 @@ out[rows] = wide
 let scanTag = rows > 32 ? " scan=\(scanWideLabel(rows))" : ""
 Qwen4ExpWideWindows.report(
 "plane head wide \(rows) (\(groups) groups)\(scanTag)", ok ? "bit-exact, used" : "MISMATCH, off")
+}
+if i8Enabled {
+let i8Widths = [128, 104] + (i8SmallEnabled ? [32, 24] : [])
+for rows in i8Widths {
+if let served = out[rows] {
+prepareI8(served, rows: rows, sources: sources, probes8: probes8, limit: limit, releaseIfEmpty: false)
+}
+}
+i8Lock.withLock { if i8Screens.isEmpty { i8Tables = nil } }
 }
 return out
 }
@@ -3493,4 +3511,438 @@ return bestLabel == initial ? nil : best
           flags_b[t - 4u] = int(state[32u + t]);
         }
         """
+}
+
+// MARK: INT8 x INT8 wide screen in eight column blocks
+// `DARKBLOOM_QWEN4_HEAD_INT8_SCREEN=1` on a machine with at least 96 GiB (`=force`: any machine, lab only; `=0`: off): W104 and W128
+// windows screen with INT8 x INT8 products of the head re-encoded per 4-row tile at load (+510.9 MB). The columns go through in eight blocks
+// of 256, each with its own scale per window row, so that a large channel costs precision in its own block only. Whole-number products
+// are exact in any order. A limit adds, block by block (Cauchy-Schwarz), what both re-encodings leave out, the FP32 combination, and the
+// rounding of the 6-bit head itself: the head adds each lane's inputs in bf16 before a bias is applied, and that rounding is measured
+// for every window and charged against the norm of the biases. The scan writes each tile's largest screened value and one limit per part
+// of 64 rows, from the largest norms in the part. The rescue opens the parts whose limit reaches the bar, tests their tiles one by one
+// with the tile's own norms, and scores the tiles that remain with the head's own arithmetic, so tokens and flags are the full head's.
+// Each width serves only after its tokens and flags equal the FP4 screen's on every probe and it wins a load race.
+extension Qwen4ExpPlaneHead {
+/// `DARKBLOOM_QWEN4_HEAD_INT8_SCREEN`, else `DARKBLOOM_QWEN4_PLANE_HEAD_I8`. `1`, `true`, `on`, `yes`: on, with at least 96 GiB;
+/// `force`: on any machine (lab); anything else: off. Neither set: `i8DefaultOn`, with at least 96 GiB.
+static let i8DefaultOn = true
+static let i8Mode: String = {
+    let read = { (k: String) in Qwen4ExpEnvironment.snapshot[k]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+    guard let v = read("DARKBLOOM_QWEN4_HEAD_INT8_SCREEN") ?? read("DARKBLOOM_QWEN4_PLANE_HEAD_I8") else { return i8DefaultOn ? "1" : "0" }
+    return ["1", "true", "on", "yes"].contains(v) ? "1" : (v == "force" ? v : "0")
+}()
+static let i8Enabled: Bool = i8Mode == "force"
+    || (i8Mode == "1" && ProcessInfo.processInfo.physicalMemory >= (96 << 30))
+/// Extend the INT8 output-head screen to 24-row opening and 32-row windows (0 extra weight bytes: reuses the packed table).
+/// Kill: `DARKBLOOM_QWEN4_HEAD_INT8_SCREEN_SMALL=0`.
+static let i8SmallEnabled = i8Enabled && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HEAD_INT8_SCREEN_SMALL")
+private struct WideI8 {
+/// Codes, tile scales, limits of what each block of a tile's rows leaves out, norms of their codes or biases, and the largest of both
+/// norms in each part of 64 rows.
+let tables: [MLXArray]
+let terms: MLXFast.MLXFastKernel.Launch
+let scan: MLXFast.MLXFastKernel.Launch
+/// The seeds and merge behind this screen. The seeds read one winner a part, so they are launched for this scan's own parts of
+/// 64 rows, not for those of the FP4 tile that won at load.
+let tail: Wide
+/// Opens parts, then tiles, then scores them.
+let rescue: MLXFast.MLXFastKernel.Launch
+/// Tokens, flags and the merged state, as `Wide.run`; empty when a launch did not return all its outputs.
+func run(_ mixed: MLXArray, _ sources: [MLXArray], seedTokens: MLXArray?) -> [MLXArray] {
+guard tables.count == 5, sources.count == 3 else { return [] }
+let p = terms([mixed])  // terms, codes, meta, block scales, what the codes and the lane sums leave out
+guard p.count == 5 else { return [] }
+let r = scan([p[1], p[2], tables[0], tables[1], tables[4], p[3], p[4]])  // largest values, seed tiles, part limits
+guard r.count == 3 else { return [] }
+let hint = seedTokens.flatMap { $0.dtype == .int32 && $0.size == tail.rows ? $0.reshaped([tail.rows]) : nil }
+let ids = Route.normalizedSeeds(hint, rows: tail.rows)
+guard let bar = tail.runSeeds([p[0], r[1], ids] + sources).first,
+let state = rescue([p[0], r[0], r[2], bar, p[2], p[4], tables[2], tables[3]] + sources).first
+else { return [] }
+let out = tail.merge([state])
+return out.count == 2 ? [out[0], out[1], state] : []
+}
+}
+private static let i8Lock = NSLock()
+nonisolated(unsafe) private static var i8Screens: [Int: WideI8] = [:]
+nonisolated(unsafe) private static var i8Tables: [MLXArray]? = nil
+private static func i8Screen(_ width: Int) -> WideI8? { i8Lock.withLock { i8Screens[width] } }
+/// The screens belong to the head and limit they were packed from: a new `prepare` starts without them.
+private static func i8Reset() { i8Lock.withLock { i8Screens = [:]; i8Tables = nil } }
+/// A width that lost its direct race serves slices or chunks and never reads its INT8 screen: drop the screen, and
+/// the packed head (+510.9 MB) with the last one.
+private static func i8Drop(_ width: Int) {
+i8Lock.withLock { if i8Screens.removeValue(forKey: width) != nil, i8Screens.isEmpty { i8Tables = nil } }
+}
+private static let i8PackKernel = MLXFast.metalKernel(
+name: "qwen4_plane_head_i8_pack", inputNames: ["w", "scales", "biases"],
+outputNames: ["w8", "tile_alpha", "rb", "cn"], source: """
+const uint lane = thread_position_in_threadgroup.x;
+const uint block = thread_position_in_threadgroup.y & 7u, sub = thread_position_in_threadgroup.y >> 3u;  // 32 SIMD groups: 4 rows x 8 blocks
+const uint tile = threadgroup_position_in_grid.z, row = tile * 4u + sub;
+threadgroup float tg_m[32], tg_r[32], tg_c[32];
+const device ushort* src = (const device ushort*)w + row * 768u + block * 96u + lane * 3u;
+const ulong bits = ulong(src[0]) | (ulong(src[1]) << 16) | (ulong(src[2]) << 32);
+const uint idx = row * 32u + block * 4u + (lane >> 3u);
+const float s_raw = float(scales[idx]), b_raw = float(biases[idx]);
+float wx[8];
+float lmax = 0.0f;
+for (uint i = 0; i < 8; ++i) {
+  const uint q = uint(bits >> (6 * i)) & 63u;
+  wx[i] = float(q) * s_raw + b_raw;
+  lmax = metal::max(lmax, metal::abs(wx[i]));
+}
+lmax = simd_max(lmax);
+if (lane == 0u) tg_m[sub * 8u + block] = lmax;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+float am = tg_m[0];
+for (uint k = 1; k < 32; ++k) am = metal::max(am, tg_m[k]);
+const float alpha = am > 0.0f ? am / 127.0f : 1.0f;
+float rest = 0.0f, hi_sq = 0.0f, cc = 0.0f, size = 0.0f;
+const float bb = simd_sum(b_raw * b_raw);  // each bias times its lanes' sums: eight lanes a bias
+uint lo4 = 0u, hi4 = 0u;
+for (uint i = 0; i < 8; ++i) {
+  const float c = metal::clamp(metal::rint(wx[i] / alpha), -127.0f, 127.0f);
+  const float ap = alpha * c, d = wx[i] - ap;
+  rest += d * d;
+  hi_sq += ap * ap;
+  cc += c * c;
+  const float a2 = 63.0f * metal::abs(s_raw) + metal::abs(b_raw);
+  size += a2 * a2;
+  const uint byte = uint(int(c)) & 0xffu;
+  if (i < 4u) lo4 |= byte << (8u * i); else hi4 |= byte << (8u * (i - 4u));
+}
+*(device uint2*)(w8 + row * 2048u + block * 256u + lane * 8u) = uint2(lo4, hi4);
+if (lane == 0u && block == 0u && sub == 0u) tile_alpha[tile] = alpha;
+rest = simd_sum(rest);
+hi_sq = simd_sum(hi_sq);
+cc = simd_sum(cc);
+size = simd_sum(size);
+if (lane == 0u) {
+  const float hn = metal::sqrt(hi_sq);
+  tg_r[sub * 8u + block] = (metal::sqrt(rest) + hn * (0x1p-10f + 0x1p-19f) + metal::sqrt(size) * 0x1p-12f) * (1.0f + 0x1p-9f);
+  tg_c[sub * 8u + block] = metal::max(alpha * metal::sqrt(cc), metal::sqrt(bb)) * (1.0f + 0x1p-9f);
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (lane == 0u && sub == 0u) {
+  float r = tg_r[block], c = tg_c[block];
+  for (uint k = 1; k < 4; ++k) { r = metal::max(r, tg_r[k * 8u + block]); c = metal::max(c, tg_c[k * 8u + block]); }
+  rb[tile * 8u + block] = plane_half_up(r);
+  cn[tile * 8u + block] = plane_half_up(c);
+}
+""",
+header: headerV3, ensureRowContiguous: true)
+/// The largest `rb` and `cn` of each block over the 16 tiles of a part.
+private static let i8PartsKernel = MLXFast.metalKernel(
+name: "qwen4_plane_head_i8_parts", inputNames: ["rb", "cn"], outputNames: ["caps"], source: """
+const uint j = thread_position_in_grid.x, part = thread_position_in_grid.y;
+half most = 0.0h;
+for (uint i = 0; i < 16u; ++i) most = metal::max(most, j < 8u ? rb[(part * 16u + i) * 8u + j] : cn[(part * 16u + i) * 8u + j - 8u]);
+caps[part * 16u + j] = most;
+""",
+ensureRowContiguous: true)
+/// The FP4 screen's terms, with the window as INT8 codes in place of its FP16 copy. nil when that text has changed.
+/// `eps` holds, for each block, what the codes leave out plus the rounding of the head's bf16 lane sums (`lsum` against the FP32 sum).
+private static let i8TermsKernel: MLXFast.MLXFastKernel? = Qwen4ExpWideWindows.edited(termsPair8NAXSource, [
+("const device T* xsrc = (t < 4u) ? a : b;", "const device T* xsrc = x;"),
+("const uint tl = t & 3u;", "const uint tl = t;"),
+("device half4* hx = (device half4*)(scan_x + (t * 8u + block) * 256u);", ""),
+("const device float4* cs4 = (const device float4*)(col_s + block * 256u + lane * 8u);", ""),
+("hx[2u * lane] = half4((va * inv) * cs4[0]);", ""),
+("hx[2u * lane + 1u] = half4((vb * inv) * cs4[1]);", i8Codes),
+]).map {
+MLXFast.metalKernel(
+name: "qwen4_plane_terms_i8", inputNames: ["x"], outputNames: ["terms", "scan_x", "meta", "sx", "eps"],
+source: $0, header: headerV3, ensureRowContiguous: true)
+}
+private static let i8Codes = """
+const float4 a0=va*inv, a1=vb*inv;
+const float4 m=metal::max(abs(a0),abs(a1));
+const float hi=simd_max(max(max(m.x,m.y),max(m.z,m.w)));
+const float sig=hi>0.0f ? hi/127.0f : 1.0f;
+float4 q0=clamp(rint(a0/sig),-127.f,127.f), q1=clamp(rint(a1/sig),-127.f,127.f);
+if (!isfinite(hi) || !isfinite(inv) || sig==0.0f) { q0=float4(0); q1=float4(0); }
+device char4* dest=(device char4*)(scan_x+(8u*t+block)*256u+lane*8u);
+dest[0]=char4(q0); dest[1]=char4(q1);
+float4 e0=a0-sig*q0, e1=a1-sig*q1;
+const float ld=(lsum-((va.x+va.y+va.z+va.w)+(vb.x+vb.y+vb.z+vb.w)))*inv;
+const float err2=simd_sum(dot(e0,e0)+dot(e1,e1)), ld2=simd_sum(ld*ld);
+if (lane==0) {
+ sx[8u*t+block]=sig;
+ eps[8u*t+block]=(sqrt(err2)+sqrt(ld2))*(1.f+0x1p-9f)+1.e-7f;
+}
+"""
+private static let i8Keys = """
+// Upward: half(v) or the next half above it.
+inline half v4_up(float v) {
+  half h = half(v);
+  if (float(h) < v) h = as_type<half>(ushort(h < 0.0h ? as_type<ushort>(h) - 1 : (as_type<ushort>(h) & 0x7fffu) + 1));
+  return h;
+}
+// bf16 rounded up, as the ordered key of `plane_key`, and back.
+inline uint v4_key_up(float v) { const uint u = as_type<uint>(v); return plane_key(as_type<bfloat>(ushort((u & 0x80000000u) ? u >> 16u : (u + 0xffffu) >> 16u))); }
+inline float v4_value(uint key) { return float(as_type<bfloat>(ushort((key & 0x8000u) ? key ^ 0x8000u : ~key))); }
+
+"""
+private static let i8ScanKernel = MLXFast.metalKernel(
+name: "qwen4_plane_head_scan_wide_i8",
+inputNames: ["scan_x", "meta", "w_i8", "alpha", "caps", "sx", "eps"],
+outputNames: ["raw", "part_best", "plim"], source: """
+const uint tg = threadgroup_position_in_grid.z, row0 = tg * 64u;
+constexpr auto desc = matmul2d_descriptor(WD, 64, 256, false, true, false,
+    matmul2d_descriptor::mode::multiply);
+matmul2d<desc, execution_simdgroups<SG>> op;
+typedef extents<int32_t, 2048, dynamic_extent> wext;
+tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> X(const_cast<device int8_t*>(scan_x), dextents<int32_t, 2>(2048, WD));
+tensor<device int8_t, wext, tensor_inline> W(const_cast<device int8_t*>(w_i8), wext(N_ROWS));
+auto mW0 = W.slice(0, int(row0));
+auto acc = op.template get_destination_cooperative_tensor<decltype(X), decltype(mW0), int>();
+constexpr uint CAP = (((uint(WD) + 31u) & ~31u) * 2u) / uint(SG);  // SG SGs x 32 lanes over a padded WD x 64 tile
+constexpr uint C = CAP / 4u;
+// Four neighbouring rows of one tile for one window position sit together in a lane. Checked here: if not, the part opens every tile.
+float4 accf[C];
+_Pragma("clang loop unroll(full)")
+for (uint16_t c = 0; c < uint16_t(C); ++c) accf[c] = 0.0f;
+for (int b = 0; b < 8; ++b) {
+  auto xb = X.slice(b * 256, 0);
+  auto wb = W.slice(b * 256, int(row0));
+  auto part = op.template get_destination_cooperative_tensor<decltype(xb), decltype(wb), int>();
+  op.run(xb, wb, part);
+  _Pragma("clang loop unroll(full)")
+  for (uint16_t c = 0; c < uint16_t(C); ++c) {
+    if (4 * c + 3 < part.get_capacity() && part.is_valid_element(4 * c)) {
+      const uint m = uint(part.get_multidimensional_index(4 * c)[1]);
+      accf[c] = fma(float4(int4(part[4 * c], part[4 * c + 1], part[4 * c + 2], part[4 * c + 3])), sx[min(m, uint(WD - 1)) * 8u + uint(b)], accf[c]);
+    }
+  }
+}
+threadgroup atomic_uint tg_row[WD], tg_bad[1];
+const uint tid = thread_position_in_threadgroup.x;
+if (tid < uint(WD)) atomic_store_explicit(&tg_row[tid], 0u, memory_order_relaxed);
+if (tid == 0u) atomic_store_explicit(&tg_bad[0], 0u, memory_order_relaxed);
+threadgroup_barrier(mem_flags::mem_threadgroup);
+bool placed = (uint(acc.get_capacity()) & 3u) == 0u;
+_Pragma("clang loop unroll(full)")
+for (uint16_t c = 0; c < uint16_t(C); ++c) {
+  if (4 * c + 3 < acc.get_capacity()) {
+    const bool own = acc.is_valid_element(4 * c);
+    const auto p = acc.get_multidimensional_index(4 * c);
+    const uint n = uint(p[0]), m = uint(p[1]), tile = (row0 + n) >> 2u;
+    placed = placed && (!own || (n & 3u) == 0u);
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t j = 1; j < 4; ++j) {
+      const auto o = acc.get_multidimensional_index(4 * c + j);
+      placed = placed && acc.is_valid_element(4 * c + j) == own && (!own || (uint(o[0]) == n + j && uint(o[1]) == m));
+    }
+    if (own && m < uint(WD) && tile * 4u < uint(LIMIT)) {
+      const float v = alpha[tile] * metal::max(metal::max(accf[c].x, accf[c].y), metal::max(accf[c].z, accf[c].w));
+      raw[((m >> 3u) * uint(LT) + tile) * 8u + (m & 7u)] = v4_up(v);
+      atomic_fetch_max_explicit(&tg_row[m], (v4_key_up(v) << 16) | (65535u - tile), memory_order_relaxed);
+    }
+  }
+}
+for (uint16_t j = uint16_t(CAP); j < acc.get_capacity(); ++j) placed = placed && !acc.is_valid_element(j);
+if (!placed) atomic_store_explicit(&tg_bad[0], 1u, memory_order_relaxed);
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (tid < uint(WD)) {
+  const uint t = tid, word = atomic_load_explicit(&tg_row[t], memory_order_relaxed), at = ((t >> 3u) * uint(PC) + tg) * 8u + (t & 7u);
+  const device float4* mt = (const device float4*)(meta + t * 16u);
+  const device float4* et = (const device float4*)(eps + t * 8u);
+  const device half4* fc = (const device half4*)(caps + tg * 16u);
+  const float norm_t = meta[t * 16u + 8u], v = v4_value(word >> 16u);
+  uint kr = 0xffffu, sr = 0u;
+  if (atomic_load_explicit(&tg_bad[0], memory_order_relaxed) == 0u && isfinite(norm_t) && isfinite(v)) {
+    const float err = 0x1p-19f + metal::abs(v) * 0x1p-20f
+      + (dot(float4(fc[0]), mt[0]) + dot(float4(fc[1]), mt[1]) + dot(float4(fc[2]), et[0]) + dot(float4(fc[3]), et[1])) * (1.0f + 0x1p-18f);
+    kr = plane_key(bfloat((v + err) * norm_t));
+    sr = plane_key(bfloat(v * norm_t));
+  }
+  plim[at] = ushort(kr);
+  part_best[at] = (sr << 16) | (word != 0u ? word & 65535u : 65535u - tg * 16u);  // never a tile past the end, whatever the layout
+}
+""",
+header: headerPair8NAX + i8Keys, ensureRowContiguous: true)
+/// The paired rescue behind the INT8 scan, one group per eight positions and 32 parts. nil when the shipped text has changed.
+private static let i8RescueKernel: MLXFast.MLXFastKernel? = Qwen4ExpWideWindows.edited(widePairRescueBody, [
+("""
+const uint first = threadgroup_position_in_grid.z * 32u;
+uint wanted = 0u;
+if ((first + lane) * 4u < uint(LIMIT)) {
+  for (int t = 0; t < TC; ++t) {
+    if (uint(limits[(first + lane) * uint(TC) + uint(t)]) >= seeds[t]) wanted |= 1u << t;
+  }
+}
+uint hits = simd_or(wanted != 0u ? 1u << lane : 0u);
+if (hits == 0u) return;
+""", """
+const uint base = threadgroup_position_in_grid.z * 32u;
+// One lane a part of 64 rows: the positions whose limit for the part reaches their bar, and those that open it whole.
+uint near = 0u, whole = 0u;
+if (base + lane < uint(PC)) {
+  for (int t = 0; t < TC; ++t) {
+    const uint key = uint(parts[(base + lane) * uint(TC) + uint(t)]);
+    if (key >= seeds[t]) near |= 1u << t;
+    if (key == 0xffffu) whole |= 1u << t;
+  }
+}
+const uint some = simd_or(near != 0u ? 1u << lane : 0u);
+uint twos = (some | (some >> 1u)) & 0x55555555u, k2_rank = 0u;
+while (twos != 0u) {
+// Two parts, one lane a tile: the tile's own bound on its largest value.
+const uint two = ctz(twos), first = (base + two) * 16u;
+twos &= twos - 1u;
+const ushort from = ushort(two + (lane >> 4u));
+uint left = simd_shuffle(near, from), wanted = left & simd_shuffle(whole, from);
+if ((first + lane) * 4u < uint(LIMIT)) {
+  left &= ~wanted;
+  while (left != 0u) {
+    const uint t = ctz(left), at = plane * 8u + t;
+    left &= left - 1u;
+    const device float4* mt = (const device float4*)(meta + at * 16u);
+    const device float4* et = (const device float4*)(eps + at * 8u);
+    const device half4* r4 = (const device half4*)(rb + (first + lane) * 8u);
+    const device half4* c4 = (const device half4*)(cn + (first + lane) * 8u);
+    const float v = float(tops[(first + lane) * uint(TC) + t]);
+    const float err = 0x1p-19f + metal::abs(v) * 0x1p-20f
+      + (dot(float4(r4[0]), mt[0]) + dot(float4(r4[1]), mt[1]) + dot(float4(c4[0]), et[0]) + dot(float4(c4[1]), et[1])) * (1.0f + 0x1p-18f);
+    if (plane_key(bfloat((v + err) * meta[at * 16u + 8u])) >= seeds[t]) wanted |= 1u << t;
+  }
+} else {
+  wanted = 0u;
+}
+uint hits = simd_or(wanted != 0u ? 1u << lane : 0u);
+if (hits == 0u) continue;
+"""),
+("uint k2_rank = 0u;\nwhile (hits != 0u) {", "while (hits != 0u) {"),
+]).map {
+MLXFast.metalKernel(
+name: "qwen4_plane_rescue_i8_parts",
+inputNames: ["all_terms", "raw", "plim", "bars", "meta", "eps", "rb", "cn", "w", "scales", "biases"],
+outputNames: ["states"], source: """
+const uint plane = threadgroup_position_in_grid.y;
+auto terms = all_terms + plane * 8u * 8u * 288u;
+auto tops = raw + plane * 8u * uint(LT);
+auto parts = plim + plane * 8u * uint(PC);
+auto seeds = bars + plane * 8u;
+auto state = states + plane * 41u;
+
+""" + $0 + "\n}", header: headerV3 + widePairRescueHeader + "\n", ensureRowContiguous: true, atomicOutputs: true)
+}
+/// The INT8 re-encode of the head rows (once per process), then the screen for `rows`: installed only where its
+/// tokens and flags equal the FP4 screen's on every probe window and it wins `plane head wide <rows> i8 vs fp4`.
+private static func prepareI8(
+    _ wide: Wide, rows: Int, sources: [MLXArray], probes8: [MLXArray], limit: Int, releaseIfEmpty: Bool = true
+) {
+let allowedWidth = rows == 104 || rows == 128 || (i8SmallEnabled && (rows == 24 || rows == 32))
+guard i8Enabled, allowedWidth, sources.count == 3, Self.tiles % 16 == 0, (limit + 63) / 64 <= Self.tiles / 16,
+let i8TermsKernel, let i8RescueKernel else { return }
+let tables: [MLXArray]? = i8Lock.withLock { i8Tables } ?? (try? withError { error -> [MLXArray]? in
+guard Memory.activeMemory + Self.n * 2048 + (16 << 30)
+    < min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory)) else { return nil }
+var t = i8PackKernel(
+sources, grid: (32, 32, Self.tiles), threadGroup: (32, 32, 1),
+outputShapes: [[Self.n, 2048], [Self.tiles], [Self.tiles, 8], [Self.tiles, 8]],
+outputDTypes: [.int8, .float32, .float16, .float16])
+guard t.count == 4 else { return nil }
+t += i8PartsKernel(
+[t[2], t[3]], grid: (16, Self.tiles / 16, 1), threadGroup: (16, 1, 1),
+outputShapes: [[Self.tiles / 16, 16]], outputDTypes: [.float16])
+try error.check()
+try checkedEval(t)
+return t.count == 5 ? t : nil
+} ?? nil)
+guard let tables else {
+Qwen4ExpWideWindows.report("plane head wide \(rows) i8", "off: memory or pack")
+return
+}
+i8Lock.withLock { i8Tables = tables }
+let pc = (limit + 63) / 64, limTiles = max(Self.tiles, pc * 16)
+let own = wideSeedsRescueLaunches(rows: rows, limit: limit, pc: pc, limTiles: limTiles, grouped: true)
+let i8Terms = i8TermsKernel.prepare(template: [("T", DType.bfloat16)], grid: (256, rows, 1), threadGroup: (256, 1, 1),
+    outputShapes: [[rows, 8, 288], [rows, 2048], [rows, 16], [rows, 8], [rows, 8]],
+    outputDTypes: [.float32, .int8, .float32, .float32, .float32])
+let i8Tail = Wide(
+    pair8: wide.pair8, terms: wide.terms, scan: wide.scan, runScan: wide.runScan,
+    runSeeds: own.seeds, rescue: own.rescue, merge: wide.merge, rows: rows)
+let i8Rescue = i8RescueKernel.prepare(
+    template: [("T", DType.bfloat16), ("TC", 8), ("LIMIT", limit), ("LT", limTiles), ("PC", pc)],
+    grid: (32, 4 * (rows / 8), (pc + 31) / 32), threadGroup: (32, 4, 1),
+    outputShapes: [[rows / 8, 41]], outputDTypes: [.uint32], initValue: 0)
+func makeScreen(sg: Int) -> WideI8 {
+    WideI8(
+        tables: tables,
+        terms: i8Terms,
+        scan: i8ScanKernel.prepare(
+            template: [("LIMIT", limit), ("N_ROWS", Self.n), ("WD", rows), ("LT", limTiles), ("PC", pc), ("SG", sg)],
+            grid: (32 * sg, 1, pc), threadGroup: (32 * sg, 1, 1),
+            outputShapes: [[rows / 8, limTiles, 8], [rows / 8, pc, 8], [rows / 8, pc, 8]], outputDTypes: [.float16, .uint32, .uint16]),
+        tail: i8Tail,
+        rescue: i8Rescue)
+}
+let planes = rows / 8
+var inputs = (0 ..< (probes8.count / planes)).map { g in
+concatenated(probes8[(g * planes) ..< ((g + 1) * planes)], axis: 1)
+}
+// As for the FP4 screen: the last `planes` probes too, so that the noise, zero and non-finite windows are checked at
+// 128 rows as well. The race below reads the first three groups only.
+if probes8.count % planes != 0, probes8.count >= planes {
+inputs.append(concatenated(probes8[(probes8.count - planes)...], axis: 1))
+}
+let candidateSGs = rows <= 32 ? [4, 8] : [8]
+var exactScreens = [(sg: Int, screen: WideI8)]()
+if !inputs.isEmpty {
+    for sg in candidateSGs {
+        let candidate = makeScreen(sg: sg)
+        let ok = (try? withError { error -> Bool in
+            for x in inputs {
+                guard let a = wide.screen(x, launch: wide.runScan) else { return false }
+                let ra = wide.run(a, sources, seedTokens: nil), rb = candidate.run(x, sources, seedTokens: nil)
+                guard ra.count == 3, rb.count == 3 else { return false }
+                try error.check()
+                guard try Qwen4ExpWideWindows.bitEqual([ra[0], ra[1]], [rb[0], rb[1]]) else { return false }
+            }
+            return true
+        }) ?? false
+        if ok { exactScreens.append((sg, candidate)) }
+    }
+}
+guard var best = exactScreens.first else {
+    if releaseIfEmpty { i8Lock.withLock { if i8Screens.isEmpty { i8Tables = nil } } }
+    Qwen4ExpWideWindows.report("plane head wide \(rows) i8", "MISMATCH, off")
+    return
+}
+for challenger in exactScreens.dropFirst() {
+    let beats = (try? withError { error -> Bool in
+        let r = try Qwen4ExpKernelChoice.preferAlternative(
+            "plane head wide \(rows) i8 sg\(challenger.sg) vs sg\(best.sg)", outputs: 2, trials: 12, cutoff: 0.99
+        ) { alt, i in
+            let x = inputs[i % inputs.count]
+            let out = (alt ? challenger.screen : best.screen).run(x, sources, seedTokens: nil)
+            return out.count == 3 ? [out[0], out[1]] : []
+        }
+        try error.check()
+        return r
+    }) ?? false
+    if beats { best = challenger }
+}
+let i8 = best.screen
+let faster = (try? withError { error -> Bool in
+let r = try Qwen4ExpKernelChoice.preferAlternative(
+"plane head wide \(rows) i8 vs fp4", outputs: 2, trials: 12, cutoff: 0.985
+) { alt, i in
+let x = inputs[i % inputs.count]
+let out = alt ? i8.run(x, sources, seedTokens: nil)
+    : (wide.screen(x, launch: wide.runScan).map { wide.run($0, sources, seedTokens: nil) } ?? [])
+return out.count == 3 ? [out[0], out[1]] : []
+}
+try error.check()
+return r
+}) ?? false
+// The packed head (+510.9 MB) stays only while some width serves from it.
+i8Lock.withLock { if faster { i8Screens[rows] = i8 } else if releaseIfEmpty && i8Screens.isEmpty { i8Tables = nil } }
+let sgNote = rows <= 32 ? " sg\(best.sg)" : ""
+Qwen4ExpWideWindows.report(
+"plane head wide \(rows) i8\(sgNote)", faster ? "bit-exact, used" : "bit-exact, slower, off")
+}
 }

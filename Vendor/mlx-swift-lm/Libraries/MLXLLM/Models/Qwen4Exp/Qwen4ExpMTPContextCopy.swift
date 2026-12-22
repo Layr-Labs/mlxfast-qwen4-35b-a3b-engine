@@ -177,6 +177,78 @@ final class Qwen4ExpMTPContextCopy {
     static let localResume = !off("DARKBLOOM_QWEN4_MTP_LOCAL_RESUME")
     private var lastConfirmedResumeStart = Int.min / 2
 
+    /// Infer a repeated deletion only from the prefix already committed
+    /// in this request. Two separated omissions of the very same sequence
+    /// must be bracketed by verbatim matches. No token is committed here.
+    func repeatedOmission(depth: Int, margin: Int) -> [Int]? {
+        let tail = tokens.count - 1
+        guard depth > 0, margin >= 0, quiet == 0, tail >= Self.maximumMatch,
+            let span = seam(), span.left >= depth + margin,
+            let hits = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])],
+            hits.count <= Self.candidates
+        else { return nil }
+        var source = span.end + 1, destination = tail + 1
+        let start = source
+        while source > 0 && tokens[source - 1] == tokens[destination - 1] {
+            source -= 1
+            destination -= 1
+        }
+        let run = start - source
+        let side = 8
+        guard run >= Self.maximumMatch, source >= 2 * (side + 2) else { return nil }
+        // Reject a second plausible source, even with identical short context.
+        for h in hits {
+            let q = Int(h)
+            if q == span.end || q >= tail || q + 1 < Self.maximumMatch { continue }
+            if tokens[(q + 1 - Self.maximumMatch)...q].elementsEqual(tokens[(tail + 1 - Self.maximumMatch)...tail]) { return nil }
+        }
+        var distance = 0
+        for d in 2 ... min(16, source - side) {
+            guard tokens[(source - d - side)..<(source - d)].elementsEqual(tokens[(destination - side)..<destination]) else { continue }
+            if distance != 0 { return nil }
+            distance = d
+        }
+        guard distance > 0 else { return nil }
+        let mark = tokens[(source - distance)..<source]
+        // Reject a self-overlap and a marker kept intact in the matched run.
+        for n in 1 ..< distance where mark.prefix(n).elementsEqual(mark.suffix(n)) {
+            if n > 1 { return nil }
+        }
+        func begins(_ i: Int) -> Bool {
+            tokens[i] == mark.first && tokens[i..<(i + distance)].elementsEqual(mark)
+        }
+        var left = source - distance, right = destination
+        while left > 0 && tokens[left - 1] == tokens[right - 1] {
+            left -= 1
+            right -= 1
+        }
+        guard left >= distance + side, begins(left - distance),
+            tokens[(left - distance - side)..<(left - distance)].elementsEqual(tokens[(right - side)..<right])
+        else { return nil }
+        // Neither of the two intervening exact runs may contain a
+        // counterexample. The old source ends before the repeated text.
+        for i in left ..< source - distance where begins(i) { return nil }
+        for i in source ..< start where begins(i) { return nil }
+        let limit = min(span.end + 1 + span.left - margin, right - side - margin)
+        guard limit - start >= depth + distance else { return nil }
+        var cursor = start
+        var out = [Int]()
+        out.reserveCapacity(depth)
+        var skipped = false
+        while out.count < depth {
+            guard cursor < limit else { return nil }
+            if cursor <= limit - distance, begins(cursor) {
+                guard !skipped, out.count >= side, out.count + side <= depth else { return nil }
+                skipped = true
+                cursor += distance
+            } else {
+                out.append(Int(tokens[cursor]))
+                cursor += 1
+            }
+        }
+        return skipped ? out : nil
+    }
+
     /// After a long verbatim copy, an edit can skip a short run in
     /// the source. Require one match for the actual new carry within
     /// the existing realignment window and an unambiguous source.
@@ -239,7 +311,7 @@ final class Qwen4ExpMTPContextCopy {
     /// A fallback only for the first opening. Do not extend past the
     /// beginning of the repeat. Disagreeing raw matches are ambiguous.
     func unambiguousOpening(
-        minLength: Int, lookahead: Int, margin: Int, requiredRun: Int = 0
+        minLength: Int, lookahead: Int, margin: Int, requiredRun: Int = 0, prefixRun: Int? = nil, prospective: Bool = false
     ) -> ArraySlice<Int32>? {
         let tail = tokens.count - 1
         guard quiet == 0, minLength >= Self.enterMatch, tail >= minLength, lookahead > 0,
@@ -255,8 +327,20 @@ final class Qwen4ExpMTPContextCopy {
             var length = 3
             while end >= length && tokens[end - length] == tokens[tail - length] { length += 1 }
             guard length >= minLength else { continue }
-            guard length >= requiredRun, (tail - end) - length - 2 >= lookahead + margin else {
+            // Only shorten the evidence requirement for a verbatim match to
+            // the entire prefix (allow for a single beginning-of-sequence token).
+            // Every alternative must independently meet its requirement.
+            let atStart = end + 1 - length <= 1
+            let need = atStart ? min(requiredRun, prefixRun ?? requiredRun) : requiredRun
+            guard length >= need, (tail - end) - length - 2 >= lookahead + margin else {
                 return nil
+            }
+            if !prospective, length < requiredRun {
+                guard let prior = unambiguousOpeningPreCarry(
+                    minLength: max(Self.enterMatch, minLength - 1), lookahead: lookahead + 1,
+                    margin: margin, requiredRun: max(1, requiredRun - 1),
+                    prefixRun: max(1, need - 1), withoutLast: true),
+                    prior.startIndex == end else { return nil }
             }
             let next = tokens[(end + 1)...(end + lookahead)]
             if let selected, !selected.elementsEqual(next) { return nil }
@@ -344,9 +428,9 @@ final class Qwen4ExpMTPContextCopy {
     /// 6-gram starting at `selected.startIndex + 1` (`end + 2`), so any prompt
     /// whose post-carry `unambiguousOpening` succeeds is guaranteed to pass.
     func unambiguousOpeningPreCarry(
-        minLength: Int, lookahead: Int, margin: Int, requiredRun: Int = 0
+        minLength: Int, lookahead: Int, margin: Int, requiredRun: Int = 0, prefixRun: Int? = nil, withoutLast: Bool = false
     ) -> ArraySlice<Int32>? {
-        let tail = tokens.count - 1
+        let tail = tokens.count - (withoutLast ? 2 : 1)
         guard quiet == 0, minLength >= Self.enterMatch, tail >= minLength, lookahead > 0,
             margin >= 0, let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])]
         else { return nil }
@@ -360,7 +444,12 @@ final class Qwen4ExpMTPContextCopy {
             var length = 3
             while end >= length && tokens[end - length] == tokens[tail - length] { length += 1 }
             guard length >= minLength else { continue }
-            guard length >= requiredRun, (tail - end) - length - 2 >= lookahead + margin else {
+            // Only shorten the evidence requirement for a verbatim match to
+            // the entire prefix (allow for a single beginning-of-sequence token).
+            // Every alternative must independently meet its requirement.
+            let atStart = end + 1 - length <= 1
+            let need = atStart ? min(requiredRun, prefixRun ?? requiredRun) : requiredRun
+            guard length >= need, (tail - end) - length - 2 >= lookahead + margin else {
                 return nil
             }
             let next = tokens[(end + 1)...(end + lookahead)]
@@ -375,7 +464,7 @@ final class Qwen4ExpMTPContextCopy {
             var occurrences = 0
             for raw in matches {
                 let end = Int(raw)
-                guard end + 3 < tokens.count else { continue }
+                guard end + 3 <= tail else { continue }
                 if tokens[end + 1] == tokens[start + 3],
                     tokens[end + 2] == tokens[start + 4], tokens[end + 3] == tokens[start + 5]
                 {
