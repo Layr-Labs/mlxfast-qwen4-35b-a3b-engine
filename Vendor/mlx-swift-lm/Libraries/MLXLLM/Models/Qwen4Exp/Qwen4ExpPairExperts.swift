@@ -1016,6 +1016,7 @@ extension Qwen4ExpPairExperts {
             if var matrix = plan.matrix {
                 let g = banks.gate, u = banks.up
                 matrix.bound = matrix.lookup([g.weight, g.scales, g.biases, u.weight, u.scales, u.biases])
+                matrix.settledBound = matrix.settled?.table(g.weight, g.scales, g.biases)
                 plan.matrix = matrix
             }
             front = plan
@@ -1025,6 +1026,7 @@ extension Qwen4ExpPairExperts {
             matrix.bound = matrix.lookup(d.weight, d.scales, d.biases)
             tail?.matrix = matrix
         }
+        if let settled = tail?.settled { tail?.settledBound = settled.table([banks.down.weight, banks.down.scales, banks.down.biases]) }
         return TracePlans(front: front, tail: tail)
     }
 
@@ -1092,6 +1094,7 @@ extension Qwen4ExpPairExperts {
         var rowTiles: Qwen4ExpWideGroupFront.RowTiles?
         var accelTables: Qwen4ExpAccelFront.Tables?
         var accelTailTables: Qwen4ExpAccelTail.Tables?
+        var settledGateUpTables: Qwen4ExpSettledGateUp.Table?
         var packedDown: Qwen4ExpWideGroupTail.DownPairs?
         let experts = model.layers.map(\.mlp)
         let frontBank = Qwen4ExpWideWindow.MatrixBank.sharedBank(experts, down: false)
@@ -1245,11 +1248,21 @@ extension Qwen4ExpPairExperts {
                         let own = Qwen4ExpAccelFront.tailCut == Qwen4ExpAccelFront.frontCut
                             ? nil : Qwen4ExpAccelFront.routeLaunch(rows: rows, Qwen4ExpAccelFront.tailCut)
                         Qwen4ExpWideGroupTail.accelerate(experts, rows: rows, cut: own ?? route, tables: &accelTailTables)
+                        Qwen4ExpWideGroupTail.settle(experts, rows: rows, cut: own ?? route)
                         if Qwen4ExpWideGroupTail.served(rows: rows)?.accel != nil { Qwen4ExpWideGroupFront.setTailRoute(own, rows: rows) }
+                        Qwen4ExpWideGroupFront.settleShared(experts, rows: rows, tables: &settledGateUpTables)
                     }
                     if Qwen4ExpWideGroupFront.served(rows: rows) != nil {
                         for l in model.layers { l.wideExperts.reset(windows: n) }
                         var groupedOK = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
+                        if !groupedOK, Qwen4ExpWideGroupFront.dropSettledShared(rows: rows) {
+                            for l in model.layers { l.wideExperts.reset(windows: n) }
+                            groupedOK = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
+                        }
+                        if !groupedOK, Qwen4ExpWideGroupTail.dropSettled(rows: rows) {
+                            for l in model.layers { l.wideExperts.reset(windows: n) }
+                            groupedOK = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
+                        }
                         if !groupedOK, Qwen4ExpWideGroupTail.dropAccel(rows: rows) {
                             Qwen4ExpWideGroupFront.setTailRoute(nil, rows: rows)
                             for l in model.layers { l.wideExperts.reset(windows: n) }

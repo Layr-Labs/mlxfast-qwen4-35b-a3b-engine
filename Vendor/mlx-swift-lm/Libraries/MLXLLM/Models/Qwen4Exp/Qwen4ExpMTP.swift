@@ -4982,31 +4982,12 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
             bonus: bonus)
     }
 
-    package func predictOpeningLeadWindows(
-        requestState: any CBv2MTPRequestState, width: Int, remaining: Int,
-        stopTokens: Set<Int>, most: Int
-    ) -> [[Int]] {
-        var windows = [[Int]]()
-        _ = wideLeadWindow(
-            requestState: requestState, width: width, remaining: remaining, stopTokens: stopTokens,
-            bonus: nil,
-            choices: { copy, drafts in
-                windows = copy.openingWindows(
-                    drafts: drafts, width: width, minLength: Qwen4ExpMTPContextCopy.maximumMatch,
-                    margin: Self.wideSeamMargin, most: most
-                ).filter { !$0.contains(where: stopTokens.contains) }
-            })
-        return windows
-    }
-
     /// `bonus`: the opening's bonus, read. Only the projected opening takes it:
     /// its window is then named from the sources that continue with the drafts
-    /// and that bonus, all of which must agree. `choices`: called instead of naming
-    /// one window where that opening's next round would be `width` wide.
+    /// and that bonus, all of which must agree.
     private func wideLeadWindow(
         requestState: any CBv2MTPRequestState, width: Int, remaining: Int,
-        stopTokens: Set<Int>, bonus: Int?,
-        choices: ((Qwen4ExpMTPContextCopy, [Int]) -> Void)? = nil
+        stopTokens: Set<Int>, bonus: Int?
     ) -> [Int]? {
         guard Qwen4ExpCopyPrefix.wideLeadLayers > 0 else { return nil }
         guard CBv2CopiedWide.widths.contains(width), remaining >= width,
@@ -5067,10 +5048,6 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
             state.copyPrefixMissCooldown,
             state.postBreakCleanWindows, state.postBreakWideBurst, state.postBreakBurstsCompleted
         ) = saved
-        if let choices {
-            if projectedOpening, opens, seamOpens { choices(copy, state.roundCopy) }
-            return nil
-        }
         if let bonus {
             guard projectedOpening, opens, seamOpens,
                 let window = copy.openingWindow(

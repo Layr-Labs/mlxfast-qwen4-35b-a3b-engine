@@ -2191,21 +2191,6 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         array.dtype == dtype ? array : array.asType(dtype)
     }
 
-    /// The gate `[1, L, H, D]` of the prompt attention that follows (`CBv2Qwen4PromptAttention`); set for one call and taken after it.
-    private var promptGate: MLXArray?
-    private var promptGated = false
-
-    /// `updateAndAttend` with the attention's output gate offered to the one-launch prompt attention. True: the output is gated.
-    public func updateAndAttend(
-        queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float, promptGate gate: MLXArray
-    ) -> (output: MLXArray, gated: Bool) {
-        promptGate = CBv2Qwen4PromptAttention.isServed ? gate : nil
-        promptGated = false
-        let output = updateAndAttend(queries: queries, keys: keys, values: values, scale: scale, sinks: nil)
-        defer { (promptGate, promptGated) = (nil, false) }
-        return (output, promptGated)
-    }
-
     /// Per-request SDPA over the assembled chunk view, in QUERY BLOCKS
     /// (WS-0.2p).
     ///
@@ -2268,15 +2253,6 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         {
             return MLXFast.scaledDotProductAttention(
                 queries: queries, keys: k, values: v, scale: scale, mask: .causal, sinks: sinks)
-        }
-
-        // A whole prompt window without history: products, softmax and gate in one launch.
-        if startOffset == 0, historyCount == 0, sinks == nil, boundSpanContext == nil, attentionSoftcap == nil, !kind.isBidirectional,
-            kind.attention == .full, kind.qwen4IndexerCompressRatio != nil,
-            let whole = CBv2Qwen4PromptAttention.attend(queries: queries, keys: k, values: v, gate: promptGate, scale: scale)
-        {
-            promptGated = promptGate != nil
-            return whole
         }
 
         // Absolute positions: the queries are the trailing `l` key columns.

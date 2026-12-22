@@ -48,6 +48,9 @@ enum Qwen4ExpWideGroupTail {
         var pairsUnshifted: Launch? = nil
         /// The routed projection with tiles on the matrix units; needs the front's cut.
         var accel: Qwen4ExpAccelTail.Plan? = nil
+        /// The shared projection on the matrix units too (`Qwen4ExpSettledShared`), beside the routed one at 128 rows.
+        var settled: Qwen4ExpSettledShared.Plan? = nil
+        var settledBound: [MLXArray]? = nil
     }
 
     // Store the same two output rows for a lane next to one another.
@@ -325,12 +328,16 @@ enum Qwen4ExpWideGroupTail {
             } else {
                 metadata = Array(a[7 ..< 7 + routedCount])
             }
-            let ys = l.matrix == nil && l.sharedReduce == nil
+            let ys = l.matrix == nil && l.sharedReduce == nil && l.settled == nil
                 ? sharedProj([a[0], a[1], a[2], a[3]]) : nil
             let yp: [MLXArray]
             // The shared expert's activations are packed beside the front's last launch, not beside the packets.
             var ready: [MLXArray]?, xr = a[4]
-            if l.accel != nil, routed != nil, routedCount == 1, let matrix = l.matrix, Qwen4ExpWideGroupFront.sharedPlace(rows: l.rows) != .graph {
+            if let settled = l.settled {
+                guard let packed = settled.pack(depends(input: a[0], dependencies: [xr])) else { return nil }
+                ready = packed
+                xr = depends(input: xr, dependencies: [packed[0]])
+            } else if l.accel != nil, routed != nil, routedCount == 1, let matrix = l.matrix, Qwen4ExpWideGroupFront.sharedPlace(rows: l.rows) != .graph {
                 let packed = matrix.prep([depends(input: a[0], dependencies: [xr])])
                 guard packed.count == 2 else { return nil }
                 ready = packed
@@ -350,6 +357,11 @@ enum Qwen4ExpWideGroupTail {
                         + [a[7 + routedCount], r[0], r[1], r[2]])
             }
             guard yp.count == 1 else { return nil }
+            if let settled = l.settled, let ready {
+                let late = depends(inputs: ready, dependencies: [yp[0]]), gate = a[8 + routedCount]
+                guard let shared = settled.project(late, [a[1], a[2], a[3]], bound: l.settledBound) else { return nil }
+                return (l.matrix.map { $0.sum([yp[0], gate, shared]) } ?? l.reduce([yp[0], shared, gate])).first
+            }
             if let matrix = l.matrix {
                 return matrix.apply(a, yp[0], a[8 + routedCount], packed: ready)
             }
@@ -914,6 +926,68 @@ enum Qwen4ExpWideGroupTail {
         }
         if let made { lock.withLock { selected[rows] = made } }
         report(rows, "matrix units: \(note)")
+    }
+
+    /// The shared projection on the matrix units, after the rest of the tail is chosen: alone against the engine's order (`sharedProj`) on every
+    /// layer, then whole tails against the one chosen so far, then a race of those two, since only there it runs beside the routed one.
+    /// `cut`: the front's cut into tiles.
+    static func settle(_ blocks: [Qwen35SparseMoeBlock], rows: Int, cut: Launch) {
+        guard Qwen4ExpSettledShared.enabled, rows == Qwen4ExpSettledShared.width, let prior = served(rows: rows), let sharedProj = prior.sharedProj,
+            prior.form == 1, prior.accel != nil else { return }
+        guard Qwen4ExpAccelQ8.nearest32 else { return Qwen4ExpSettledShared.say("the matrix units do not round to nearest") }
+        let layers = blocks.compactMap { Qwen4ExpSettledGateUp.checked($0.sharedExpert.downProj, k: 512, n: 2048) }
+        let all = blocks.compactMap { bankInputs($0, form: 1) }
+        guard layers.count == blocks.count, all.count == blocks.count else { return Qwen4ExpSettledShared.say("a layer has another shape or range") }
+        var note = "a launch failed"
+        let made = try? withError { fault -> Launches? in
+            guard let table = try Qwen4ExpSettledShared.pack(layers) else { note = "no room"; return nil }
+            try fault.check()
+            guard let plan = try Qwen4ExpSettledShared.plan(layers: layers, tables: table, present: { x, bank in sharedProj([x] + bank).first })
+            else { note = "a layer differs"; return nil }
+            try fault.check()
+            var candidate = prior
+            candidate.settled = plan
+            var cases = [([MLXArray], Qwen4ExpAccelFront.Routed)]()
+            for i in 0 ..< 8 {
+                let a = tailInputs(all[(2 * i + 1) * all.count / 16], rows: rows, route: .uneven, seed: 0x4754_7801 + 2 * i, scale: 0.25)
+                guard let r = Qwen4ExpAccelFront.routed(cut, a[5]) else { note = "no cut"; return nil }
+                try checkedEval(a + r.all + r.left + [r.tiles32, r.tiles16, r.count, r.place])
+                guard let want = run(prior, a, packets: r.all, routed: r), let got = run(candidate, a, packets: r.all, routed: r),
+                    try Qwen4ExpExpertFront.matches([want], [got]) else { note = "a whole tail differs"; return nil }
+                cases.append((a, r))
+            }
+            // One after another, as in a round: a run takes a zero from the output of the run before it.
+            let zero = MLXArray(Float(0)).asType(.bfloat16)
+            var last: MLXArray?
+            let won = try Qwen4ExpSettledShared.mode == "force" || Qwen4ExpKernelChoice.preferAlternative(
+                "settled shared down \(rows)", outputs: 1, timeGraphConstruction: false, trials: 24, cutoff: 0.993
+            ) { alt, i in
+                let r = cases[i % cases.count].1
+                var a = cases[i % cases.count].0
+                if i > 0, let last {
+                    a[0] = a[0] + last
+                    a[4] = a[4] + last
+                }
+                guard let y = run(alt ? candidate : prior, a, packets: r.all, routed: r) else { return [] }
+                last = y[0, 0] * zero
+                return [y]
+            }
+            try fault.check()
+            note = "bit-exact on \(layers.count) layers, \(won ? "selected" : "slower")"
+            return won ? candidate : nil
+        }
+        if let made = made ?? nil { lock.withLock { selected[rows] = made } }
+        Qwen4ExpSettledShared.say("W=\(rows): \(note)")
+    }
+
+    /// Back to the shared projection chosen before. True if that changed anything.
+    static func dropSettled(rows: Int) -> Bool {
+        lock.withLock {
+            guard selected[rows]?.settled != nil else { return false }
+            selected[rows]?.settled = nil
+            Qwen4ExpSettledShared.say("W=\(rows): dropped, a whole block differs")
+            return true
+        }
     }
 
     // Retain each slot in top-k order, rounding the running sum at

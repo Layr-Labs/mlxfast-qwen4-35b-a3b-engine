@@ -1248,7 +1248,6 @@ extension CBv2MTPSpeculativeVerifyPrefix {
     package var wideRows: Int { 0 }
     package var aheadRoots: [MLXArray] { [] }
     package var stageRoots: [[MLXArray]] { [] }
-    package func settle(bonus: Int) -> Bool { expectedTokens.first == bonus }
     package var pairLead: (any CBv2MTPSpeculativeVerifyPrefix)? {
         get { nil }
         set {}
@@ -1274,9 +1273,6 @@ package protocol CBv2MTPSpeculativeVerifyPrefix: AnyObject {
     /// last the host starts first, one layer at a time.
     var aheadRoots: [MLXArray] { get }
     var stageRoots: [[MLXArray]] { get }
-    /// The bonus of the round before, read: whether this window starts with it. A lead built for several windows becomes the one
-    /// that does, which is the one the GPU ran.
-    func settle(bonus: Int) -> Bool
     /// On a paired window: the pair lead that follows it. Handed on only when
     /// this window is adopted, so it is dropped together with it.
     var pairLead: (any CBv2MTPSpeculativeVerifyPrefix)? { get set }
@@ -1336,30 +1332,9 @@ package protocol CBv2MTPCopyPrefixTargetProviding: AnyObject {
         sortMinimumAssignments: Int?,
         after: MLXArray
     ) -> (any CBv2MTPSpeculativeVerifyPrefix)?
-    /// How many windows a lead behind an opening may be built for before the opening's bonus is known (0: no such lead).
-    var cbv2MTPOpeningLeadChoices: Int { get }
-    /// `cbv2BuildMTPWideLead` for one of `windows`, each with another first token: the GPU takes the one that starts with
-    /// `after`'s last token. If none does, it runs one of them and `settle` refuses.
-    func cbv2BuildMTPOpeningLead(
-        requestID: CBv2RequestID,
-        windows: [[Int]],
-        expectedPosition: Int,
-        detachedEvaluation: CBv2RecurrentStateEvaluation,
-        sortMinimumAssignments: Int?,
-        after: MLXArray
-    ) -> (any CBv2MTPSpeculativeVerifyPrefix)?
 }
 
 extension CBv2MTPCopyPrefixTargetProviding {
-    package var cbv2MTPOpeningLeadChoices: Int { 0 }
-    package func cbv2BuildMTPOpeningLead(
-        requestID: CBv2RequestID,
-        windows: [[Int]],
-        expectedPosition: Int,
-        detachedEvaluation: CBv2RecurrentStateEvaluation,
-        sortMinimumAssignments: Int?,
-        after: MLXArray
-    ) -> (any CBv2MTPSpeculativeVerifyPrefix)? { nil }
     package var cbv2MTPCopyPrefixStateIndices: [Int] { [0, 1] }
     package var cbv2MTPCopyPrefixAttends: Bool { false }
     package var cbv2MTPPairLeadLayers: Int { 0 }
@@ -1448,12 +1423,6 @@ package protocol CBv2MTPCopyPrefixPredicting: AnyObject {
         stopTokens: Set<Int>, bonus: Int
     ) -> [Int]?
 
-    /// The windows that call may name, before the bonus is known: one for each bonus the long sources offer, at most `most`.
-    func predictOpeningLeadWindows(
-        requestState: any CBv2MTPRequestState, width: Int, remaining: Int,
-        stopTokens: Set<Int>, most: Int
-    ) -> [[Int]]
-
     /// A wide lead was staged / adopted. One never adopted ends wide leads for
     /// the request (one strike); no other state changes.
     func noteWideLeadStaged(requestState: any CBv2MTPRequestState)
@@ -1465,10 +1434,6 @@ extension CBv2MTPCopyPrefixPredicting {
         requestState: any CBv2MTPRequestState, width: Int, remaining: Int,
         stopTokens: Set<Int>, bonus: Int
     ) -> [Int]? { nil }
-    package func predictOpeningLeadWindows(
-        requestState: any CBv2MTPRequestState, width: Int, remaining: Int,
-        stopTokens: Set<Int>, most: Int
-    ) -> [[Int]] { [] }
     package func predictCopyVerifyWindow(
         requestState: any CBv2MTPRequestState, depth: Int, ahead: Int
     ) -> [Int]? {

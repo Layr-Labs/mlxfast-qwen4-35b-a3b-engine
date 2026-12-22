@@ -2314,7 +2314,9 @@ ensureRowContiguous: true)
         if (lane == 0u) {
           const float hnorm = metal::sqrt(hi_sq);
           // 2^-17 of `size` is 128 roundings in FP32; the exact row and the norm have at most 67 one after another.
-          // The scan's own sums and halves are paid for by the 2^-10 of `hnorm`.
+          // The scan's own sums and normal halves are paid for by the 2^-10 of `hnorm`. Subnormal halves of x lose a fixed amount
+          // instead: the 1e-5 in the terms and the scan's 2^-19 pay for it where a block's bound is at least 0.048 of its codes'
+          // norm. The smallest in this checkpoint is 0.127.
           const float bound = (metal::sqrt(rest) + hnorm * (0x1p-10f + 0x1p-19f)
               + metal::sqrt(size) * 0x1p-17f) * (1.0f + 0x1p-9f);
           // Never below a twelfth of the norm of the lanes' biases: the terms' `lost` rests on it.
@@ -3702,8 +3704,8 @@ inline uint v4_key_up(float v) { const uint u = as_type<uint>(v); return plane_k
 inline float v4_value(uint key) { return float(as_type<bfloat>(ushort((key & 0x8000u) ? key ^ 0x8000u : ~key))); }
 
 """
-/// From `15b2940f` (akki-rock05): four SIMD groups form a part at 128 rows too, the loop over the blocks unrolled. Races against the eight.
-/// Not at 104 rows, where it takes 1.39 of their time. `DARKBLOOM_QWEN4_HEAD_INT8_SCREEN_FOUR=0`: no.
+/// From `15b2940f` (akki-rock05): four SIMD groups form a part at 104 and 128 rows too, the loop over the blocks unrolled. Races against the
+/// eight. `DARKBLOOM_QWEN4_HEAD_INT8_SCREEN_FOUR=0`: no.
 private static let i8FourEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HEAD_INT8_SCREEN_FOUR")
 private static let i8ScanKernel = i8Scan(unrolled: false), i8ScanUnrolledKernel = i8Scan(unrolled: true)
 private static func i8Scan(unrolled: Bool) -> MLXFast.MLXFastKernel {
@@ -3915,7 +3917,7 @@ concatenated(probes8[(g * planes) ..< ((g + 1) * planes)], axis: 1)
 if probes8.count % planes != 0, probes8.count >= planes {
 inputs.append(concatenated(probes8[(probes8.count - planes)...], axis: 1))
 }
-let candidateSGs = rows <= 32 ? [4, 8] : (i8FourEnabled && rows == 128 ? [8, 4] : [8])
+let candidateSGs = rows <= 32 ? [4, 8] : (i8FourEnabled ? [8, 4] : [8])
 var exactScreens = [(sg: Int, screen: WideI8)]()
 if !inputs.isEmpty {
     for sg in candidateSGs {

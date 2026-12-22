@@ -174,10 +174,6 @@ enum Qwen4ExpKernelChoice {
         "settled query 128": true,
         "wide QSA accel 104 keys": false,
         "wide QSA accel 128 keys": false,
-        // From `f205f1dc` (bellum19): only the key fragments let the query and its gate serve apart, and in two of six loads there they lost
-        // the race on the median. In our loads they always won it.
-        "wide QSA accel 104 key fragments": true,
-        "wide QSA accel 128 key fragments": true,
         "expert front separate vs folded rows=4": true,
         "expert front deduplicated vs separate rows=4": false,
         "expert front words vs separate rows=4": false,
@@ -192,6 +188,8 @@ enum Qwen4ExpKernelChoice {
         "expert tail parallelR2 vs split rows=2": true,
         "expert tail parallelR2 vs split rows=3": true,
         "expert tail parallelR2 vs split rows=4": true,
+        // Median ratio 1.008 over 61 loads (0.972 to 1.042). A stray win keeps a packed bank of 5.6 GiB and gains nothing.
+        "paired routed down rows 24": false,
         "mtp fuse inputs T=1": true,
         "mtp fuse inputs T=4": true,
         "assistant MoE separate vs folded rows=1": true,

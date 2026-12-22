@@ -2194,7 +2194,8 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
         }
         // Both from one settled product instead, where that is faster with the keys beside it.
         Qwen4ExpSettledQ8.prepareQueries(all.map { a in
-            (a.qProj, Dictionary(uniqueKeysWithValues: parts.compactMap { w in kept[w]?.keysBeside(a).map { (w, $0) } }))
+            (a.qProj, Dictionary(uniqueKeysWithValues: parts.compactMap { w in kept[w]?.keysBeside(a).map { (w, $0) } }),
+                [a.kProj, a.vProj, a.indexer.denseKeyOnlyLinear()].compactMap { $0 })
         })
         stateLock.withLock { splitQSA = kept; splitParts = parts }
     }
@@ -3520,28 +3521,33 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
             if ok { passed.insert(w) }
             FileHandle.standardError.write(Data(String(format: "[qwen4-wide-race] W=%d: %.3f vs w8 %.3f ms/tok (ratio=%.3f, cut=%.2f) -> %@\n", w, wPerTok, w8PerTok, ratio, raceCutoff, ok ? "ENABLED" : "REJECTED").utf8))
         }
-        // The short opening must save most of its eight rows, else the 32-row one is better.
+        // The short opening against the 32-row one. The paired race is from `5beb5660` (bellum19).
+        // `DARKBLOOM_QWEN4_OPENING_RACE_PAIRED=0`: the fastest passes above decide, cutoff 1.
         if let short = CBv2CopiedWide.opening, passed.contains(short), passed.contains(32) {
-            // From `f205f1dc` (bellum19). The two broad sweeps tested these widths in the same order.
-            // Alternate them directly and amortize the per-layer device waits.
-            func trial(_ w: Int) -> Double { timeWidth(w, batch: 4) + (sdpaAdd[w] ?? 0) }
-            var ratios = [Double]()
-            for i in 0 ..< 6 {
-                let a = trial(i.isMultiple(of: 2) ? short : 32)
-                let b = trial(i.isMultiple(of: 2) ? 32 : short)
-                let (small, large) = i.isMultiple(of: 2) ? (a, b) : (b, a)
-                ratios.append(large > 0 ? small / large : 9.9)
+            var ratio: Double = cost(32) > 0 ? cost(short) / cost(32) : 9.9
+            var cutoff = 1.0
+            if Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_OPENING_RACE_PAIRED") {
+                // The two broad sweeps tested these widths in the same order.
+                // Alternate them directly and amortize the per-layer device waits.
+                func trial(_ w: Int) -> Double { timeWidth(w, batch: 4) + (sdpaAdd[w] ?? 0) }
+                var ratios = [Double]()
+                for i in 0 ..< 6 {
+                    let a = trial(i.isMultiple(of: 2) ? short : 32)
+                    let b = trial(i.isMultiple(of: 2) ? 32 : short)
+                    let (small, large) = i.isMultiple(of: 2) ? (a, b) : (b, a)
+                    ratios.append(large > 0 ? small / large : 9.9)
+                }
+                ratio = ratios.sorted()[ratios.count / 2]
+                // A short opening leaves room for the accelerated 104-row continuation.
+                // The larger opening can only fit 96 rows at the same boundary. The
+                // broad timing sweep omits preparation shared by the 24/104 pair.
+                let fastContinuation = short == 24 && CBv2CopiedWide.alignBlock == 128
+                    && passed.contains(104)
+                    && Qwen4ExpWideGroupFront.served(rows: 104)?.accel != nil
+                    && Qwen4ExpWideGroupTail.served(rows: 104)?.accel != nil
+                    && Qwen4ExpAccelQ8.plans(104, k: 2048, n: 12_352)
+                cutoff = fastContinuation ? 1.0 : 0.90
             }
-            let ratio = ratios.sorted()[ratios.count / 2]
-            // A short opening leaves room for the accelerated 104-row continuation.
-            // The larger opening can only fit 96 rows at the same boundary. The
-            // broad timing sweep omits preparation shared by the 24/104 pair.
-            let fastContinuation = short == 24 && CBv2CopiedWide.alignBlock == 128
-                && passed.contains(104)
-                && Qwen4ExpWideGroupFront.served(rows: 104)?.accel != nil
-                && Qwen4ExpWideGroupTail.served(rows: 104)?.accel != nil
-                && Qwen4ExpAccelQ8.plans(104, k: 2048, n: 12_352)
-            let cutoff = fastContinuation ? 1.0 : 0.90
             if ratio > cutoff { passed.remove(short) }
             FileHandle.standardError.write(Data(String(format: "[qwen4-wide-race] opening %d vs 32 rows: ratio=%.3f -> %@ (cut=%.2f)\n", short, ratio, ratio > cutoff ? "32" : "used", cutoff).utf8))
         }
