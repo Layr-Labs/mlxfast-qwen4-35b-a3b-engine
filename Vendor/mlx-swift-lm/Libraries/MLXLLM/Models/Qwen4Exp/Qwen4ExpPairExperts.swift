@@ -1027,9 +1027,11 @@ extension Qwen4ExpPairExperts {
         var shared: [MLXArray]?
     }
 
-    static func plansForTrace(_ block: Qwen35SparseMoeBlock, rows: Int) -> TracePlans? {
+    static func plansForTrace(
+        _ block: Qwen35SparseMoeBlock, rows: Int, candidate: Qwen4ExpWideGroupFront.Launches? = nil
+    ) -> TracePlans? {
         guard let banks = ExpertBanks(block) else { return nil }
-        var front = Qwen4ExpWideGroupFront.served(rows: rows)
+        var front = candidate ?? Qwen4ExpWideGroupFront.served(rows: rows)
         var tail = Qwen4ExpWideGroupTail.served(rows: rows)
         if var plan = front {
             if let pair = plan.paired {
@@ -1040,6 +1042,10 @@ extension Qwen4ExpPairExperts {
             if let accel = plan.accel {
                 let routed = banks.routed.gateUp
                 plan.accel?.bound = accel.table(routed.weight, routed.scales, routed.biases)
+            }
+            if let replay = plan.replay {
+                let routed = banks.routed.gateUp
+                plan.replay?.bound = replay.bank(routed.weight, routed.scales, routed.biases)
             }
             if var matrix = plan.matrix {
                 let g = banks.gate, u = banks.up
@@ -1153,6 +1159,14 @@ extension Qwen4ExpPairExperts {
             }
         for n in [6, 8, 16, 24, 26, 32] where n <= wideWindows && CBv2CopiedWide.widths.contains(4 * n) {
             let rows = 4 * n
+            let replayWidth = Qwen4ExpReplayFront.widths.contains(rows)
+            var replayNote = "off, wide experts unavailable"
+            defer {
+                if replayWidth {
+                    let line = "[qwen4-wide-grouped-front] \(rows) rows: replay front: \(replayNote)\n"
+                    FileHandle.standardError.write(Data(line.utf8))
+                }
+            }
             let wideSB = alternate && Qwen4ExpAccelFront.widths.contains(rows)
                 ? Qwen4ExpExpertTail.wideWindowsLaunch(rows: rows, interleavedSB: true, compactSB: false, sb20i: false) : nil
             let tailSB20 = narrowSB20 && wideSB == nil
@@ -1292,10 +1306,35 @@ extension Qwen4ExpPairExperts {
                         Qwen4ExpWideGroupTail.accelerate(experts, rows: rows, cut: own ?? route, tables: &accelTailTables)
                         Qwen4ExpWideGroupTail.settleSlotSum(experts, rows: rows, cut: own ?? route, tables: &slotSumTables)
                         if Qwen4ExpWideGroupTail.served(rows: rows)?.accel != nil { Qwen4ExpWideGroupFront.setTailRoute(own, rows: rows) }
+                        Qwen4ExpWideGroupFront.closeOnTiles(experts, rows: rows)
+                        Qwen4ExpWideGroupFront.joinTailRows(experts, rows: rows)
+                    }
+                    // Only consider replay after both joins have been tested on the incumbent.
+                    if replayWidth {
+                        if Qwen4ExpReplayFront.enabled {
+                            replayNote = Qwen4ExpWideGroupFront.serveReplay(
+                                experts, rows: rows, panels: model.layers.map { $0.promptPanels.up },
+                                stock: { i, x, logits in
+                                    guard let banks = ExpertBanks(experts[i]) else { return nil }
+                                    return runWideFront(
+                                        sf, route: sr, sums: ss, sharedFour: ssh4, banks: banks, x: x, logits: logits)
+                                })
+                        } else {
+                            replayNote = "off, disabled by DARKBLOOM_QWEN4_WIDE_FRONT_REPLAY"
+                        }
                     }
                     if Qwen4ExpWideGroupFront.served(rows: rows) != nil {
                         for l in model.layers { l.wideExperts.reset(windows: n) }
                         var groupedOK = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
+                        if !groupedOK, Qwen4ExpWideGroupFront.dropReplay(rows: rows) {
+                            replayNote = "off, whole-block eager or compiled check failed"
+                            for l in model.layers { l.wideExperts.reset(windows: n) }
+                            groupedOK = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
+                        }
+                        if !groupedOK, Qwen4ExpWideGroupFront.dropJoinedRows(rows: rows) {
+                            for l in model.layers { l.wideExperts.reset(windows: n) }
+                            groupedOK = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
+                        }
                         if !groupedOK, Qwen4ExpWideGroupTail.dropSlotSum(rows: rows) {
                             for l in model.layers { l.wideExperts.reset(windows: n) }
                             groupedOK = attempt { try wideMatches(layers, windows: n) ? true : nil } == true

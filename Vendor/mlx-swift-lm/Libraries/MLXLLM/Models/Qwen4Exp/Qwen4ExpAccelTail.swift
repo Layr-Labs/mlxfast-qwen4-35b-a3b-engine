@@ -145,14 +145,14 @@ enum Qwen4ExpAccelTail {
         /// The rows pass, and all that `main` reads.
         func inputs(_ xr: MLXArray, _ w: MLXArray, _ sb: MLXArray, scores: MLXArray, _ r: Qwen4ExpAccelFront.Routed) -> [MLXArray]? {
             guard let code = tables.lookup(w, sb) else { return nil }
-            let v = prep([xr, r.place])
+            let v = r.prepared.isEmpty ? prep([xr, r.place]) : r.prepared
             guard v.count == 3 else { return nil }
             return v + [w, sb, code, scores, xr, r.all[1]] + r.left + [r.tiles32, r.tiles16, r.count]
         }
     }
 
     static func makePlan(rows w: Int, tables: Tables, tilesFirst: Bool = false) -> Plan? {
-        guard enabled, Qwen4ExpAccelFront.widths.contains(w), let mainKernel else { return nil }
+        guard enabled, Qwen4ExpAccelFront.widths.contains(w), let mainKernel = w == 104 && interleave ? retryKernel : mainKernel else { return nil }
         let s = 8 * w
         return Plan(
             rows: w,
@@ -167,8 +167,10 @@ enum Qwen4ExpAccelTail {
     /// than the packets of its rows would.
     private static func launch(_ kernel: MLXFast.MLXFastKernel, rows w: Int, _ tables: Tables, tilesFirst: Bool) -> Launch {
         let s = 8 * w, threads = interleave ? 128 : 64
+        // From `deb1f9f2` (akki-rock05): so many launches of a kind before the other kind follows.
+        let run = w == 128 ? 4 : (w == 104 ? 2 : 32)
         return kernel.prepare(
-            template: [("VEC", tables.columnsPerLane), ("TILES_FIRST", tilesFirst ? 1 : 0)],
+            template: [("VEC", tables.columnsPerLane), ("TILES_FIRST", tilesFirst ? 1 : 0), ("RUN", run)],
             grid: (threads * 4 * (s + 768), 1, 1), threadGroup: (threads, 1, 1),
             outputShapes: [[s, 2048]], outputDTypes: [.bfloat16])
     }
@@ -266,6 +268,9 @@ enum Qwen4ExpAccelTail {
           }
         #ifndef QWEN4_TAIL_WORDS
           if (sid == 0u && lane == 0u) atomic_store_explicit(tally, 0u, memory_order_relaxed);
+        #ifdef GROUP_TAIL_RETRY
+        uint waiting = 0u;
+        #endif
           threadgroup_barrier(mem_flags::mem_threadgroup);
           if (!placed) atomic_fetch_or_explicit(tally, 1u << 31, memory_order_relaxed);
         #endif
@@ -304,8 +309,24 @@ enum Qwen4ExpAccelTail {
             *(device Word*)dest = values;
             _Pragma("clang loop unroll(full)")
             for (uint i = 0; i < uint(VEC); ++i)
+        #ifdef GROUP_TAIL_RETRY
+        if (!same[i]) waiting |= 1u << (c * uint(VEC) + i);
+        #else
               if (!same[i]) open[atomic_fetch_add_explicit(tally, 1u, memory_order_relaxed) & 1023u] = ushort(r * uint(NT) + n + i);
+        #endif
           }
+        #ifdef GROUP_TAIL_RETRY
+        // Reserve consecutive positions for a lane's unresolved values.
+        // The high bit of the shared counter still requests a full retry.
+        if (waiting) {
+        uint at = atomic_fetch_add_explicit(tally, popcount(waiting), memory_order_relaxed) & 1023u;
+        while (waiting) {
+        const uint j = ctz(waiting), c = j / uint(VEC);
+        open[at++] = ushort(mi[c] * uint(NT) + ni[c] + j % uint(VEC));
+        waiting &= waiting - 1u;
+        }
+        }
+        #endif
           threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);   // yp: an open value is written again below, by another thread
           // Four open values at a time, in the packets' order: fours, the fours of a lane, scale and bias, 32 lanes.
           const uint seen = atomic_load_explicit(tally, memory_order_relaxed);
@@ -323,7 +344,12 @@ enum Qwen4ExpAccelTail {
               const uint at = min(k + i, total - 1u), id = every ? at : uint(open[at]), sl = slot[id / uint(NT)], n = n0 + id % uint(NT);
               to[i] = sl * 2048u + n; score[i] = float(scores[sl]);
               const device bfloat4* src = (const device bfloat4*)(xr + sl * 512u + lane * 16u);
+
+        #ifdef GROUP_TAIL_RETRY
+        const uint2 pw = *(const device uint2*)(w_r + (e * 2048u + n) * 64u + lane * 2u);
+        #else
               const uint2 pw = uint2(*(const device packed_uint2*)(w_r + (e * 2048u + n) * 64u + lane * 2u));
+        #endif
               const ushort2 pr = as_type<ushort2>(sb_r[(e * 2048u + n) * 8u + (lane >> 2)]);
               const float sc = float(as_type<bfloat>(pr.x)), bi = float(as_type<bfloat>(pr.y));
               float xsum = 0.0f, q = 0.0f;
@@ -458,6 +484,54 @@ enum Qwen4ExpAccelTail {
     private static let rowsKernel = MLXFast.metalKernel(
         name: "qwen4_accel_tail_rows", inputNames: ["xr", "place"], outputNames: ["rounded", "grp", "unsafeSlot"],
         source: rowsSource, header: "using namespace metal;\n" + slotTest + rowsHeader + "\n", ensureRowContiguous: true)
+    /// From `f209fc24` (Meganpark980320). The front's last launch where its tiles close (`Qwen4ExpAccelFront.Closing.finish`) with the rows pass behind it: a SIMD group has a slot's
+    /// 512 values from the packets or the tiles, writes them, and goes on with them. Outputs: `finish`'s, then the rows pass's three.
+    /// `DARKBLOOM_QWEN4_FRONT_JOINS_TAIL_ROWS=0`: two launches.
+    static func joinedRows(rows w: Int) -> Launch? {
+        guard Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_FRONT_JOINS_TAIL_ROWS"] != "0", let joinedKernel else { return nil }
+        let s = 8 * w
+        return joinedKernel.prepare(
+            grid: (32 * s, 1, 1), threadGroup: (128, 1, 1), outputShapes: [[s, 512], [s + 32, 512], [s + 32, 8, 4], [s]],
+            outputDTypes: [.bfloat16, .bfloat16, .float32, .uint32])
+    }
+    private static let joinedKernel: MLXFast.MLXFastKernel? = {
+        var text = rowsSource
+        for (from, to) in [
+            ("const uint pl = place[slot];\n", """
+                const uint pl = place[slot], fp = front_place[slot];
+                bfloat4 held[4];
+                if ((fp >> 31) == 0u) {
+                  _Pragma("clang loop unroll(full)")
+                  for (uint k = 0; k < 4u; ++k) held[k] = ((const device bfloat4*)(packed + slot * 512u + lane * 16u))[k];
+                } else {
+                  const device bfloat4* gate = (const device bfloat4*)(tiled + (fp & 0xffffu) * 1024u + lane * 16u);
+                  _Pragma("clang loop unroll(full)")
+                  for (uint k = 0; k < 4u; ++k) {
+                    const bfloat4 a = gate[k], b = gate[k + 128u];
+                    _Pragma("clang loop unroll(full)")
+                    for (uint c = 0; c < 4u; ++c) {
+                      const bfloat sv = accel_front_sigmoid(a[c]);
+                      const bfloat v = a[c] * sv;
+                      held[k][c] = v * b[c];
+                    }
+                  }
+                }
+                _Pragma("clang loop unroll(full)")
+                for (uint k = 0; k < 4u; ++k) ((device bfloat4*)(y + slot * 512u + lane * 16u))[k] = held[k];
+
+                """),
+            ("const device ushort4* p = (const device ushort4*)(xr + slot * 512u + lane * 16u);",
+             "ushort4 p[4]; _Pragma(\"clang loop unroll(full)\") for (uint k = 0; k < 4u; ++k) p[k] = as_type<ushort4>(held[k]);"),
+            ("const device bfloat4* src = (const device bfloat4*)(xr + slot * 512u + lane * 16u);", "const thread bfloat4* src = held;"),
+        ] {
+            guard text.components(separatedBy: from).count == 2 else { return nil }
+            text = text.replacingOccurrences(of: from, with: to)
+        }
+        return MLXFast.metalKernel(
+            name: "qwen4_accel_front_finish_tail_rows", inputNames: ["front_place", "packed", "tiled", "place"],
+            outputNames: ["y", "rounded", "grp", "unsafeSlot"], source: text,
+            header: Qwen4ExpAccelFront.header + "\n" + slotTest + rowsHeader + "\n", ensureRowContiguous: true)
+    }()
     private static let rowsHeader = """
         #define TAIL_UP16(v) ushort((as_type<uint>(v) + 0xffffu) >> 16)
         """ + "\n#define SIDES \(Qwen4ExpAccelFront.sides)\n#define CENTER \(center)\n"
@@ -476,20 +550,20 @@ enum Qwen4ExpAccelTail {
         const uint idx = threadgroup_position_in_grid.x;
         if (idx >= P + items) return;
         // idx is in dispatch order. at indexes the original packet-then-tile list.
-        const uint blocks = min(P / 32u, items / 32u);
-        const uint i = idx / 64u, j = idx % 64u;
+        const uint blocks = min(P / uint(RUN), items / uint(RUN));
+        const uint i = idx / (2u*uint(RUN)), j = idx % (2u*uint(RUN));
         uint at;
         if (TILES_FIRST != 0) {
           // Tile blocks first, then packet blocks, alternating; remaining tiles, then remaining packets.
           if (i < blocks) {
-            at = j < 32u ? P + i * 32u + j : i * 32u + (j - 32u);
+        at = j < uint(RUN) ? P + i * uint(RUN) + j : i * uint(RUN) + (j - uint(RUN));
           } else {
-            const uint rest = idx - 64u * blocks, remTiles = items - 32u * blocks;
-            at = rest < remTiles ? P + 32u * blocks + rest : 32u * blocks + (rest - remTiles);
+        const uint rest = idx - (2u*uint(RUN)) * blocks, remTiles = items - uint(RUN) * blocks;
+        at = rest < remTiles ? P + uint(RUN) * blocks + rest : uint(RUN) * blocks + (rest - remTiles);
           }
         } else {
-          at = i < blocks ? (j < 32u ? i * 32u + j : P + i * 32u + j - 32u)
-            : (idx < P + blocks * 32u ? idx - blocks * 32u : idx);
+        at = i < blocks ? (j < uint(RUN) ? i * uint(RUN) + j : P + i * uint(RUN) + j - uint(RUN))
+        : (idx < P + blocks * uint(RUN) ? idx - blocks * uint(RUN) : idx);
         }
         const bool is_pkt = at < P;
         const uint tat = at - P;
@@ -566,6 +640,7 @@ enum Qwen4ExpAccelTail {
           d.x & 255u, (d.y & 0xffffu) + skip, min(16u, (d.y >> 16u) - skip), part * 64u, lane, sid, open, &tally);
         """
     private static let mainKernel = header.map { kernel(interleave ? "qwen4_accel_tail_interleave" : "qwen4_accel_tail_main", $0) }
+    private static let retryKernel = header.map { kernel("qwen4_accel_tail_group_retry", "#define GROUP_TAIL_RETRY 1\n" + $0) }
     private static let wordsKernel = makeHeader(
         Qwen4ExpSlotSum.words + "#define QWEN4_TAIL_WORDS 1\n#define GT_STORED(v) as_type<T>(plain1(as_type<ushort>(v)))\n"
     ).map { kernel("qwen4_accel_tail_words", $0) }

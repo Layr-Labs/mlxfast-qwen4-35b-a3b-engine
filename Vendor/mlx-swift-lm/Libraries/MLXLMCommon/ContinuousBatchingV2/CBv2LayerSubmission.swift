@@ -83,24 +83,29 @@ public final class CBv2LayerSubmission {
     /// Runs once, right after the partial submission of that number (1 = the first).
     private var followUp: (after: Int, run: () -> Void)?
     private let mayEvaluate: () -> Bool
+    /// From `f209fc24` (Meganpark980320): arrays that every layer boundary but the first submits ahead of its own, in an evaluation of their own.
+    private let ahead: (() -> [MLXArray])?
     private var layers = 0
     private var lastLayer: Int?
     /// Partial submissions issued in this scope.
     private(set) var submissions = 0
     /// Partial submissions attempted in this scope, failed ones included.
     private(set) var attempts = 0
+    /// Those of them that `ahead` did not add.
+    private var numbered = 0
     /// A partial submission failed. Later layers no longer submit, and the
     /// step's own evaluation reports the error where it did before.
     private(set) var failed = false
 
     private init(
         stride: Int, shortLaunches: [Int], followUp: (after: Int, run: () -> Void)?,
-        mayEvaluate: @escaping () -> Bool
+        mayEvaluate: @escaping () -> Bool, ahead: (() -> [MLXArray])?
     ) {
         self.stride = stride
         self.shortLaunches = shortLaunches
         self.followUp = followUp
         self.mayEvaluate = mayEvaluate
+        self.ahead = ahead
     }
 
     /// Runs `body` with a scope open on this thread. Without a positive
@@ -113,13 +118,14 @@ public final class CBv2LayerSubmission {
     static func withScope<R>(
         stride: Int, shortLaunches: [Int] = [],
         followUp: (after: Int, run: () -> Void)? = nil, mayEvaluate: @escaping () -> Bool,
+        ahead: (() -> [MLXArray])? = nil,
         afterFailedSubmission: () -> Void,
         _ body: () throws -> R
     ) rethrows -> R {
         guard stride > 0, current == nil else { return try body() }
         let scope = CBv2LayerSubmission(
             stride: stride, shortLaunches: shortLaunches, followUp: followUp,
-            mayEvaluate: mayEvaluate)
+            mayEvaluate: mayEvaluate, ahead: ahead)
         Thread.current.threadDictionary[threadKey] = scope
         lock.withLock { openScopes += 1 }
         defer {
@@ -156,16 +162,22 @@ public final class CBv2LayerSubmission {
         lastLayer = layer
         defer { layers += 1 }
         guard !failed, layers % stride == 0, mayEvaluate() else { return }
+        if layers > 0, let first = ahead?(), !first.isEmpty {
+            enqueue(first, ahead: true)
+            guard !failed else { return }
+        }
         enqueue(arrays)
     }
 
-    private func enqueue(_ arrays: [MLXArray]) {
+    /// `ahead`: not one of the submissions that `shortLaunches` and `followUp` number.
+    private func enqueue(_ arrays: [MLXArray], ahead: Bool = false) {
         // A model may hold host-backed inputs that are not filled yet.
         CBv2DeferredHostFill.resolveBeforeEvaluation()
         guard mayEvaluate() else { return }
         let start = CBv2StepProfiler.enabled ? CFAbsoluteTimeGetCurrent() : 0
-        let launches = attempts < shortLaunches.count ? shortLaunches[attempts] : 0
+        let launches = !ahead && numbered < shortLaunches.count ? shortLaunches[numbered] : 0
         attempts += 1
+        if !ahead { numbered += 1 }
         func submit() throws {
             try withError { error in
                 asyncEval(arrays)
@@ -185,7 +197,7 @@ public final class CBv2LayerSubmission {
         } catch {
             failed = true
         }
-        if let next = followUp, attempts >= next.after {
+        if let next = followUp, numbered >= next.after {
             followUp = nil
             next.run()
         }

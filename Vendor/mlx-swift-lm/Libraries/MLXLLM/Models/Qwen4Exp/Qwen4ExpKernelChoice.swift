@@ -69,7 +69,8 @@ enum Qwen4ExpKernelChoice {
                 Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_ROUND_PINS"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
             )
             let rounds = roundsOff ? base : base.merging(roundCalibrated) { _, new in new }
-            return fragmentsOff ? rounds : rounds.merging(fragmentCalibrated) { _, new in new }
+            let earlier = fragmentsOff ? rounds : rounds.merging(fragmentCalibrated) { _, new in new }
+            return Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_STEADY_PINS") ? earlier.merging(steadyCalibrated) { _, new in new } : earlier
         }
         var table = [String: Bool]()
         for entry in raw.split(separator: ";") {
@@ -78,6 +79,64 @@ enum Qwen4ExpKernelChoice {
         }
         return table
     }()
+    /// Choices fixed because one freak ratio in the short races at load could turn them. From the logs of nine loads of related trees (M5 Max,
+    /// 40 GPU cores; two to eight races a choice): the `true` ones won with a median ratio of 0.64 to 0.96 but some lost a load, the settled router
+    /// at 128 rows with 2.09 (0.83 and 0.83 otherwise), the fold split for 4 to 8 steps with 2.20 (0.92), the residual's absorption at 128 with 1.39 (0.88).
+    /// Weaker: the unified front (medians 0.97 and 0.99), the shared expert at 128 rows (0.97 and 1.40 in two loads). The `false` ones are near 1
+    /// or slower. No bits depend on them. `DARKBLOOM_QWEN4_STEADY_PINS=0`: raced as before.
+    private static let steadyCalibrated: [String: Bool] = [
+        "plane head wide 24 i4 vs i8": true,
+        "gdn fold split k1-3/s4": true,
+        "gdn fold split k4-8/s2": true,
+        "gdn fold split k9-16/s2": true,
+        "gdn quad fold 6": true,
+        "settled query 104 64x32 vs 112x32": false,
+        "settled query 104 32x64 vs 112x32": false,
+        "settled query 104 112x32 in registers vs 112x32": false,
+        "settled query 104 gate absorbed in 512": true,
+        "settled query 104 gate absorbed in 1024": false,
+        "settled query 104 with the keys": true,
+        "settled query 128 64x32 vs 32x32": false,
+        "settled query 128 32x64 vs 32x32": false,
+        "settled query 128 32x32 in registers vs 32x32": false,
+        "settled query 128 64x32 in registers vs 32x32": false,
+        "settled query 128 gate absorbed in 512": true,
+        "settled query 128 gate absorbed in 1024": false,
+        "settled query 128 with the keys": true,
+        "settled GDN in 104 64x32 vs 112x32": false,
+        "settled GDN in 104 32x64 vs 112x32": false,
+        "settled GDN in 104 112x32 in registers vs 112x32": false,
+        "settled GDN in 128 64x32 vs 32x32": false,
+        "settled GDN in 128 32x64 vs 32x32": false,
+        "settled GDN in 128 32x32 in registers vs 32x32": false,
+        "settled out 104 64x32 vs 32x32": false,
+        "settled out 104 32x64 vs 32x32": false,
+        "settled out 104 32x32 in registers vs 32x32": false,
+        "settled out 104 16x32 in registers vs 32x32": false,
+        "settled out 104 absorbing": true,
+        "settled out 104 absorbing, next list": false,
+        "settled out 128 64x32 vs 32x32": false,
+        "settled out 128 32x64 vs 32x32": false,
+        "settled out 128 32x32 in registers vs 32x32": false,
+        "settled out 128 absorbing": true,
+        "settled out 128 absorbing, next list": false,
+        "settled query 24 gate absorbed": true,
+        "settled embedding 104": true,
+        "settled embedding 128": true,
+        "gdn norm with rows 104": true,
+        "gdn norm with rows 128": true,
+        "settled router 104": true,
+        "settled router 128": true,
+        "routed front unified nt64 104": true,
+        "routed front unified nt32 104": false,
+        "settled shared gate/up 16x32 104": true,
+        "routed down tiles-first 104": false,
+        "routed front unified nt64 128": true,
+        "routed front unified nt32 128": false,
+        "settled shared gate/up 16x32 128": true,
+        "routed down tiles-first 128": false,
+    ]
+
     /// M5 Max (40-core GPU), 120 balanced pairs per choice in each of two
     /// model loads; `true` where the mean of the two medians is below 0.985.
     /// Two entries follow the median over 40 further M5 Max loads instead,
@@ -428,6 +487,8 @@ enum Qwen4ExpKernelChoice {
         // rows, 199 -> 193 at 104, against the packets with fractional codes.
         "routed down on the matrix units 104": true,
         "routed down on the matrix units 128": true,
+        // Gate, up and activation of all routed experts in one launch: every check still runs, only the race is skipped.
+        "routed front replay 104": true, "routed front replay 128": true,
         // Dense Q8 and KVI fragments: the default tile.
         "wide KVI fragments 104 p1q4": true,
         "wide KVI fragments 128 p2q2": true,

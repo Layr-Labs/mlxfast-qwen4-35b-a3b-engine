@@ -1104,6 +1104,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         var copyBreakCounted = false
         var copiedTokensHeld = 0
         var copySpansBroken = 0
+        /// `copyWindowsHeld` when the first copy span broke (`wideRearmMinPre`):
+        /// the second rearm only fires for a request that held copy windows
+        /// before its first break, not after incidental short copies.
+        var preFirstBreakWindowsHeld = 0
         /// The copy opened with `CBv2CopiedWide.opening` rows: the tokens it holds less than 32.
         var openingShortfall = 0
         /// The source's token after a held opening, and its position, until the target's own
@@ -1118,6 +1122,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             guard next.position >= start else { return }
             let index: Int = tokens.startIndex + (next.position - start)
             guard tokens[index] != Int(next.token), copySpansBroken == 0 else { return }
+            preFirstBreakWindowsHeld = copyWindowsHeld
             copyWindowsHeld = max(0, copyWindowsHeld - 1)
             copyWindowsBroken += 1
             copySpansBroken += 1
@@ -1155,6 +1160,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 guard second > 0, firstSpanBursts >= 1,
                     postBreakBurstsCompleted == firstSpanBursts
                 else { return false }
+                let minPre = Qwen4ExpInlineMTPAssistant.wideRearmMinPre
+                if minPre > 0, preFirstBreakWindowsHeld < minPre { return false }
                 return postBreakCleanWindows + ahead >= second
                     && copiedTokensHeld + 3 * ahead >= 24
             }
@@ -2895,6 +2902,20 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         guard let value = Int(raw), value >= 2 else { return 2 }
         return value
     }()
+    /// `DARKBLOOM_QWEN4_MTP_WIDE_REARM_MIN_PRE` (default 4; `0/off/false/no`
+    /// disables): the second rearm (`wideRearmSecondWindows`) only fires when
+    /// the request held at least this many copy windows before its first break
+    /// (`preFirstBreakWindowsHeld`). Keeps rearm2 from firing after incidental
+    /// short copies on a prompt with no real copy span. Proposals/width only;
+    /// target verifies every committed token. Read once.
+    static let wideRearmMinPre: Int = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_REARM_MIN_PRE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let raw, !raw.isEmpty else { return 4 }
+        if ["0", "off", "false", "no"].contains(raw) { return 0 }
+        guard let value = Int(raw), value >= 0 else { return 4 }
+        return value
+    }()
     static let wideRearmBurst: Int = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_REARM_BURST"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -4335,6 +4356,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             {
                 state.copyWindowsBroken += 1
                 state.copiedTokensHeld += committedDraftCount
+                if state.copySpansBroken == 0 {
+                    state.preFirstBreakWindowsHeld = state.copyWindowsHeld
+                }
                 if state.copySpansBroken == 1 {
                     state.firstSpanBursts = state.postBreakBurstsCompleted
                 }
@@ -4916,6 +4940,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
         if !hit, !state.copyBreakCounted {
             // Every draft was accepted but the predicted bonus token was not
             // the target's: that window did not hold either.
+            if state.copySpansBroken == 0 {
+                state.preFirstBreakWindowsHeld = state.copyWindowsHeld
+            }
             state.copyWindowsHeld = max(0, state.copyWindowsHeld - 1)
             state.copyWindowsBroken += 1
             if state.copySpansBroken == 1 {

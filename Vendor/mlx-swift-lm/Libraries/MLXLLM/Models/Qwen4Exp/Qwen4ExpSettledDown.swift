@@ -85,7 +85,8 @@ enum Qwen4ExpSlotSum {
         let tables: Tables
         /// The layer's tables, for a compiled trace.
         var bound: [MLXArray]?
-        fileprivate let prep: Launch, tail: Launch, shared: Launch, sum: Launch
+        let prep: Launch
+        fileprivate let tail: Launch, shared: Launch, sum: Launch
 
         /// `a`: the tail's inputs, form 1 (`Qwen4ExpWideGroupTail.run`). The barriers are those of the present launches: the rows of `xs` beside the
         /// front's last launch, the rows of `xr`, both products beside each other, the sum.
@@ -94,7 +95,7 @@ enum Qwen4ExpSlotSum {
                 a[5].dtype == .uint32, a[5].size == rows * 8, a[8].dtype == .bfloat16, a[8].size == rows * 8, a[9].dtype == .bfloat16,
                 a[9].size == rows, let t = bound ?? tables.lookup(a[1], a[2], a[3]), t.count == 3
             else { return nil }
-            let r = prep([depends(input: a[0].reshaped([1, rows, 512]), dependencies: [a[4]])])
+            let r = routed.sharedRows.isEmpty ? prep([depends(input: a[0].reshaped([1, rows, 512]), dependencies: [a[4]])]) : routed.sharedRows
             guard r.count == 5 else { return nil }
             let xr = depends(input: a[4], dependencies: [r[0]])
             guard let main = accel.inputs(xr, a[6], a[7], scores: a[8], routed), let yp = tail(main).first else { return nil }

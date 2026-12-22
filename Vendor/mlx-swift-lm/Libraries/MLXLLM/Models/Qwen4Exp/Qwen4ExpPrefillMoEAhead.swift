@@ -1108,33 +1108,33 @@ extension Qwen4ExpPrefillMoEAhead {
         name: "qwen4_pack_prompt_panels",
         inputNames: ["w", "scales", "biases"], outputNames: ["panels"],
         source: """
-            const uint lane = thread_index_in_simdgroup;
-            const uint g = threadgroup_position_in_grid.y;
-            const uint e = threadgroup_position_in_grid.z;
-            const uint stripe = g / (K_C / 64);
-            const short2 sc = mlx::steel::BaseNAXFrag::get_coord();
-            qwen4_ahead::AheadLoader<T, EPI, N_C, K_C, 64> loader(
-                w, scales, biases, e, stripe / 2, (stripe & 1) * 32 + uint(sc.y + 2 * sc.x), lane);
-            qwen4_ahead::WeightSlot<T> slot;
-            loader.fetch(slot, g % (K_C / 64));
-            device uint* dst = panels + (e * (N_C / 32) * (K_C / 64) + g) * 288u;
-            dst[lane] = slot.sb;
-            _Pragma("clang loop unroll(full)")
-            for (int h = 0; h < 2; ++h) {
-                const uint4 v = h == 0 ? slot.r0 : slot.r1;
-                const ushort4 lo = qwen4_ahead::transpose_packs(v.xy, lane);
-                const ushort4 hi = qwen4_ahead::transpose_packs(v.zw, lane);
-                uint4 out = uint4(as_type<uint2>(lo), as_type<uint2>(hi));
-                if constexpr (BYTES) {
-                    out = uint4(0);
-                    for (uint j = 0; j < 4; ++j) {
-                        out |= (((uint4(lo) >> (4u * j)) & 15u)
-                             | (((uint4(hi) >> (4u * j)) & 15u) << 4u)) << (8u * j);
-                    }
-                }
-                *(device packed_uint4*)(dst + 32 + h * 128 + lane * 4) = packed_uint4(out);
-            }
-            """,
+const uint lane = thread_index_in_simdgroup;
+const uint g = threadgroup_position_in_grid.y;
+const uint e = threadgroup_position_in_grid.z;
+const uint stripe = g / (K_C / 64);
+const short2 sc = mlx::steel::BaseNAXFrag::get_coord();
+qwen4_ahead::AheadLoader<T, EPI, N_C, K_C, 64> loader(
+    w, scales, biases, e, stripe / 2, (stripe & 1) * 32 + uint(sc.y + 2 * sc.x), lane);
+qwen4_ahead::WeightSlot<T> slot;
+loader.fetch(slot, g % (K_C / 64));
+device uint* dst = panels + (e * (N_C / 32) * (K_C / 64) + g) * 288u;
+dst[lane] = slot.sb;
+_Pragma("clang loop unroll(full)")
+for (int h = 0; h < 2; ++h) {
+    const uint4 v = h == 0 ? slot.r0 : slot.r1;
+    const ushort4 lo = qwen4_ahead::transpose_packs(v.xy, lane);
+    const ushort4 hi = qwen4_ahead::transpose_packs(v.zw, lane);
+    uint4 out = uint4(as_type<uint2>(lo), as_type<uint2>(hi));
+    if constexpr (BYTES) {
+        out = uint4(0);
+        for (uint j = 0; j < 4; ++j) {
+            out |= (((uint4(lo) >> (4u * j)) & 15u)
+                 | (((uint4(hi) >> (4u * j)) & 15u) << 4u)) << (8u * j);
+        }
+    }
+    *(device packed_uint4*)(dst + 32 + h * 128 + lane * 4) = packed_uint4(out);
+}
+""",
         header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header,
         ensureRowContiguous: true, mathMode: .safe)
 
@@ -1142,44 +1142,44 @@ extension Qwen4ExpPrefillMoEAhead {
         name: "qwen4_check_prompt_panels",
         inputNames: ["w", "scales", "biases", "panels"], outputNames: ["bad"],
         source: """
-            const uint l = thread_index_in_simdgroup;
-            const uint g = threadgroup_position_in_grid.y;
-            const uint e = threadgroup_position_in_grid.z;
-            const uint stripe = g / (K_C / 64);
-            const uint kb = g % (K_C / 64);
-            const uint index = e * (N_C / 32) * (K_C / 64) + g;
-            const device uint* p = panels + index * 288u;
-            const uint col = (l & 1u) + ((l >> 2) & 2u);
-            const uint base = e * N_C + stripe * (EPI ? 16u : 32u)
-                              + ((l >> 1) & 3u) + ((l >> 2) & 4u);
-            bool mismatch = false;
-            for (uint r = 0; r < 4; ++r) {
-                const uint row = base + (r & 1u) * 8u + (r >> 1) * (EPI ? N_C / 2 : 16);
-                const uint group = row * (K_C / 64) + kb;
-                const uint owner = (l & ~9u) + (r & 1u) + (r >> 1) * 8u;
-                if (col == 0) {
-                    const uint sb = uint(as_type<ushort>(scales[group]))
-                                  | (uint(as_type<ushort>(biases[group])) << 16);
-                    mismatch |= p[owner] != sb;
-                }
-                for (uint i = 0; i < 4; ++i) {
-                    const uint word = w[group * 8u + 2u * i + col / 2u];
-                    const uint start = 32u + (i / 2u) * 128u + 4u * l;
-                    const ushort want = ushort(word >> (16u * (col & 1u)));
-                    if (BYTES) {
-                        const uint got = p[start + r] >> (4u * (i & 1u));
-                        for (uint j = 0; j < 4; ++j) {
-                            mismatch |= ((got >> (8u * j)) & 15u) != ((uint(want) >> (4u * j)) & 15u);
-                        }
-                    } else {
-                        const uint got = p[start + 2u * (i & 1u) + r / 2u];
-                        mismatch |= want != ushort(got >> (16u * (r & 1u)));
-                    }
-                }
+const uint l = thread_index_in_simdgroup;
+const uint g = threadgroup_position_in_grid.y;
+const uint e = threadgroup_position_in_grid.z;
+const uint stripe = g / (K_C / 64);
+const uint kb = g % (K_C / 64);
+const uint index = e * (N_C / 32) * (K_C / 64) + g;
+const device uint* p = panels + index * 288u;
+const uint col = (l & 1u) + ((l >> 2) & 2u);
+const uint base = e * N_C + stripe * (EPI ? 16u : 32u)
+                  + ((l >> 1) & 3u) + ((l >> 2) & 4u);
+bool mismatch = false;
+for (uint r = 0; r < 4; ++r) {
+    const uint row = base + (r & 1u) * 8u + (r >> 1) * (EPI ? N_C / 2 : 16);
+    const uint group = row * (K_C / 64) + kb;
+    const uint owner = (l & ~9u) + (r & 1u) + (r >> 1) * 8u;
+    if (col == 0) {
+        const uint sb = uint(as_type<ushort>(scales[group]))
+                      | (uint(as_type<ushort>(biases[group])) << 16);
+        mismatch |= p[owner] != sb;
+    }
+    for (uint i = 0; i < 4; ++i) {
+        const uint word = w[group * 8u + 2u * i + col / 2u];
+        const uint start = 32u + (i / 2u) * 128u + 4u * l;
+        const ushort want = ushort(word >> (16u * (col & 1u)));
+        if (BYTES) {
+            const uint got = p[start + r] >> (4u * (i & 1u));
+            for (uint j = 0; j < 4; ++j) {
+                mismatch |= ((got >> (8u * j)) & 15u) != ((uint(want) >> (4u * j)) & 15u);
             }
-            const uint any_bad = uint(simd_any(mismatch));
-            if (l == 0u) bad[index] = any_bad;
-            """, ensureRowContiguous: true)
+        } else {
+            const uint got = p[start + 2u * (i & 1u) + r / 2u];
+            mismatch |= want != ushort(got >> (16u * (r & 1u)));
+        }
+    }
+}
+const uint any_bad = uint(simd_any(mismatch));
+if (l == 0u) bad[index] = any_bad;
+""", ensureRowContiguous: true)
 
     private static let sb20FindHeader = """
 inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, thread uint& p, thread uint& nb) {
@@ -1196,20 +1196,20 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
         name: "qwen4_flag_prompt_panels_sb20",
         inputNames: ["w", "scales", "biases", "lut"], outputNames: ["cnt"],
         source: """
-            threadgroup uint tl[32];
-            const uint lane = thread_index_in_simdgroup, g = threadgroup_position_in_grid.y, e = threadgroup_position_in_grid.z;
-            tl[lane] = lut[lane]; simdgroup_barrier(mem_flags::mem_threadgroup);
-            const uint stripe = g / (K_C / 64);
-            const short2 sc = mlx::steel::BaseNAXFrag::get_coord();
-            qwen4_ahead::AheadLoader<T, EPI, N_C, K_C, 64> loader(
-                w, scales, biases, e, stripe / 2, (stripe & 1) * 32 + uint(sc.y + 2 * sc.x), lane);
-            const uint kb = g % (K_C / 64);
-            const uint sv = uint(as_type<ushort>(loader.scales[kb])), cv = uint(as_type<ushort>(loader.biases[kb]));
-            uint p = 0u, nb = 0u;
-            const uint miss = panel_sb20i_find(sv, cv, tl, p, nb) ? 0u : 1u;
-            const uint sum = simd_sum(miss);
-            if (lane == 0u) cnt[e * (N_C / 32) * (K_C / 64) + g] = int(sum);
-            """,
+threadgroup uint tl[32];
+const uint lane = thread_index_in_simdgroup, g = threadgroup_position_in_grid.y, e = threadgroup_position_in_grid.z;
+tl[lane] = lut[lane]; simdgroup_barrier(mem_flags::mem_threadgroup);
+const uint stripe = g / (K_C / 64);
+const short2 sc = mlx::steel::BaseNAXFrag::get_coord();
+qwen4_ahead::AheadLoader<T, EPI, N_C, K_C, 64> loader(
+    w, scales, biases, e, stripe / 2, (stripe & 1) * 32 + uint(sc.y + 2 * sc.x), lane);
+const uint kb = g % (K_C / 64);
+const uint sv = uint(as_type<ushort>(loader.scales[kb])), cv = uint(as_type<ushort>(loader.biases[kb]));
+uint p = 0u, nb = 0u;
+const uint miss = panel_sb20i_find(sv, cv, tl, p, nb) ? 0u : 1u;
+const uint sum = simd_sum(miss);
+if (lane == 0u) cnt[e * (N_C / 32) * (K_C / 64) + g] = int(sum);
+""",
         header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header + "\n" + sb20FindHeader,
         ensureRowContiguous: true, mathMode: .safe)
 
@@ -1217,50 +1217,50 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
         name: "qwen4_pack_prompt_panels_sb20",
         inputNames: ["w", "scales", "biases", "lut", "eb"], outputNames: ["panels", "meta"],
         source: """
-            threadgroup uint tl[32], tp[32], tnb[32];
-            const uint lane = thread_index_in_simdgroup, g = threadgroup_position_in_grid.y, e = threadgroup_position_in_grid.z;
-            tl[lane] = lut[lane]; simdgroup_barrier(mem_flags::mem_threadgroup);
-            if (e == 0u && g == 0u) meta[lane] = tl[lane];
-            const uint stripe = g / (K_C / 64), index = e * (N_C / 32) * (K_C / 64) + g;
-            const short2 sc = mlx::steel::BaseNAXFrag::get_coord();
-            qwen4_ahead::AheadLoader<T, EPI, N_C, K_C, 64> loader(
-                w, scales, biases, e, stripe / 2, (stripe & 1) * 32 + uint(sc.y + 2 * sc.x), lane);
-            qwen4_ahead::WeightSlot<T> slot;
-            loader.fetch(slot, g % (K_C / 64));
-            const uint sv = slot.sb & 0xFFFFu, cv = slot.sb >> 16u;
-            uint p = 0u, nb = 0u;
-            const bool ok = panel_sb20i_find(sv, cv, tl, p, nb);
-            const uint miss = ok ? 0u : 1u, ep = eb[index] + simd_prefix_exclusive_sum(miss);
-            if (!ok) { meta[32u + ep] = (sv << 16u) | cv; p = ep; nb = 15u; }
-            tp[lane] = p; tnb[lane] = nb;
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            device uint* dst = panels + index * 276u;
-            if (lane < 20u) {
-                const uint pkt = lane / 5u, off = lane % 5u;
-                if (off < 4u) {
-                    dst[lane] = (tp[pkt * 8u + off * 2u] & 0xFFFFu) | (tp[pkt * 8u + off * 2u + 1u] << 16u);
-                } else {
-                    uint nw = 0u;
-                    for (uint j = 0u; j < 8u; ++j) nw |= (tnb[pkt * 8u + j] & 15u) << (4u * j);
-                    dst[lane] = nw;
-                }
-            }
-            _Pragma("clang loop unroll(full)")
-            for (int h = 0; h < 2; ++h) {
-                const uint4 v = h == 0 ? slot.r0 : slot.r1;
-                const ushort4 lo = qwen4_ahead::transpose_packs(v.xy, lane);
-                const ushort4 hi = qwen4_ahead::transpose_packs(v.zw, lane);
-                uint4 out = uint4(as_type<uint2>(lo), as_type<uint2>(hi));
-                if constexpr (BYTES) {
-                    out = uint4(0);
-                    for (uint j = 0; j < 4; ++j) {
-                        out |= (((uint4(lo) >> (4u * j)) & 15u)
-                             | (((uint4(hi) >> (4u * j)) & 15u) << 4u)) << (8u * j);
-                    }
-                }
-                *(device uint4*)(dst + 20 + h * 128 + lane * 4) = out;
-            }
-            """,
+threadgroup uint tl[32], tp[32], tnb[32];
+const uint lane = thread_index_in_simdgroup, g = threadgroup_position_in_grid.y, e = threadgroup_position_in_grid.z;
+tl[lane] = lut[lane]; simdgroup_barrier(mem_flags::mem_threadgroup);
+if (e == 0u && g == 0u) meta[lane] = tl[lane];
+const uint stripe = g / (K_C / 64), index = e * (N_C / 32) * (K_C / 64) + g;
+const short2 sc = mlx::steel::BaseNAXFrag::get_coord();
+qwen4_ahead::AheadLoader<T, EPI, N_C, K_C, 64> loader(
+    w, scales, biases, e, stripe / 2, (stripe & 1) * 32 + uint(sc.y + 2 * sc.x), lane);
+qwen4_ahead::WeightSlot<T> slot;
+loader.fetch(slot, g % (K_C / 64));
+const uint sv = slot.sb & 0xFFFFu, cv = slot.sb >> 16u;
+uint p = 0u, nb = 0u;
+const bool ok = panel_sb20i_find(sv, cv, tl, p, nb);
+const uint miss = ok ? 0u : 1u, ep = eb[index] + simd_prefix_exclusive_sum(miss);
+if (!ok) { meta[32u + ep] = (sv << 16u) | cv; p = ep; nb = 15u; }
+tp[lane] = p; tnb[lane] = nb;
+simdgroup_barrier(mem_flags::mem_threadgroup);
+device uint* dst = panels + index * 276u;
+if (lane < 20u) {
+    const uint pkt = lane / 5u, off = lane % 5u;
+    if (off < 4u) {
+        dst[lane] = (tp[pkt * 8u + off * 2u] & 0xFFFFu) | (tp[pkt * 8u + off * 2u + 1u] << 16u);
+    } else {
+        uint nw = 0u;
+        for (uint j = 0u; j < 8u; ++j) nw |= (tnb[pkt * 8u + j] & 15u) << (4u * j);
+        dst[lane] = nw;
+    }
+}
+_Pragma("clang loop unroll(full)")
+for (int h = 0; h < 2; ++h) {
+    const uint4 v = h == 0 ? slot.r0 : slot.r1;
+    const ushort4 lo = qwen4_ahead::transpose_packs(v.xy, lane);
+    const ushort4 hi = qwen4_ahead::transpose_packs(v.zw, lane);
+    uint4 out = uint4(as_type<uint2>(lo), as_type<uint2>(hi));
+    if constexpr (BYTES) {
+        out = uint4(0);
+        for (uint j = 0; j < 4; ++j) {
+            out |= (((uint4(lo) >> (4u * j)) & 15u)
+                 | (((uint4(hi) >> (4u * j)) & 15u) << 4u)) << (8u * j);
+        }
+    }
+    *(device uint4*)(dst + 20 + h * 128 + lane * 4) = out;
+}
+""",
         header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header + "\n" + sb20FindHeader,
         ensureRowContiguous: true, mathMode: .safe)
 
@@ -1268,71 +1268,78 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
         name: "qwen4_check_prompt_panels_sb20",
         inputNames: ["w", "scales", "biases", "panels", "meta"], outputNames: ["bad"],
         source: """
-            const uint l = thread_index_in_simdgroup, g = threadgroup_position_in_grid.y, e = threadgroup_position_in_grid.z;
-            const uint stripe = g / (K_C / 64), kb = g % (K_C / 64), index = e * (N_C / 32) * (K_C / 64) + g;
-            const device uint* p = panels + index * 276u;
-            const uint lut = meta[l];
-            const uint sb_dec = qwen4_ahead::decode_sb20_lane((l < 20u) ? p[l] : 0u, l, lut, meta);
-            const uint col = (l & 1u) + ((l >> 2) & 2u);
-            const uint base = e * N_C + stripe * (EPI ? 16u : 32u) + ((l >> 1) & 3u) + ((l >> 2) & 4u);
-            bool mismatch = false;
-            for (uint r = 0; r < 4; ++r) {
-                const uint row = base + (r & 1u) * 8u + (r >> 1) * (EPI ? N_C / 2 : 16);
-                const uint group = row * (K_C / 64) + kb;
-                const uint owner = (l & ~9u) + (r & 1u) + (r >> 1) * 8u;
-                const uint got_sb = simd_shuffle(sb_dec, ushort(owner));
-                if (col == 0) {
-                    const uint sb = uint(as_type<ushort>(scales[group])) | (uint(as_type<ushort>(biases[group])) << 16);
-                    mismatch |= got_sb != sb;
-                }
-                for (uint i = 0; i < 4; ++i) {
-                    const uint word = w[group * 8u + 2u * i + col / 2u];
-                    const uint start = 20u + (i / 2u) * 128u + 4u * l;
-                    const ushort want = ushort(word >> (16u * (col & 1u)));
-                    if (BYTES) {
-                        const uint got = p[start + r] >> (4u * (i & 1u));
-                        for (uint j = 0; j < 4; ++j) mismatch |= ((got >> (8u * j)) & 15u) != ((uint(want) >> (4u * j)) & 15u);
-                    } else {
-                        const uint got = p[start + 2u * (i & 1u) + r / 2u];
-                        mismatch |= want != ushort(got >> (16u * (r & 1u)));
-                    }
-                }
-            }
-            const uint any_bad = uint(simd_any(mismatch));
-            if (l == 0u) bad[index] = any_bad;
-            """,
+const uint l = thread_index_in_simdgroup, g = threadgroup_position_in_grid.y, e = threadgroup_position_in_grid.z;
+const uint stripe = g / (K_C / 64), kb = g % (K_C / 64), index = e * (N_C / 32) * (K_C / 64) + g;
+const device uint* p = panels + index * 276u;
+const uint lut = meta[l];
+const uint sb_dec = qwen4_ahead::decode_sb20_lane((l < 20u) ? p[l] : 0u, l, lut, meta);
+const uint col = (l & 1u) + ((l >> 2) & 2u);
+const uint base = e * N_C + stripe * (EPI ? 16u : 32u) + ((l >> 1) & 3u) + ((l >> 2) & 4u);
+bool mismatch = false;
+for (uint r = 0; r < 4; ++r) {
+    const uint row = base + (r & 1u) * 8u + (r >> 1) * (EPI ? N_C / 2 : 16);
+    const uint group = row * (K_C / 64) + kb;
+    const uint owner = (l & ~9u) + (r & 1u) + (r >> 1) * 8u;
+    const uint got_sb = simd_shuffle(sb_dec, ushort(owner));
+    if (col == 0) {
+        const uint sb = uint(as_type<ushort>(scales[group])) | (uint(as_type<ushort>(biases[group])) << 16);
+        mismatch |= got_sb != sb;
+    }
+    for (uint i = 0; i < 4; ++i) {
+        const uint word = w[group * 8u + 2u * i + col / 2u];
+        const uint start = 20u + (i / 2u) * 128u + 4u * l;
+        const ushort want = ushort(word >> (16u * (col & 1u)));
+        if (BYTES) {
+            const uint got = p[start + r] >> (4u * (i & 1u));
+            for (uint j = 0; j < 4; ++j) mismatch |= ((got >> (8u * j)) & 15u) != ((uint(want) >> (4u * j)) & 15u);
+        } else {
+            const uint got = p[start + 2u * (i & 1u) + r / 2u];
+            mismatch |= want != ushort(got >> (16u * (r & 1u)));
+        }
+    }
+}
+const uint any_bad = uint(simd_any(mismatch));
+if (l == 0u) bad[index] = any_bad;
+""",
         header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header,
         ensureRowContiguous: true, mathMode: .safe)
 
     /// `TILES_FIRST`: one line of threadgroups, every tile's first 64 columns, then every tile's next 64. The kernels then see strips of one tile.
     private static let panelOrder = """
-        uint3 tg = threadgroup_position_in_grid;
-        if (TILES_FIRST) {
-          const uint count = tile_count[0], blocks = uint(N_C) / 64u;
-          if (tg.y >= count * blocks) return;
-          // Interleave a pair of adjacent output blocks for each tile.
-          // The mapping only changes scheduling. Every tile and 64-column
-          // block still has one owner with the same grid and K traversal.
-          if (TILE_PAIRS && (blocks & 1u) == 0u) {
-            const uint pair = tg.y >> 1u;
-            const uint band = pair / count;
-            const uint tile = pair - band * count;
-            tg = uint3(0u, tile * blocks + (band << 1u) + (tg.y & 1u), 0u);
-          } else {
-            tg = uint3(0u, (tg.y % count) * blocks + tg.y / count, 0u);
-          }
-        }
-        """
+uint3 tg = threadgroup_position_in_grid;
+if (TILES_FIRST) {
+  const uint count = tile_count[0], blocks = uint(N_C) / 64u;
+  if (tg.y >= count * blocks) return;
+  // Interleave a pair of adjacent output blocks for each tile.
+  // The mapping only changes scheduling. Every tile and 64-column
+  // block still has one owner with the same grid and K traversal.
+  if (TILE_PAIRS && (blocks & 1u) == 0u) {
+    const uint pair = tg.y >> 1u;
+    const uint band = pair / count;
+    const uint tile = pair - band * count;
+    tg = uint3(0u, tile * blocks + (band << 1u) + (tg.y & 1u), 0u);
+  } else {
+    // Group 288 gate/up tiles or 256 down tiles. Reverse alternate strips
+    // of the down projection, including the last partial strip.
+    constexpr uint span = EPI ? 288u : 256u;
+    const uint base = tg.y / (span * blocks) * span;
+    const uint h = min(span, count - base), rem = tg.y - base * blocks;
+    const uint col = rem / h, off = rem - col * h;
+    const uint tile = base + ((!EPI && (col & 1u)) ? h - 1u - off : off);
+    tg = uint3(0u, tile * blocks + col, 0u);
+  }
+}
+"""
 
     private static let panelSB20Kernel = MLXFast.metalKernel(
         name: "qwen4_pfmoe_panels_sb20_nax",
         inputNames: ["x", "panels", "meta", "tiles", "tile_count", "row_map"], outputNames: ["y"],
         source: """
-            \(panelOrder)
-            qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTES, true, false, FRACTION>(
-                x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y,
-                tg, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, meta);
-            """,
+\(panelOrder)
+qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTES, true, false, FRACTION>(
+    x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y,
+    tg, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, meta);
+""",
         header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header,
         ensureRowContiguous: true, mathMode: .safe)
 
@@ -1341,11 +1348,11 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
         name: "qwen4_pfmoe_panels_merged_sb20_nax",
         inputNames: ["x", "panels", "meta", "tiles", "tile_count", "row_map"], outputNames: ["y"],
         source: """
-            \(panelOrder)
-            qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTES, true, true, FRACTION>(
-                x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y,
-                tg, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, meta);
-            """,
+\(panelOrder)
+qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTES, true, true, FRACTION>(
+    x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y,
+    tg, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, meta);
+""",
         header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header,
         ensureRowContiguous: true, mathMode: .safe)
 
@@ -1353,11 +1360,11 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
         name: "qwen4_pfmoe_panels_bn256_sb20_nax",
         inputNames: ["x", "panels", "meta", "tiles", "tile_count", "row_map"], outputNames: ["y"],
         source: """
-            threadgroup T Xs[2 * 32 * 72];
-            qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES, true>(
-                x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y, Xs,
-                threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, meta);
-            """,
+threadgroup T Xs[2 * 32 * 72];
+qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES, true>(
+    x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y, Xs,
+    threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, meta);
+""",
         header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header + bn128Header + bn256Header,
         ensureRowContiguous: true, mathMode: .safe)
 
@@ -1369,11 +1376,11 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
         name: "qwen4_pfmoe_panels_nax",
         inputNames: ["x", "panels", "tiles", "tile_count", "row_map"], outputNames: ["y"],
         source: """
-            \(panelOrder)
-            qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTES, false, false, FRACTION, ONE_ROW>(
-                x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y,
-                tg, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
-            """,
+\(panelOrder)
+qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTES, false, false, FRACTION, ONE_ROW>(
+    x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y,
+    tg, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+""",
         header: MiMoV26NAXMetalSources.mlxHeader + "\n" + stripHeader + header,
         ensureRowContiguous: true, mathMode: .safe)
 
@@ -1392,11 +1399,11 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
         name: "qwen4_pfmoe_panels_paired_k",
         inputNames: ["x", "panels", "tiles", "tile_count", "row_map"], outputNames: ["y"],
         source: """
-            \(panelOrder)
-            qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTES, false, false, FRACTION>(
-                x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y,
-                tg, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
-            """,
+\(panelOrder)
+qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTES, false, false, FRACTION>(
+    x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y,
+    tg, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+""",
         header: MiMoV26NAXMetalSources.mlxHeader + "\n" + pairedKHeader,
         ensureRowContiguous: true, mathMode: .safe)
 
@@ -1406,11 +1413,11 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
         name: "qwen4_pfmoe_panels_merged_nax",
         inputNames: ["x", "panels", "tiles", "tile_count", "row_map"], outputNames: ["y"],
         source: """
-            \(panelOrder)
-            qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTES, false, true, FRACTION>(
-                x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y,
-                tg, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
-            """,
+\(panelOrder)
+qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTES, false, true, FRACTION>(
+    x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y,
+    tg, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+""",
         header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header,
         ensureRowContiguous: true, mathMode: .safe)
 
@@ -1418,11 +1425,11 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
         name: "qwen4_pfmoe_panels_bn256_nax",
         inputNames: ["x", "panels", "tiles", "tile_count", "row_map"], outputNames: ["y"],
         source: """
-            threadgroup T Xs[2 * 32 * 72];
-            qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES>(
-                x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y, Xs,
-                threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
-            """,
+threadgroup T Xs[2 * 32 * 72];
+qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES>(
+    x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y, Xs,
+    threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+""",
         header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header + bn128Header + bn256Header,
         ensureRowContiguous: true, mathMode: .safe)
 
@@ -1527,6 +1534,10 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
     /// `DARKBLOOM_QWEN4_PFMOE_PANEL_PIN_DOWN=0` races them again.
     private static let pinDownPanel = Qwen4ExpPrefillMoE.flag(
         "DARKBLOOM_QWEN4_PFMOE_PANEL_PIN_DOWN")
+    /// Gate and up, as in 28eeea71: `bn64-gx384-a1-b0-frac`, tiles first, without a race once its bits match.
+    /// `DARKBLOOM_QWEN4_PFMOE_PANEL_PIN_UP=0`, or no routed front replay: raced as before.
+    private static let pinUpPanel = Qwen4ExpPrefillMoE.flag(
+        "DARKBLOOM_QWEN4_PFMOE_PANEL_PIN_UP")
     /// The gate/up launch's strip width, reach and nibble form race on the route shaped
     /// like a prompt's. On the even and the skewed route one tile a strip wins, on a
     /// prompt's the long strip does. `DARKBLOOM_QWEN4_PFMOE_PANEL_PROMPT_RACE=0` races
@@ -1800,6 +1811,19 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                                 let pinned = try sb20Race(candidate)
                                 log("panels \(pinned.label) gateUp=false bit-exact, pinned")
                                 return try finalist(pinned)
+                            }
+                            // The routed front replay reads these panels in the plain layout. Byte pairs
+                            // won this race in some loads, and the replay then stayed off.
+                            if pinUpPanel, Qwen4ExpReplayFront.enabled, gateUp, !tournamentSB20,
+                                candidate.label == "bn64-gx384-a1-b0", try supportsFractions(bank)
+                            {
+                                var pinned = candidate
+                                pinned.fractional = true
+                                if try checkExact(pinned) {
+                                    log("panels \(pinned.label) gateUp=true bit-exact, pinned")
+                                    return try ordered(pinned)
+                                }
+                                log("panels \(pinned.label) gateUp=true mismatch")
                             }
                             var winner = candidate
                             let onPrompt = gateUp && racePanelOnPrompt
