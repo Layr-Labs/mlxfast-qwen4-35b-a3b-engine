@@ -137,17 +137,31 @@ enum Qwen4ExpAccelFront {
         var place: MLXArray
     }
 
+    /// Extra-threadgroup SLC weight prefetching during the 1-TG router bottleneck (`1+32` TGs -> streams 2.1 MB `SharedFront` gate+up into SLC).
+    /// `DARKBLOOM_QWEN4_ACCEL_FRONT_ROUTE_PREFETCH=0` disables.
+    static let routePrefetchEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_ACCEL_FRONT_ROUTE_PREFETCH")
+
     struct Plan {
         let rows: Int
         let unified: Bool
         let route, prep, tile32, tile16, finish: Launch
+        let routePrefetch: Launch?
         let tables: Tables
         /// Resolved before a trace, where arrays have no identity.
         var bound: Table?
 
         func table(_ w: MLXArray, _ s: MLXArray, _ b: MLXArray) -> Table? { bound ?? tables.lookup(w, s, b) }
 
-        func routed(_ ids: MLXArray) -> Routed? { Qwen4ExpAccelFront.routed(route, ids) }
+        func routed(_ ids: MLXArray, prefetchGate: MLXArray? = nil, prefetchUp: MLXArray? = nil) -> Routed? {
+            if let rp = routePrefetch, let g = prefetchGate, let u = prefetchUp,
+                g.nbytes == 1_048_576, u.nbytes == 1_048_576
+            {
+                let r = rp([ids, g, u])
+                guard r.count == 11 else { return nil }
+                return Routed(all: Array(r[0 ..< 3]), left: Array(r[3 ..< 6]), tiles32: r[6], tiles16: r[7], count: r[8], place: r[9])
+            }
+            return Qwen4ExpAccelFront.routed(route, ids)
+        }
 
         /// The tiles' results, and the packets without a tile, to be launched after them.
         /// `first`: makes a launch to go before the tiles, given an output of the rows' launch to wait for.
@@ -196,7 +210,15 @@ enum Qwen4ExpAccelFront {
             outputDTypes: Array(repeating: .uint32, count: 10))
     }
 
-    static func makePlan(rows w: Int, tables: Tables, cut: Cut = frontCut, unified64: Bool = false, columns nt: Int = 64) -> Plan? {
+    static func routePrefetchLaunch(rows w: Int, _ cut: Cut) -> Launch {
+        let s = 8 * w, jobs = (s + 768) / 4
+        return routePrefetchKernel.prepare(
+            template: [("W", w), ("R", cut.least), ("CUT", cut.split)], grid: (32, 8, 33), threadGroup: (32, 8, 1),
+            outputShapes: [[jobs], [2 * jobs], [1], [jobs], [2 * jobs], [1], [w / 2, 2], [w, 2], [2], [s], [1]],
+            outputDTypes: Array(repeating: .uint32, count: 11))
+    }
+
+    static func makePlan(rows w: Int, tables: Tables, cut: Cut = frontCut, unified64: Bool = false, columns nt: Int = 64, prefetchRoute: Bool = false) -> Plan? {
         guard enabled, widths.contains(w), cut.valid else { return nil }
         let s = 8 * w
         let prepLaunch = rowsKernel.prepare(
@@ -218,7 +240,7 @@ enum Qwen4ExpAccelFront {
             let fin = unifiedFinishKernel.prepare(
                 template: [("VEC", vec64)], grid: (128, s, 4), threadGroup: (128, 1, 1),
                 outputShapes: [[s, 512]], outputDTypes: [.bfloat16])
-            return Plan(rows: w, unified: true, route: routeLaunch(rows: w, cut), prep: prepLaunch, tile32: uni, tile16: uni, finish: fin, tables: tables)
+            return Plan(rows: w, unified: true, route: routeLaunch(rows: w, cut), prep: prepLaunch, tile32: uni, tile16: uni, finish: fin, routePrefetch: prefetchRoute ? routePrefetchLaunch(rows: w, cut) : nil, tables: tables)
         }
         func tile(_ m: Int) -> Launch {
             tileKernel.prepare(
@@ -234,7 +256,7 @@ enum Qwen4ExpAccelFront {
             finish: finishKernel.prepare(
                 template: [("VEC", tables.columnsPerLane)], grid: (32, 16, s), threadGroup: (32, 1, 1),
                 outputShapes: [[s, 512]], outputDTypes: [.bfloat16]),
-            tables: tables)
+            routePrefetch: prefetchRoute ? routePrefetchLaunch(rows: w, cut) : nil, tables: tables)
     }
 
     // MARK: Kernels
@@ -310,6 +332,24 @@ enum Qwen4ExpAccelFront {
         name: "qwen4_accel_front_route", inputNames: ["ids"],
         outputNames: ["jobs", "slots", "job_count", "jobs2", "slots2", "count2", "tiles32", "tiles16", "tile_count", "place"],
         source: routeSource, header: "using namespace metal;\n", ensureRowContiguous: true)
+    private static let routePrefetchKernel = MLXFast.metalKernel(
+        name: "qwen4_accel_front_route_prefetch", inputNames: ["ids", "pf_g", "pf_u"],
+        outputNames: ["jobs", "slots", "job_count", "jobs2", "slots2", "count2", "tiles32", "tiles16", "tile_count", "place", "pf_sink"],
+        source: """
+        if (threadgroup_position_in_grid.z > 0u) {
+          const uint pftg = threadgroup_position_in_grid.z - 1u;
+          const uint tid = simdgroup_index_in_threadgroup * 32u + thread_index_in_simdgroup;
+          const device uint4* src = (const device uint4*)(pftg < 16u ? pf_g : pf_u);
+          const uint sub = pftg & 15u;
+          uint acc = 0u;
+          for (uint i = sub * 256u + tid; i < 65536u; i += 4096u) {
+            const uint4 v = src[i];
+            acc ^= v.x ^ v.y ^ v.z ^ v.w;
+          }
+          if (acc == 0x9E3779B9u && tid == 0x7F4A7C15u) { pf_sink[0] = acc; }
+          return;
+        }
+        """ + routeSource, header: "using namespace metal;\n", ensureRowContiguous: true)
 
     // Verify the reduction on whole numbers with low-order bits spread across
     // the group. Inspect both matrix layouts before forming vector loads.
