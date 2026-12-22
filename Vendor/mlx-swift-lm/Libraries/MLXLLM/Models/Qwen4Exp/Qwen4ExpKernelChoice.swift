@@ -465,6 +465,11 @@ enum Qwen4ExpKernelChoice {
 		"wide32 front sep_route_sh4 vs sep_route_sums": true,
 		"wide32 front sep_route_sh4 vs sep_route_shared8": true,
 		"wide32 front sep_route_sh4 vs sep_route_sums_shared8": true,
+		// From 3be1951b (ercumentyildirim): the same front with its codes as small halves. The race's rows are random, so nearly every row has experts of
+		// its own and the launch waits for memory; a copied passage shares them. Its author switched it over 24 prompts in one load: 0.27 ms less each.
+		// In about one load of ten the lane sums in a launch of their own win on such rows; from b804bd2a (akki-rock05): no.
+		"wide32 front sep_route_sums_sh4 vs sep_route_sh4": false,
+		"wide32 front sep_route_sh4_small vs sep_route_sh4": true,
 		"compact grouped vs stock front 24": false,
 		"folded router rows 104": true,
 		"folded router rows 128": true,
@@ -484,6 +489,9 @@ enum Qwen4ExpKernelChoice {
 		"gdn rolling rows=24 chunk=8 final=true": false,
 		"gdn rotated pair rows=104": true,
 		"gdn rotated pair rows=128": false,
+		// Two forms within 1 % of each other: over 94 loads the race took the second one in 11 at 104 rows and in 9 at 128 (the pin at 128: c1812df9).
+		"gdn rotated sg8 pair rows=104": false,
+		"gdn rotated sg8 pair rows=128": false,
 		"plane head wide 104 direct vs chunks": false,
 		"plane head wide 104 scan n32_s4_four vs sg8": true,
 		"plane head wide 104 scan n64_s4_four vs n32_s4_four": false,

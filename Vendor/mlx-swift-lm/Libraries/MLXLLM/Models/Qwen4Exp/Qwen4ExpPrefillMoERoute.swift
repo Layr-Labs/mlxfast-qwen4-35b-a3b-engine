@@ -444,17 +444,11 @@ if (lane < 8u) {
 		else { return nil }
 		let kind = "sort bm\(tileRows)"
 		if verdict(kind) == false { return nil }
-		let bound = maxTiles(rows: n, tileRows: tileRows, experts: 256)
-		let out = sortKernel(
-			[flat, MLXArray([Int32(n), Int32(bound)])],
-			template: [("BM", tileRows)],
-			grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
-			outputShapes: [[n], [n], [n], [bound * 4], [1]],
-			outputDTypes: [.uint32, .uint32, .uint32, .uint32, .uint32])
-		let got = Sorted(
-			ids: out[0], inverse: out[1], rowMap: out[2], tiles: out[3], tileCount: out[4],
-			tileRows: tileRows, maxTiles: bound)
-		if verdict(kind) == true { return got }
+		if verdict(kind) == true {
+			return launchSort(flat, tileRows: tileRows, masks: masksServe(tokens: n / 8, tileRows: tileRows))
+		}
+		let got = launchSort(flat, tileRows: tileRows, masks: false)
+		let bound = got.maxTiles
 
 		let want = reference()
 		let scan = scanKernel(
@@ -476,6 +470,176 @@ if (lane < 8u) {
 		record(kind, ok, "rows=\(n) tiles=\(count)")
 		return ok ? got : nil
 	}
+
+	private static func launchSort(_ flat: MLXArray, tileRows: Int, masks: Bool) -> Sorted {
+		let n: Int = flat.size
+		let bound: Int = maxTiles(rows: n, tileRows: tileRows, experts: 256)
+		let threads: Int = masks ? 512 : 1024
+		let params = MLXArray([Int32(n), Int32(bound)])
+		let shapes: [[Int]] = [[n], [n], [n], [bound * 4], [1]]
+		let types: [DType] = [.uint32, .uint32, .uint32, .uint32, .uint32]
+		let kernel: MLXFast.MLXFastKernel = masks ? maskSortKernel : sortKernel
+		let out: [MLXArray] = kernel(
+			[flat, params], template: [("BM", tileRows)], grid: (threads, 1, 1), threadGroup: (threads, 1, 1),
+			outputShapes: shapes, outputDTypes: types)
+		return Sorted(
+			ids: out[0], inverse: out[1], rowMap: out[2], tiles: out[3], tileCount: out[4],
+			tileRows: tileRows, maxTiles: bound)
+	}
+
+	// MARK: Route sort with one bit a token (patternrecognition9-del, 4bff0e20)
+
+	/// `DARKBLOOM_QWEN4_PFMOE_MASK_SORT=0`: the counting sort at every length.
+	private static let maskSortByEnvironment = sortByEnvironment && flag("DARKBLOOM_QWEN4_PFMOE_MASK_SORT")
+	/// Tile heights whose routes came out equal at load. Empty: the counting sort, as before.
+	nonisolated(unsafe) private static var maskTileRows = Set<Int>()
+	/// 16 chunks of at most 32 tokens, a bit each.
+	private static func masksServe(tokens: Int, tileRows: Int) -> Bool {
+		guard tokens >= 128, tokens <= 512 else { return false }
+		return lock.withLock { maskTileRows.contains(tileRows) }
+	}
+
+	/// At load: all five outputs against the counting sort, on even routes, on routes that crowd into 16 experts and on routes of eight
+	/// experts only, at six lengths. No race: whole prompts are 0.123 ms (se 0.007) shorter.
+	static func preCheckMaskSort() {
+		guard maskSortByEnvironment, Device.defaultDevice().deviceType == .gpu else { return }
+		CBv2DeferredHostFill.resolveBeforeEvaluation()
+		var seed: UInt64 = 0x9E37_79B9_7F4A_7C15
+		func next(_ below: UInt64) -> UInt32 {
+			seed ^= seed << 13
+			seed ^= seed >> 7
+			seed ^= seed << 17
+			return UInt32((seed >> 20) % below)
+		}
+		func routes(_ tokens: Int, _ family: Int) -> MLXArray {
+			var ids = [UInt32]()
+			for token in 0 ..< tokens {
+				var row = [UInt32]()
+				while row.count < 8 {
+					let crowded: Bool = family == 1 && row.count < 4
+					let id: UInt32 = family == 2 ? UInt32((token + row.count) % 8) : next(crowded ? 16 : 256)
+					if !row.contains(id) { row.append(id) }
+				}
+				ids += row
+			}
+			return MLXArray(ids)
+		}
+		func equal(_ flat: MLXArray, _ tileRows: Int) throws -> Bool {
+			let a = launchSort(flat, tileRows: tileRows, masks: false)
+			let b = launchSort(flat, tileRows: tileRows, masks: true)
+			try checkedEval([a.ids, a.inverse, a.rowMap, a.tiles, a.tileCount, b.ids, b.inverse, b.rowMap, b.tiles, b.tileCount])
+			let count: Int = a.tileCount.item(Int.self)
+			guard count > 0, count <= a.maxTiles, count == b.tileCount.item(Int.self) else { return false }
+			guard sameBits(a.ids, b.ids), sameBits(a.inverse, b.inverse), sameBits(a.rowMap, b.rowMap) else { return false }
+			return sameBits(a.tiles[0 ..< (count * 4)], b.tiles[0 ..< (count * 4)])
+		}
+		var good = Set<Int>()
+		for tileRows in [32, 64, 128] {
+			let ok: Bool? = try? withError { fault -> Bool in
+				for tokens in [128, 191, 256, 257, 383, 512] {
+					for family in 0 ..< 3 {
+						guard try equal(routes(tokens, family), tileRows) else { return false }
+					}
+				}
+				try fault.check()
+				return true
+			}
+			if ok == true { good.insert(tileRows) }
+		}
+		lock.withLock { maskTileRows = good }
+		let names: String = good.sorted().map { String($0) }.joined(separator: " ")
+		let line: String = "[qwen4-pfmoe] route sort with masks: tiles of \(names.isEmpty ? "no" : names) rows, 18 routes each, pinned\n"
+		FileHandle.standardError.write(Data(line.utf8))
+	}
+
+	/// One threadgroup of 512 threads. Chunk c (SIMD group c) sets one bit a token in a mask for each (chunk, expert): a token's eight ids
+	/// are distinct, so the bits of a chunk are its tokens in order. An expert's rows before a token = its rows in earlier chunks + the
+	/// bits below the token's own. The counting sort walks its tokens one by one with a SIMD barrier each, twice.
+	private static let maskSortKernel = MLXFast.metalKernel(
+		name: "qwen4_pfmoe_token_mask_sort", inputNames: ["flat", "params"],
+		outputNames: ["ids", "inv", "rm", "tiles", "tile_count"],
+		source: """
+constexpr uint E = 256u;
+constexpr uint TOPK = 8u;
+constexpr uint CHUNKS = 16u;
+constexpr uint THREADS = 32u * CHUNKS;
+threadgroup atomic_uint masks[CHUNKS * E];
+threadgroup ushort bases[CHUNKS * E];
+threadgroup uint sg_rows[E / 32u];
+threadgroup uint sg_tiles[E / 32u];
+const uint lid = thread_index_in_threadgroup;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const uint n = uint(params[0]);
+const uint max_tiles = uint(params[1]);
+const uint tokens = n / TOPK;
+const uint per = (tokens + CHUNKS - 1u) / CHUNKS;
+const uint start = min(tokens, sg * per);
+const uint end = min(tokens, start + per);
+for (uint i = lid; i < CHUNKS * E; i += THREADS) {
+  atomic_store_explicit(&masks[i], 0u, memory_order_relaxed);
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+for (uint i = start * TOPK + lane; i < end * TOPK; i += 32u) {
+  const uint e = flat[i];
+  if (e < E) {
+    const uint bit = 1u << (i / TOPK - start);
+    atomic_fetch_or_explicit(&masks[sg * E + e], bit, memory_order_relaxed);
+  }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+uint count = 0;
+uint ntiles = 0;
+uint first_row = 0;
+uint first_tile = 0;
+if (lid < E) {
+  for (uint c = 0; c < CHUNKS; ++c) {
+    const uint offset = c * E + lid;
+    const uint mask = atomic_load_explicit(&masks[offset], memory_order_relaxed);
+    bases[offset] = ushort(count);
+    count += popcount(mask);
+  }
+  ntiles = (count + uint(BM) - 1u) / uint(BM);
+  first_row = simd_prefix_exclusive_sum(count);
+  first_tile = simd_prefix_exclusive_sum(ntiles);
+  if (lane == 31u) {
+    sg_rows[sg] = first_row + count;
+    sg_tiles[sg] = first_tile + ntiles;
+  }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (lid < E) {
+  for (uint s = 0; s < sg; ++s) {
+    first_row += sg_rows[s];
+    first_tile += sg_tiles[s];
+  }
+  for (uint c = 0; c < CHUNKS; ++c) {
+    bases[c * E + lid] += ushort(first_row);
+  }
+  for (uint j = 0; j < ntiles && first_tile + j < max_tiles; ++j) {
+    const uint r = first_row + j * uint(BM);
+    ((device uint4*)tiles)[first_tile + j] =
+        uint4(r, lid, min(uint(BM), first_row + count - r), 0u);
+  }
+  if (lid == E - 1u) {
+    tile_count[0] = min(first_tile + ntiles, max_tiles);
+  }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+for (uint i = start * TOPK + lane; i < end * TOPK; i += 32u) {
+  const uint e = flat[i];
+  if (e < E) {
+    const uint token = i / TOPK;
+    const uint before = (1u << (token - start)) - 1u;
+    const uint index = sg * E + e;
+    const uint mask = atomic_load_explicit(&masks[index], memory_order_relaxed);
+    const uint pos = uint(bases[index]) + popcount(mask & before);
+    ids[pos] = e;
+    inv[i] = pos;
+    rm[pos] = token;
+  }
+}
+""", ensureRowContiguous: true)
 
 	/// One threadgroup of 1024 threads (32 SIMD groups). Chunk c (SIMD group c)
 	/// owns tokens [c * per, (c + 1) * per): (A) per-chunk expert counts, one

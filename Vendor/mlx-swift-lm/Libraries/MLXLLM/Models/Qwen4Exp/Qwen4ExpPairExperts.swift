@@ -1214,6 +1214,9 @@ extension Qwen4ExpPairExperts {
 							if let fRS = Qwen4ExpExpertFront.wideRoutedOnlyLaunch(rows: rows, precomputedSums: true) {
 								frontCands.append(("sep_route_sums_sh4", fRS, wRoute, Qwen4ExpExpertFront.wideLaneSumsLaunch(rows: rows), sh4))
 							}
+							if Qwen4ExpExpertFront.smallCodes, let fS = Qwen4ExpExpertFront.wideRoutedOnlyLaunch(rows: rows, small: true) {
+								frontCands.append(("sep_route_sh4_small", fS, wRoute, nil, sh4))
+							}
 						}
 						for c in frontCands {
 							let exact = attempt { () -> Bool? in

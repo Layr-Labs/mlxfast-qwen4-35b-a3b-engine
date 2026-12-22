@@ -5888,6 +5888,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
 		prepareTileSelfChecks()
 		// Verify the kept suffix with the expert schedules used in serving.
 		preparePromptMoEChecks()
+		Qwen4ExpPrefillMoE.preCheckMaskSort()
 		Qwen4ExpLastLayerTail.preCheck(model.layers.last)
 		Qwen4ExpLastLayerTail.preCheckMixer(model.hyperConnectionMixer)
 		if configuration.modelType.hasPrefix("qwen4_moe"), let last = model.layers.last,

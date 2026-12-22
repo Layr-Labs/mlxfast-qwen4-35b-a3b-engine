@@ -4417,7 +4417,7 @@ Qwen4ExpWideWindows.report(label, faster ? "bit-exact, used" : "bit-exact, slowe
 extension Qwen4ExpPlaneHead {
 static let turnedEnabled = i8Enabled && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HEAD_TURNED")
 /// Places in the list, positions the table takes.
-private static let turnedPlaces = 1 << 18, turnedSlots = 8
+private static let turnedPlaces = 1 << 19, turnedSlots = 8
 private struct Turned {
 let rows: Int
 /// Mean of the head's rows, the basis and its factors, the turned head, its factors, its norms by tile.
