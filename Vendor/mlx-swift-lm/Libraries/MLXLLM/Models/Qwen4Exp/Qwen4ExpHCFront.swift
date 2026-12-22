@@ -96,7 +96,7 @@ enum Qwen4ExpHCFront {
     /// (`DARKBLOOM_QWEN4_HC_FRONT_2D=0`: the first alone).
     private static let runsGroup = TileGroup(tm: 4, tn: 1)
     static let runsGroups: [TileGroup] =
-        [runsGroup] + (Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_2D") ? [TileGroup(tm: 2, tn: 2)] : [])
+        [runsGroup] + (Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_2D") ? [TileGroup(tm: 2, tn: 2), TileGroup(tm: 4, tn: 2), TileGroup(tm: 1, tn: 2), TileGroup(tm: 1, tn: 4), TileGroup(tm: 2, tn: 4)] : [])
     /// Four factors a group: the norm of w, a zero (the product takes whole sixteens), |b| and |b + 128 s|.
     private static let factors = 4 * groups
     /// From `fe3935ed` (akki-rock05): form `pieces` loads two groups at a time at 104 rows (`DARKBLOOM_QWEN4_HC_FRONT_PAIR_STEPS=0`: one), and

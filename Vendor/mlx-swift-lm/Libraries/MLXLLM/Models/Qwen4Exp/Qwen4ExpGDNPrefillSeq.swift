@@ -93,9 +93,11 @@ enum Qwen4ExpGDNPrefillSeq {
         }
     }
 
+    /// `p8next` serves after its bit check: the race of eleven kept `p8i8` in one load of eight, 0.16 ms a prompt slower (standard error 0.08).
+    /// `DARKBLOOM_QWEN4_GDN_PREFILL_FAST=race`: the race.
     private static let fastMode: String = {
         let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_PREFILL_FAST"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "race"
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "p8next"
         if ["0", "false", "off", "no"].contains(r) { return "off" }
         return FastKind(rawValue: r)?.rawValue ?? "race"
     }()

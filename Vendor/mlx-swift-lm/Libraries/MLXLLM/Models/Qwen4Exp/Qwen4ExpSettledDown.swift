@@ -47,6 +47,58 @@ enum Qwen4ExpSettledDown {
         }
     }
 
+    /// The product at 24 rows, whose sum has no closing form: one launch that forms its open outputs again itself.
+    struct Whole {
+        let rows: Int
+        fileprivate let bank: Bank, made: Qwen4ExpSettledQ8.Plan
+
+        func table(_ w: MLXArray, _ s: MLXArray, _ b: MLXArray) -> [MLXArray]? {
+            bank.stream == .default ? bank.table(w, s, b, inTrace: true) : nil
+        }
+        /// `x`: rows * 512 plain values.
+        func pack(_ x: MLXArray) -> [MLXArray]? {
+            guard bank.stream == .default, x.dtype == .bfloat16, x.size == rows * 512 else { return nil }
+            let r = made.rows([x])
+            return r.count == 5 ? r : nil
+        }
+        /// The engine's values [1, rows, 2048].
+        func callAsFunction(_ packed: [MLXArray], _ table: [MLXArray]) -> MLXArray? {
+            guard packed.count == 5, table.count == 3 else { return nil }
+            return made.product(Array(packed[0 ..< 3]) + table + Array(packed[3...])).first
+        }
+    }
+    /// `DARKBLOOM_QWEN4_SETTLED_SHARED_DOWN_24=1`; default off: the present launch.
+    static let few = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SETTLED_SHARED_DOWN_24"] == "1"
+
+    /// `present`: as below. nil if any layer's values differ on any probe.
+    static func prepareWhole(_ banks: [Source], rows: Int, present: (Int, MLXArray) -> MLXArray?) -> Whole? {
+        func say(_ text: String) { FileHandle.standardError.write(Data("[qwen4-settled-down] W=\(rows): \(text)\n".utf8)) }
+        guard few, rows == Qwen4ExpSettledQ8.small, !banks.isEmpty, Device.defaultDevice().deviceType == .gpu else { return nil }
+        guard Qwen4ExpSettledGateUp.nearest24 else { say("the matrix units do not round to nearest"); return nil }
+        var note = "a launch failed"
+        let plan: Whole? = try? withError { fault -> Whole? in
+            guard let bank = try tables(banks) else { note = "a layer has another shape or range, or no room"; return nil }
+            let plan = Whole(rows: rows, bank: bank, made: Qwen4ExpSettledQ8.makePlan(shape, w: rows, form: .init(steps: Qwen4ExpSettledQ8.roundingSteps(both: true))))
+            let kinds = Qwen4ExpSettledQ8.probes(w: rows, shape)
+            try checkedEval(kinds.map(\.x))
+            for (i, b) in banks.enumerated() {
+                var equal = [MLXArray]()
+                for kind in kinds {
+                    guard let table = plan.table(b.0, b.1, b.2), let y = present(i, kind.x), y.size == rows * shape.n, let packed = plan.pack(kind.x),
+                        let z = plan(packed, table) else { note = "no output"; return nil }
+                    equal.append(Qwen4ExpSettledQ8.alike(y.reshaped([1, rows, shape.n]), z))
+                }
+                try checkedEval(equal)
+                if let j = equal.firstIndex(where: { !$0.item(Bool.self) }) { note = "layer \(i) differs on \(kinds[j].name)"; return nil }
+            }
+            try fault.check()
+            note = "bit-exact on \(banks.count) layers"
+            return plan
+        }
+        say(note)
+        return plan
+    }
+
     /// The rows this check runs on, without their names.
     static func probes(rows: Int) -> [MLXArray] { Qwen4ExpSettledQ8.probes(w: rows, shape).map(\.x) }
 
@@ -62,11 +114,41 @@ enum Qwen4ExpSettledDown {
         var note = "a launch failed"
         let plan: Plan? = try? withError { fault -> Plan? in
             guard let bank = try tables(banks) else { note = "a layer has another shape or range, or no room"; return nil }
-            let plan = Plan(rows: rows, bank: bank, made: Qwen4ExpSettledQ8.makePlan(shape, w: rows, ends: true))
-            let wrong = try difference(plan, banks, present)
+            var best = Plan(rows: rows, bank: bank, made: Qwen4ExpSettledQ8.makePlan(shape, w: rows, form: .init(steps: Qwen4ExpSettledQ8.roundingSteps(both: true)), ends: true))
+            let wrong = try difference(best, banks, present)
             try fault.check()
-            note = wrong ?? "the engine's values lie within their ends on \(banks.count) layers"
-            return wrong == nil ? plan : nil
+            guard wrong == nil else { note = wrong!; return nil }
+            var regTag = ""
+            if Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_REG_RACE"), rows == 104 || rows == 128 {
+                let sampleX: MLXArray = contiguous((MLXRandom.normal([1, rows, shape.k], key: MLXRandom.key(UInt64(0x5344_0000 + rows))) * Float(0.25)).asType(.bfloat16))
+                let zero = MLXArray(Float(0)).asType(.bfloat16)
+                if let p0 = best.pack(sampleX) {
+                    try checkedEval([sampleX, zero] + p0)
+                    let ts = banks.compactMap { best.table($0.0, $0.1, $0.2) }
+                    if ts.count == banks.count {
+                        for cand in (rows == 128 ? [4, 8] : [4, 7]) {
+                            let next = Plan(rows: rows, bank: bank, made: Qwen4ExpSettledQ8.makePlan(shape, w: rows, form: .init(local: cand, steps: Qwen4ExpSettledQ8.roundingSteps(both: true)), ends: true))
+                            if try difference(next, banks, present) == nil {
+                                let faster = try Qwen4ExpKernelChoice.preferAlternative("settled down \(rows) reg\(cand)", outputs: 5, trials: 12, cutoff: 0.985) { alt, t in
+                                    var out = [MLXArray]()
+                                    let chosen = alt ? next : best
+                                    for j in 0 ..< 5 {
+                                        let tbl = ts[(5 * t + j) % ts.count]
+                                        let pk: [MLXArray] = out.last.map { [p0[0] + $0[0, 0, 0] * zero, p0[1], p0[2]] } ?? p0
+                                        guard let y = chosen(pk, tbl), let first = y.first else { return [] }
+                                        out.append(first)
+                                    }
+                                    return out
+                                }
+                                try fault.check()
+                                if faster { best = next; regTag = ", reg\(cand) (0-TGP)" }
+                            }
+                        }
+                    }
+                }
+            }
+            note = "the engine's values lie within their ends on \(banks.count) layers\(regTag)"
+            return best
         }
         say(note)
         return plan

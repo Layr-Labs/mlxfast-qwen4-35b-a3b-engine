@@ -63,6 +63,8 @@ public final class CBv2LayerSubmission {
 
     let stride: Int
     private let mayEvaluate: () -> Bool
+    /// Arrays that every layer boundary but the first submits ahead of its own, in an evaluation of their own.
+    private let ahead: (() -> [MLXArray])?
     private var layers = 0
     private var lastLayer: Int?
     /// Partial submissions issued in this scope.
@@ -73,9 +75,10 @@ public final class CBv2LayerSubmission {
     /// step's own evaluation reports the error where it did before.
     private(set) var failed = false
 
-    private init(stride: Int, mayEvaluate: @escaping () -> Bool) {
+    private init(stride: Int, mayEvaluate: @escaping () -> Bool, ahead: (() -> [MLXArray])?) {
         self.stride = stride
         self.mayEvaluate = mayEvaluate
+        self.ahead = ahead
     }
 
     /// Runs `body` with a scope open on this thread. Without a positive
@@ -85,11 +88,12 @@ public final class CBv2LayerSubmission {
     /// attempted partial submission, before the error propagates.
     static func withScope<R>(
         stride: Int, mayEvaluate: @escaping () -> Bool,
+        ahead: (() -> [MLXArray])? = nil,
         afterFailedSubmission: () -> Void,
         _ body: () throws -> R
     ) rethrows -> R {
         guard stride > 0, current == nil else { return try body() }
-        let scope = CBv2LayerSubmission(stride: stride, mayEvaluate: mayEvaluate)
+        let scope = CBv2LayerSubmission(stride: stride, mayEvaluate: mayEvaluate, ahead: ahead)
         Thread.current.threadDictionary[threadKey] = scope
         lock.withLock { openScopes += 1 }
         defer {
@@ -126,6 +130,10 @@ public final class CBv2LayerSubmission {
         lastLayer = layer
         defer { layers += 1 }
         guard !failed, layers % stride == 0, mayEvaluate() else { return }
+        if layers > 0, let first = ahead?(), !first.isEmpty {
+            enqueue(first)
+            guard !failed else { return }
+        }
         enqueue(arrays)
     }
 

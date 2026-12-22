@@ -29,6 +29,10 @@ enum Qwen4ExpWideGroupTail {
     /// `DARKBLOOM_QWEN4_WIDE_GROUPED_TAIL_SPLIT=0` keeps the monolithic `r2s2n16` projection.
     static let splitEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_GROUPED_TAIL_SPLIT")
 
+    /// Without `DARKBLOOM_QWEN4_SHARED_ROWS_BESIDE_TAIL=0` the rows pass of the shared expert's down runs beside the routed tail's own, not beside the
+    /// front's last launch, which is short where the front's tiles close themselves.
+    private static let besideTailRows = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SHARED_ROWS_BESIDE_TAIL"] != "0"
+
     /// The launches over `rows` rows. `form`: 0 dense routed scales and
     /// biases, 1 interleaved `(scale, bias)` words, 2 `SB20i` packets.
     /// When `sharedProj != nil`, `sharedProj` produces `ys` and `proj` runs
@@ -48,6 +52,8 @@ enum Qwen4ExpWideGroupTail {
         var pairsUnshifted: Launch? = nil
         /// The routed projection with tiles on the matrix units; needs the front's cut.
         var accel: Qwen4ExpAccelTail.Plan? = nil
+        /// In the place of `sharedProj` at 24 rows: the settled product, and a layer's tables.
+        var whole: (plan: Qwen4ExpSettledDown.Whole, bound: [MLXArray]?)? = nil
     }
 
     // Store the same two output rows for a lane next to one another.
@@ -327,30 +333,45 @@ enum Qwen4ExpWideGroupTail {
             } else {
                 metadata = Array(a[7 ..< 7 + routedCount])
             }
-            let ys = l.matrix == nil && l.sharedReduce == nil
+            var ys = l.matrix == nil && l.sharedReduce == nil && l.whole == nil
                 ? sharedProj([a[0], a[1], a[2], a[3]]) : nil
             let yp: [MLXArray]
             // The shared expert's activations are packed beside the front's last launch, not beside the packets.
             var ready: [MLXArray]?, ends: [MLXArray]?, xr = a[4]
+            var beside: ((MLXArray) -> MLXArray?)?
             if l.accel != nil, routed != nil, routedCount == 1, let matrix = l.matrix, Qwen4ExpWideGroupFront.sharedPlace(rows: l.rows) != .graph {
-                let x = depends(input: a[0], dependencies: [xr])
-                ends = sink.flatMap { matrix.pack(x, for: $0) }
-                let packed = ends ?? matrix.prep([x])
-                guard packed.count >= 2 else { return nil }
-                if ends == nil { ready = packed }
+                func pack(behind: MLXArray) -> MLXArray? {
+                    let x = depends(input: a[0], dependencies: [behind])
+                    ends = sink.flatMap { matrix.pack(x, for: $0) }
+                    let packed = ends ?? matrix.prep([x])
+                    guard packed.count >= 2 else { return nil }
+                    if ends == nil { ready = packed }
+                    return packed[0]
+                }
+                if besideTailRows {
+                    beside = pack
+                } else {
+                    guard let first = pack(behind: xr) else { return nil }
+                    xr = depends(input: xr, dependencies: [first])
+                }
+            }
+            if let whole = l.whole, l.matrix == nil, l.sharedReduce == nil {
+                // Behind the front's last launch, beside the packets.
+                guard let packed = whole.plan.pack(depends(input: a[0], dependencies: [xr])) else { return nil }
+                ready = packed
                 xr = depends(input: xr, dependencies: [packed[0]])
             }
             if let accel = l.accel, let routed, routedCount == 1,
-                let y = accel(xr, a[6], a[7], scores: a[8], routed)
+                let y = accel(xr, a[6], a[7], scores: a[8], routed, beside: beside)
             {
                 yp = [y]
             } else if let pairs = l.pairs, let bank = pairs.bank.lookup(a[6], metadata) {
                 let launch = l.pairsUnshifted.map { pairs.bank.shiftable(a[6], metadata) ? pairs.projection : $0 }
                     ?? pairs.projection
-                yp = launch([a[4], bank[0], bank[1], a[7 + routedCount], r[0], r[1], r[2]])
+                yp = launch([xr, bank[0], bank[1], a[7 + routedCount], r[0], r[1], r[2]])
             } else {
                 yp = l.proj(
-                    [a[4], a[6]] + metadata
+                    [xr, a[6]] + metadata
                         + [a[7 + routedCount], r[0], r[1], r[2]])
             }
             guard yp.count == 1 else { return nil }
@@ -360,6 +381,11 @@ enum Qwen4ExpWideGroupTail {
             }
             if let finish = l.sharedReduce {
                 return finish([a[0], a[1], a[2], a[3], yp[0], a[8 + routedCount]]).first
+            }
+            if let whole = l.whole, let packed = ready {
+                guard let table = whole.bound ?? whole.plan.table(a[1], a[2], a[3]),
+                    let y = whole.plan(depends(inputs: packed, dependencies: [yp[0]]), table) else { return nil }
+                ys = [y]
             }
             guard let ys, ys.count == 1 else { return nil }
             return l.reduce([yp[0], ys[0], a[8 + routedCount]]).first
@@ -993,6 +1019,19 @@ enum Qwen4ExpWideGroupTail {
         }
         return skipped ? nil : "nothing absorbed"
     }
+
+    /// The shared expert's down at 24 rows as `Qwen4ExpSettledDown.Whole`, which checks it on every layer. True if it serves now.
+    static func settleWhole(_ blocks: [Qwen35SparseMoeBlock], rows: Int) -> Bool {
+        guard Qwen4ExpSettledDown.few, let prior = served(rows: rows), let present = prior.sharedProj, prior.matrix == nil, prior.sharedReduce == nil
+        else { return false }
+        let all = blocks.compactMap { bankInputs($0, form: 0) }
+        guard all.count == blocks.count, let plan = Qwen4ExpSettledDown.prepareWhole(all.map { ($0[0], $0[1], $0[2]) }, rows: rows, present: { i, x in
+            present([x, all[i][0], all[i][1], all[i][2]]).first
+        }) else { return false }
+        lock.withLock { selected[rows]?.whole = (plan, nil) }
+        return true
+    }
+    static func dropWhole(rows: Int) { lock.withLock { selected[rows]?.whole = nil } }
 
     // Retain each slot in top-k order, rounding the running sum at
     // every step and the scaled shared term before the last addition.
