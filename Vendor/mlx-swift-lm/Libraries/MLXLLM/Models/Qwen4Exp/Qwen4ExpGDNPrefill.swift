@@ -1454,8 +1454,9 @@ private struct PromptDelta {
         header: ilpHeader,
         ensureRowContiguous: true, mathMode: .safe)
 
-    /// From `133958f7` (akki-rock05): see COLUMNS in `mrSource`. `DARKBLOOM_QWEN4_GDN_PROMPT_COLUMNS=0`: no.
-    private static let columnsOn = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_PROMPT_COLUMNS")
+    /// From `133958f7` (akki-rock05): see COLUMNS in `mrSource`. Off here, with the short launches and the later fill of the prompt pass: without
+    /// the three a pass of 512 tokens takes 0.6 to 1.0 ms less (27 prompts a load). `DARKBLOOM_QWEN4_GDN_PROMPT_COLUMNS=1`: on.
+    private static let columnsOn = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_PROMPT_COLUMNS"] == "1"
     private static let mrKernel = MLXFast.metalKernel(
         name: "qwen4_gdn_prompt_xor_mr",
         inputNames: ["q", "k", "v", "g", "beta", "state_in"],

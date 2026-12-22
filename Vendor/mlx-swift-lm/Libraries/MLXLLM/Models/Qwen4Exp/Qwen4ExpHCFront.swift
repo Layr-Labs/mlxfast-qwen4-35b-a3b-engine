@@ -92,6 +92,9 @@ enum Qwen4ExpHCFront {
     /// 1.3 us a mixer faster. At 104 rows both forms take six with `halfLists`, else eight.
     private static let pairSteps = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_PAIR_STEPS")
     private static let closeFour = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_CLOSE_FOUR")
+    /// Also from `133958f7` (akki-rock05): the paired norm reads and writes four values at once, and at 128 rows its lanes exchange both halves
+    /// before they choose. `DARKBLOOM_QWEN4_HC_NORM_VECTORS=0`: no.
+    private static let normVectors = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_NORM_VECTORS")
     /// From `aae7e4d9` (spariev): the norm of form `runs` with one owner for every octet of the bound. 256 threads do two of the old norm's groups
     /// each; with 512, both lanes of a pair build the same octet. It races with every tile group of the form.
     /// `DARKBLOOM_QWEN4_HC_RUNS_PAIRED_NORM=0` leaves it out.
@@ -249,9 +252,9 @@ enum Qwen4ExpHCFront {
         let paired = pairSteps && w == 104, strips = split && closeFour && w == 128 ? 4 : (halfLists && w == 104 ? 6 : 8)
         let one = pairedNorm && !split, threads = one ? 256 : 512
         let normKernel = MLXFast.metalKernel(
-            name: "qwen4_hc_front_norm" + suffix + (one ? "_pair" : ""), inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv"],
+            name: "qwen4_hc_front_norm" + suffix + (one ? (normVectors ? "_pair_vectors" : "_pair") : ""), inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv"],
             outputNames: ["hidden", "normed", "grp", "lim", "octets"], source: (one ? pairedNormSource : text) + (split ? rowsSource : runsRowsSource),
-            header: "using namespace metal;\n#define HC_WIDE_SUMS 1\n" + (one ? "#define HC_PAIR_RUNS 1\n" : "") + layout, ensureRowContiguous: true)
+            header: "using namespace metal;\n#define HC_WIDE_SUMS 1\n" + (one ? "#define HC_PAIR_RUNS 1\n" + (normVectors ? "#define HC_NORM_VECTORS 1\n" + (w == 128 ? "#define HC_BOTH_PEERS 1\n" : "") : "") : "") + layout, ensureRowContiguous: true)
         func norm(_ residual: Bool) -> Launch {
             normKernel.prepare(
                 template: [("T", DType.bfloat16), ("WT", tables.gains), ("H", 2048), ("RESIDUAL", residual), ("K", k)]
@@ -535,10 +538,24 @@ enum Qwen4ExpHCFront {
           const uint lid = (sg0 + q) * 32u + lane;
           const size_t base = (size_t(tok) * 4 + stream) * H + lid * 4;
           const size_t branch_base = size_t(tok) * H + lid * 4;
+          #ifdef HC_NORM_VECTORS
+          const vec<WT, 4> ws = *(const device vec<WT, 4>*)(weight + stream * H + lid * 4u);
+          vec<T, 4> val = *(const device vec<T, 4>*)(hyper + base);
+          if (RESIDUAL) {
+            const vec<T, 4> mod = *(const device vec<T, 4>*)(branch + branch_base) * inject[tok * 4 + stream];
+            val = val + mod;
+            *(device vec<T, 4>*)(hidden + base) = val;
+          }
+          for (int i = 0; i < 4; ++i) gamma[q][i] = ws[i];
+          #else
           for (int i = 0; i < 4; ++i) gamma[q][i] = weight[stream * H + lid * 4 + i];
+          #endif
           float total = 0.0f;
           for (int i = 0; i < 4; ++i) {
             T h;
+            #ifdef HC_NORM_VECTORS
+            h = val[i];
+            #else
             if (RESIDUAL) {
               T b = branch[branch_base + i];
               T g = inject[tok * 4 + stream];
@@ -548,6 +565,7 @@ enum Qwen4ExpHCFront {
             } else {
               h = hyper[base + i];
             }
+            #endif
             float y = static_cast<float>(h);
             xs[q][i] = y;
             float sq = y * y;
@@ -571,9 +589,14 @@ enum Qwen4ExpHCFront {
             float scaled = xs[q][i] * r;
             float factor = 1.0f + static_cast<float>(gamma[q][i]);
             float out = scaled * factor;
+            #ifndef HC_NORM_VECTORS
             normed[base + i] = static_cast<T>(out);
+            #endif
             rounded[q][i] = T(out);
           }
+          #ifdef HC_NORM_VECTORS
+          *(device vec<T, 4>*)(normed + base) = rounded[q];
+          #endif
         }
 
         """
@@ -586,8 +609,13 @@ enum Qwen4ExpHCFront {
           // XOR distances 2, 4 and 8 below stay inside the corresponding parity.
           const bool second = (lane & 1u) != 0u;
           const uint2 first4 = as_type<uint2>(rounded[0]), last4 = as_type<uint2>(rounded[1]);
+          #ifdef HC_BOTH_PEERS
+          const uint2 peer_a = simd_shuffle_xor(first4, ushort(1)), peer_b = simd_shuffle_xor(last4, ushort(1));
+          const uint4 raw = second ? uint4(peer_b, last4) : uint4(first4, peer_a);
+          #else
           const uint2 peer = simd_shuffle_xor(second ? first4 : last4, ushort(1));
           const uint4 raw = second ? uint4(peer, last4) : uint4(first4, peer);
+          #endif
           const uint m = tok, j = stream * uint(H / 8) + (sg0 + (lane & 1u)) * 16u + (lane >> 1u);
           const uint step = j >> 5u, g = j >> 3u, o = j & 7u;
           const bool writer = true;

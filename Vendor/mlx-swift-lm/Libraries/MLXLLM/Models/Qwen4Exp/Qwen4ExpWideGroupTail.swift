@@ -48,6 +48,8 @@ enum Qwen4ExpWideGroupTail {
         var pairsUnshifted: Launch? = nil
         /// The routed projection with tiles on the matrix units; needs the front's cut.
         var accel: Qwen4ExpAccelTail.Plan? = nil
+        /// The open outputs of both products decided in the sum over the slots; needs `accel` and the front's cut.
+        var slotSum: Qwen4ExpSlotSum.Plan? = nil
     }
 
     // Store the same two output rows for a lane next to one another.
@@ -166,6 +168,16 @@ enum Qwen4ExpWideGroupTail {
         lock.withLock {
             guard selected[rows]?.accel != nil else { return false }
             selected[rows]?.accel = nil
+            selected[rows]?.slotSum = nil
+            return true
+        }
+    }
+
+    /// Back to products that form their open outputs themselves. True if that changed anything.
+    static func dropSlotSum(rows: Int) -> Bool {
+        lock.withLock {
+            guard selected[rows]?.slotSum != nil else { return false }
+            selected[rows]?.slotSum = nil
             return true
         }
     }
@@ -325,6 +337,7 @@ enum Qwen4ExpWideGroupTail {
             } else {
                 metadata = Array(a[7 ..< 7 + routedCount])
             }
+            if let whole = l.slotSum, let accel = l.accel, let routed, routedCount == 1, let y = whole(a, accel, routed) { return y }
             let ys = l.matrix == nil && l.sharedReduce == nil
                 ? sharedProj([a[0], a[1], a[2], a[3]]) : nil
             let yp: [MLXArray]
@@ -916,6 +929,88 @@ enum Qwen4ExpWideGroupTail {
         report(rows, "matrix units: \(note)")
     }
 
+    /// The open outputs of both products decided in the slot sum. Every layer is compared with the tail chosen so far, bit for bit, also with zeros of
+    /// both signs and with lists too short for the open values; every fifth layer with values that overflow, infinities and NaN. Then the two are raced.
+    static func settleSlotSum(_ blocks: [Qwen35SparseMoeBlock], rows: Int, cut: Launch, tables: inout Qwen4ExpSlotSum.Tables?) {
+        guard Qwen4ExpSlotSum.enabled, Qwen4ExpSlotSum.widths.contains(rows), let prior = served(rows: rows), let accel = prior.accel,
+            let bank = prior.matrix?.bank, prior.form == 1, Qwen4ExpAccelQ8.nearest32
+        else { return }
+        let all = blocks.compactMap { bankInputs($0, form: 1) }
+        guard all.count == blocks.count else { return report(rows, "slot sum: banks unavailable") }
+        var note = "error"
+        var made: Launches?
+        do {
+            made = try withError { fault -> Launches? in
+                if tables == nil { tables = try Qwen4ExpSlotSum.Tables.make(all.map { Array($0[0 ..< 3]) }, bank) }
+                try fault.check()
+                guard let tables, let plan = Qwen4ExpSlotSum.makePlan(rows: rows, tables: tables, accel: accel),
+                    let tight = Qwen4ExpSlotSum.makePlan(rows: rows, tables: tables, accel: accel, places: (4, 2))
+                else { note = "no plan"; return nil }
+                var candidate = prior, short = prior
+                candidate.slotSum = plan
+                short.slotSum = tight
+                func input(_ i: Int, _ j: Int, _ route: Route, _ scale: Float) -> [MLXArray] {
+                    tailInputs(all[i], rows: rows, route: route, seed: 0x4754_7000 + 7 * i + j, scale: scale)
+                }
+                // Every 97th activation of a slot and every 61st of the shared expert replaced, in some rows only.
+                func with(_ value: Float, _ a: [MLXArray]) -> [MLXArray] {
+                    func put(_ x: MLXArray, _ step: Int32) -> MLXArray {
+                        let at: MLXArray = MLXArray(Int32(0) ..< Int32(x.size)).reshaped(x.shape)
+                        let row: MLXArray = floorDivide(at, Int32(512))
+                        let hit: MLXArray = (at % step) .== Int32(5), some: MLXArray = (row % Int32(3)) .== Int32(1)
+                        return which(hit .&& some, MLXArray(value).asType(.bfloat16), x)
+                    }
+                    var b = a
+                    b[0] = put(a[0], 61)
+                    b[4] = put(a[4], 97)
+                    return b
+                }
+                func agree(_ a: [MLXArray], _ others: [Launches]) throws -> Bool {
+                    guard let r = Qwen4ExpAccelFront.routed(cut, a[5]), let want = run(prior, a, packets: r.all, routed: r) else { return false }
+                    for l in others {
+                        // Not `run`, which would fall back to the present launches.
+                        guard let whole = l.slotSum, let got = whole(a, accel, r), try Qwen4ExpExpertFront.matches([want], [got.reshaped(want.shape)])
+                        else { return false }
+                    }
+                    return true
+                }
+                // Seeds as in `accelerate`: even ones put zeros of both signs into the rows, multiples of three into the scores.
+                let kinds: [(Route, Float)] = [(.uneven, 0.25), (.uneven, 4), (.same, 1), (.mixed, 0.05), (.copy, 1), (.singles, 1)]
+                for i in all.indices {
+                    for (j, (route, scale)) in kinds.enumerated() {
+                        guard try agree(input(i, j, route, scale), j < 2 ? [candidate, short] : [candidate]) else { note = "layer \(i) input \(j) differs"; return nil }
+                    }
+                    if i % 5 == 0 {
+                        for (j, value) in [Float.infinity, -Float.infinity, Float.nan, 3e38, -1e30, 1e-38].enumerated() {
+                            guard try agree(with(value, input(i, j, .uneven, 0.25)), [candidate, short]) else { note = "layer \(i) with \(value) differs"; return nil }
+                        }
+                    }
+                    try fault.check()
+                }
+                let cases = try (0 ..< 8).compactMap { i -> ([MLXArray], Qwen4ExpAccelFront.Routed)? in
+                    let a = tailInputs(all[(2 * i + 1) * all.count / 16], rows: rows, route: .uneven, seed: 0x4754_7801 + 2 * i, scale: 0.25)
+                    guard let r = Qwen4ExpAccelFront.routed(cut, a[5]) else { return nil }
+                    try checkedEval(a + r.all + r.left + [r.tiles32, r.tiles16, r.count, r.place])
+                    return (a, r)
+                }
+                guard cases.count == 8 else { note = "no cut"; return nil }
+                let won = try Qwen4ExpKernelChoice.preferAlternative(
+                    "open outputs in the slot sum \(rows)", outputs: 1, timeGraphConstruction: false, trials: 16, cutoff: 0.99
+                ) { alt, i in
+                    let (a, r) = cases[i % cases.count]
+                    return run(alt ? candidate : prior, a, packets: r.all, routed: r).map { [$0] } ?? []
+                }
+                try fault.check()
+                note = "bit-exact on \(all.count) layers, \(won ? "selected" : "slower")"
+                return won ? candidate : nil
+            }
+        } catch {
+            note = "error: \(String(describing: error).prefix(300))"
+        }
+        if let made { lock.withLock { selected[rows] = made } }
+        report(rows, "slot sum: \(note)")
+    }
+
     // Retain each slot in top-k order, rounding the running sum at
     // every step and the scaled shared term before the last addition.
     struct MatrixFinish {
@@ -1463,6 +1558,9 @@ enum Qwen4ExpWideGroupTail {
     // Split 0-spill shared down + packet-specialized routed down (C=1/2/3/4, compact BF16 xraw).
     // Bit-identical to `tail_load_vector` + `gt_decode4/8` + `gt_qdot4/8` across all GT_FORM modes.
     static let splitPacketHeader = """
+        #ifndef GT_STORED
+        #define GT_STORED(v) (v)
+        #endif
         template <typename T>
         __attribute__((always_inline)) inline float gt_load_bf16(
             const device T* x, thread ushort4* xraw) {
@@ -1586,7 +1684,7 @@ enum Qwen4ExpWideGroupTail {
             const uint reduceLane = lane ^ (slotMask * uint(R) + rowMask);
             const T value = T(qwen4_lane_sum<(C == 3 ? 4 : C) * R>(acc, reduceLane));
             if (lane < uint(C * R)) {
-              yp[slot * 2048u + n0 + lane % uint(R)] = T(float(value) * gate);
+              yp[slot * 2048u + n0 + lane % uint(R)] = GT_STORED(T(float(value) * gate));
             }
           }
         }

@@ -147,6 +147,10 @@ enum Qwen4ExpKernelChoice {
         "HC window projection rows=2": true,
         "HC window projection rows=3": true,
         "HC window projection rows=4": true,
+        // From `a389043d` (Meganpark980320), as are the two marked below: three unrelated launches at once do not show what the smaller groups
+        // save at the barrier behind each mixer launch; switched from request to request inside one load they are faster.
+        "HC window 4p rows=3": true,
+        "HC window 4p rows=4": true,
         "paired HC upmix rows=2": false,
         "paired HC upmix rows=3": false,
         "paired HC upmix rows=4": false,
@@ -174,6 +178,10 @@ enum Qwen4ExpKernelChoice {
         "settled query 128": true,
         "wide QSA accel 104 keys": false,
         "wide QSA accel 128 keys": false,
+        // For the two- and three-row folded lane kernel without a separate activation pass,
+        // the packed coefficients were about 13% slower at the median on the M5 Max.
+        "expert front sb20i vs dense rows=2 prep=none": false,
+        "expert front sb20i vs dense rows=3 prep=none": false,
         // From `f205f1dc` (bellum19): only the key fragments let the query and its gate serve apart, and in two of six loads there they lost
         // the race on the median. In our loads they always won it.
         "wide QSA accel 104 key fragments": true,
@@ -192,6 +200,8 @@ enum Qwen4ExpKernelChoice {
         "expert tail parallelR2 vs split rows=2": true,
         "expert tail parallelR2 vs split rows=3": true,
         "expert tail parallelR2 vs split rows=4": true,
+        // Median ratio 1.008 over 61 loads (0.972 to 1.042); the pair keeps a packed bank of 5.6 GiB.
+        "paired routed down rows 24": false,
         "mtp fuse inputs T=1": true,
         "mtp fuse inputs T=4": true,
         "assistant MoE separate vs folded rows=1": true,
@@ -292,7 +302,10 @@ enum Qwen4ExpKernelChoice {
         "draft Q4 rescore fused panel_t1 vs t1 tail=false confidence=true k=16": false,
         "mtp fullseq direct sdpa W=1": true,
         "mtp fuse mlp_residual+final_hc T=1": true,
+        // From `a389043d`: one launch fewer each. The race evaluates three samples together, so it hardly sees the wait between two launches.
+        "mtp fuse embed+inputs T=1": true,
         "mtp fuse embed+inputs T=4": true,
+        "index query norm+rope 0-tg fast vs baseline": true,
         // The race label carries the variant; the bare key above matches no label.
         "prompt tail 1-row head (coalesced)": true,
         "prompt tail 1-row head (legacy)": true,
@@ -657,10 +670,20 @@ enum Qwen4ExpKernelChoice {
         "wide grouped pkt_r4s4n8 vs incumbent tail 24": false,
         "wide grouped rotated tail 104": false,
         "wide grouped rotated tail 128": true,
+        // The race's made-up rows leave far more outputs undecided than the rows of a real window do, and forming those is what the sum pays for.
+        "open outputs in the slot sum 104": true,
+        "open outputs in the slot sum 128": true,
         "wide shared stream 104": false,
         "wide shared stream 128": false,
         "wide shared stream 24": false,
     ]
+
+    /// The fixed choices from `f205f1dc` (bellum19) that go back to their race. `DARKBLOOM_QWEN4_QSA_KEYS_FIXED=0`: the key fragments;
+    /// `DARKBLOOM_QWEN4_FRONT_DENSE_SHORT=0`: the coefficients of two and three rows.
+    private static let unpinned: Set<String> = Set(
+        (Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_QSA_KEYS_FIXED") ? [] : ["wide QSA accel 104 key fragments", "wide QSA accel 128 key fragments"])
+            + (Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FRONT_DENSE_SHORT")
+                ? [] : ["expert front sb20i vs dense rows=2 prep=none", "expert front sb20i vs dense rows=3 prep=none"]))
 
     static func preferAlternative(
         _ label: String, outputs: Int, timeGraphConstruction: Bool = true,
@@ -672,7 +695,7 @@ enum Qwen4ExpKernelChoice {
                 Data("[qwen4-kernel-choice] \(label) forced \(force.pick ? "selected" : "original")\n".utf8))
             return force.pick
         }
-        if let pinned = pins[label] {
+        if let pinned = pins[label], !unpinned.contains(label) {
             FileHandle.standardError.write(
                 Data("[qwen4-kernel-choice] \(label) pinned \(pinned ? "selected" : "original")\n".utf8))
             return pinned

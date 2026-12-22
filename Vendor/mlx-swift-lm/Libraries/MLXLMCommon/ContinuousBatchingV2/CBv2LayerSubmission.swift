@@ -67,9 +67,9 @@ public final class CBv2LayerSubmission {
     /// on the first launches of a submission while the host still encodes the rest,
     /// where a whole submission used to wait for its last launch. Only the points
     /// where command buffers are committed move. Numbers outside 2 ... 50 count as 0.
-    /// `DARKBLOOM_CBV2_PROMPT_SHORT_LAUNCHES`, read once; `0`: off.
+    /// `DARKBLOOM_CBV2_PROMPT_SHORT_LAUNCHES`, read once; off by default, `4,4,4,4,4,4`: the first six.
     static let promptShortLaunches = CBv2LayerSubmission.shortLaunches(
-        ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_PROMPT_SHORT_LAUNCHES"] ?? "4,4,4,4,4,4")
+        ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_PROMPT_SHORT_LAUNCHES"] ?? "0")
 
     static func shortLaunches(_ raw: String) -> [Int] {
         raw.split(separator: ",", omittingEmptySubsequences: false).prefix(64).map {

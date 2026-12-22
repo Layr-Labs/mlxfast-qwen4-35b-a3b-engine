@@ -5888,7 +5888,7 @@ else {
                     else { continue }
                     var set = host
                     set.down = down
-                    if picked.set.down == nil && exact(set) == nil { continue }
+                    if exact(set) == nil { report.append("\(name)+up_tiles mismatch"); continue }
                     arms.append((name: name + "+up_tiles", set: set))
                 }
                 // The rescheduled small-tile downs race here as well, each checked whole on the set that serves now.

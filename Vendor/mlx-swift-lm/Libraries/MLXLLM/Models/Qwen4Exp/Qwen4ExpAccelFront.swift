@@ -632,6 +632,18 @@ enum Qwen4ExpAccelFront {
         \(finishMath)
         """
 
+    /// Codes as FP32, each shifted by 0, 4, 8 or 12: four significant bits, and 15 << 12 fits in finite half. The first form is the packets':
+    /// the two low nibbles by the bits of 1024 + c. `DARKBLOOM_QWEN4_FRONT_FINISH_UNPACK=0`: all four converted from integers.
+    private static let finishUnpack = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FRONT_FINISH_UNPACK") ? """
+        const uint word = pw[j];
+        const half2 da = as_type<half2>((word & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), db = as_type<half2>((word & 0x00F000F0u) | 0x64006400u) - half2(1024.0h);
+        const half2 dc = half2(as_type<ushort2>(word & 0x0f000f00u)), dd = half2(as_type<ushort2>(word & 0xf000f000u));
+        const float4 c0 = float4(float(da.x), float(db.x), float(dc.x), float(dd.x)), c1 = float4(float(da.y), float(db.y), float(dc.y), float(dd.y));
+        """ : """
+        const ushort2 pair=as_type<ushort2>(pw[j]);
+        const ushort4 lo=ushort4(pair.x)&ushort4(15,240,3840,61440), hi=ushort4(pair.y)&ushort4(15,240,3840,61440);
+        const float4 c0 = float4(half4(lo)), c1 = float4(half4(hi));
+        """
     private static let finishMath = """
         const uint at = q * 1024u + block * 32u + lane;
         bfloat val[2] = {y1[at], y1[at + 512u]};
@@ -679,11 +691,8 @@ enum Qwen4ExpAccelFront {
                 float fours = 0.0f;
                 _Pragma("clang loop unroll(full)")
                 for (uint j = 0; j < 2u; ++j) {
-                  // Each nibble shifted by 0, 4, 8 or 12 has four
-                  // significant bits, and 15 << 12 fits in finite half.
-                  const ushort2 pair=as_type<ushort2>(pw[j]);
-                  const ushort4 lo=ushort4(pair.x)&ushort4(15,240,3840,61440), hi=ushort4(pair.y)&ushort4(15,240,3840,61440);
-                  const float4 c0 = float4(half4(lo)), c1 = float4(half4(hi)), x0 = float4(xv[k * 4u + j * 2u]), x1 = float4(xv[k * 4u + j * 2u + 1u]);
+                  \(finishUnpack)
+                  const float4 x0 = float4(xv[k * 4u + j * 2u]), x1 = float4(xv[k * 4u + j * 2u + 1u]);
                   fours += (x0.x * c0.x + x0.y * c0.y + x0.z * c0.z + x0.w * c0.w);
                   fours += (x1.x * c1.x + x1.y * c1.y + x1.z * c1.z + x1.w * c1.w);
                 }

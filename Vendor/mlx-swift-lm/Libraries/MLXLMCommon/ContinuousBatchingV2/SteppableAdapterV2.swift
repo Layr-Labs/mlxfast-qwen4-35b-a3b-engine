@@ -154,7 +154,13 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
                     mayEvaluate: { !pool.writeValidation.isFaulted },
                     afterFailedSubmission: { Stream.gpu.synchronize() }
                 ) {
-                    recurrent.cbv2Forward(tokens, caches: kvCaches, recurrentState: recurrentState)
+                    let logits = recurrent.cbv2Forward(
+                        tokens, caches: kvCaches, recurrentState: recurrentState)
+                    if Self.standalonePromptTailInside {
+                        CBv2LayerSubmission.modelBoundary(
+                            [logits] + kvCaches.flatMap { $0.innerState() })
+                    }
+                    return logits
                 }
             }
         }
@@ -202,6 +208,18 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
 
     static let standalonePromptSubmissionEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_STANDALONE_PROMPT_SUBMIT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
+    /// From `a389043d` (Meganpark980320). `DARKBLOOM_QWEN4_PREFILL_TAIL_INSIDE`:
+    /// such a prompt also submits the layers behind its last attention boundary,
+    /// the head and the cache writes here. The caller's evaluation has the
+    /// default byte limit and cut them into 16 buffers, four times between
+    /// launches that run side by side. Evaluation order only. Default on, `0`:
+    /// as before. Read once.
+    static let standalonePromptTailInside: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PREFILL_TAIL_INSIDE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return !["0", "false", "no", "off"].contains(raw ?? "")
     }()

@@ -399,8 +399,14 @@ enum Qwen4ExpSparseMoePrefill {
         if sharedLast {
             early = Qwen4ExpPrefillShared.early(
                 block, depends(input: x, dependencies: [activated]))
-            // The routed down waits for this stage, the shared down for the routed one.
-            if let early {
+            // The routed down waits for this stage, and the shared down for the
+            // routed one, or that for the shared one (`sharedDownFirst`).
+            if let first = early, Qwen4ExpPromptExpertForms.sharedDownFirst {
+                let output = Qwen4ExpPrefillShared.down(
+                    block.sharedExpert, depends(input: first.act, dependencies: [first.gate]))
+                early = (first.act, output, first.gate)
+                activated = depends(input: activated, dependencies: [output])
+            } else if let early {
                 activated = depends(input: activated, dependencies: [early.act, early.gate])
             }
         }
@@ -421,7 +427,7 @@ enum Qwen4ExpSparseMoePrefill {
         } else {
             down = P.substage("moe.down") { gatherQMM(activated, banks.down) }
         }
-        if sharedLast, let first = early {
+        if sharedLast, !Qwen4ExpPromptExpertForms.sharedDownFirst, let first = early {
             early = (
                 first.act,
                 Qwen4ExpPrefillShared.down(

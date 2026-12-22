@@ -335,10 +335,10 @@ extension PagedKVPool {
     /// else counts as off. The same zeros, grant checks and growth path. A pass
     /// that submits nothing early fills ahead of its graph as before, and
     /// `allocatePage` still fills first if the pass never got that far.
-    /// `DARKBLOOM_CBV2_STEPPER_FILL_AFTER`, read once; `0`: off.
+    /// `DARKBLOOM_CBV2_STEPPER_FILL_AFTER`, read once; off by default.
     static let stepperFillAfter: Int = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_STEPPER_FILL_AFTER"]
-        let value = raw.flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 3
+        let value = raw.flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 0
         return (1 ... 3).contains(value) ? value : 0
     }()
 
