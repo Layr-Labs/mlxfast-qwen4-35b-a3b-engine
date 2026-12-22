@@ -39,7 +39,8 @@
 //   and the sizes of the sums formed: 3 times the running sum after every group (the largest of four neighbouring outputs), each sum that joins
 //   the runs, each node once, the next level twice and the output three times, for S, for V and for the rounding of V - D and V + D.
 // The factors are rounded up to bf16 and D is raised by 2^-6. Rows with a value outside 2^-93 ... 2^60 other than 0 have infinite factors.
-// Measured, not proved, as above: the units' FP32 roundings and places; `Plan.placed` runs the serving product on whole numbers.
+// Measured, not proved, as above: the units' FP32 roundings and places; `Plan.placed` runs the serving product on whole numbers. Half a
+// spacing a loss needs roundings to nearest: `Qwen4ExpAccelQ8.nearest32` measures them at load, and without them form `pieces` is left.
 //
 // `DARKBLOOM_QWEN4_HC_FRONT_SPLIT=0` turns it off, `=force` serves it after its checks whatever its time. Load log: `[qwen4-hc-front]`.
 import Foundation
@@ -87,7 +88,8 @@ enum Qwen4ExpHCFront {
     /// Four factors a group: the norm of w, a zero (the product takes whole sixteens), |b| and |b + 128 s|.
     private static let factors = 4 * groups
     /// From `fe3935ed` (akki-rock05): form `pieces` loads two groups at a time at 104 rows (`DARKBLOOM_QWEN4_HC_FRONT_PAIR_STEPS=0`: one), and
-    /// four SIMD groups close a row at 128 (`DARKBLOOM_QWEN4_HC_FRONT_CLOSE_FOUR=0`: eight).
+    /// four SIMD groups close a row at 128 (`DARKBLOOM_QWEN4_HC_FRONT_CLOSE_FOUR=0`: eight). Form `runs` takes eight at both widths, which is
+    /// 1.3 us a mixer faster there.
     private static let pairSteps = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_PAIR_STEPS")
     private static let closeFour = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_CLOSE_FOUR")
     private static let injectColumns = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_INJECT_COLUMNS")
@@ -117,6 +119,7 @@ enum Qwen4ExpHCFront {
             let cap = min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory))
             guard Memory.activeMemory + (mixers.count + 4) * n * (k + 4 * groups + 2 * factors) <= cap / 10 * 8 else { say("\(form.name): no room"); return nil }
             guard Qwen4ExpAccelQ8.checkSingle(tile.rows, tile.columns, 1) else { say("the product did not pass its check"); return nil }
+            guard form == .pieces || Qwen4ExpAccelQ8.nearest32 else { say("\(form.name): the matrix units do not round to nearest"); return nil }
             return try? withError { fault -> Tables? in
                 // At most 256, and not so small that a square vanishes in `columns`.
                 func within(_ a: MLXArray) -> MLXArray {
@@ -261,7 +264,7 @@ enum Qwen4ExpHCFront {
         guard enabled, widths.contains(w), group.tm >= 1, group.tn >= 1, (n / tile.columns) % group.tn == 0,
             let text = Qwen4ExpHCFused.frontNormSource else { return nil }
         let split = tables.form == .pieces, blocks = (w + tile.rows - 1) / tile.rows, suffix = split ? "" : "_runs", sgs = group.sgs
-        let paired = pairSteps && w == 104, strips = closeFour && w == 128 ? 4 : 8
+        let paired = pairSteps && w == 104, strips = split && closeFour && w == 128 ? 4 : 8
         let one = pairedNorm && !split, threads = one ? 256 : 512
         let normKernel = MLXFast.metalKernel(
             name: "qwen4_hc_front_norm" + suffix + (one ? "_pair" : ""), inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv"],
@@ -306,7 +309,7 @@ enum Qwen4ExpHCFront {
         let close = MLXFast.metalKernel(
             name: "qwen4_hc_front_close" + suffix, inputNames: ["x", "w", "sc", "bi"] + (split ? ["parts"] : ["sums", "sizes", "bounds"]) + ["octets"],
             outputNames: ["rest", "up_grp", "up_lim", "up_oct"], source: closeSource,
-            header: "using namespace metal;\n" + (split ? "" : "#define HC_FRONT_RUNS \(runs)\n") + layout + qwen4HCActHeader, ensureRowContiguous: true
+            header: "using namespace metal;\n" + Qwen4ExpAccelQ8.upLoss + (split ? "" : "#define HC_FRONT_RUNS \(runs)\n") + layout + qwen4HCActHeader, ensureRowContiguous: true
         ).prepare(
             template: [("K", k), ("N", n), ("W", w), ("STRIPS", strips)], grid: (32 * strips * w, 1, 1), threadGroup: (32 * strips, 1, 1),
             outputShapes: [[1, w, n], [w, 4, 2], [w, 16], [w, 36]], outputDTypes: [.bfloat16, .float32, .bfloat16, .float32])
@@ -629,9 +632,10 @@ enum Qwen4ExpHCFront {
           const float p2 = pa.x + pa.y, n2 = na.x + na.y, p3 = p2 + pa.z, n3 = n2 + na.z, p4 = p3 + pa.w, n4 = n3 + na.w, p5 = p4 + pb.x, n5 = n4 + nb.x;
           const float p6 = p5 + pb.y, n6 = n5 + nb.y, p7 = p6 + pb.z, n7 = n6 + nb.z, p8 = p7 + pb.w, n8 = n7 + nb.w;
           // A prefix of the octet's sum of x c (pre), or of x alone (walk), rounds only where its columns do not fit 24 bits.
+          // 255 * 65793 = 2^24 - 1. A sum of x that reads 2^24 units may be a rounded one, so it counts as not fitting.
           #define UNIT(c) as_type<float>(((c) - 7u) << 23u)
           #define LOSES(side, unit) ((side) > 65793.0f * UNIT(unit) ? (side) : 0.0f)
-          #define LOSET(side, unit) ((side) > 16777216.0f * UNIT(unit) ? (side) : 0.0f)
+          #define LOSET(side, unit) ((side) >= 16777216.0f * UNIT(unit) ? (side) : 0.0f)
           float pre = LOSES(max(p2, n2), u2) + LOSES(max(p3, n3), u3) + LOSES(max(p4, n4), u4) + LOSES(max(p5, n5), u5)
             + LOSES(max(p6, n6), u6) + LOSES(max(p7, n7), u7) + LOSES(max(p8, n8), u8);
           float walk = LOSET(max(p2, n2), u2) + LOSET(max(p3, n3), u3) + LOSET(max(p4, n4), u4) + LOSET(max(p5, n5), u5)
@@ -657,7 +661,7 @@ enum Qwen4ExpHCFront {
           SUM8(cost)
           if (o == 0u && writer) {
             constexpr float grow = 1.0f + 0x1p-10f;
-            const bool whole = mass <= 16777216.0f * UNIT(fine);
+            const bool whole = mass < 16777216.0f * UNIT(fine);
             const float bias = 2.0f * abs(total) + abs(half_sum) + 0x1p-18f * half_mass + (whole ? 0.0f : 3.0f * along + walk);
             // By tile, node, row, factor, step: what the product's small one reads in one piece.
             device bfloat* to = lim + ((tile * 4u + (g & 3u)) * 16u + t) * LS + step;
@@ -896,7 +900,7 @@ enum Qwen4ExpHCFront {
           const float4 xa = rint(a * inv) * h, xb = rint(b * inv) * h, ya = rint(a * (2.0f * inv)) * (h * 0.5f), yb = rint(b * (2.0f * inv)) * (h * 0.5f);
           const float4 due = select(float4(0), float4(h), a != xa) + select(float4(0), float4(h), b != xb);
           const float4 extra = select(float4(0), float4(h), a != ya) + select(float4(0), float4(h), b != yb);
-          loss[i] = regular ? dot(due + extra, float4(1.0f)) : limit;
+          loss[i] = regular ? dot(due + extra, float4(UP_LOSS)) : limit;
         }
         const float v[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
         float s = 0.0f, sq = 0.0f, pre = 0.0f, mass = 0.0f, low = INFINITY, walkP = 0.0f, walkT = 0.0f;
@@ -913,9 +917,9 @@ enum Qwen4ExpHCFront {
         RED8(sum8) RED8(along) RED8(walkP) RED8(walkT) RED8(mass) RED8(loss) LOW8(low) RED8(ao)
         if ((lane & 7u) == 0u) {
           const uint g = lane >> 3u, at = m * 16u + g;
-          const bool whole = mass == 0.0f || (mass * 1.01f < LSB(low) * 131072.0f && low > 0x1p-100f), valid = usable && low >= 0x1p-80f;
+          const bool whole = mass == 0.0f || (mass * 1.01f < LSB(low) * 131072.0f && low > 0x1p-100f);
           up_oct[m * 36u + 32u + g] = usable ? low : 0.0f;
-          ((device float2*)up_grp)[m * 4u + g] = float2(valid ? sum8 : NAN, valid ? loss.x * (0x1p24f * grow) : INFINITY);
+          ((device float2*)up_grp)[m * 4u + g] = float2(usable ? sum8 : NAN, usable ? loss.x * (0x1p24f * grow) : INFINITY);
           up_lim[at] = UP16(usable ? sqrt(ao) * grow : 0.0f);
           up_lim[at + 4u] = UP16(usable ? (max(0.0f, loss.y - loss.x) * 0x1p24f) * grow : 0.0f);
           up_lim[at + 8u] = UP16(usable ? (2.0f * along + walkP + walkT) * grow : 0.0f);

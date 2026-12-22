@@ -14,6 +14,9 @@
 // From `0d35f03a` (akki-rock05): the bound as row factors times column factors on the matrix units, and the argument that a product added in
 // any order loses at most one spacing for each value off that grid. From main: z's pass beside the recurrence.
 //
+// Measured, not proved: that the units round to nearest, which half a spacing a loss needs. `Qwen4ExpAccelQ8.nearest32` measures it at load;
+// without it nothing here serves.
+//
 // `DARKBLOOM_QWEN4_SETTLED_GDN_OUT=0` turns the outputs off, `DARKBLOOM_QWEN4_SETTLED_ATTENTION_OUT=0` only the attention's, and
 // `DARKBLOOM_QWEN4_SETTLED_GDN_IN=0` the input, `DARKBLOOM_QWEN4_SETTLED_GDN_IN_24=0` only its 24 rows, `DARKBLOOM_QWEN4_SETTLED_QUERY=0`
 // the query, `DARKBLOOM_QWEN4_SETTLED_QUERY_24=0` only its 24 rows. Load log: `[qwen4-settled-q8]`.
@@ -41,8 +44,6 @@ enum Qwen4ExpSettledQ8 {
         let name: String, k: Int, n: Int
         /// Ends the names of the kernels that read `column`.
         var label = ""
-        /// Kinds of factors in the bound: 3, or 4 with |b| and |b + 128 s| apart.
-        let sets: Int
         /// Neighbouring groups of 64 columns that share their factors. More make the product shorter and leave more outputs open.
         let join: Int
         /// Tiles of 16 rows a threadgroup of the product, by width: two, or all seven at 104 rows, where that is faster for the input.
@@ -56,9 +57,9 @@ enum Qwen4ExpSettledQ8 {
         let enabled: Bool
 
         var groups: Int { k / 64 }  // groups of 64 columns
-        /// Factors of a row or an output: `sets` for every `join` groups, a multiple of 16.
-        var factors: Int { sets * groups / join }
-        /// Codes less 128 in blocks, scales and biases by block, the column factors: 8.9 MiB for the output, 26.4 for the input, 17.5 for the query.
+        /// Factors of a row or an output: four for every `join` groups, a multiple of 16.
+        var factors: Int { 4 * groups / join }
+        /// Codes less 128 in blocks, scales and biases by block, the column factors: 9.0 MiB for the output, 26.4 for the input, 17.5 for the query.
         var tableBytes: Int { n * k + n * groups * 2 * 2 + n * factors * 2 }
     }
     private static let shared = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_LISTS")
@@ -72,19 +73,19 @@ enum Qwen4ExpSettledQ8 {
     /// (there: the outputs at 104 rows, the query at 128). `DARKBLOOM_QWEN4_SETTLED_REGISTERS=0`: no.
     private static let registers = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_REGISTERS")
     static let output = Shape(
-        name: "out", k: 4096, n: 2048, sets: 3, join: 2, tiles: [104: 2, 128: 2], column: "(o)", passes: [0 ..< 64], together: 8,
+        name: "out", k: 4096, n: 2048, join: 2, tiles: [104: 2, 128: 2], column: "(o)", passes: [0 ..< 64], together: 8,
         lists: [shared ? (turns ? 256 : 512) : 0], enabled: Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_GDN_OUT"))
     /// `DARKBLOOM_QWEN4_SETTLED_QSA_OUT=0` leaves the attention output to the present kernel, as the older name does.
     private static let attention =
         Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_QSA_OUT") && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_ATTENTION_OUT")
     /// Outputs in the order q and k (4096), gates (64), v (4096), z (4096); the checkpoint has the gates last.
     static let input = Shape(
-        name: "GDN in", k: 2048, n: 12_352, label: "_in", sets: 4, join: 4, tiles: [104: 7, 128: 2], column: "((o) < 4096u ? (o) : ((o) < 4160u ? (o) + 8192u : (o) - 64u))",
+        name: "GDN in", k: 2048, n: 12_352, label: "_in", join: 4, tiles: [104: 7, 128: 2], column: "((o) < 4096u ? (o) : ((o) < 4160u ? (o) + 8192u : (o) - 64u))",
         passes: [0 ..< 258, 258 ..< 386], together: 1, lists: [shared ? (turns ? 512 : 1024) : 0, 0],
         enabled: Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_GDN_IN"))
     /// Outputs in the order query (4096), gate (4096); in the checkpoint each head's 512 are 256 of the one, then 256 of the other.
     static let query = Shape(
-        name: "query", k: 2048, n: 8192, label: "_query", sets: 4, join: 4, tiles: [104: 7, 128: 2],
+        name: "query", k: 2048, n: 8192, label: "_query", join: 4, tiles: [104: 7, 128: 2],
         column: "(((o) & 4095u) * 2u - ((o) & 255u) + ((o) >> 12u) * 256u)", passes: [0 ..< 256], together: 1, lists: [shared ? (turns ? 256 : 1024) : 0],
         enabled: Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_QUERY"))
 
@@ -163,7 +164,7 @@ enum Qwen4ExpSettledQ8 {
     }
 
     static func makePlan(_ shape: Shape, w: Int, group: (rows: Int, side: Int)? = nil, registers: Bool = false) -> Plan {
-        let (k, n, groups) = (shape.k, shape.n, shape.groups), bound = [("SETS", shape.sets), ("JOIN", shape.join)], tiles = group?.rows ?? shape.tiles[w] ?? 2, side = group?.side ?? 1
+        let (k, n, groups) = (shape.k, shape.n, shape.groups), bound = [("JOIN", shape.join)], tiles = group?.rows ?? shape.tiles[w] ?? 2, side = group?.side ?? 1
         let one = w == small, block = one ? w : 16, blocks = (w + block - 1) / block, rows = blocks * block
         let plain = "using namespace metal;\n", columns = "#define COLUMN(o) \(shape.column)\n"
         let template = [("K", k), ("N", n), ("W", w)]
@@ -209,7 +210,7 @@ enum Qwen4ExpSettledQ8 {
             name: "qwen4_settled_tables" + shape.label, inputNames: ["w", "sc", "bi"], outputNames: ["cs", "co", "caps"],
             source: tableSource, header: "using namespace metal;\n#define COLUMN(o) \(shape.column)\n", ensureRowContiguous: true
         ).prepare(
-            template: [("K", k), ("N", n), ("SETS", shape.sets), ("JOIN", shape.join)], grid: (groups, n, 1), threadGroup: (groups, 4, 1),
+            template: [("K", k), ("N", n), ("JOIN", shape.join)], grid: (groups, n, 1), threadGroup: (groups, 4, 1),
             outputShapes: [[n * k], [n * groups * 2], [n * shape.factors]], outputDTypes: [.int8, .bfloat16, .bfloat16])
     }
 
@@ -344,6 +345,7 @@ enum Qwen4ExpSettledQ8 {
         func say(_ text: String) {
             FileHandle.standardError.write(Data("[qwen4-settled-q8] \(shape.k)x\(shape.n) \(text)\n".utf8))
         }
+        guard Qwen4ExpAccelQ8.nearest32 else { return say("the matrix units do not round to nearest") }
         let banks = linears.compactMap { linear in (linear as? QuantizedLinear).flatMap { q in checked(shape, q).map { (q, $0) } } }
         guard !banks.isEmpty, banks.count == linears.count else { return say("a layer has another shape or range") }
         let cap = min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory))
@@ -527,9 +529,9 @@ enum Qwen4ExpSettledQ8 {
     // the groups g of 64 columns, split by node p = g % 4 of the engine's tree (its lanes 8 p ... 8 p + 7):
     //   |x| |w|                          norms, for the terms of both orders,
     //   |s| (255 octet sums + products)  what the octet sums and the matrix units can lose,
-    //   max(|b|, |b + 128 s|) |sum x|    for the bias terms.
-    // With SETS 4 the last line is two, |b| and |b + 128 s| apart. JOIN neighbouring groups share their factors. No term is negative, and for
-    // two groups
+    //   |b| (octet sums of x)            the engine's bias terms,
+    //   |b + 128 s| |sum x|              the product's.
+    // JOIN neighbouring groups share their factors. No term is negative, and for two groups
     //   r c + r' c'  <=  sqrt(r r + r' r') sqrt(c c + c' c')      the norms,
     //   r c + r' c'  <=  (r + r') max(c, c')                      the other lines.
     // `lim` holds the row factors, `caps` the column factors, both rounded up after that: K / 64 / JOIN of each kind, one kind after the other,
@@ -561,11 +563,11 @@ enum Qwen4ExpSettledQ8 {
           shifted = max(shifted, simd_shuffle_xor(shifted, i));
         }
         if (g % uint(JOIN) != 0u) return;
-        device bfloat* to = caps + n * uint(SETS) * Kind + g / uint(JOIN);
+        device bfloat* to = caps + n * 4u * Kind + g / uint(JOIN);
         to[0] = UP16(sqrt(square));
         to[Kind] = UP16(scale);
-        to[2u * Kind] = UP16(SETS == 3 ? max(plain, shifted) : plain);
-        if (SETS == 4) to[3u * Kind] = UP16(shifted);
+        to[2u * Kind] = UP16(plain);
+        to[3u * Kind] = UP16(shifted);
         """
 
     /// One thread takes eight neighbouring values of x, a SIMD group four groups of 64.
@@ -593,9 +595,10 @@ enum Qwen4ExpSettledQ8 {
         const float p6 = p5 + pb.y, n6 = n5 + nb.y, p7 = p6 + pb.z, n7 = n6 + nb.z, p8 = p7 + pb.w, n8 = n7 + nb.w;
         const uint u2 = min(cu.x, cw.x), u3 = min(u2, cu.y), u4 = min(u3, cw.y), u5 = min(u4, cu.z), u6 = min(u5, cw.z), u7 = min(u6, cu.w), u8 = min(u7, cw.w);
         // A step of the octet sum of x c (pre), or of x alone (walk), rounds only where its columns do not fit 24 bits.
+        // 255 * 65793 = 2^24 - 1. A sum of x that reads 2^24 units may be a rounded one, so it counts as not fitting.
         #define UNIT(c) as_type<float>(((c) - 7u) << 23u)
         #define LOSES(side, unit) ((side) > 65793.0f * UNIT(unit) ? (side) : 0.0f)
-        #define LOSET(side, unit) ((side) > 16777216.0f * UNIT(unit) ? (side) : 0.0f)
+        #define LOSET(side, unit) ((side) >= 16777216.0f * UNIT(unit) ? (side) : 0.0f)
         float pre = LOSES(max(p2, n2), u2) + LOSES(max(p3, n3), u3) + LOSES(max(p4, n4), u4) + LOSES(max(p5, n5), u5)
           + LOSES(max(p6, n6), u6) + LOSES(max(p7, n7), u7) + LOSES(max(p8, n8), u8);
         float walk = LOSET(max(p2, n2), u2) + LOSET(max(p3, n3), u3) + LOSET(max(p4, n4), u4) + LOSET(max(p5, n5), u5)
@@ -608,15 +611,10 @@ enum Qwen4ExpSettledQ8 {
         // of the tree. The levels above are counted in the product.
         const float count = float(uint(K / 256) - max(i, 1u)) + 3.0f, one = (inside ? sqrt(square) + 0x1p-60f : INFINITY) * count;
         float ao = one * one;
-        // the same sums over the first half of the group, read on lane 0 of 8
-        float half_mass = mass, half_square = square, half_sum = s;
+        float half_mass = mass;      // of the 32 columns the matrix units take at once
         half_mass += simd_shuffle_xor(half_mass, 1);
         half_mass += simd_shuffle_xor(half_mass, 2);
-        half_square += simd_shuffle_xor(half_square, 1);
-        half_square += simd_shuffle_xor(half_square, 2);
-        half_sum += simd_shuffle_xor(half_sum, 1);
-        half_sum += simd_shuffle_xor(half_sum, 2);
-        SUM8(mass) SUM8(along) SUM8(total) SUM8(square) SUM8(ao) SUM8(pre) SUM8(walk) LOW8(fine)
+        SUM8(mass) SUM8(along) SUM8(total) SUM8(ao) SUM8(pre) SUM8(walk) LOW8(fine)
         // The matrix units, in any order: a rounding at spacing v uses up a value that is no multiple of v and loses v / 2 at most.
         // 2^eh: half the largest spacing that sums up to 128 half_mass can have, in units of 2^-24; all smaller ones count once more.
         const uint eh = (as_type<uint>(half_mass * (128.0f + 0x1p-3f)) >> 23u);
@@ -625,20 +623,19 @@ enum Qwen4ExpSettledQ8 {
         const float off = float(hu.x + hu.y + hu.z + hu.w + hw.x + hw.y + hw.z + hw.w);
         float cost = off == 0.0f ? 0.0f : off * as_type<float>(eh << 23u);
         SUM8(cost)
-        const bool whole = mass <= 16777216.0f * UNIT(fine);
-        const float bias = 2.0f * fabs(total) + fabs(half_sum) + 0x1p-18f * half_mass + (whole ? 0.0f : 3.0f * along + walk);
-        const float norm = sqrt(ao) + (sqrt(half_square) + 0x1p-60f);
+        const bool whole = mass < 16777216.0f * UNIT(fine);
+        const float bias = 2.0f * fabs(total) + (whole ? 0.0f : 3.0f * along + walk);
         // the factors of JOIN groups, lane 0 of 8 with the same lane of the next group
-        float4 r = float4(norm * norm, 255.0f * pre + cost, along + walk + (SETS == 3 ? bias : 0.0f), bias);
+        float4 r = float4(ao, 255.0f * pre + cost, along + walk, bias);
         for (ushort i = 8; i < 8 * JOIN; i *= 2) r += simd_shuffle_xor(r, i);
         if (o == 0u) {
           if (m < uint(W) && g % uint(JOIN) == 0u) {
             #define UP16(v) as_type<bfloat>(ushort((as_type<uint>((v) * (1.0f + 0x1p-10f)) + 0xffffu) >> 16))
-            device bfloat* to = lim + m * uint(SETS) * Kind + g / uint(JOIN);
+            device bfloat* to = lim + m * 4u * Kind + g / uint(JOIN);
             to[0] = UP16(sqrt(r.x));
             to[Kind] = UP16(r.y);
             to[2u * Kind] = UP16(r.z);
-            if (SETS == 4) to[3u * Kind] = UP16(r.w);
+            to[3u * Kind] = UP16(r.w);
           }
           gx[(block * G + g) * uint(R) + t] = total;
         }
@@ -657,14 +654,15 @@ enum Qwen4ExpSettledQ8 {
     /// A SIMD group forms a tile of 16 rows x 32 outputs. The TILES tiles of a threadgroup lie below each other, so they read the same codes at
     /// about the same time.
     /// Group g of 64 columns goes into its node's sum in three fused steps: s d1, s d2, (b + 128 s) sum x, with d1 and d2 the matrix
-    /// units' dots of 32 columns.
+    /// units' dots of 32 columns. The sum is measured after the first step and twice after the last: the second one's result is that less the
+    /// third's term, which the row factors have.
     /// The last factor of D covers the FP32 roundings of the bound itself and the terms of second order, together below 2^-15 of it.
     private static let productSource = """
         const uint lane = thread_index_in_simdgroup, own = simdgroup_index_in_threadgroup;
         const uint mt = threadgroup_position_in_grid.x * uint(TILES) + own % uint(TILES), nt = threadgroup_position_in_grid.y * uint(SIDE) + own / uint(TILES);
         if (SIDE > 1 && mt >= uint(BLOCKS)) return;
         constexpr uint C = 4u, G = uint(K / 64);      // a lane holds C vectors of four outputs
-        constexpr int Factors = SETS * K / 64 / JOIN;
+        constexpr int Factors = K / 16 / JOIN;
         constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
         matmul2d<desc, execution_simdgroup> op;
         using AT = tensor<device bfloat, extents<int32_t, 32, 16>, tensor_inline>;
@@ -714,11 +712,14 @@ enum Qwen4ExpSettledQ8 {
               bp[h] = fma(s[h], 128.0f, float4(*(const device bfloat4*)(cf + 32)));
               gm[h] = gx[xb * 16u + mi[h]];
             }
-            EACH tot[c] = fma(FOUR(d), s[c >> 1u], tot[c]);
+            EACH {
+              tot[c] = fma(FOUR(d), s[c >> 1u], tot[c]);
+              size[c] += LARGEST(tot[c]);
+            }
             RUN(1u)
             EACH {
               tot[c] = fma(gm[c & 1u], bp[c >> 1u], fma(FOUR(d), s[c >> 1u], tot[c]));
-              size[c] = fma(LARGEST(tot[c]), 3.0f, size[c]);
+              size[c] = fma(LARGEST(tot[c]), 2.0f, size[c]);
             }
           }
           EACH size[c] += LARGEST(tot[c]);
@@ -798,7 +799,7 @@ enum Qwen4ExpSettledQ8 {
         const uint lane = thread_index_in_simdgroup, p = simdgroup_index_in_threadgroup, nt = threadgroup_position_in_grid.y;
         constexpr uint C = uint(W) / 8u, G = uint(K / 64), P = uint(K / 256), Words = uint(W) / 2u;
         const uint block = nt >> 1u, j0 = (nt & 1u) * 16u, first = COLUMN(nt * 16u);
-        constexpr int Factors = SETS * K / 64 / JOIN;
+        constexpr int Factors = K / 16 / JOIN;
         static_assert(Factors % 16 == 0 && Factors <= 64, "factors");
         constexpr auto desc = matmul2d_descriptor(W, 16, 32, false, true, false, matmul2d_descriptor::mode::multiply);
         matmul2d<desc, execution_simdgroup> op;
@@ -808,9 +809,10 @@ enum Qwen4ExpSettledQ8 {
         #define FOUR(from) float4(from[uint16_t(4 * c)], from[uint16_t(4 * c + 1)], from[uint16_t(4 * c + 2)], from[uint16_t(4 * c + 3)])
         #define ALL _Pragma("clang loop unroll(full)")
         #define EACH ALL for (uint c = 0; c < C; ++c)
+        #define LARGEST(v) max(max(fabs(v.x), fabs(v.y)), max(fabs(v.z), fabs(v.w)))
         ushort ni[C], mi[C];
         float4 run[C], tot[C];      // sizes of the running sums, and the node's value
-        float most[C];      // 3 x the largest of a vector's four running sums, added up
+        float most[C];      // sizes of its running sums: the largest of a vector's four each time
         EACH {
           const auto at = d.get_multidimensional_index(uint16_t(4 * c));
           ni[c] = ushort(at[0]);
@@ -834,12 +836,14 @@ enum Qwen4ExpSettledQ8 {
             bp[c] = fma(s[c], 128.0f, float4(*(const device bfloat4*)(cf + 32)));
             gm[c] = gx[g * uint(W) + mi[c]];
           }
-          EACH tot[c] = fma(FOUR(d), s[c], tot[c]);
+          EACH {
+            tot[c] = fma(FOUR(d), s[c], tot[c]);
+            most[c] += LARGEST(tot[c]);
+          }
           RUN(1u)
           EACH {
             tot[c] = fma(gm[c], bp[c], fma(FOUR(d), s[c], tot[c]));
-            const float4 z = fabs(tot[c]);
-            most[c] = fma(max(max(z.x, z.y), max(z.z, z.w)), 3.0f, most[c]);
+            most[c] = fma(LARGEST(tot[c]), 2.0f, most[c]);
           }
         }
         {

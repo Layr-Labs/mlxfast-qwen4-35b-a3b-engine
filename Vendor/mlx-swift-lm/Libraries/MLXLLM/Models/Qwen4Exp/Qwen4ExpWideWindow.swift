@@ -3494,31 +3494,40 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
             }
         }
         for w in [8] + eligible { _ = timeWidth(w) }
-        var tot = [Int: Double]()
-        for it in 0 ..< 2 {
-            for w in (it % 2 == 0 ? [8] + eligible : eligible + [8]) { tot[w, default: 0] += timeWidth(w) }
+        // A width counts with its fastest pass, so one disturbed pass cannot
+        // change which widths open.
+        let passCount = 6, passStart = DispatchTime.now().uptimeNanoseconds
+        var passes = [Int: [Double]]()
+        for it in 0 ..< passCount {
+            for w in (it % 2 == 0 ? [8] + eligible : eligible + [8]) { passes[w, default: []].append(timeWidth(w)) }
         }
-        let w8PerTok = ((tot[8] ?? 0) * 0.5 + (sdpaAdd[8] ?? 0)) / 8.0
+        let passMs = Double(DispatchTime.now().uptimeNanoseconds - passStart) / 1e6
+        func cost(_ w: Int) -> Double { (passes[w]?.min() ?? 0) + (sdpaAdd[w] ?? 0) }
+        let spread = ([8] + eligible).map { w -> String in
+            let t = (passes[w] ?? []).sorted()
+            return String(format: "W=%d %.3f/%.3f", w, t.first ?? 0, t.isEmpty ? 0 : t[t.count / 2])
+        }.joined(separator: ", ")
+        FileHandle.standardError.write(Data((String(format: "[qwen4-wide-race] %d passes, fastest/median ms without attention: ", passCount)
+            + spread + String(format: "; %.0f ms\n", passMs)).utf8))
+        let w8PerTok = cost(8) / 8.0
         var passed = Set<Int>()
         for w in eligible {
-            let wPerTok = ((tot[w] ?? 0) * 0.5 + (sdpaAdd[w] ?? 0)) / Double(w)
+            let wPerTok = cost(w) / Double(w)
             let ratio = w8PerTok > 0 ? wPerTok / w8PerTok : 9.9
             let ok = ratio < raceCutoff
             if ok { passed.insert(w) }
             FileHandle.standardError.write(Data(String(format: "[qwen4-wide-race] W=%d: %.3f vs w8 %.3f ms/tok (ratio=%.3f, cut=%.2f) -> %@\n", w, wPerTok, w8PerTok, ratio, raceCutoff, ok ? "ENABLED" : "REJECTED").utf8))
         }
-        // The short opening must save most of its eight rows, else the 32-row one is better.
+        // The short opening serves unless its fastest pass is slower than the 32-row one's.
         if let short = CBv2CopiedWide.opening, passed.contains(short), passed.contains(32) {
-            let cost = [short, 32].map { (tot[$0] ?? 0) * 0.5 + (sdpaAdd[$0] ?? 0) }
-            let ratio: Double = cost[1] > 0 ? cost[0] / cost[1] : 9.9
-            if ratio > 0.9 { passed.remove(short) }
-            FileHandle.standardError.write(Data(String(format: "[qwen4-wide-race] opening %d vs 32 rows: ratio=%.3f -> %@\n", short, ratio, ratio > 0.9 ? "32" : "used").utf8))
+            let ratio: Double = cost(32) > 0 ? cost(short) / cost(32) : 9.9
+            if ratio > 1.0 { passed.remove(short) }
+            FileHandle.standardError.write(Data(String(format: "[qwen4-wide-race] opening %d vs 32 rows: ratio=%.3f -> %@\n", short, ratio, ratio > 1.0 ? "32" : "used").utf8))
         }
         // A single wide pass has to beat the existing split on this
         // device. Compare at the same total row count, including SDPA.
         if passed.contains(128) {
             let split = passed.contains(24) && passed.contains(104) ? [24, 104] : [32, 96]
-            func cost(_ w: Int) -> Double { (tot[w] ?? 0) * 0.5 + (sdpaAdd[w] ?? 0) }
             let base = split.reduce(0.0) { $0 + cost($1) }
             let ratio = base > 0 ? cost(128) / base : 9.9
             if !split.allSatisfy({ passed.contains($0) }) || !(ratio > 0 && ratio < 0.955) {

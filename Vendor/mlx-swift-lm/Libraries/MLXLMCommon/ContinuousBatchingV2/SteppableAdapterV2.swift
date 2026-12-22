@@ -134,8 +134,12 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
         }
         let kvCaches = asKVCaches(caches)
         guard let pool = standalonePromptSubmissionPool(tokens: tokens, caches: caches) else {
+            Self.fillPendingStepperSegments(caches)
             return recurrent.cbv2Forward(tokens, caches: kvCaches, recurrentState: recurrentState)
         }
+        let fill: (after: Int, run: () -> Void)? =
+            PagedKVPool.stepperFillAfter > 0 && pool.lazyStepperPrefillPending
+            ? (after: PagedKVPool.stepperFillAfter, run: { pool.flushLazyStepperPrefill() }) : nil
         // A whole-prompt forward outside any engine step (the teacher-forced
         // stepper's timed prompt): submit at every attention layer boundary,
         // as the engine does for its own prompt steps
@@ -145,7 +149,8 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
         if Self.standalonePromptUnlimitedCBMegabytes {
             return GPU.withCommandBufferLimits(.init(operations: 50, megabytes: 1 << 20)) {
                 CBv2LayerSubmission.withScope(
-                    stride: 1,
+                    stride: 1, shortLaunches: CBv2LayerSubmission.promptShortLaunches,
+                    followUp: fill,
                     mayEvaluate: { !pool.writeValidation.isFaulted },
                     afterFailedSubmission: { Stream.gpu.synchronize() }
                 ) {
@@ -154,12 +159,19 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
             }
         }
         return CBv2LayerSubmission.withScope(
-            stride: 1,
+            stride: 1, shortLaunches: CBv2LayerSubmission.promptShortLaunches, followUp: fill,
             mayEvaluate: { !pool.writeValidation.isFaulted },
             afterFailedSubmission: { Stream.gpu.synchronize() }
         ) {
             recurrent.cbv2Forward(tokens, caches: kvCaches, recurrentState: recurrentState)
         }
+    }
+
+    /// With `PagedKVPool.stepperFillAfter`, a forward that submits nothing early
+    /// encodes a deferred segment fill ahead of its graph.
+    private static func fillPendingStepperSegments(_ caches: [CBv2AttendingLayerCache]) {
+        guard PagedKVPool.stepperFillAfter > 0 else { return }
+        for case let cache as PagedLayerCache in caches { cache.pool.flushLazyStepperPrefill() }
     }
 
     /// Prompt-width (more than `standalonePromptSubmissionMinimumTokens`
