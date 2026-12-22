@@ -488,7 +488,10 @@ builtPlanes = fb
 guard let planes = builtPlanes else { return nil }
 var routes: [Int: Route] = [:]
 var verifiedRoute4: Route? = nil
-for rows in 2 ... 4 {
+// Rows 1 ... 4. Rows 1 is isolated in its own do/catch so a TC=1 prepare
+// failure can only skip row 1, never null the whole plane-head bank.
+for rows in 1 ... 4 {
+do {
 var route = split
 ? Self.route3(rows: rows, limit: limit)
 : (v3
@@ -501,7 +504,7 @@ let probes = Self.probes(rows: rows, limit: limit, sources: sources)
 // on every probe; any difference keeps today's route. Two and three
 // rows only. Four rows keep the original seed and have a separate scorer choice.
 var useK2 = false
-if v3, rows < 4, Self.k2SeedWide || Self.k2RescueSplit {
+if v3, rows > 1, rows < 4, Self.k2SeedWide || Self.k2RescueSplit {
 let k2 = Self.routeV3(
 rows: rows, limit: limit, k2: true, f16Factors: useF16Bank)
 try error.check()
@@ -635,6 +638,10 @@ return [picked.tokens, picked.nonFinite]
 }
 try error.check()
 if faster { routes[rows] = route }
+} catch {
+if rows == 1 { continue }
+throw error
+}
 }
 guard !routes.isEmpty else { return nil }
 var pair8: Pair8? = nil
@@ -2314,7 +2321,9 @@ ensureRowContiguous: true)
         if (lane == 0u) {
           const float hnorm = metal::sqrt(hi_sq);
           // 2^-17 of `size` is 128 roundings in FP32; the exact row and the norm have at most 67 one after another.
-          // The scan's own sums and halves are paid for by the 2^-10 of `hnorm`.
+          // The scan's own sums and normal halves are paid for by the 2^-10 of `hnorm`. Subnormal halves of x lose a fixed amount
+          // instead: the 1e-5 in the terms and the scan's 2^-19 pay for it where a block's bound is at least 0.048 of its codes'
+          // norm. The smallest in this checkpoint is 0.127.
           const float bound = (metal::sqrt(rest) + hnorm * (0x1p-10f + 0x1p-19f)
               + metal::sqrt(size) * 0x1p-17f) * (1.0f + 0x1p-9f);
           // Never below a twelfth of the norm of the lanes' biases: the terms' `lost` rests on it.
@@ -3440,13 +3449,13 @@ options = [
 if wide.rows == 128 && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PLANE_HEAD_COLUMNS_8") {
     options.append(("n32_s8_four", 32, 8, columnScan(8)))
 }
-if (wide.rows == 104 || wide.rows == 128),
+if (wide.rows == 64 || wide.rows == 96 || wide.rows == 104 || wide.rows == 128),
     Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PLANE_HEAD_COLUMNS_16") {
     let smallGroups = wide.rows == 128 ? 2 : 1
     if let scan = smallColumnScan(smallGroups) {
         options.append(("n16_s\(smallGroups)_four", 16, smallGroups, scan))
     }
-    if wide.rows == 104, let scan = smallColumnScan(1, compact: true) {
+    if wide.rows != 128, let scan = smallColumnScan(1, compact: true) {
         options.append(("n16_s1_u8_four", 16, 1, scan))
     }
 }

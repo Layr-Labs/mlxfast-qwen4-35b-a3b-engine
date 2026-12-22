@@ -3441,12 +3441,14 @@ final class Qwen4ExpDecoderLayer: Module {
             guard let attentionCache else {
                 preconditionFailure("Qwen4 QSA layer is missing its CBv2 cache")
             }
-            attnBranch = Qwen4ExpSettledQ8.$sink.withValue(sink) { P.stage("qsa") {
+            // `cbv2Forward` reads the gate half of its query through the output
+            // gate's sigmoid alone, so any gate with the same sigmoid will do.
+            attnBranch = Qwen4ExpSettledQ8.$gateOnly.withValue(true) { Qwen4ExpSettledQ8.$sink.withValue(sink) { P.stage("qsa") {
                 selfAttn!.cbv2Forward(
                     attnInput, cache: attentionCache, positionIds: positionIds,
                     promptTail: promptTail && moeTailRows == Qwen4ExpAttentionRows.queryRows,
                     assistantRow: selectOutputRow, deferCopyQuery: deferCopyQuery)
-            } }
+            } } }
         }
         P.dumpStage("attn_branch", layer: modelLayerIndex, attnBranch)
         submitFirstMixer?(attnBranch)
@@ -3584,7 +3586,11 @@ final class Qwen4ExpDecoderLayer: Module {
                 return mlpInput
             }
             if Qwen4ExpWideWindow.rows > 8, P.dumpDirectory == nil, Qwen4ExpStageRepeat.spec == nil,
-                let wide = Qwen4ExpWideWindow.experts(self, mlpInput)
+                // The next injection reads this branch and nothing else does: its bits may differ where that injection's do not.
+                let wide = Qwen4ExpWideWindow.experts(
+                    self, mlpInput,
+                    sink: captureRecurrentWindow && selectOutputRow == nil && !promptTail && !P.evaluatingHooksArmed
+                        && Qwen4ExpWideGroupTail.absorbs(mlpInput.dim(1)) ? .init(hyper: mlpHyper, injection: mlpInject) : nil)
             {
                 return wide
             }
@@ -7210,7 +7216,7 @@ enum Qwen4ExpCopyPrefix {
         else { return openingLeadLayersByDefault }
         return count
     }()
-    private static let openingLeadLayersByDefault = 2
+    private static let openingLeadLayersByDefault = 1
 
     /// How much of the first of those layers runs right behind the opening, before the bonus is known. The GPU waits about 0.6 ms
     /// for the host there. 1: up to its DeltaNet output, which is shorter than that wait, so a wrong guess costs nothing but the
