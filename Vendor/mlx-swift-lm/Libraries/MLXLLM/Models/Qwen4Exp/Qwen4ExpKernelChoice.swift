@@ -160,6 +160,18 @@ enum Qwen4ExpKernelChoice {
         "expert front deduplicated vs folded rows=3": false,
         "expert front words vs folded rows=3": false,
         "expert front shuffled vs folded rows=3": false,
+        // Keys as fragments beside the attention query: ~2% faster at median of ~70 loads, and only that form
+        // lets query+gate serve apart or from SettledQ8. A stray win of stock keys disables both for the whole load (5beb566).
+        "wide QSA accel 104 keys": false,
+        "wide QSA accel 128 keys": false,
+        // Settled projections won by 7..46% in 38/40 loads; pin against slow old incumbent after full 0-ULP bit check (5beb566).
+        "settled out 104": true,
+        "settled out 128": true,
+        "settled GDN in 24": true,
+        "settled GDN in 104": true,
+        "settled GDN in 128": true,
+        "settled query 104": true,
+        "settled query 128": true,
         "expert front separate vs folded rows=4": true,
         "expert front deduplicated vs separate rows=4": false,
         "expert front words vs separate rows=4": false,
@@ -423,9 +435,16 @@ enum Qwen4ExpKernelChoice {
     private static let roundCalibrated: [String: Bool] = [
         // The shared expert's tiles beside the routed front, 24 and 32 rows. The race runs four independent layers and can't show
         // that they fill the front's wait: forced on against off, a 24-row round took 0.4 ms less of 23.9 (1+1 loads).
+        // One entry for each front that can lead when the tiles' turn comes.
+        "wide32 front sep_route_sh4 vs fused": true,
         "wide32 front sep_route_sh4 vs sep_route": true,
+        "wide32 front sep_route_sh4 vs sep_route_sums": true,
+        "wide32 front sep_route_sh4 vs sep_route_shared8": true,
+        "wide32 front sep_route_sh4 vs sep_route_sums_shared8": true,
         "compact grouped vs stock front 24": false,
         "folded router rows 104": true,
+        "expert front sb20i vs dense rows=2 prep=none": false,
+        "expert front sb20i vs dense rows=3 prep=none": false,
         "folded router rows 128": true,
         "folded router rows 24": false,
         "folded shared finish 104": false,

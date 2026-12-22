@@ -330,7 +330,7 @@ enum Qwen4ExpWideGroupTail {
             let yp: [MLXArray]
             // The shared expert's activations are packed beside the front's last launch, not beside the packets.
             var ready: [MLXArray]?, xr = a[4]
-            if l.accel != nil, routed != nil, routedCount == 1, let matrix = l.matrix, Qwen4ExpWideGroupFront.sharedPlace != .graph {
+            if l.accel != nil, routed != nil, routedCount == 1, let matrix = l.matrix, Qwen4ExpWideGroupFront.sharedPlace(rows: l.rows) != .graph {
                 let packed = matrix.prep([depends(input: a[0], dependencies: [xr])])
                 guard packed.count == 2 else { return nil }
                 ready = packed
