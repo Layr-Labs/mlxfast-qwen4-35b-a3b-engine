@@ -219,7 +219,7 @@ enum Qwen4ExpGDNPrefill {
 	}()
 	@TaskLocal static var splitFullOverride: Bool?
 
-	private enum Schedule: String { case standard, separate }
+	private enum Schedule: String { case standard, separate, delayed }
 	nonisolated(unsafe) private static var schedule = Schedule.standard
 
 	private static func splitRecurrent(
@@ -249,9 +249,9 @@ enum Qwen4ExpGDNPrefill {
 				valueDim: gdn.headVDim)
 		}
 		func recur(_ p: (q: MLXArray, k: MLXArray, v: MLXArray), a: MLXArray, b: MLXArray,
-			state: MLXArray
+			state: MLXArray, besideProduct: Bool = false
 		) -> (MLXArray, MLXArray)? {
-			PromptDelta(q: p.q, k: p.k, v: p.v, a: a, b: b, state: state).update(gdn)
+			PromptDelta(q: p.q, k: p.k, v: p.v, a: a, b: b, state: state).update(gdn, besideProduct: besideProduct)
 		}
 		// The whole-window path's own choice, per half (row-wise).
 		func norm(_ out: MLXArray, _ z: MLXArray) -> MLXArray? {
@@ -270,7 +270,49 @@ enum Qwen4ExpGDNPrefill {
 		// (-0.24 ms a prompt; beside the short prework launches it costs up to 1.3 ms). A barrier waits for every launch before it:
 		// [in A] [prework A] [rec A, qkv + gates B] [prework B, norm A] [rec B, out A, z B] [norm B] [out B]. `after` fixes the order only.
 		let selected: Schedule = trial ?? schedule
-		if projected == nil, fullForm, selected == .separate, S == 512, inputs.dtype == .bfloat16,
+		// From `0ddf40a0` (patternrecognition9-del): most of both halves' z beside the two recurrences, in the launches of `DelayedZ`:
+		// [0] [prework A] [rec A, 1] [prework B, norm A] [rec B, out A, 2] [norm B] [out B]. At load the norm's own check is still to come.
+		if projected == nil, fullForm, selected == .delayed, S == 512, inputs.dtype == .bfloat16, inputs.shape == [1, 512, 2048],
+			trial == .delayed || Qwen4ExpGDNGatedNorm.splitGateReady, case .sigmoid = gdn.norm.gateActivation,
+			let plan = Qwen4ExpPrefillDense.delayedZ(gdn), let half = Qwen4ExpGDNHalfOut.supports(gdn.outProj)
+		{
+			func after(_ v: MLXArray, _ last: [MLXArray]) -> MLXArray { depends(input: v, dependencies: last) }
+			func norm(_ out: MLXArray, _ early: MLXArray, _ late: MLXArray, first: Bool) -> MLXArray? {
+				Qwen4ExpGDNGatedNorm.splitGate(
+					out: out, early: early, late: late, first: first, weight: gdn.norm.weight, eps: gdn.norm.eps)
+			}
+			let y0: MLXArray = plan.project(inputs, 0)
+			let qkvA: MLXArray = y0[0..., 0..., ..<8192]
+			guard let preA = prework(convState, qkvA) else { return nil }
+			let bA: MLXArray = y0[0..., 0..., 9216 ..< 9248]
+			let aA: MLXArray = y0[0..., 0..., 9248...]
+			guard let recA = recur((preA.q, preA.k, preA.v), a: aA, b: bA, state: ssmState, besideProduct: true) else { return nil }
+			let y1: MLXArray = plan.project(after(inputs, [recA.0]), 1)
+			let qkvB: MLXArray = y1[0..., 0..., ..<8192]
+			let tailA: MLXArray = preA.convState ?? contiguous(qkvA[0..., (h - nKeep)..., 0...])
+			guard let preB = prework(tailA, qkvB) else { return nil }
+			guard let normA = norm(after(recA.0, [preB.q]), y0, y1, first: true) else { return nil }
+			let bB: MLXArray = y1[0..., 0..., 13312 ..< 13344]
+			let aB: MLXArray = y1[0..., 0..., 13344...]
+			guard let recB = recur((after(preB.q, [normA]), preB.k, preB.v), a: aB, b: bB, state: recA.1) else { return nil }
+			let flatA: MLXArray = normA.reshaped([h, -1])
+			let outA: MLXArray = Qwen4ExpGDNHalfOut.launch(after(flatA, [recB.0]), half, besideRecurrence: true)
+			let y2: MLXArray = plan.project(after(inputs, [outA]), 2)
+			guard let normB = norm(after(recB.0, [outA, y2]), y1, y2, first: false) else { return nil }
+			let outB: MLXArray = Qwen4ExpGDNHalfOut.launch(normB.reshaped([h, -1]), half)
+			let y: MLXArray = concatenated([outA, outB], axis: 0).reshaped(1, S, -1)
+			gdn.qwen4ClearRowBatch()
+			let conv: MLXArray = preB.convState ?? contiguous(qkvB[0..., (h - nKeep)..., 0...])
+			let ssm: MLXArray = recB.1
+			if let receiveHalves {
+				let data: MLXArray = outB.reshaped(1, h, -1)
+				let second: MLXArray = tieStates ? tie(data, to: [conv, ssm]) : data
+				receiveHalves(OutputHalves(first: outA.reshaped(1, h, -1), second: second))
+			}
+			let output: MLXArray = tieStates ? tie(y, to: [conv, ssm]) : y
+			return (output, [CBv2RecurrentLayerState(conv: conv, ssm: ssm)])
+		}
+		if projected == nil, fullForm, selected != .standard, S == 512, inputs.dtype == .bfloat16,
 			inputs.shape == [1, 512, 2048], let plan = Qwen4ExpPrefillDense.splitInput(gdn),
 			let half = Qwen4ExpGDNHalfOut.supports(gdn.outProj)
 		{
@@ -441,6 +483,7 @@ enum Qwen4ExpGDNPrefill {
 			if splitRows {
 				let run = splitTrial(gdn)
 				PromptDelta.checkHalves { run(schedule, $0) }
+				if schedule == .separate, Qwen4ExpPrefillDense.delayedZ(gdn) != nil, case .sigmoid = gdn.norm.gateActivation { selectDelayed(run) }
 			}
 		}
 	}
@@ -484,6 +527,24 @@ enum Qwen4ExpGDNPrefill {
 		if same { schedule = .separate }
 		let verdict: String = same ? "served" : "check failed, whole product kept"
 		let line: String = "[qwen4-gdn-phases] z beside the recurrence: " + verdict + "\n"
+		FileHandle.standardError.write(Data(line.utf8))
+	}
+
+	/// `delayed` against `standard` in whole windows, with the first recurrence at four rows a lane; else `separate` stays.
+	private static func selectDelayed(_ run: (Schedule, Int) -> [MLXArray]) {
+		PromptDelta.prepareBesideProduct(true)
+		let checked: Bool? = try? withError { fault -> Bool in
+			for i in 0 ..< 3 {
+				let new: [MLXArray] = run(.delayed, i)
+				let old: [MLXArray] = run(.standard, i)
+				guard !new.isEmpty, try sameBits(new, old) else { return false }
+				try fault.check()
+			}
+			return true
+		}
+		let same: Bool = checked ?? false
+		if same { schedule = .delayed } else { PromptDelta.prepareBesideProduct(false) }
+		let line: String = "[qwen4-gdn-delay-z] three whole windows: " + (same ? "same bits, served\n" : "check failed, off\n")
 		FileHandle.standardError.write(Data(line.utf8))
 	}
 
@@ -1219,7 +1280,18 @@ private struct PromptDelta {
 	}
 
 	static func reset() {
-		lock.withLock { prepared = nil }
+		lock.withLock { prepared = nil; besideProduct = nil }
+	}
+
+	/// The first half's recurrence beside the large product of `DelayedZ`: four value rows a lane, so half the SIMD groups cover the heads.
+	nonisolated(unsafe) private static var besideProduct: Launch?
+	static func prepareBesideProduct(_ on: Bool) {
+		guard on, enabled, mrEnabled else { return lock.withLock { besideProduct = nil } }
+		let four = fourRowsKernel.prepare(
+			template: [("T", DType.bfloat16), ("STEPS", 256), ("KEEP_ZERO", false), ("R", 4), ("ALTERNATE", true)],
+			grid: (32, 8, 32), threadGroup: (32, 1, 1),
+			outputShapes: [[1, 256, 32, 128], [1, 32, 128, 128]], outputDTypes: [.bfloat16, .float32])
+		lock.withLock { besideProduct = four }
 	}
 
 	private func incumbent(_ layer: Qwen35GatedDeltaNet) -> (MLXArray, MLXArray) {
@@ -1246,10 +1318,12 @@ private struct PromptDelta {
 		return launch([q, k, v, gates.g, gates.beta, state])
 	}
 
-	func update(_ layer: Qwen35GatedDeltaNet) -> (MLXArray, MLXArray) {
+	func update(_ layer: Qwen35GatedDeltaNet, besideProduct: Bool = false) -> (MLXArray, MLXArray) {
 		let t = q.dim(1)
 		if Self.enabled, t == 256 || t == 512,
-			let (device, winners, trial) = Self.lock.withLock({ Self.prepared.map { ($0.0, $0.1, Self.trialHalf) } }),
+			let (device, winners, trial) = Self.lock.withLock({
+				Self.prepared.map { ($0.0, $0.1, (besideProduct ? Self.besideProduct : nil) ?? Self.trialHalf) }
+			}),
 			let launch = (t == 256 ? trial : nil) ?? winners[t], device == Device.defaultDevice(), matches(t)
 		{
 			let out = run(layer, launch)
@@ -1473,6 +1547,14 @@ private struct PromptDelta {
 		outputNames: ["y", "state_out"], source: mrSource,
 		header: ilpHeader,
 		ensureRowContiguous: true, mathMode: .safe)
+
+	// `mrSource` with one SIMD group a threadgroup, neighbouring ones on different heads, one step a turn. From `0ddf40a0`.
+	private static let fourRowsKernel = MLXFast.metalKernel(
+		name: "qwen4_gdn_prompt_xor_four",
+		inputNames: ["q", "k", "v", "g", "beta", "state_in"], outputNames: ["y", "state_out"],
+		source: mrSource.replacingOccurrences(of: "unroll_count(4)", with: "unroll_count(1)")
+			.replacingOccurrences(of: "thread_position_in_grid.y >> 1u", with: "thread_position_in_grid.y"),
+		header: ilpHeader, ensureRowContiguous: true, mathMode: .safe)
 
 	// `ilpSource` with R value rows per lane: lane (lr, rg) of SIMD group y
 	// keeps rows dv = (y * 4 + rg) * R + r, r < R, all with the same 16-key

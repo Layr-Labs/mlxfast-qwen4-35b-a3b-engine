@@ -950,7 +950,7 @@ enum Qwen4ExpWideGroupTail {
 					return run(alt ? candidate : prior, a, packets: r.all, routed: r).map { [$0] } ?? []
 				}
 				try fault.check()
-				let shape = Qwen4ExpAccelFront.tailCut
+				let shape = Qwen4ExpAccelFront.tailCut(rows: rows)
 				var chosen = candidate
 				var orderNote = ""
 				if won, Qwen4ExpAccelTail.tilesFirst,

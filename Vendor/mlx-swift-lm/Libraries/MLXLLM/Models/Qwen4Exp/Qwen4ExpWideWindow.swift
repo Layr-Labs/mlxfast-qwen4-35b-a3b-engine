@@ -604,7 +604,8 @@ const bfloat2 lo = bfloat2(p.xz), hi = bfloat2(p.yw);
 			}
 		}
 
-		func plan(_ w: Int, p: Int, q: Int, four: Bool = false) -> Plan? {
+		/// `short`: the loop two steps at a time.
+		func plan(_ w: Int, p: Int, q: Int, four: Bool = false, short: Bool = false) -> Plan? {
 			guard w > 0, w <= 128, p >= 1, q >= 1, p * q <= 4, w % (8 * p) == 0, n % (8 * q) == 0
 			else { return nil }
 			let prepare = Self.activationPack.prepare(
@@ -615,7 +616,8 @@ const bfloat2 lo = bfloat2(p.xz), hi = bfloat2(p.yw);
 				outputShapes: [[w * k / 2], [w * k / 8]], outputDTypes: [.uint32, .float32])
 			let groups = four ? 4 : 8
 			guard !expanded || !four else { return nil }
-			let kernel = expanded ? Self.expandedDot : (four ? Self.fourDot : Self.dot)
+			guard !short || (!expanded && !four), let kernel = short ? Self.shortDot : (expanded ? Self.expandedDot : (four ? Self.fourDot : Self.dot))
+			else { return nil }
 			let project = kernel.prepare(
 				template: [("K", k), ("N", n), ("W", w), ("P", p), ("Q", q)],
 				grid: (32, groups, (w / (8 * p)) * (n / (8 * q))), threadGroup: (32, groups, 1),
@@ -1028,6 +1030,16 @@ if (sid<Out) {
 			header: "#include <metal_simdgroup_matrix>\n#define Q8_EXPANDED 1\nusing namespace metal;\n",
 			ensureRowContiguous: true)
 
+		/// The same sums in the same order. nil when the shared source no longer has the expected line.
+		static let shortDot: MLXFast.MLXFastKernel? = {
+			let loop = "#pragma clang loop unroll(disable)\nfor (uint k=0; k<K/64; k+=4u) {"
+			guard dotSource.components(separatedBy: loop).count == 2 else { return nil }
+			return MLXFast.metalKernel(
+				name: "qwen4_q8_frag_dot_short", inputNames: ["x", "w", "params", "sums"], outputNames: ["y"],
+				source: dotSource.replacingOccurrences(of: loop, with: loop.replacingOccurrences(of: "unroll(disable)", with: "unroll_count(2)")),
+				header: "#include <metal_simdgroup_matrix>\nusing namespace metal;\n", ensureRowContiguous: true)
+		}()
+
 		static let fourDot = MLXFast.metalKernel(
 			name: "qwen4_q8_frag_four", inputNames: ["x", "w", "params", "sums"],
 			outputNames: ["y"], source: dotSource, header: "#include <metal_simdgroup_matrix>\n#define Q8_FOUR_GROUPS 1\nusing namespace metal;\n",
@@ -1228,23 +1240,27 @@ if (lane < uint(TOKENS) * R && rr >= r0) y[(t0 + lane / R) * uint(N) + rr] = T(v
 		}
 		// Compare every tile to the original projection for correctness,
 		// and time against the best qualified implementation on this device.
+		func exact(_ pair: SumPair, _ fault: ErrorBox) throws -> Bool {
+			for i in all.indices {
+				let a = args(i)
+				let r = reference(a), y = pair(a)
+				guard r.count == 1, y.count == 1 else { return false }
+				let same = arrayEqual(r[0].view(dtype: .uint16), y[0].view(dtype: .uint16))
+				try checkedEval(same); try fault.check()
+				if !same.item(Bool.self) { return false }
+				if let plan = pair.matrix {
+					guard let sums = pair.first([a[0]]).first,
+						let viaSums = plan.apply(a, sums: sums)?.first else { return false }
+					let reused = arrayEqual(r[0].view(dtype: .uint16), viaSums.view(dtype: .uint16))
+					try checkedEval(reused); try fault.check()
+					if !reused.item(Bool.self) { return false }
+				}
+			}
+			return true
+		}
 		func improves(_ pair: SumPair, over prior: SumPair?, label: String, full: Bool = false) -> Bool {
 			return (try? withError { fault -> Bool in
-				for i in all.indices {
-					let a = args(i)
-					let r = reference(a), y = pair(a)
-					guard r.count == 1, y.count == 1 else { return false }
-					let same = arrayEqual(r[0].view(dtype: .uint16), y[0].view(dtype: .uint16))
-					try checkedEval(same); try fault.check()
-					if !same.item(Bool.self) { return false }
-					if let plan = pair.matrix {
-						guard let sums = pair.first([a[0]]).first,
-							let viaSums = plan.apply(a, sums: sums)?.first else { return false }
-						let reused = arrayEqual(r[0].view(dtype: .uint16), viaSums.view(dtype: .uint16))
-						try checkedEval(reused); try fault.check()
-						if !reused.item(Bool.self) { return false }
-					}
-				}
+				guard try exact(pair, fault) else { return false }
 				return try Qwen4ExpKernelChoice.preferAlternative(
 					label, outputs: 4,
 					timeGraphConstruction: false, trials: full ? 20 : 12, cutoff: full ? 0.993 : (prior == nil ? 0.99 : 0.985)
@@ -1389,6 +1405,17 @@ if (lane < uint(TOKENS) * R && rr >= r0) y[(t0 + lane / R) * uint(N) + rr] = T(v
 				}) ?? false
 				if faster { best?.matrix = trial }
 			}
+		}
+		// A launch of 24 rows waits for one SIMD group's own chain of sums: tiles of 8 rows x 8 outputs, the loop two steps at a time. What serves
+		// is replaced without a race where every table gives the same bits. `DARKBLOOM_QWEN4_FRAG_SHORT=0`: the race's winner.
+		if w == 24, k == 4096, n == 2048, flagOn("DARKBLOOM_QWEN4_FRAG_SHORT"), var trial = best, let old = trial.matrix,
+			let plan = old.bank.plan(w, p: 1, q: 1, short: true)
+		{
+			trial.matrix = plan
+			trial.matrix?.direct = old.direct
+			let same = (try? withError { fault -> Bool in try exact(trial, fault) }) ?? false
+			if same { best = trial }
+			FileHandle.standardError.write(Data("[qwen4-matrix-short] W=24 4096x2048: \(same ? "bit-exact, serves" : "MISMATCH, off")\n".utf8))
 		}
 		return best
 	}

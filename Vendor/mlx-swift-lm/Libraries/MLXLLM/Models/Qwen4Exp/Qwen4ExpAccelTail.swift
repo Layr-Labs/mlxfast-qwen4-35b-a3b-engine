@@ -810,8 +810,8 @@ const bool is_pkt = at < P;
 const uint tat = at - P;
 #else
 const uint P = count2[0] * 16u, wide = 2u * tile_count[0], TILES = (wide + tile_count[1]) * 32u, ALL = P + TILES;
-// One threadgroup an item. 4 (8 W + 768) threadgroups cover every route: 256 experts of up to R - 1 <= 15 slots beside the tiles make at most
-// (8 W + 3 * 256) / 4 packets, and a tile has no more items than the packets of its rows.
+// One threadgroup an item. 4 (8 W + 768) threadgroups cover every route: tiles and packets together, an expert with c slots takes at most
+// 4 c + 12 items in either form of the packets, with tiles from 8 slots or more; over 256 experts and 8 W slots that is the grid.
 const uint raw_at = threadgroup_position_in_grid.x;
 if (raw_at >= ALL) return;
 const bool is_pkt = (TILES_FIRST != 0) ? (raw_at >= TILES) : (raw_at < P);

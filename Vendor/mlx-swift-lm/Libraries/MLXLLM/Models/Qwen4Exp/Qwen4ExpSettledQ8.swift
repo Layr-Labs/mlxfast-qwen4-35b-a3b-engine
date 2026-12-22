@@ -119,6 +119,10 @@ enum Qwen4ExpSettledQ8 {
 	/// threadgroup, so that is off by default. `DARKBLOOM_QWEN4_SETTLED_REGISTERS=0`: neither; `1`: both; `out` or `query`: that one alone.
 	private static let registers =
 		(Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SETTLED_REGISTERS"] ?? "query").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+	/// The input's first product in threadgroups of four tiles counted straight through, the last ones lighter (`LightGroups`), so that the busiest
+	/// core gets 46 tiles instead of 49 at 104 rows and 52 instead of 54 at 128. Same tiles, same steps. Serves after the same check.
+	/// `DARKBLOOM_QWEN4_SETTLED_LIGHT_GROUPS=0`: seven or two tiles of one word a threadgroup.
+	private static let lightGroups = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_LIGHT_GROUPS")
 	static let output = Shape(
 		name: "out", k: 4096, n: 2048, join: 2, tiles: [104: 2, 128: 2], column: "(o)", passes: [0 ..< 64], together: 8,
 		lists: [shared ? (turns ? 256 : 512) : 0], enabled: Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_GDN_OUT"))
@@ -336,6 +340,16 @@ enum Qwen4ExpSettledQ8 {
 		var direct = false
 		/// What the row factors leave out of the bound: `STEPS` in `rowsSource`.
 		var steps = 0
+		/// The first product of `split` in other threadgroups.
+		var light: LightGroups?
+	}
+
+	/// Threadgroups of four tiles, from number `from` on of `tiles`: `LIGHT` in `productSource`. The GPU deals eight neighbouring ones at a time to
+	/// the clusters of cores in turn, and the busiest core sets the time.
+	struct LightGroups {
+		let from: Int, tiles: Int
+		static let input = [104: LightGroups(from: 388, tiles: 3), 128: LightGroups(from: 480, tiles: 1)]
+		func count(_ all: Int) -> Int { from + (all - 4 * from + tiles - 1) / tiles }
 	}
 
 	/// `attentionKeys` of one attention: rows | query, keys | the open outputs of both. At 24 rows without the last step.
@@ -377,14 +391,15 @@ enum Qwen4ExpSettledQ8 {
 		// The words of 32 outputs that a product makes: all of them, or those of a pass.
 		let split = made.split && !one && shape.passes.count == 2, words = split ? shape.passes : [0 ..< n / 32]
 		func product(_ part: Range<Int>, after: Bool = false) -> Launch {
-			MLXFast.metalKernel(
-				name: "qwen4_settled_product" + form + (local == nil ? "" : "_registers") + (after ? "_after" : ""),
+			let light = split && !after ? made.light : nil, size = light == nil ? tiles : 4
+			return MLXFast.metalKernel(
+				name: "qwen4_settled_product" + form + (local == nil ? "" : "_registers") + (after ? "_after" : "") + (light == nil ? "" : "_light"),
 				inputNames: ["xp", "gx", "lim", "cs", "co", "caps"] + (after ? ["after"] : []) + (absorb == nil ? [] : ["hyper", "inject"]),
 				outputNames: ["y", "opened"] + (ends ? ["high"] : []),
-				source: productSource(local != nil), header: matrixHeader + test + tests, ensureRowContiguous: true
+				source: productSource(local != nil), header: matrixHeader + test + tests + (light == nil ? "" : "#define LIGHT 1\n"), ensureRowContiguous: true
 			).prepare(
-				template: template + bound + [("TILES", tiles), ("NT0", part.lowerBound), ("NY", 32 * part.count)],
-				grid: (32 * blocks, part.count, 1), threadGroup: (32 * tiles, 1, 1),
+				template: template + bound + [("TILES", size), ("NT0", part.lowerBound), ("NY", 32 * part.count)] + (light.map { [("FROM", $0.from), ("LAST", $0.tiles)] } ?? []),
+				grid: light.map { (32 * size * $0.count(blocks * part.count), 1, 1) } ?? (32 * blocks, part.count, 1), threadGroup: (32 * size, 1, 1),
 				outputShapes: [[1, w, 32 * part.count], [w, part.count]] + (ends ? [[w, n]] : []), outputDTypes: [.bfloat16, .uint32] + (ends ? [.bfloat16] : []))
 		}
 		func whole(_ part: Range<Int>) -> Launch {
@@ -753,6 +768,7 @@ enum Qwen4ExpSettledQ8 {
 				("lists of 1,024", longLists && listed && prefixCounts && shape.k == 2048, { $0.long = true }),
 				("rows read in place", listDirect && listed && prefixCounts && (shape.k == 2048 || w == 104), { $0.direct = true }),
 				("a bound of the steps that round", roundingSteps() != 0, { $0.steps = roundingSteps() }),
+				("lighter groups last", lightGroups && apart && shape.name == input.name && LightGroups.input[w] != nil, { $0.light = LightGroups.input[w] }),
 			]
 			for (name, wanted, change) in forms where wanted && faster == true && (!plan.again.isEmpty || name.hasPrefix("a bound")) {
 				var other = form
@@ -1215,7 +1231,16 @@ using namespace mpp::tensor_ops;
 	/// The last factor of D covers the FP32 roundings of the bound itself and the terms of second order, together below 2^-15 of it.
 	private static func productSource(_ local: Bool) -> String { """
 const uint lane = thread_index_in_simdgroup, own = simdgroup_index_in_threadgroup;
+#ifdef LIGHT
+// Tiles counted down the rows, then along the outputs: TILES a threadgroup, from group FROM on LAST. A SIMD group without one is done.
+constexpr uint Blocks = uint(W + 15) / 16u, From = uint(FROM);
+const uint group = threadgroup_position_in_grid.x;
+const uint at = (group < From ? group * uint(TILES) : From * uint(TILES) + (group - From) * uint(LAST)) + own;
+if ((group >= From && own >= uint(LAST)) || at >= Blocks * uint(NY / 32)) return;
+const uint mt = at % Blocks, nt = uint(NT0) + at / Blocks;
+#else
 const uint mt = threadgroup_position_in_grid.x * uint(TILES) + own, nt = uint(NT0) + threadgroup_position_in_grid.y;
+#endif
 constexpr uint C = 4u, G = uint(K / 64);      // a lane holds C vectors of four outputs
 constexpr int Factors = K / 16 / JOIN;
 constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);

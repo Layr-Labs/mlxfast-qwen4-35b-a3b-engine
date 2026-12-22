@@ -822,12 +822,19 @@ const float sc = coeff.x, bi = coeff.y;
 		default:
 			rs = l.router([logits])
 		}
-		guard rs.count == 2, let tail = Qwen4ExpAccelFront.routed(l.tailRoute ?? replay.tail, rs[0]) else { return nil }
-		let route = replay.route([rs[0]]), scaled = early?.scaled ?? replay.prep([x])
+		guard rs.count == 2 else { return nil }
+		let ids = rs[0], cutBehind = early != nil && Qwen4ExpLaunchOrder.tailCut == 1
+		let tailRoute = l.tailRoute ?? replay.tail
+		var place: Qwen4ExpAccelFront.Routed? = cutBehind ? nil : Qwen4ExpAccelFront.routed(tailRoute, ids)
+		guard cutBehind || place != nil else { return nil }
+		var route = replay.route([ids])
+		let scaled = early?.scaled ?? replay.prep([x])
 		guard route.count == 3, scaled.count == 3 else { return nil }
 		// One barrier each: route, the tail's cut, prep and the packing of the shared expert's activations side by side; then its product and `tiles`.
 		// MLX places a launch by its longest way to the output, so without the dependency `prep` would come beside the product, and `tiles` behind both.
-		let cut = (depends(input: route[0], dependencies: [tail.place]), route[1], route[2])  // `early`: it stands behind both already
+		// `early`: it stands behind both already.
+		if let place { route[0] = depends(input: route[0], dependencies: [place.place]) }
+		let cut = (route[0], route[1], route[2])
 		var frags = cut.0, ready = [MLXArray](), shared = [MLXArray]()
 		let late = replaySharedLast && matrix.settled != nil, first = !late && sharedPlace(rows: l.rows) == .first
 		if late, let settled = matrix.settled {
@@ -850,6 +857,11 @@ const float sc = coeff.x, bi = coeff.y;
 			frags = depends(input: frags, dependencies: [ready[0]])
 		}
 		guard var yr = replay.rowsOut(scaled, bank, frags, cut.1, cut.2) else { return nil }
+		if cutBehind {
+			place = Qwen4ExpAccelFront.routed(tailRoute, depends(input: ids, dependencies: [yr]))
+			if let place { ready = depends(inputs: ready, dependencies: [place.place]) }
+		}
+		guard let tail = place else { return nil }
 		if late, let settled = matrix.settled {
 			guard let output = settled.apply(ready: depends(inputs: ready, dependencies: [yr]), a, bound: matrix.settledBound), output.count == 2 else { return nil }
 			shared = output
@@ -1238,7 +1250,7 @@ const float sc = coeff.x, bi = coeff.y;
 			// independent routing. Retain the common cut for shared routes.
 			let initial = Qwen4ExpAccelFront.frontCut
 			let canLower = lowCut && rows == 128 && initial.least == 14 && initial.split == 16
-				&& initial != Qwen4ExpAccelFront.tailCut
+				&& initial != Qwen4ExpAccelFront.tailCut(rows: rows)
 				&& Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_FRONT_TILE_LEAST"] == nil
 			let cut = canLower ? Qwen4ExpAccelFront.Cut(least: 12, split: 16) : initial
 			guard let tables, let plan = Qwen4ExpAccelFront.makePlan(rows: rows, tables: tables, cut: cut) else {
@@ -1669,7 +1681,7 @@ const float sc = coeff.x, bi = coeff.y;
 				return out
 			}
 			try fault.check()
-			let table = small ? "20-bit pairs (\(all.count * 256 * Qwen4ExpReplayFront.Small.bytesPerExpert >> 20) MB, \(kept) experts keep the full ones), " : ""
+			let table = small ? "20-bit pairs (\((all.count * 256 * Qwen4ExpReplayFront.Small.bytesPerExpert) >> 20) MB, \(kept) experts keep the full ones), " : ""
 			note = "\(table)\(checked), \(won ? "selected" : "slower")"
 			return won ? candidate : nil
 		}
