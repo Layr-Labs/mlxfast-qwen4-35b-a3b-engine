@@ -54,6 +54,12 @@ import MLXRandom
 /// given ones. Set only while that one graph is built, on the thread that builds it, and used for that very array.
 public struct CBv2LateGate: @unchecked Sendable {
     @TaskLocal public static var current: CBv2LateGate?
+    public struct PrefetchWeight: @unchecked Sendable {
+        public let weight: MLXArray
+        public init(_ weight: MLXArray) { self.weight = weight }
+    }
+    /// Optional 8.4 MB output-projection weight to stream into SLC on the 8 idle M5 Max GPU cores during 32-TG pair8 SDPA.
+    @TaskLocal public static var prefetchWeight: PrefetchWeight?
     let gate: MLXArray
     let make: ([MLXArray]) -> MLXArray?
     public init(gate: MLXArray, make: @escaping ([MLXArray]) -> MLXArray?) {
@@ -381,25 +387,38 @@ enum PagedDirectVectorSDPA {
         let positionsOrSlots = verifyPlan ? offsets : MLXArray(packedWriteSlots)
         let scaleArray = cachedScale(scale)
 
+        let baseArgs: [MLXArray] = fused.map {
+            [
+                $0.rawQueries, $0.rawKeys, values, gate, segment.storage,
+                plan.table, positionsOrSlots, meta, vbase,
+                group.writeFence, scaleArray, $0.queryNorm, $0.keyNorm,
+                cachedScale($0.eps), cachedScale($0.logBase),
+            ]
+        } ?? [
+            queries, keys, values, gate, segment.storage,
+            plan.table, positionsOrSlots, meta, vbase,
+            group.writeFence, scaleArray,
+        ]
+        let want16K = fast && ((fused != nil) ? prework16KActive(queries.dtype) : fast16KActive(queries.dtype))
+        let wantW3 = fast && qL == 3 && w3H1U1Requested && w3Active(queries.dtype, prework: fused != nil)
+        let pfLaunch: MLXFast.MLXFastKernel.Launch? = (fast && verifyPrefetchEnabled && !wantW3)
+            ? CBv2LateGate.prefetchWeight.flatMap { pf in
+                pf.weight.nbytes == 8_388_608
+                    ? launchPrefetch(dtype: queries.dtype, kvH: kvH, qH: qH, qL: qL, rotaryDim: fused?.rotaryDim ?? 0, use16K: want16K)
+                    : nil
+            }
+            : nil
         let launch = launch(
             dtype: queries.dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: verifyPlan, fast: fast,
             rotaryDim: fused?.rotaryDim ?? 0)
         // This only builds a lazy node. Decline before publishing the fence
         // if construction fails. Never retry a write after evaluation starts.
         guard let outputs = try? withError({
-            launch(
-                fused.map {
-                    [
-                        $0.rawQueries, $0.rawKeys, values, gate, segment.storage,
-                        plan.table, positionsOrSlots, meta, vbase,
-                        group.writeFence, scaleArray, $0.queryNorm, $0.keyNorm,
-                        cachedScale($0.eps), cachedScale($0.logBase),
-                    ]
-                } ?? [
-                    queries, keys, values, gate, segment.storage,
-                    plan.table, positionsOrSlots, meta, vbase,
-                    group.writeFence, scaleArray,
-                ])
+            if let pfLaunch, let pfW = CBv2LateGate.prefetchWeight?.weight {
+                let raw = pfLaunch(baseArgs + [pfW])
+                return raw.count == 4 ? Array(raw[0 ..< 3]) : []
+            }
+            return launch(baseArgs)
         }), outputs.count == (verifyPlan ? 3 : 2) else { return nil }
 
         group.writeFence = outputs[1]
@@ -476,6 +495,18 @@ enum PagedDirectVectorSDPA {
         }
         guard let outputs = try? withError({ () -> [MLXArray] in
             if let folded {
+                if pair8PrefetchEnabled,
+                    let pfW = CBv2LateGate.prefetchWeight?.weight, pfW.nbytes == 8_388_608,
+                    cacheLock.withLock({ pair8PrefetchVerified[queries.dtype] == true })
+                {
+                    let raw = pair8QKPrefetchLaunch(dtype: queries.dtype)([
+                        folded.rawQueries, folded.rawKeys, values, gate, segment.storage,
+                        plan.table, offsets, meta, vbase, group.writeFence, scaleArray,
+                        folded.queryNorm, folded.keyNorm, cachedScale(folded.eps),
+                        cachedScale(folded.logBase), pfW,
+                    ])
+                    return raw.count == 6 ? Array(raw[0 ..< 5]) : []
+                }
                 return pair8QKLaunch(dtype: queries.dtype)([
                     folded.rawQueries, folded.rawKeys, values, gate, segment.storage,
                     plan.table, offsets, meta, vbase, group.writeFence, scaleArray,
@@ -577,6 +608,37 @@ enum PagedDirectVectorSDPA {
                     [1, 8, 16 * headDim], [1], [1], [1], [8 * 16 * (headDim / 8)],
                 ],
                 outputDTypes: [dtype, .int32, .int32, .int32, .float32])
+        }
+    }
+
+    private static func launchPrefetch(
+        dtype: DType, kvH: Int, qH: Int, qL: Int, rotaryDim: Int, use16K: Bool
+    ) -> MLXFast.MLXFastKernel.Launch? {
+        let gqa = qH / kvH
+        let shape = fastShape(width: qL)
+        let pfT = qH / shape.hpt
+        guard (2 ... 4).contains(qL), pfT * qL <= 32, pfT * (qL + 1) <= 40 else { return nil }
+        return cachedLaunch(
+            for: LaunchKey(
+                dtype: dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: true, fast: true,
+                rotaryDim: rotaryDim, variant: use16K ? 201 : 200)
+        ) {
+            let outputShape = [1, qL, qH * headDim]
+            var template: [(String, any KernelTemplateArg)] = [
+                ("T", dtype), ("KVH", kvH), ("HQ", qH), ("GQA", gqa),
+                ("HPT", shape.hpt), ("DO_CAUSAL", true), ("UNR", shape.unr),
+                ("QL_PF", qL), ("PF_T", pfT),
+            ]
+            if rotaryDim > 0 { template.append(("ROT", rotaryDim)) }
+            let k = rotaryDim > 0
+                ? (use16K ? preworkKernel16KPrefetch : preworkKernelPrefetch)
+                : (use16K ? fastVerifyKernel16KPrefetch : fastVerifyKernelPrefetch)
+            return k.prepare(
+                template: template,
+                grid: (1024 * pfT, qL + 1, 1),
+                threadGroup: (1024, 1, 1),
+                outputShapes: [outputShape, [1], [1], [1]],
+                outputDTypes: [dtype, .int32, .int32, .uint32])
         }
     }
 
@@ -1069,6 +1131,72 @@ enum PagedDirectVectorSDPA {
         outputNames: ["out", "fence", "next_offsets"],
         source: fastKernelSource,
         header: fastHeader)
+
+    private static let verifyPrefetchEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_SDPA_VERIFY_PREFETCH"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
+    private static let verifyPrefetchPrologue = """
+        if (threadgroup_position_in_grid.y >= uint(QL_PF)) {
+          const uint pftg = threadgroup_position_in_grid.x;
+          const uint tid = thread_index_in_threadgroup;
+          const uint stride = uint(PF_T) * 1024u;
+          const device uint4* pf = (const device uint4*)pf_w;
+          uint acc = 0u;
+          for (uint i = pftg * 1024u + tid; i < 524288u; i += stride) {
+            const uint4 v = pf[i];
+            acc ^= v.x ^ v.y ^ v.z ^ v.w;
+          }
+          if (acc == 0x9E3779B9u && tid == 0x7F4A7C15u) { pf_sink[0] = acc; }
+          return;
+        }
+        """
+
+    private static let fastVerifyKernelPrefetch = pageKernel(
+        name: "cbv2_paged_verify_sdpa_vector_gated_fast_pf",
+        inputNames: [
+            "q", "k", "v", "gate", "segment",
+            "table", "offsets", "meta", "vbase",
+            "previous", "scale", "pf_w",
+        ],
+        outputNames: ["out", "fence", "next_offsets", "pf_sink"],
+        source: verifyPrefetchPrologue + fastKernelSource,
+        header: fastHeader)
+
+    private static let preworkKernelPrefetch = pageKernel(
+        name: "cbv2_paged_verify_sdpa_vector_gated_qk_pf",
+        inputNames: [
+            "xq", "xk", "v", "gate", "segment",
+            "table", "offsets", "meta", "vbase",
+            "previous", "scale", "wq", "wk", "eps", "log_base", "pf_w",
+        ],
+        outputNames: ["out", "fence", "next_offsets", "pf_sink"],
+        source: verifyPrefetchPrologue + fastKernelSource,
+        header: fastHeader + "\n#define CBV2_QK_PREWORK 1\n")
+
+    private static let fastVerifyKernel16KPrefetch = pageKernel(
+        name: "cbv2_paged_verify_sdpa_vector_gated_fast_16k_pf",
+        inputNames: [
+            "q", "k", "v", "gate", "segment",
+            "table", "offsets", "meta", "vbase",
+            "previous", "scale", "pf_w",
+        ],
+        outputNames: ["out", "fence", "next_offsets", "pf_sink"],
+        source: verifyPrefetchPrologue + fastKernelSource16K,
+        header: fastHeader)
+
+    private static let preworkKernel16KPrefetch = pageKernel(
+        name: "cbv2_paged_verify_sdpa_vector_gated_qk_16k_pf",
+        inputNames: [
+            "xq", "xk", "v", "gate", "segment",
+            "table", "offsets", "meta", "vbase",
+            "previous", "scale", "wq", "wk", "eps", "log_base", "pf_w",
+        ],
+        outputNames: ["out", "fence", "next_offsets", "pf_sink"],
+        source: verifyPrefetchPrologue + fastKernelSource16K,
+        header: fastHeader + "\n#define CBV2_QK_PREWORK 1\n")
 
     private static let preworkKernel = pageKernel(
         name: "cbv2_paged_verify_sdpa_vector_gated_qk",
@@ -2454,6 +2582,83 @@ enum PagedDirectVectorSDPA {
         }
         return made
     }()
+
+    private static let pair8PrefetchEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_SDPA_PAIR8_PREFETCH"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+    nonisolated(unsafe) private static var pair8PrefetchVerified = [DType: Bool]()
+
+    private static let pair8PrefetchPrologue = """
+        if (threadgroup_position_in_grid.y >= 4u) {
+          const uint pftg = threadgroup_position_in_grid.x;
+          const uint tid = thread_index_in_threadgroup;
+          const device uint4* pf = (const device uint4*)pf_w;
+          uint acc = 0u;
+          for (uint i = pftg * 1024u + tid; i < 524288u; i += 8192u) {
+            const uint4 v = pf[i];
+            acc ^= v.x ^ v.y ^ v.z ^ v.w;
+          }
+          if (acc == 0x9E3779B9u && tid == 0x7F4A7C15u) { pf_sink[0] = acc; }
+          return;
+        }
+        """
+
+    private static func makePair8QKPrefetch(_ name: String, _ source: String) -> MLXFast.MLXFastKernel {
+        pageKernel(
+            name: name,
+            inputNames: [
+                "xq", "xk", "v", "gate", "segment",
+                "table", "offsets", "meta", "vbase",
+                "previous", "scale", "wq", "wk", "eps", "log_base", "pf_w",
+            ],
+            outputNames: ["out", "fence", "next_offsets_a", "next_offsets_b", "out_sums", "pf_sink"],
+            source: pair8PrefetchPrologue + source,
+            header: fastHeader)
+    }
+
+    private static let pair8QKKernelPrefetch = makePair8QKPrefetch(
+        "cbv2_paged_verify_sdpa_pair8_qk_tg_pf", pair8QKKernelSource)
+
+    private static let pair8RegQPrefetch: [Int: MLXFast.MLXFastKernel] = {
+        var made = [Int: MLXFast.MLXFastKernel]()
+        for (form, type) in [(1, "float"), (2, "T")] {
+            guard let source = pair8QKRegSource(type) else { continue }
+            let name = form == 1 ? "f32" : "bf"
+            made[form] = makePair8QKPrefetch("cbv2_paged_verify_sdpa_pair8_qk_reg_\(name)_pf", source)
+        }
+        if ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PAIR8_FOLD"] != "0",
+            let bf = pair8QKRegSource("T")
+        {
+            for mode in 1 ... 2 {
+                let source = "#define CBV2_PAIR8_FOLD \(mode)\n" + bf
+                made[2 + mode] = makePair8QKPrefetch(
+                    "cbv2_paged_verify_sdpa_pair8_qk_reg_bf_fold\(mode)_pf", source)
+            }
+        }
+        return made
+    }()
+
+    private static func pair8QKPrefetchLaunch(dtype: DType, form: Int? = nil) -> MLXFast.MLXFastKernel.Launch {
+        let form = form ?? cacheLock.withLock { pair8QKForm[dtype] ?? 0 }
+        return cachedLaunch(
+            for: LaunchKey(
+                dtype: dtype, kvH: 2, qH: 16, qL: 8, verifyPlan: true, fast: true, rotaryDim: 64,
+                variant: 100 + form)
+        ) {
+            (pair8RegQPrefetch[form] ?? pair8QKKernelPrefetch).prepare(
+                template: [
+                    ("T", dtype), ("KVH", 2), ("HQ", 16), ("GQA", 8), ("HPT", 2), ("ROT", 64),
+                ],
+                grid: (1024 * 8, 5, 1),
+                threadGroup: (1024, 1, 1),
+                outputShapes: [
+                    [1, 8, 16 * headDim], [1], [1], [1], [8 * 16 * (headDim / 8)], [1],
+                ],
+                outputDTypes: [dtype, .int32, .int32, .int32, .float32, .uint32])
+        }
+    }
 
     private static let pair8KernelSource = """
         constexpr int BN = 32, BD = 32, BDP = BD + 1, D = 256, S = 16, NQ = 2 * HPT, RB = 3;
@@ -4075,6 +4280,44 @@ enum PagedDirectVectorSDPA {
             cacheLock.withLock { pair8QKForm[dtype] = best }
             FileHandle.standardError.write(Data(
                 "[qwen4-sdpa-pair8-regq] \(dtype) bit-exact \(forms.count)/\(pair8RegQ.count): \(note) -> \(pair8RegQ[best]?.name ?? "threadgroup")\n".utf8))
+        }
+        if same, pair8PrefetchEnabled {
+            let chosen = cacheLock.withLock { pair8QKForm[dtype] ?? 0 }
+            let pfSame = (try? withError { error -> Bool in
+                let pfBuf = MLXArray.zeros([2048, 1024], dtype: .uint32)
+                let frontier = 33
+                let pages = (frontier + 8 + pageSize - 1) / pageSize + 2
+                let table = MLXArray((0 ..< pages).map { Int32($0 + 1) }, [pages])
+                let segA = MLXArray.zeros([pages + 1, 2, 2, pageSize, headDim], dtype: dtype)
+                let segB = segA + 0
+                let vbase = MLXArray([Int64(segA.size / 2), 0, 0, 0, 0, 0, 0, 0])
+                let qRaw = MLXRandom.normal([1, 8, 16, headDim], key: MLXRandom.key(0x5344_5001)).asType(dtype)
+                let kRaw = MLXRandom.normal([1, 8, 2, headDim], key: MLXRandom.key(0x5344_5002)).asType(dtype)
+                let v = MLXRandom.normal([1, 2, 8, headDim], key: MLXRandom.key(0x5344_5003)).asType(dtype)
+                let gate = MLXRandom.normal([1, 8, 16, headDim], key: MLXRandom.key(0x5344_5004)).asType(dtype)
+                let offsets = MLXArray([Int32(frontier)])
+                let meta8 = MLXArray([Int32(frontier + 8), Int32(frontier), Int32(8), Int32(0)])
+                let fence = MLXArray([Int32(3)])
+                let sc = cachedScale(1.0 / sqrt(Float(headDim)))
+                let inputsA = [qRaw, kRaw, v, gate, segA, table, offsets, meta8, vbase, fence, sc, queryNorm, keyNorm, cachedScale(eps), cachedScale(logBase)]
+                let inputsB = [qRaw, kRaw, v, gate, segB, table, offsets, meta8, vbase, fence, sc, queryNorm, keyNorm, cachedScale(eps), cachedScale(logBase), pfBuf]
+                let refOut = pair8QKLaunch(dtype: dtype, form: chosen)(inputsA)
+                let pfOut = pair8QKPrefetchLaunch(dtype: dtype, form: chosen)(inputsB)
+                guard refOut.count == 5, pfOut.count == 6 else { return false }
+                try checkedEval(refOut + pfOut + [segA, segB])
+                try error.check()
+                func bits(_ x: MLXArray) -> [UInt16] { x.view(dtype: .uint16).asArray(UInt16.self) }
+                func words(_ x: MLXArray) -> [UInt32] { x.view(dtype: .uint32).asArray(UInt32.self) }
+                return bits(refOut[0]) == bits(pfOut[0])
+                    && refOut[1].asArray(Int32.self) == pfOut[1].asArray(Int32.self)
+                    && refOut[2].asArray(Int32.self) == pfOut[2].asArray(Int32.self)
+                    && refOut[3].asArray(Int32.self) == pfOut[3].asArray(Int32.self)
+                    && words(refOut[4]) == words(pfOut[4])
+                    && bits(segA) == bits(segB)
+            }) ?? false
+            cacheLock.withLock { pair8PrefetchVerified[dtype] = pfSame }
+            FileHandle.standardError.write(Data(
+                "[qwen4-sdpa-pair8-prefetch] \(dtype) form \(chosen) 8-core SLC prefetch: \(pfSame ? "bit-exact, served" : "MISMATCH, off")\n".utf8))
         }
         return same
     }

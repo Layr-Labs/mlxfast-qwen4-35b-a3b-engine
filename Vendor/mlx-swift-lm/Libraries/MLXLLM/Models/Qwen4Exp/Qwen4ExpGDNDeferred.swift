@@ -307,7 +307,7 @@ enum Qwen4ExpGDNDeferred {
 
     private static func makeStepKernel(
         vec: Bool, replay: Bool = false, packed: Bool = false, carry: Bool = false,
-        fixed: Bool = false
+        fixed: Bool = false, prefetch: Bool = false
     ) -> MLXFast.MLXFastKernel? {
         let source = packed
             ? Qwen4ExpGDNPackedWindow.source(carry: carry) : deferredSource(vec: vec)
@@ -316,8 +316,10 @@ enum Qwen4ExpGDNDeferred {
         else { return nil }
         if packed { src = Qwen4ExpGDNPackedWindow.laneSummed(src) }
         if packed && fixed { src = Qwen4ExpGDNPackedWindow.fixedLayout(src) }
+        if prefetch { src = slcPrefetchPrologue + src }
         let suffix = (packed ? (carry ? "_packed_prefix" : "_packed") : (vec ? "_vec" : ""))
             + (packed && fixed ? "_fixed" : "")
+            + (prefetch ? "_prefetch" : "")
         let prefix = slidingConv ? "#define QWEN4_SLIDING_CONV 1\n" : ""
         return MLXFast.metalKernel(
             name: "qwen4_gdn_window_step_deferred" + (replay ? "_replay" : "") + suffix + (slidingConv ? "_sliding" : ""),
@@ -325,8 +327,10 @@ enum Qwen4ExpGDNDeferred {
                 "qkv", "zg", "ga", "gb", "st", "cw", "state_in", "alog", "dtb", "qs",
                 "nw", "eps",
             ] + (replay ? ["prev_tape", "prev_gb"] : [])
-                + (replay && packed ? ["PREV_KEEP"] : []),
-            outputNames: ["y", "conv_stack", "state_final", "tape", "tape_gb"],
+                + (replay && packed ? ["PREV_KEEP"] : [])
+                + (prefetch ? ["pf_w"] : []),
+            outputNames: ["y", "conv_stack", "state_final", "tape", "tape_gb"]
+                + (prefetch ? ["pf_sink"] : []),
             source: src,
             header: prefix + (packed ? Qwen4ExpGDNPackedWindow.header : Qwen4ExpGDNFusedStep.header),
             ensureRowContiguous: false)
@@ -469,7 +473,8 @@ enum Qwen4ExpGDNDeferred {
         prevTape: MLXArray, prevTapeGB: MLXArray, prevKeep: Int,
         aLog: MLXArray, dtBias: MLXArray, qScale: MLXArray,
         normWeight: MLXArray, eps: Float, keyHeads: Int, valueHeads: Int, vec: Bool,
-        packed: Bool = false, fusedLayout: Bool = false, fixedProbe: Bool = false
+        packed: Bool = false, fusedLayout: Bool = false, fixedProbe: Bool = false,
+        prefetchWeight: MLXArray? = nil, forcePrefetch: Bool? = nil
     ) -> Step? {
         guard prevKeep >= 1, prevKeep <= maxFusedReplayKeep,
             qkv.ndim == 3, qkv.dim(0) == 1, convState.ndim == 3,
@@ -505,42 +510,78 @@ enum Qwen4ExpGDNDeferred {
             : (vec ? stepReplayKernelVec : stepReplayKernel))
         else { return nil }
         let epsilon = ResidualRMSNorm.Constants.shared.epsilon(eps)
-        let launch = cachedStepLaunch(
-            for: StepLaunchKey(
-                kernel: ObjectIdentifier(keepOneChoice(kernel, carry: carry, keep: prevKeep)),
-                keyHeads: keyHeads,
-                valueHeads: valueHeads,
-                channels: channels,
-                steps: steps,
-                rowsPerSimdgroup: rps, prevKeep: prevKeep)
-        ) {
-            var args: [(String, any KernelTemplateArg)] = [
-                ("T", MLX.DType.bfloat16), ("HK", keyHeads), ("HV", valueHeads),
-                ("C", channels), ("S", steps), ("RPS", rps),
-            ]
-            if !usePacked { args.append(("PREV_KEEP", prevKeep)) }
-            // Same SIMD indices. A flat group permits the Metal backend's
-            // required-thread-count retry for high register pressure.
-            return keepOneChoice(kernel, carry: carry, keep: prevKeep).prepare(
-                template: args,
-                grid: usePacked ? (1024, 1, valueHeads) : (32, 128 / rps, valueHeads),
-                threadGroup: usePacked ? (1024, 1, 1) : (32, 128 / rps, 1),
-                outputShapes: [
-                    [1, steps, valueHeads, 128], slidingConv ? [1, steps + 2, channels] : [1, steps, 3, channels],
-                    [1, valueHeads, 128, 128], [1, tapeSteps, 3, valueHeads, 128],
-                    [1, tapeSteps, valueHeads, 2],
-                ],
-                outputDTypes: [.bfloat16, .bfloat16, .float32, .bfloat16, .float32])
-        }
+        let chosenKernel = keepOneChoice(kernel, carry: carry, keep: prevKeep)
         let boundTape: MLXArray = tapeInPlace ? prevTape : contiguous(prevTape)
         let boundGB: MLXArray = tapeInPlace ? prevTapeGB : contiguous(prevTapeGB)
-        var inputs = [
-            qkv, z, a, b, convState, convWeight, baseSSM, aLog, dtBias, qScale.reshaped([1]),
-            normWeight, epsilon, boundTape, boundGB,
-        ]
-        if usePacked { inputs.append(keepScalars[prevKeep - 1]) }
-        let o = launch(inputs)
-        guard o.count == 5 else { return nil }
+        let usePF = usePacked && carry && (forcePrefetch ?? replayPrefetchSelected)
+        let o: [MLXArray]
+        if usePF, let pfW = prefetchWeight, pfW.nbytes == 8_388_608,
+            let pfKernel = replayPrefetchTwin(chosenKernel)
+        {
+            let pfLaunch = cachedStepLaunch(
+                for: StepLaunchKey(
+                    kernel: ObjectIdentifier(pfKernel),
+                    keyHeads: keyHeads,
+                    valueHeads: valueHeads,
+                    channels: channels,
+                    steps: steps,
+                    rowsPerSimdgroup: rps, prevKeep: prevKeep)
+            ) {
+                pfKernel.prepare(
+                    template: [
+                        ("T", MLX.DType.bfloat16), ("HK", keyHeads), ("HV", valueHeads),
+                        ("C", channels), ("S", steps), ("RPS", rps), ("PF_N", 524_288), ("PF_T", 8),
+                    ],
+                    grid: (1024, 1, valueHeads + 8),
+                    threadGroup: (1024, 1, 1),
+                    outputShapes: [
+                        [1, steps, valueHeads, 128], slidingConv ? [1, steps + 2, channels] : [1, steps, 3, channels],
+                        [1, valueHeads, 128, 128], [1, tapeSteps, 3, valueHeads, 128],
+                        [1, tapeSteps, valueHeads, 2], [1],
+                    ],
+                    outputDTypes: [.bfloat16, .bfloat16, .float32, .bfloat16, .float32, .uint32])
+            }
+            let raw = pfLaunch([
+                qkv, z, a, b, convState, convWeight, baseSSM, aLog, dtBias, qScale.reshaped([1]),
+                normWeight, epsilon, boundTape, boundGB, keepScalars[prevKeep - 1], pfW,
+            ])
+            guard raw.count == 6 else { return nil }
+            o = Array(raw[0 ..< 5])
+        } else {
+            let launch = cachedStepLaunch(
+                for: StepLaunchKey(
+                    kernel: ObjectIdentifier(chosenKernel),
+                    keyHeads: keyHeads,
+                    valueHeads: valueHeads,
+                    channels: channels,
+                    steps: steps,
+                    rowsPerSimdgroup: rps, prevKeep: prevKeep)
+            ) {
+                var args: [(String, any KernelTemplateArg)] = [
+                    ("T", MLX.DType.bfloat16), ("HK", keyHeads), ("HV", valueHeads),
+                    ("C", channels), ("S", steps), ("RPS", rps),
+                ]
+                if !usePacked { args.append(("PREV_KEEP", prevKeep)) }
+                return chosenKernel.prepare(
+                    template: args,
+                    grid: usePacked ? (1024, 1, valueHeads) : (32, 128 / rps, valueHeads),
+                    threadGroup: usePacked ? (1024, 1, 1) : (32, 128 / rps, 1),
+                    outputShapes: [
+                        [1, steps, valueHeads, 128], slidingConv ? [1, steps + 2, channels] : [1, steps, 3, channels],
+                        [1, valueHeads, 128, 128], [1, tapeSteps, 3, valueHeads, 128],
+                        [1, tapeSteps, valueHeads, 2],
+                    ],
+                    outputDTypes: [.bfloat16, .bfloat16, .float32, .bfloat16, .float32])
+            }
+            var inputs = [
+                qkv, z, a, b, convState, convWeight, baseSSM, aLog, dtBias, qScale.reshaped([1]),
+                normWeight, epsilon, boundTape, boundGB,
+            ]
+            if usePacked { inputs.append(keepScalars[prevKeep - 1]) }
+            let raw = launch(inputs)
+            guard raw.count == 5 else { return nil }
+            o = raw
+        }
         return Step(
             normed: o[0], storedConv: o[1], sliding: slidingConv, stateFinal: o[2], tape: o[3], tapeGB: o[4])
     }
@@ -551,7 +592,8 @@ enum Qwen4ExpGDNDeferred {
         convState: MLXArray, convWeight: MLXArray, ssm: MLXArray,
         aLog: MLXArray, dtBias: MLXArray, qScale: MLXArray,
         normWeight: MLXArray, eps: Float, keyHeads: Int, valueHeads: Int, vec: Bool,
-        packed: Bool = false, fusedLayout: Bool = false, fixedProbe: Bool = false
+        packed: Bool = false, fusedLayout: Bool = false, fixedProbe: Bool = false,
+        prefetchWeight: MLXArray? = nil, forcePrefetch: Bool? = nil
     ) -> Step? {
         guard qkv.ndim == 3, qkv.dim(0) == 1, convState.ndim == 3,
             convState.dtype == .bfloat16, convState.dim(0) == 1,
@@ -577,34 +619,71 @@ enum Qwen4ExpGDNDeferred {
             ?? (usePacked ? stepKernelPacked : (vec ? stepKernelVec : stepKernel))
         else { return nil }
         let epsilon = ResidualRMSNorm.Constants.shared.epsilon(eps)
-        let launch = cachedStepLaunch(
-            for: StepLaunchKey(
-                kernel: ObjectIdentifier(kernel),
-                keyHeads: keyHeads,
-                valueHeads: valueHeads,
-                channels: channels,
-                steps: steps,
-                rowsPerSimdgroup: rps, prevKeep: 0)
-        ) {
-            kernel.prepare(
-                template: [
-                    ("T", MLX.DType.bfloat16), ("HK", keyHeads), ("HV", valueHeads),
-                    ("C", channels), ("S", steps), ("RPS", rps),
-                ],
-                grid: usePacked ? (1024, 1, valueHeads) : (32, 128 / rps, valueHeads),
-                threadGroup: usePacked ? (1024, 1, 1) : (32, 128 / rps, 1),
-                outputShapes: [
-                    [1, steps, valueHeads, 128], slidingConv ? [1, steps + 2, channels] : [1, steps, 3, channels],
-                    [1, valueHeads, 128, 128], [1, steps, 3, valueHeads, 128],
-                    [1, steps, valueHeads, 2],
-                ],
-                outputDTypes: [.bfloat16, .bfloat16, .float32, .bfloat16, .float32])
+        let usePF = usePacked && (forcePrefetch ?? stepPrefetchSelected)
+        let o: [MLXArray]
+        if usePF, let pfW = prefetchWeight, pfW.nbytes == 8_388_608,
+            let pfKernel = fixed ? stepKernelPackedFixedPrefetch : stepKernelPackedPrefetch
+        {
+            let pfLaunch = cachedStepLaunch(
+                for: StepLaunchKey(
+                    kernel: ObjectIdentifier(pfKernel),
+                    keyHeads: keyHeads,
+                    valueHeads: valueHeads,
+                    channels: channels,
+                    steps: steps,
+                    rowsPerSimdgroup: rps, prevKeep: 8)
+            ) {
+                pfKernel.prepare(
+                    template: [
+                        ("T", MLX.DType.bfloat16), ("HK", keyHeads), ("HV", valueHeads),
+                        ("C", channels), ("S", steps), ("RPS", rps), ("PF_N", 524_288), ("PF_T", 8),
+                    ],
+                    grid: (1024, 1, valueHeads + 8),
+                    threadGroup: (1024, 1, 1),
+                    outputShapes: [
+                        [1, steps, valueHeads, 128], slidingConv ? [1, steps + 2, channels] : [1, steps, 3, channels],
+                        [1, valueHeads, 128, 128], [1, steps, 3, valueHeads, 128],
+                        [1, steps, valueHeads, 2], [1],
+                    ],
+                    outputDTypes: [.bfloat16, .bfloat16, .float32, .bfloat16, .float32, .uint32])
+            }
+            let raw = pfLaunch([
+                qkv, z, a, b, convState, convWeight, ssm, aLog, dtBias, qScale.reshaped([1]),
+                normWeight, epsilon, pfW,
+            ])
+            guard raw.count == 6 else { return nil }
+            o = Array(raw[0 ..< 5])
+        } else {
+            let launch = cachedStepLaunch(
+                for: StepLaunchKey(
+                    kernel: ObjectIdentifier(kernel),
+                    keyHeads: keyHeads,
+                    valueHeads: valueHeads,
+                    channels: channels,
+                    steps: steps,
+                    rowsPerSimdgroup: rps, prevKeep: 0)
+            ) {
+                kernel.prepare(
+                    template: [
+                        ("T", MLX.DType.bfloat16), ("HK", keyHeads), ("HV", valueHeads),
+                        ("C", channels), ("S", steps), ("RPS", rps),
+                    ],
+                    grid: usePacked ? (1024, 1, valueHeads) : (32, 128 / rps, valueHeads),
+                    threadGroup: usePacked ? (1024, 1, 1) : (32, 128 / rps, 1),
+                    outputShapes: [
+                        [1, steps, valueHeads, 128], slidingConv ? [1, steps + 2, channels] : [1, steps, 3, channels],
+                        [1, valueHeads, 128, 128], [1, steps, 3, valueHeads, 128],
+                        [1, steps, valueHeads, 2],
+                    ],
+                    outputDTypes: [.bfloat16, .bfloat16, .float32, .bfloat16, .float32])
+            }
+            let raw = launch([
+                qkv, z, a, b, convState, convWeight, ssm, aLog, dtBias, qScale.reshaped([1]),
+                normWeight, epsilon,
+            ])
+            guard raw.count == 5 else { return nil }
+            o = raw
         }
-        let o = launch([
-            qkv, z, a, b, convState, convWeight, ssm, aLog, dtBias, qScale.reshaped([1]),
-            normWeight, epsilon,
-        ])
-        guard o.count == 5 else { return nil }
         return Step(
             normed: o[0], storedConv: o[1], sliding: slidingConv, stateFinal: o[2], tape: o[3], tapeGB: o[4])
     }
@@ -1139,12 +1218,106 @@ enum Qwen4ExpGDNDeferred {
             ensureRowContiguous: false)
     }()
 
+    /// Extra-threadgroup SLC weight prefetching for `pairStep` (`DARKBLOOM_QWEN4_GDN_PAIR_PREFETCH=0` disables).
+    /// Launches `HV + 8` threadgroups (40 TGs = all 40 M5 Max cores) so 8 idle cores stream `gdn.outProj.weight` (8.4 MB) into SLC.
+    private static let pairPrefetchFlag = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_PAIR_PREFETCH")
+    nonisolated(unsafe) private static var pairPrefetchSelected = false
+    /// Extra-threadgroup SLC weight prefetching for single-window packed `step` (`W=2..4`, 32 -> 40 TGs).
+    /// `DARKBLOOM_QWEN4_GDN_STEP_PREFETCH=0` disables.
+    private static let stepPrefetchFlag = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_STEP_PREFETCH")
+    nonisolated(unsafe) private static var stepPrefetchSelected = false
+
+    private static let slcPrefetchPrologue = """
+        if (threadgroup_position_in_grid.z >= uint(HV)) {
+          const uint pf_tg = threadgroup_position_in_grid.z - uint(HV);
+          const uint tid = thread_index_in_threadgroup;
+          const uint stride = uint(PF_T) * 1024u;
+          const device uint4* pf = (const device uint4*)pf_w;
+          uint acc = 0u;
+          for (uint i = pf_tg * 1024u + tid; i < uint(PF_N); i += stride) {
+            const uint4 v = pf[i];
+            acc ^= v.x ^ v.y ^ v.z ^ v.w;
+          }
+          if (acc == 0x9E3779B9u && tid == 0x7F4A7C15u) { pf_sink[0] = acc; }
+          return;
+        }
+        """
+
+    private static let pairKernelPrefetch: MLXFast.MLXFastKernel? = {
+        guard let source = Qwen4ExpGDNPackedWindow.pairSource() else { return nil }
+        return MLXFast.metalKernel(
+            name: "qwen4_gdn_window_step_deferred_pair_prefetch",
+            inputNames: [
+                "qkv", "zg", "ga", "gb", "st", "cw", "state_in", "alog", "dtb", "qs",
+                "nw", "eps", "pf_w",
+            ],
+            outputNames: ["y", "conv_stack", "state_final", "tape", "tape_gb", "y_sums", "pf_sink"],
+            source: slcPrefetchPrologue + source, header: Qwen4ExpGDNPackedWindow.header,
+            ensureRowContiguous: false)
+    }()
+
+    private static let stepKernelPackedPrefetch = makeStepKernel(vec: true, packed: true, prefetch: true)
+    private static let stepKernelPackedFixedPrefetch = makeStepKernel(vec: true, packed: true, fixed: true, prefetch: true)
+    /// Extra-threadgroup SLC weight prefetching for packed prefix `stepWithPrevReplay` (`keep=1..6`, 32 -> 40 TGs).
+    /// `DARKBLOOM_QWEN4_GDN_REPLAY_PREFETCH=0` disables.
+    private static let replayPrefetchFlag = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_REPLAY_PREFETCH")
+    nonisolated(unsafe) private static var replayPrefetchSelected = false
+    private static let stepReplayKernelPrefixPrefetch = makeStepKernel(
+        vec: true, replay: true, packed: true, carry: true, prefetch: true)
+    private static let stepReplayKernelPrefixFixedPrefetch = makeStepKernel(
+        vec: true, replay: true, packed: true, carry: true, fixed: true, prefetch: true)
+    private static let stepReplayKernelPrefixKeepOnePrefetch: MLXFast.MLXFastKernel? = {
+        guard Qwen4ExpGDNPackedWindow.keepOneEnabled,
+            let replay = deferredReplaySource(Qwen4ExpGDNPackedWindow.source(carry: true), packed: true),
+            let one = Qwen4ExpGDNPackedWindow.keepOne(Qwen4ExpGDNPackedWindow.laneSummed(replay))
+        else { return nil }
+        return MLXFast.metalKernel(
+            name: "qwen4_gdn_window_step_deferred_replay_packed_prefix"
+                + (slidingConv ? "_sliding" : "") + "_keep1_prefetch",
+            inputNames: [
+                "qkv", "zg", "ga", "gb", "st", "cw", "state_in", "alog", "dtb", "qs",
+                "nw", "eps", "prev_tape", "prev_gb", "PREV_KEEP", "pf_w",
+            ],
+            outputNames: ["y", "conv_stack", "state_final", "tape", "tape_gb", "pf_sink"],
+            source: slcPrefetchPrologue + one,
+            header: (slidingConv ? "#define QWEN4_SLIDING_CONV 1\n" : "")
+                + Qwen4ExpGDNPackedWindow.header,
+            ensureRowContiguous: false)
+    }()
+    private static let stepReplayKernelPrefixFixedKeepOnePrefetch: MLXFast.MLXFastKernel? = {
+        guard Qwen4ExpGDNPackedWindow.keepOneEnabled, Qwen4ExpGDNPackedWindow.fixedLayoutEnabled,
+            let replay = deferredReplaySource(Qwen4ExpGDNPackedWindow.source(carry: true), packed: true),
+            let one = Qwen4ExpGDNPackedWindow.keepOne(
+                Qwen4ExpGDNPackedWindow.fixedLayout(Qwen4ExpGDNPackedWindow.laneSummed(replay)))
+        else { return nil }
+        return MLXFast.metalKernel(
+            name: "qwen4_gdn_window_step_deferred_replay_packed_prefix_fixed"
+                + (slidingConv ? "_sliding" : "") + "_keep1_prefetch",
+            inputNames: [
+                "qkv", "zg", "ga", "gb", "st", "cw", "state_in", "alog", "dtb", "qs",
+                "nw", "eps", "prev_tape", "prev_gb", "PREV_KEEP", "pf_w",
+            ],
+            outputNames: ["y", "conv_stack", "state_final", "tape", "tape_gb", "pf_sink"],
+            source: slcPrefetchPrologue + one,
+            header: (slidingConv ? "#define QWEN4_SLIDING_CONV 1\n" : "")
+                + Qwen4ExpGDNPackedWindow.header,
+            ensureRowContiguous: false)
+    }()
+
+    private static func replayPrefetchTwin(_ chosen: MLXFast.MLXFastKernel) -> MLXFast.MLXFastKernel? {
+        if chosen === stepReplayKernelPrefixFixedKeepOne { return stepReplayKernelPrefixFixedKeepOnePrefetch }
+        if chosen === stepReplayKernelPrefixKeepOne { return stepReplayKernelPrefixKeepOnePrefetch }
+        if chosen === stepReplayKernelPrefixFixed { return stepReplayKernelPrefixFixedPrefetch }
+        if chosen === stepReplayKernelPrefix { return stepReplayKernelPrefixPrefetch }
+        return nil
+    }
+
     /// Eight rows as two four-row windows: only `state_final` (after step 8)
     /// is written to DRAM; `first.stateFinal` is a lazy `fold(keep: 4)` graph
     /// skipped from eager roots (`deferFinalSSM = true`).
     static func pairStep(
         _ gdn: Qwen35GatedDeltaNet, qkv: MLXArray, z: MLXArray, a: MLXArray, b: MLXArray,
-        convState: MLXArray, ssm: MLXArray
+        convState: MLXArray, ssm: MLXArray, forcePrefetch: Bool? = nil
     ) -> PairStep? {
         let hk = gdn.numKHeads
         let hv = gdn.numVHeads
@@ -1161,29 +1334,61 @@ enum Qwen4ExpGDNDeferred {
                 dtBias: gdn.dtBias, qScale: qScale, normWeight: gdn.norm.weight,
                 keyHeads: hk, valueHeads: hv)
         else { return nil }
-        let launch = cachedStepLaunch(
-            for: StepLaunchKey(
-                kernel: ObjectIdentifier(kernel), keyHeads: hk, valueHeads: hv,
-                channels: channels, steps: 8, rowsPerSimdgroup: rps, prevKeep: 0)
-        ) {
-            kernel.prepare(
-                template: [
-                    ("T", MLX.DType.bfloat16), ("HK", hk), ("HV", hv),
-                    ("C", channels), ("S", 8), ("RPS", rps),
-                ],
-                grid: (1024, 1, hv), threadGroup: (1024, 1, 1),
-                outputShapes: [
-                    [1, 8, hv, 128], [1, 8, 3, channels], [1, hv, 128, 128],
-                    [1, 8, 3, hv, 128], [1, 8, hv, 2], [8 * hv * 16],
-                ],
-                outputDTypes: [.bfloat16, .bfloat16, .float32, .bfloat16, .float32, .float32])
+        let usePF = forcePrefetch ?? pairPrefetchSelected
+        let o: [MLXArray]
+        if usePF, let pfKernel = pairKernelPrefetch,
+            let qout = gdn.outProj as? QuantizedLinear, qout.weight.nbytes == 8_388_608
+        {
+            let pfLaunch = cachedStepLaunch(
+                for: StepLaunchKey(
+                    kernel: ObjectIdentifier(pfKernel), keyHeads: hk, valueHeads: hv,
+                    channels: channels, steps: 8, rowsPerSimdgroup: rps, prevKeep: 8)
+            ) {
+                pfKernel.prepare(
+                    template: [
+                        ("T", MLX.DType.bfloat16), ("HK", hk), ("HV", hv),
+                        ("C", channels), ("S", 8), ("RPS", rps), ("PF_N", 524_288), ("PF_T", 8),
+                    ],
+                    grid: (1024, 1, hv + 8), threadGroup: (1024, 1, 1),
+                    outputShapes: [
+                        [1, 8, hv, 128], [1, 8, 3, channels], [1, hv, 128, 128],
+                        [1, 8, 3, hv, 128], [1, 8, hv, 2], [8 * hv * 16], [1],
+                    ],
+                    outputDTypes: [.bfloat16, .bfloat16, .float32, .bfloat16, .float32, .float32, .uint32])
+            }
+            let raw = pfLaunch([
+                qkv, z, a, b, convState, gdn.conv1d.weight, ssm, gdn.aLog, gdn.dtBias,
+                qScale.reshaped([1]), gdn.norm.weight,
+                ResidualRMSNorm.Constants.shared.epsilon(gdn.norm.eps), qout.weight,
+            ])
+            guard raw.count == 7 else { return nil }
+            o = Array(raw[0 ..< 6])
+        } else {
+            let launch = cachedStepLaunch(
+                for: StepLaunchKey(
+                    kernel: ObjectIdentifier(kernel), keyHeads: hk, valueHeads: hv,
+                    channels: channels, steps: 8, rowsPerSimdgroup: rps, prevKeep: 0)
+            ) {
+                kernel.prepare(
+                    template: [
+                        ("T", MLX.DType.bfloat16), ("HK", hk), ("HV", hv),
+                        ("C", channels), ("S", 8), ("RPS", rps),
+                    ],
+                    grid: (1024, 1, hv), threadGroup: (1024, 1, 1),
+                    outputShapes: [
+                        [1, 8, hv, 128], [1, 8, 3, channels], [1, hv, 128, 128],
+                        [1, 8, 3, hv, 128], [1, 8, hv, 2], [8 * hv * 16],
+                    ],
+                    outputDTypes: [.bfloat16, .bfloat16, .float32, .bfloat16, .float32, .float32])
+            }
+            let raw = launch([
+                qkv, z, a, b, convState, gdn.conv1d.weight, ssm, gdn.aLog, gdn.dtBias,
+                qScale.reshaped([1]), gdn.norm.weight,
+                ResidualRMSNorm.Constants.shared.epsilon(gdn.norm.eps),
+            ])
+            guard raw.count == 6 else { return nil }
+            o = raw
         }
-        let o = launch([
-            qkv, z, a, b, convState, gdn.conv1d.weight, ssm, gdn.aLog, gdn.dtBias,
-            qScale.reshaped([1]), gdn.norm.weight,
-            ResidualRMSNorm.Constants.shared.epsilon(gdn.norm.eps),
-        ])
-        guard o.count == 6 else { return nil }
         let tapeA = o[3][0..., 0 ..< 4]
         let tapeGBA = o[4][0..., 0 ..< 4]
         let lazyMid = fold(base: ssm, tape: tapeA, tapeGB: tapeGBA, keep: 4, valueHeads: hv)
@@ -1258,6 +1463,92 @@ enum Qwen4ExpGDNDeferred {
                     }
                 }
                 guard bitEqual(expected, actual) else { return false }
+            }
+            if let qout = gdn.outProj as? QuantizedLinear, qout.weight.nbytes == 8_388_608 {
+                let qkv = (MLXRandom.normal([1, 8, channels], key: MLXRandom.key(0x5052_0100)) * 0.5).asType(.bfloat16)
+                let z = (MLXRandom.normal([1, 8, hv, 128], key: MLXRandom.key(0x5052_0101)) * 0.5).asType(.bfloat16)
+                let a = (MLXRandom.normal([1, 8, hv], key: MLXRandom.key(0x5052_0102)) * 0.5).asType(.bfloat16)
+                let b = (MLXRandom.normal([1, 8, hv], key: MLXRandom.key(0x5052_0103)) * 0.5).asType(.bfloat16)
+                let conv = (MLXRandom.normal([1, 3, channels], key: MLXRandom.key(0x5052_0104)) * 0.5).asType(.bfloat16)
+                let state = (MLXRandom.normal([1, hv, 128, 128], key: MLXRandom.key(0x5052_0105)) * 0.1).asType(.float32)
+                try checkedEval([qkv, z, a, b, conv, state])
+                if pairPrefetchFlag,
+                    let base = pairStep(gdn, qkv: qkv, z: z, a: a, b: b, convState: conv, ssm: state, forcePrefetch: false),
+                    let pf = pairStep(gdn, qkv: qkv, z: z, a: a, b: b, convState: conv, ssm: state, forcePrefetch: true),
+                    bitEqual(base.first.outputs + base.second.outputs + [base.normedSums],
+                             pf.first.outputs + pf.second.outputs + [pf.normedSums])
+                {
+                    let wonPF = (try? Qwen4ExpKernelChoice.preferAlternative(
+                        "gdn pairStep 8-core SLC prefetch outProj", outputs: 1,
+                        timeGraphConstruction: false, trials: 16, cutoff: 0.99
+                    ) { alt, _ in
+                        guard let st = pairStep(gdn, qkv: qkv, z: z, a: a, b: b, convState: conv, ssm: state, forcePrefetch: alt) else { return [] }
+                        return [gdn.outProj(st.normed.reshaped(1, 8, -1))]
+                    }) ?? false
+                    pairPrefetchSelected = wonPF
+                }
+                if stepPrefetchFlag {
+                    let qkv4 = qkv[0..., 0 ..< 4], z4 = z[0..., 0 ..< 4], a4 = a[0..., 0 ..< 4], b4 = b[0..., 0 ..< 4]
+                    if let base = step(
+                        qkv: qkv4, z: z4, a: a4, b: b4, convState: conv, convWeight: gdn.conv1d.weight, ssm: state,
+                        aLog: gdn.aLog, dtBias: gdn.dtBias, qScale: qScale, normWeight: gdn.norm.weight, eps: gdn.norm.eps,
+                        keyHeads: gdn.numKHeads, valueHeads: hv, vec: true, packed: true, fusedLayout: false,
+                        prefetchWeight: qout.weight, forcePrefetch: false),
+                        let pf = step(
+                            qkv: qkv4, z: z4, a: a4, b: b4, convState: conv, convWeight: gdn.conv1d.weight, ssm: state,
+                            aLog: gdn.aLog, dtBias: gdn.dtBias, qScale: qScale, normWeight: gdn.norm.weight, eps: gdn.norm.eps,
+                            keyHeads: gdn.numKHeads, valueHeads: hv, vec: true, packed: true, fusedLayout: false,
+                            prefetchWeight: qout.weight, forcePrefetch: true),
+                        bitEqual(base.outputs, pf.outputs)
+                    {
+                        let wonStepPF = (try? Qwen4ExpKernelChoice.preferAlternative(
+                            "gdn step 8-core SLC prefetch outProj", outputs: 1,
+                            timeGraphConstruction: false, trials: 16, cutoff: 0.99
+                        ) { alt, _ in
+                            guard let st = step(
+                                qkv: qkv4, z: z4, a: a4, b: b4, convState: conv, convWeight: gdn.conv1d.weight, ssm: state,
+                                aLog: gdn.aLog, dtBias: gdn.dtBias, qScale: qScale, normWeight: gdn.norm.weight, eps: gdn.norm.eps,
+                                keyHeads: gdn.numKHeads, valueHeads: hv, vec: true, packed: true, fusedLayout: false,
+                                prefetchWeight: qout.weight, forcePrefetch: alt) else { return [] }
+                            return [gdn.outProj(st.normed.reshaped(1, 4, -1))]
+                        }) ?? false
+                        stepPrefetchSelected = wonStepPF
+                    }
+                }
+                if replayPrefetchFlag {
+                    let qkv4 = qkv[0..., 0 ..< 4], z4 = z[0..., 0 ..< 4], a4 = a[0..., 0 ..< 4], b4 = b[0..., 0 ..< 4]
+                    let prevTape = (MLXRandom.normal([1, 2, 3, hv, 128], key: MLXRandom.key(0x5052_0201)) * 0.25).asType(.bfloat16)
+                    let prevGB = (MLXRandom.normal([1, 2, hv, 2], key: MLXRandom.key(0x5052_0202)) * 0.25).asType(.float32)
+                    try checkedEval([prevTape, prevGB])
+                    if let base = stepWithPrevReplay(
+                        qkv: qkv4, z: z4, a: a4, b: b4, convState: conv, convWeight: gdn.conv1d.weight, baseSSM: state,
+                        prevTape: prevTape, prevTapeGB: prevGB, prevKeep: 1,
+                        aLog: gdn.aLog, dtBias: gdn.dtBias, qScale: qScale, normWeight: gdn.norm.weight, eps: gdn.norm.eps,
+                        keyHeads: gdn.numKHeads, valueHeads: hv, vec: true, packed: true, fusedLayout: false,
+                        prefetchWeight: qout.weight, forcePrefetch: false),
+                        let pf = stepWithPrevReplay(
+                            qkv: qkv4, z: z4, a: a4, b: b4, convState: conv, convWeight: gdn.conv1d.weight, baseSSM: state,
+                            prevTape: prevTape, prevTapeGB: prevGB, prevKeep: 1,
+                            aLog: gdn.aLog, dtBias: gdn.dtBias, qScale: qScale, normWeight: gdn.norm.weight, eps: gdn.norm.eps,
+                            keyHeads: gdn.numKHeads, valueHeads: hv, vec: true, packed: true, fusedLayout: false,
+                            prefetchWeight: qout.weight, forcePrefetch: true),
+                        bitEqual(base.outputs, pf.outputs)
+                    {
+                        let wonRepPF = (try? Qwen4ExpKernelChoice.preferAlternative(
+                            "gdn replay 8-core SLC prefetch outProj", outputs: 1,
+                            timeGraphConstruction: false, trials: 16, cutoff: 0.99
+                        ) { alt, _ in
+                            guard let st = stepWithPrevReplay(
+                                qkv: qkv4, z: z4, a: a4, b: b4, convState: conv, convWeight: gdn.conv1d.weight, baseSSM: state,
+                                prevTape: prevTape, prevTapeGB: prevGB, prevKeep: 1,
+                                aLog: gdn.aLog, dtBias: gdn.dtBias, qScale: qScale, normWeight: gdn.norm.weight, eps: gdn.norm.eps,
+                                keyHeads: gdn.numKHeads, valueHeads: hv, vec: true, packed: true, fusedLayout: false,
+                                prefetchWeight: qout.weight, forcePrefetch: alt) else { return [] }
+                            return [gdn.outProj(st.normed.reshaped(1, 4, -1))]
+                        }) ?? false
+                        replayPrefetchSelected = wonRepPF
+                    }
+                }
             }
             return true
         }) ?? false
@@ -1799,7 +2090,8 @@ extension Qwen35GatedDeltaNet {
                     prevTape: pending.tape, prevTapeGB: pending.tapeGB, prevKeep: pending.keep,
                     aLog: aLog, dtBias: dtBias, qScale: qScale,
                     normWeight: norm.weight, eps: norm.eps, keyHeads: numKHeads,
-                    valueHeads: numVHeads, vec: vec, packed: packed, fusedLayout: fusedLayout)
+                    valueHeads: numVHeads, vec: vec, packed: packed, fusedLayout: fusedLayout,
+                    prefetchWeight: (outProj as? QuantizedLinear)?.weight)
             }
             if options.packed.contains(pending.keep) { fused = replay(true) }
             if fused == nil { fused = replay(false) }
@@ -1822,7 +2114,8 @@ extension Qwen35GatedDeltaNet {
                     convWeight: conv1d.weight, ssm: ssmOf(), aLog: aLog, dtBias: dtBias,
                     qScale: qScale, normWeight: norm.weight, eps: norm.eps,
                     keyHeads: numKHeads, valueHeads: numVHeads, vec: vec, packed: packed,
-                    fusedLayout: fusedLayout)
+                    fusedLayout: fusedLayout,
+                    prefetchWeight: (outProj as? QuantizedLinear)?.weight)
             }
             if options.packed.contains(0) { fused = ordinary(true) }
             if fused == nil { fused = ordinary(false) }

@@ -1650,7 +1650,7 @@ final class Qwen4ExpAttention: Module {
             if let fusedGate, let late = wideOutputs?.lateGate {
                 lateGate = CBv2LateGate(gate: fusedGate) { late($0)?.reshaped(fusedGate.shape) }
             }
-            output = CBv2LateGate.$current.withValue(lateGate) { attendProjectedImpl(
+            output = CBv2LateGate.$prefetchWeight.withValue((oProj as? QuantizedLinear).map { CBv2LateGate.PrefetchWeight($0.weight) }) { CBv2LateGate.$current.withValue(lateGate) { attendProjectedImpl(
                 x, queries: queries, keys: keys, values: values,
                 cache: cache, positionIds: positionIds,
                 indexProjection: indexProjectionArg,
@@ -1667,7 +1667,7 @@ final class Qwen4ExpAttention: Module {
                         rotaryDim: ropeDims) : nil,
                 alreadyGated: &alreadyGated,
                 tailQueryRows: tailQueryRows,
-                tailAttendedRows: &tailAttendedRows) }
+                tailAttendedRows: &tailAttendedRows) } }
         } else {
             guard let rowProvider = cache as? any CBv2Qwen4BatchScopeProviding else {
                 preconditionFailure("Qwen4 batched QSA requires request-owned sparse cache views")
@@ -2480,9 +2480,11 @@ final class Qwen4ExpAttention: Module {
             keys = qk.keys
         }
         guard cache.qwen4ValidateProjectedKV(keys: keys, values: v),
-            let res = cache.qwen4AttendDenseGatedPair8(
-                queries: queries, keys: keys, values: v, gate: gate, scale: scale,
-                prework: prework)
+            let res = CBv2LateGate.$prefetchWeight.withValue((oProj as? QuantizedLinear).map { CBv2LateGate.PrefetchWeight($0.weight) }, operation: {
+                cache.qwen4AttendDenseGatedPair8(
+                    queries: queries, keys: keys, values: v, gate: gate, scale: scale,
+                    prework: prework)
+            })
         else { return nil }
         _ = updateIndexer(
             hidden: left, cache: cache, offset: frontier, positionIds: nil, textPositions: nil,

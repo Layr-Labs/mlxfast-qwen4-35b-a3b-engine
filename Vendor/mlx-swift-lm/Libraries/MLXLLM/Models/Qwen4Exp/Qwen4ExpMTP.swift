@@ -1104,6 +1104,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         var copyBreakCounted = false
         var copiedTokensHeld = 0
         var copySpansBroken = 0
+        /// `copyWindowsHeld` when the first copy span broke (`wideRearmMinPre`):
+        /// the second rearm only fires for a request that held copy windows
+        /// before its first break, not after incidental short copies.
+        var preFirstBreakWindowsHeld = 0
         /// The copy opened with `CBv2CopiedWide.opening` rows: the tokens it holds less than 32.
         var openingShortfall = 0
         /// The source's token after a held opening, and its position, until the target's own
@@ -1118,6 +1122,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             guard next.position >= start else { return }
             let index: Int = tokens.startIndex + (next.position - start)
             guard tokens[index] != Int(next.token), copySpansBroken == 0 else { return }
+            preFirstBreakWindowsHeld = copyWindowsHeld
             copyWindowsHeld = max(0, copyWindowsHeld - 1)
             copyWindowsBroken += 1
             copySpansBroken += 1
@@ -1155,6 +1160,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 guard second > 0, firstSpanBursts >= 1,
                     postBreakBurstsCompleted == firstSpanBursts
                 else { return false }
+                let minPre = Qwen4ExpInlineMTPAssistant.wideRearmMinPre
+                if minPre > 0, preFirstBreakWindowsHeld < minPre { return false }
                 return postBreakCleanWindows + ahead >= second
                     && copiedTokensHeld + 3 * ahead >= 24
             }
@@ -2621,7 +2628,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 }
             }
             if !longOpeningReady, Self.repeatEdit, Self.longOpening, Self.wideSeam,
-                width == 128, copy.repeatedOmission(depth: width, margin: Self.wideSeamMargin) != nil
+                width == 128, copy.repeatedEdit(depth: width, margin: Self.wideSeamMargin) != nil
             {
                 longOpeningReady = true
             }
@@ -2756,13 +2763,15 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     private static func repeatedOpening(
         _ state: RequestState, _ copy: Qwen4ExpMTPContextCopy, width: Int, prospective: Bool = false
     ) -> [Int]? {
-        guard width == 128, repeatEdit, longOpening, wideSeam,
-            state.copyWindowsHeld == 0, state.copiedTokensHeld == 0,
+        let multi = Qwen4ExpMTPContextCopy.repeatEditExt
+        let widthOK = multi ? (width == 128 || width == 104) : (width == 128)
+        let heldOK = multi ? true : (state.copyWindowsHeld == 0 && state.copiedTokensHeld == 0)
+        guard widthOK, heldOK, repeatEdit, longOpening, wideSeam,
             state.copyWindowsBroken == 0, state.copySpansBroken == 0, state.nonCopyRounds == 0,
             state.copyPrefixMissCooldown == 0, copy.count == state.committedHostEnd,
             copy.seamSource(depth: max(width - 1, wideSeamReach), margin: wideSeamMargin) != nil
         else { return nil }
-        return copy.repeatedOmission(depth: prospective ? width : width - 1, margin: wideSeamMargin)
+        return copy.repeatedEdit(depth: prospective ? width : width - 1, margin: wideSeamMargin)
     }
 
     /// The round's copy proposal with the head gates
@@ -2893,6 +2902,20 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         guard let raw, !raw.isEmpty else { return 2 }
         if ["0", "off", "false", "no"].contains(raw) { return 0 }
         guard let value = Int(raw), value >= 2 else { return 2 }
+        return value
+    }()
+    /// `DARKBLOOM_QWEN4_MTP_WIDE_REARM_MIN_PRE` (default 4; `0/off/false/no`
+    /// disables): the second rearm (`wideRearmSecondWindows`) only fires when
+    /// the request held at least this many copy windows before its first break
+    /// (`preFirstBreakWindowsHeld`). Keeps rearm2 from firing after incidental
+    /// short copies on a prompt with no real copy span. Proposals/width only;
+    /// target verifies every committed token. Read once.
+    static let wideRearmMinPre: Int = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_REARM_MIN_PRE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let raw, !raw.isEmpty else { return 4 }
+        if ["0", "off", "false", "no"].contains(raw) { return 0 }
+        guard let value = Int(raw), value >= 0 else { return 4 }
         return value
     }()
     static let wideRearmBurst: Int = {
@@ -3112,7 +3135,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         // Recheck the committed history and the entire proposed continuation.
         // The driver still checks every token against the stop set, and the
         // target still verifies the drafts, including the join across the edit.
-        if seamOnly, let edit = Self.repeatedOpening(state, copy, width: depth + 1) {
+        if let edit = Self.repeatedOpening(state, copy, width: depth + 1) {
             return edit == proposal.drafts ? edit : nil
         }
         // Admitted by the seam rule alone: the proposal must be that very source.
@@ -4335,6 +4358,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             {
                 state.copyWindowsBroken += 1
                 state.copiedTokensHeld += committedDraftCount
+                if state.copySpansBroken == 0 {
+                    state.preFirstBreakWindowsHeld = state.copyWindowsHeld
+                }
                 if state.copySpansBroken == 1 {
                     state.firstSpanBursts = state.postBreakBurstsCompleted
                 }
@@ -4872,16 +4898,6 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
             let copy = state.contextCopy,
             state.copyPrefixMissCooldown == 0 || copy.resumesCopy
         else { return nil }
-        // Keep the adjacent window. If both windows hold, their paired
-        // lead would prepare the first layers of a pair the wide verifier
-        // cannot adopt. Only suppress that lookahead on a capable target.
-        // The planner still checks the actual proposal and all constraints.
-        if ahead >= 2, depth == 3, state.wideCopyReady(ahead: 2),
-            !Self.seamForbids(copy, ahead: 8, width: 32),
-            target.cbv2ServesWideVerify(width: 32, position: copy.count + 7)
-        {
-            return nil
-        }
         // The pair in flight already reaches the seam: the window after it
         // would never be adopted (sleepdefic1t's rule).
         if Self.wideSeamVeto, ahead >= 2, depth == 3, state.copySpansBroken == 0,
@@ -4916,6 +4932,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
         if !hit, !state.copyBreakCounted {
             // Every draft was accepted but the predicted bonus token was not
             // the target's: that window did not hold either.
+            if state.copySpansBroken == 0 {
+                state.preFirstBreakWindowsHeld = state.copyWindowsHeld
+            }
             state.copyWindowsHeld = max(0, state.copyWindowsHeld - 1)
             state.copyWindowsBroken += 1
             if state.copySpansBroken == 1 {
