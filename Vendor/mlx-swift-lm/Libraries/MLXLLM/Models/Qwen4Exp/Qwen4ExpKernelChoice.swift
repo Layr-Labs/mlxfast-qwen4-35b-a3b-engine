@@ -488,6 +488,9 @@ enum Qwen4ExpKernelChoice {
 		"gdn rolling rows=24 chunk=8 final=true": false,
 		"gdn rotated pair rows=104": true,
 		"gdn rotated pair rows=128": false,
+		// Two forms within 1 % of each other: over 94 loads the race took the second one in 11 at 104 rows and in 9 at 128 (the pin at 128: c1812df9).
+		"gdn rotated sg8 pair rows=104": false,
+		"gdn rotated sg8 pair rows=128": false,
 		"plane head wide 104 direct vs chunks": false,
 		"plane head wide 104 scan n32_s4_four vs sg8": true,
 		"plane head wide 104 scan n64_s4_four vs n32_s4_four": false,
