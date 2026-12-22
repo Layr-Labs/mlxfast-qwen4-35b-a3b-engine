@@ -1505,7 +1505,34 @@ final class Qwen4ExpNGramEmbedding: Module {
 
 // MARK: - PLE layer (Fusion Qwen4ExpPLELayer)
 
+/// The part of this layer that reads the round's tokens and its own history only, the n-gram rows and their two projections, may run
+/// before the first layer of a wide copied round: 0.31 ms at 128 rows in which the host builds the first layer's experts, and for
+/// which the GPU otherwise waits. The same launches with the same inputs, only earlier.
+/// `DARKBLOOM_QWEN4_WIDE_FIRST_PLE=1`: ahead of the first layer; 2 (default): right behind its DeltaNet; 0: in its layer.
+final class Qwen4ExpPLEHeadStart {
+    static let order = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_FIRST_PLE"].flatMap { Int($0) } ?? 2
+
+    struct Held {
+        let inputIds: MLXArray
+        let evaluation: CBv2RecurrentStateEvaluation
+        let history: MLXArray
+        let embeddings: MLXArray
+        let rawKeys: MLXArray
+        let values: MLXArray
+    }
+    var held: Held?
+
+    /// What was started for exactly this window and state; whatever else is held is dropped.
+    func take(_ inputIds: MLXArray, _ evaluations: [CBv2RecurrentStateEvaluation]) -> Held? {
+        defer { held = nil }
+        guard let held, held.inputIds === inputIds, evaluations.count == 1, evaluations[0] === held.evaluation
+        else { return nil }
+        return held
+    }
+}
+
 final class Qwen4ExpPLELayer: Module {
+    private let headStart = Qwen4ExpPLEHeadStart()
     let tables: Qwen4ExpNGramTables
     let hcCount: Int
     let hiddenSize: Int
@@ -1569,7 +1596,8 @@ final class Qwen4ExpPLELayer: Module {
         let width = inputIds.dim(1)
         let tokens = inputIds.asType(.int64)
         let history = concatenated([legacyContext(cache: cache, batch: batch), tokens], axis: 1)
-        let embeddings = embedGPU(hidden: hidden, history: history, inputWidth: width)
+        let embeddings = embedGPU(
+            batch: hidden.dim(0), width: hidden.dim(1), dtype: hidden.dtype, history: history)
         if let cache {
             let rows =
                 tables.contextLen == 0
@@ -1672,7 +1700,8 @@ final class Qwen4ExpPLELayer: Module {
             }
             Qwen4ExpPLEDeferredInvocation.recordDeferred()
         } else {
-            embeddings = embedGPU(hidden: hidden, history: history, inputWidth: width, decode: decode)
+            embeddings = embedGPU(
+                batch: batch, width: width, dtype: hidden.dtype, history: history, decode: decode)
             Qwen4ExpPLEDeferredInvocation.recordEager()
         }
         Qwen4ExpDecodeProfile.dumpTensor("ple.history", layer: modelLayerIndex, history)
@@ -1772,6 +1801,26 @@ final class Qwen4ExpPLELayer: Module {
 
     private static let windowViews = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PLE_WINDOW_VIEWS")
 
+    /// Builds the part of a wide window that needs no hidden state (`Qwen4ExpPLEHeadStart`) and keeps it for that window's call.
+    /// The arrays to start, nil where it does not apply.
+    func startWindow(_ inputIds: MLXArray, evaluation: CBv2RecurrentStateEvaluation) -> [MLXArray]? {
+        headStart.held = nil
+        guard inputIds.ndim == 2, inputIds.dim(0) == 1, inputIds.dim(1) > Qwen4ExpPLEFusedChains.maximumWidth,
+            CBv2DeferredHostFill.current == nil, Qwen4ExpDecodeProfile.dumpDirectory == nil
+        else { return nil }
+        let width = inputIds.dim(1)
+        let state = evaluation.inputState(modelLayerIndex: Qwen4ExpNGramGeometry.recurrentLayerIndex(modelLayerIndex))
+        let history = concatenated([contextFromSSM(state?.ssm), inputIds.asType(.int64)], axis: 1)
+        let embeddings = embedGPU(batch: 1, width: width, dtype: .bfloat16, history: history)
+        let (rawKeys, values) = project(embeddings)
+        headStart.held = .init(
+            inputIds: inputIds, evaluation: evaluation, history: history, embeddings: embeddings,
+            rawKeys: rawKeys, values: values)
+        return [rawKeys, values]
+    }
+
+    func dropStart() { headStart.held = nil }
+
     /// Per-position conv/SSM stacks for Lightning MTP rectangular verify.
     /// Same recurrence as `cbv2Forward`; commit picks the accepted column.
     func cbv2ForwardCaptured(
@@ -1785,6 +1834,8 @@ final class Qwen4ExpPLELayer: Module {
         precondition(recurrentState.count == batch, "Qwen4 PLE CBv2 row count mismatch")
         precondition(width >= 1, "Qwen4 PLE capture-verify window must be non-empty")
         let fused = chainsChecked && Qwen4ExpPLEFusedChains.applies(hidden, width: width)
+        let started = headStart.take(inputIds, recurrentState)
+        let held = !fused && batch == 1 && hidden.dtype == .bfloat16 && hidden.dim(1) == width ? started : nil
         let tokens = inputIds.asType(.int64)
         let pleIndex = Qwen4ExpNGramGeometry.recurrentLayerIndex(modelLayerIndex)
         var previousRows: [MLXArray] = []
@@ -1801,9 +1852,11 @@ final class Qwen4ExpPLELayer: Module {
         }
         let previous =
             previousRows.count == 1 ? previousRows[0] : concatenated(previousRows, axis: 0)
-        let history = concatenated([previous, tokens], axis: 1)
+        let history = held?.history ?? concatenated([previous, tokens], axis: 1)
         let embeddings: MLXArray
-        if Qwen4ExpPLEDeferred.isEnabled(),
+        if let held {
+            embeddings = held.embeddings
+        } else if Qwen4ExpPLEDeferred.isEnabled(),
             let scope = CBv2DeferredHostFill.current,
             let deferred = pleEmbedding.deferredGather(tokenRows: batch * width)
         {
@@ -1839,7 +1892,7 @@ final class Qwen4ExpPLELayer: Module {
             Qwen4ExpPLEDeferredInvocation.recordDeferred()
         } else {
             embeddings = embedGPU(
-                hidden: hidden, history: history, inputWidth: width,
+                batch: hidden.dim(0), width: hidden.dim(1), dtype: hidden.dtype, history: history,
                 decode: width <= Qwen4ExpPLEFusedChains.maximumWidth)
             Qwen4ExpPLEDeferredInvocation.recordEager()
         }
@@ -1851,7 +1904,8 @@ final class Qwen4ExpPLELayer: Module {
                 embeddings, weight: keyProj.weight, anchor: hidden)
             : embeddings
         let (gated, normed) = mix(
-            hidden: hidden, embeddings: mixEmbeddings, mask: nil, fused: fused)
+            hidden: hidden, embeddings: mixEmbeddings, mask: nil, fused: fused,
+            projected: held.map { ($0.rawKeys, $0.values) })
         let convState = convRows.count == 1 ? convRows[0] : concatenated(convRows, axis: 0)
         Qwen4ExpDecodeProfile.dumpTensor("ple.convState", layer: modelLayerIndex, convState)
         Qwen4ExpDecodeProfile.dumpTensor("ple.gated", layer: modelLayerIndex, gated)
@@ -2067,33 +2121,31 @@ final class Qwen4ExpPLELayer: Module {
     }
 
     private func embedGPU(
-        hidden: MLXArray, history: MLXArray, inputWidth: Int, decode: Bool = false
+        batch: Int, width: Int, dtype: DType, history: MLXArray, decode: Bool = false
     ) -> MLXArray {
         let ids =
             (ngramIDKernel
                 ? Qwen4ExpNGramIDKernel.apply(
-                    history: history, inputWidth: inputWidth, tables: tables) : nil)
-            ?? Qwen4ExpNGramIDs.gpuIds(history: history, inputWidth: inputWidth, tables: tables)
+                    history: history, inputWidth: width, tables: tables) : nil)
+            ?? Qwen4ExpNGramIDs.gpuIds(history: history, inputWidth: width, tables: tables)
         let gathered = pleEmbedding.gather(ids, decode: decode)
-        return gathered.reshaped(hidden.dim(0), hidden.dim(1), tables.embedDim)
-            .asType(hidden.dtype)
+        return gathered.reshaped(batch, width, tables.embedDim).asType(dtype)
+    }
+
+    /// Exact affine QMV like every other Qwen4 projection: stock
+    /// QuantizedLinear switches kernels between one row and a verify
+    /// window (qmv vs qmv_wide), so MTP verify columns would score with
+    /// different key/value bits than serial decode.
+    private func project(_ embeddings: MLXArray) -> (rawKeys: MLXArray, values: MLXArray) {
+        if let pair = Qwen4ExpVerifyFold8.projectPair(embeddings, keyProj, valueProj) { return pair }
+        return (Qwen4ExpAffineQMM.apply(keyProj, embeddings), Qwen4ExpAffineQMM.apply(valueProj, embeddings))
     }
 
     private func mix(
-        hidden: MLXArray, embeddings: MLXArray, mask: MLXArray?, fused: Bool = false
+        hidden: MLXArray, embeddings: MLXArray, mask: MLXArray?, fused: Bool = false,
+        projected: (rawKeys: MLXArray, values: MLXArray)? = nil
     ) -> (MLXArray, MLXArray) {
-        // Exact affine QMV like every other Qwen4 projection: stock
-        // QuantizedLinear switches kernels between one row and a verify
-        // window (qmv vs qmv_wide), so MTP verify columns would score with
-        // different key/value bits than serial decode.
-        let rawKeys: MLXArray
-        let values: MLXArray
-        if let pair = Qwen4ExpVerifyFold8.projectPair(embeddings, keyProj, valueProj) {
-            (rawKeys, values) = pair
-        } else {
-            rawKeys = Qwen4ExpAffineQMM.apply(keyProj, embeddings)
-            values = Qwen4ExpAffineQMM.apply(valueProj, embeddings)
-        }
+        let (rawKeys, values) = projected ?? project(embeddings)
         if mask == nil,
             let fast = Qwen4ExpPLEMixKernel.apply(
                 hidden: hidden, rawKeys: rawKeys, values: values,

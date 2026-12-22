@@ -174,6 +174,14 @@ enum Qwen4ExpKernelChoice {
         "settled query 128": true,
         "wide QSA accel 104 keys": false,
         "wide QSA accel 128 keys": false,
+        // For the two- and three-row folded lane kernel without a separate activation pass,
+        // the packed coefficients were about 13% slower at the median on the M5 Max.
+        "expert front sb20i vs dense rows=2 prep=none": false,
+        "expert front sb20i vs dense rows=3 prep=none": false,
+        // Only the key fragments let the query and its gate serve apart. The fastest quarter of the samples read 0.64 to 0.67 at 104 rows
+        // in six loads; two of them lost the race on the median, and decoded a 24 + 104 prompt 2.5 % slower.
+        "wide QSA accel 104 key fragments": true,
+        "wide QSA accel 128 key fragments": true,
         "expert front separate vs folded rows=4": true,
         "expert front deduplicated vs separate rows=4": false,
         "expert front words vs separate rows=4": false,

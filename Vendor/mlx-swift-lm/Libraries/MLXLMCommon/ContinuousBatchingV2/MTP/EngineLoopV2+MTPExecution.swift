@@ -108,7 +108,8 @@ package enum CBv2CopiedVerify {
     }
 }
 
-/// `DARKBLOOM_QWEN4_MTP_LATE_OPENING_LEAD=0`: off. When the copied opening's
+/// Off by default, `DARKBLOOM_QWEN4_MTP_LATE_OPENING_LEAD=1`: on. Alternating inside one load, the first decode of a copy that
+/// parts at the bonus took 0.29 ms more with it than without. When the copied opening's
 /// sources part exactly at its bonus, the 104-row window after it cannot be
 /// named while the opening is built (no opening lead). Finalize reads the
 /// bonus anyway; once all drafts and that bonus hold and every source agrees
@@ -118,7 +119,7 @@ package enum CBv2CopiedVerify {
 package struct CBv2LateOpeningLead {
     package static let enabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_LATE_OPENING_LEAD"]?
-        .trimmingCharacters(in: .whitespacesAndNewlines) != "0"
+        .trimmingCharacters(in: .whitespacesAndNewlines) == "1"
     let requestID: CBv2RequestID
     let width: Int
     let expectedPosition: Int
