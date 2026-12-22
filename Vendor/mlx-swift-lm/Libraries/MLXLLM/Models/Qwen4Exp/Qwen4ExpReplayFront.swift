@@ -27,10 +27,32 @@
 //
 // Checked and raced at load for each width, on top of the front as it serves otherwise. `DARKBLOOM_QWEN4_WIDE_FRONT_REPLAY=0`: off.
 //
+// THE SETTLED FORM (`DARKBLOOM_QWEN4_WIDE_FRONT_SETTLE`, tried first; where it does not serve, the form above is tried as before). The shader's sums for the
+// marked groups cost more than they are worth: few sums fail the test, and hardly any of them changes an output. Here the tiles take the units' sum for every
+// group. Groups that pass the test stay exact as above. For the others `prep` adds up, for each token, how far the units' way can end from the packets',
+// and a value whose bf16 this could change is formed again in the packets' order by the same tile (`replay_again`). Every output has the packets' bits.
+//
+// The bound. eps = 2^-23, so a spacing of a number z is at most eps |z|. M = 15 max(P, N) of a group bounds every partial sum of its 16 products.
+//   1. One sum. Each result is a whole multiple of its own spacing. If an addition rounds at spacing v, one of its two numbers is no multiple of v, and so
+//      is one of the products below it, along a path of results that are none either: those had smaller spacings. Charge the rounding to that product. It
+//      is charged once at most for each spacing, and only if its own lowest bit is below the largest spacing there is, eps M. The spacings double, so
+//      it pays less than 2 eps M in all where an addition loses at most one spacing, and half of it where it rounds to nearest. The packets round to
+//      nearest: n eps M for n such products. For the units one whole spacing is allowed: 2 n eps M. Together 3 n eps M; or, by counting all 15
+//      additions on both sides, 22.5 eps M. `prep` takes the smaller.
+//   2. Behind it both ways do the same operations on numbers that differ by d. Rounded to nearest the results differ by at most d and one spacing. Counted
+//      once each: scale times sum of a marked group, which is rounded by itself if the compiler joins the other product to the addition; its sum with the
+//      bias; the lane's additions from the first marked step on, the pair of lanes, by |scale| M + |bias| |sum of x|
+//      with the largest scale and bias of the output's row; the four lanes' last addition and the tree by the numbers themselves, which the tile has.
+//   3. The packets' value lies in [v - D, v + D]. Rounding to bf16 never falls, so if both ends give the same bits, sign included, it has them too.
+// A token marked whole has D = infinity: all its values are formed again. The tests' own roundings are covered by a factor of 1 + 2^-6 on D.
+// Proved: 1 to 3, given that every addition of the units gives a multiple of its spacing and loses no more than one. Measured at load, by the served text:
+// that, on sums that do not fit (`farInput`); that sums which fit are exact; whole fronts on every layer, once with every single value formed again.
+//
 // S = 8 W slots, slot = 8 token + rank.
 //   route:  ids u32 [W, 8] -> frags u32 [F, 3]: expert, first place, rows 1 ... 16; list u32 [S]: slot by place; frag_count u32 [1]
 //   prep:   x bf16 [1, W, 2048] -> xs, sums: as the packets' prep writes them; marks u32 [W, 4]: a bit for each step and lane
 //   tiles:  xs, sums, marks, panel, coef, frags, list, frag_count -> y bf16 [S, 512]
+// Settled: prep gives err f32 [W, 2] for marks, and tiles read top u32 [256, 1024] last: the largest |scale| and |bias| of a row, two bf16.
 import Foundation
 import MLX
 import MLXLMCommon
@@ -39,6 +61,7 @@ enum Qwen4ExpReplayFront {
     typealias Launch = MLXFast.MLXFastKernel.Launch
 
     static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_FRONT_REPLAY")
+    static let settleEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_FRONT_SETTLE")
     static let widths = [104, 128]
 
     // MARK: Banks
@@ -47,6 +70,7 @@ enum Qwen4ExpReplayFront {
     struct Bank {
         let panel: MLXArray  // [256][32 stripes of 16 gate and 16 up rows][32 groups of 64 columns][288]
         let coef: MLXArray  // `Qwen4ExpAccelFront.Table.coef`
+        var top: MLXArray?  // for the settled form
     }
 
     struct Banks {
@@ -60,7 +84,7 @@ enum Qwen4ExpReplayFront {
 
         /// nil without a panel for every layer in the plain layout, or when one code, scale or bias differs from the layer's own.
         static func make(
-            _ banks: [[MLXArray]], panels: [Qwen4ExpPrefillMoEAhead.Panel?], tables: Qwen4ExpAccelFront.Tables
+            _ banks: [[MLXArray]], panels: [Qwen4ExpPrefillMoEAhead.Panel?], tables: Qwen4ExpAccelFront.Tables, settled: Bool
         ) throws -> Banks? {
             guard !banks.isEmpty, banks.count == panels.count else { return nil }
             var entries = [Qwen4ExpWideWindow.MatrixBank.Key: Bank]()
@@ -77,7 +101,13 @@ enum Qwen4ExpReplayFront {
                 let count = wrong[0].sum()
                 try checkedEval(count)
                 guard count.item(UInt32.self) == 0 else { return nil }
-                entries[id] = Bank(panel: panel.data, coef: table.coef)
+                var top: MLXArray?
+                if settled {
+                    guard let made = topOf(bank[10], bank[11], rows: 256 * 1024) else { return nil }
+                    try checkedEval(made)
+                    top = made
+                }
+                entries[id] = Bank(panel: panel.data, coef: table.coef, top: top)
             }
             return Banks(tables: tables, entries: entries)
         }
@@ -86,8 +116,10 @@ enum Qwen4ExpReplayFront {
     // MARK: One width
 
     struct Plan {
-        let rows: Int
+        let rows: Int, settled: Bool
         let route, prep, tiles: Launch
+        /// For the comparison at load: the settled form with every value formed again.
+        var everything = false
         /// The tail's cut where the front holds none of its own: by the tail's constant, whatever the present front cuts by.
         let tail: Launch
         let banks: Banks
@@ -95,22 +127,31 @@ enum Qwen4ExpReplayFront {
         var bound: Bank?
 
         func bank(_ w: MLXArray, _ s: MLXArray, _ b: MLXArray) -> Bank? { bound ?? banks.lookup(w, s, b) }
+
+        /// The launch of the routed experts. `scaled`: what `prep` gave.
+        func front(_ scaled: [MLXArray], _ bank: Bank, frags: MLXArray, list: MLXArray, count: MLXArray) -> MLXArray? {
+            guard scaled.count == 3 else { return nil }
+            guard settled else { return tiles([scaled[0], scaled[1], scaled[2], bank.panel, bank.coef, frags, list, count]).first }
+            guard let top = bank.top else { return nil }
+            let err = everything ? MLXArray([Float](repeating: .infinity, count: 2 * rows), [rows, 2]) : scaled[2]
+            return tiles([scaled[0], scaled[1], err, bank.panel, bank.coef, frags, list, count, top]).first
+        }
     }
 
     /// `filled`, for the comparison at load: every output holds a value of its own before the launch writes, 0 for route and prep and -2^30 for y. What a
     /// launch leaves out cannot pass as what an earlier one left in the same memory.
-    static func makePlan(rows w: Int, banks: Banks, filled: Bool = false) -> Plan? {
+    static func makePlan(rows w: Int, banks: Banks, settled: Bool, filled: Bool = false) -> Plan? {
         guard enabled, widths.contains(w) else { return nil }
         let s = 8 * w, frags = mostFragments(w)
         return Plan(
-            rows: w,
+            rows: w, settled: settled,
             route: routeKernel.prepare(
                 template: [("W", w)], grid: (256, 1, 1), threadGroup: (256, 1, 1),
                 outputShapes: [[frags, 3], [s], [1]], outputDTypes: [.uint32, .uint32, .uint32], initValue: filled ? 0 : nil),
-            prep: prepKernel.prepare(
+            prep: (settled ? settledPrepKernel : prepKernel).prepare(
                 grid: (128, w, 1), threadGroup: (128, 1, 1),
-                outputShapes: [[w, 2048], [w, 128], [w, 4]], outputDTypes: [.bfloat16, .float32, .uint32], initValue: filled ? 0 : nil),
-            tiles: tilesLaunch(tilesKernel, rows: w, filled: filled),
+                outputShapes: [[w, 2048], [w, 128], [w, settled ? 2 : 4]], outputDTypes: [.bfloat16, .float32, settled ? .float32 : .uint32], initValue: filled ? 0 : nil),
+            tiles: tilesLaunch(settled ? settledTilesKernel : tilesKernel, rows: w, filled: filled),
             tail: Qwen4ExpAccelFront.routeLaunch(rows: w, Qwen4ExpAccelFront.tailCut), banks: banks)
     }
 
@@ -221,27 +262,86 @@ enum Qwen4ExpReplayFront {
         // Outside 2^-60 ... 2^60 nothing is claimed, for the whole token. (low = 1000: sixteen zeros.) The factor's 2^-18 covers the roundings of up and down.
         const bool tame = low == 1000 || (low > -60 && high < 187);
         const bool exact = low == 1000 || (max(up, down) * (15.0f * (1.0f + 0x1p-18f)) < as_type<float>(uint(clamp(low, -60, 60) + 24 + 127) << 23));
+        #if SETTLED
+        threadgroup float side[128], total[128], charge[128];
+        {
+          // 3 n of the bound's step 1, n the values with a bit below eps M; at most 22.5. The 2^-12 covers the roundings of up and down.
+          const float most = max(up, down), spacing = most * (15.0f * 0x1p-23f * (1.0f + 0x1p-12f));
+          uint fine = 0u;
+          EACH(h, 4) {
+            const uint4 m = uint4(as_type<ushort4>(*(const device bfloat4*)(x + at + 4u * h))) & 0x7fffu, e = m >> 7u;
+            const uint4 sig = (m & 127u) | select(uint4(0u), uint4(128u), e != 0u);
+            const int4 bit = int4(max(e, 1u) + ctz(sig | 256u)) - 134;
+            const uint4 one = select(uint4(0u), uint4(1u), sig != 0u && as_type<float4>(uint4(clamp(bit, -126, 127) + 127) << 23u) < spacing);
+            fine += one.x + one.y + one.z + one.w;
+          }
+          side[step * 32u + lane] = most; total[step * 32u + lane] = fabs(sum);
+          charge[step * 32u + lane] = exact ? 0.0f : min(22.5f, 3.0f * float(fine));
+        }
+        const uint outside = simd_or(uint(!tame));
+        #else
         const uint word = simd_or(uint(!exact) << lane), outside = simd_or(uint(!tame));
+        #endif
         if (lane == 0u) wild[step] = outside;
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        #if SETTLED
+        // The first SIMD group adds up steps 1 and 2 for the token: what goes with 15 |scale| and what goes with |bias|.
+        if (step != 0u) return;
+        float ea = 0.0f, eb = 0.0f, a = 0.0f, b = 0.0f;
+        bool hit = false;
+        EACH(k, 4) {
+          const float m = side[k * 32u + lane], t = total[k * 32u + lane], c = charge[k * 32u + lane];
+          a += m; b += t;
+          if (c != 0.0f) { hit = true; ea += (c + 2.0f) * m; eb += t; }   // scale times sum, then its sum with the bias
+          if (k > 0u && hit) { ea += a; eb += b; }           // the lane's addition; the first one is to 0
+        }
+        if (hit || simd_shuffle_xor(uint(hit), 1) != 0u) { ea += a; eb += b; }     // the pair's addition: each lane its half
+        ea = simd_sum(ea) * (15.0f * 0x1p-23f); eb = simd_sum(eb) * 0x1p-23f;
+        if (lane == 0u) *(device packed_float2*)(err + 2u * token) = (wild[0] | wild[1] | wild[2] | wild[3]) != 0u ? float2(INFINITY) : float2(ea, eb);
+        #else
         if (lane == 0u) marks[token * 4u + step] = (wild[0] | wild[1] | wild[2] | wild[3]) != 0u ? 0xffffffffu : word;
+        #endif
         """
     private static let prepKernel = MLXFast.metalKernel(
         name: "qwen4_replay_front_prep", inputNames: ["x"], outputNames: ["xs", "sums", "marks"],
-        source: prepSource, header: plainHeader, ensureRowContiguous: true)
+        source: prepSource, header: plainHeader + "#define SETTLED 0\n", ensureRowContiguous: true)
+    private static let settledPrepKernel = MLXFast.metalKernel(
+        name: "qwen4_replay_front_prep_settled", inputNames: ["x"], outputNames: ["xs", "sums", "err"],
+        source: prepSource, header: plainHeader + "#define SETTLED 1\n", ensureRowContiguous: true)
+
+    /// The largest |scale| and |bias| of each row of a bank.
+    static func topOf(_ s: MLXArray, _ b: MLXArray, rows: Int) -> MLXArray? {
+        MLXFast.metalKernel(
+            name: "qwen4_replay_front_top", inputNames: ["s_r", "b_r"], outputNames: ["top"],
+            source: """
+                const uint at = thread_position_in_grid.x;
+                float s = 0.0f, b = 0.0f;
+                for (uint g = 0; g < 32u; ++g) { s = max(s, fabs(float(s_r[at * 32u + g]))); b = max(b, fabs(float(b_r[at * 32u + g]))); }
+                top[at] = (as_type<uint>(s) >> 16u) | (as_type<uint>(b) & 0xffff0000u);
+                """, header: plainHeader, ensureRowContiguous: true
+        )([s, b], grid: (rows, 1, 1), threadGroup: (256, 1, 1), outputShapes: [[rows / 1024, 1024]], outputDTypes: [.uint32]).first
+    }
 
     static let tileHeader = """
         // LIVE: rows a lane holds. 1 for up to 8 rows, 2 for up to 16. A 16 x 16 fragment gives a lane four columns from kx on and rows ry, ry + 8.
         template <int LIVE>
         inline void replay_tile(
-            const device bfloat* xs, const device float* sums, const device uint* marks, const device uint* panel, const device ushort* coef,
+            const device bfloat* xs, const device float* sums,
+        #if SETTLED
+            const device float* err, const device uint* top,
+        #else
+            const device uint* marks,
+        #endif
+            const device uint* panel, const device ushort* coef,
             const device uint* list, device bfloat* y, threadgroup float4* hold, uint3 f, uint cb, uint sid, uint lane) {
           const uint e = f.x, own = f.z;
           const uint kx = 4u * ((lane & 1u) + ((lane >> 2) & 2u)), ry = ((lane >> 1) & 3u) + ((lane >> 2) & 4u);
           uint slot[LIVE], tok[LIVE], evs = 0u;
           EACH(r, LIVE) {
             const uint at = ry + 8u * r; slot[r] = list[f.y + min(at, own - 1u)]; tok[r] = slot[r] >> 3u;
+        #if !SETTLED
             if (at < own) EACH(k, 4) evs |= ((marks[tok[r] * 4u + k] >> (8u * sid)) & 255u) << (8u * k);
+        #endif
           }
           evs = simd_or(evs);
           constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply);
@@ -282,6 +382,7 @@ enum Qwen4ExpReplayFront {
                 op.run(ca, cw, q);
                 float4 d[2 * LIVE];
                 EACH(r, LIVE) EACH(j, 4) { d[r][j] = q[4 * r + j]; d[LIVE + r][j] = q[8 + 4 * r + j]; }
+        #if !SETTLED
                 const uint bit = 2u * pair + s;               // of the eight lanes this SIMD group has
                 if (__builtin_expect(((evs >> (8u * k + bit)) & 1u) != 0u, 0)) {
                   // The packets' own sums: their scaled inputs, their code numbers, four products in order, then the fours in order, from +0.
@@ -305,6 +406,7 @@ enum Qwen4ExpReplayFront {
                     }
                   }
                 }
+        #endif
                 EACH(r, LIVE) {
                   acc[s][r] += sg * d[r] + m[r][s] * bg;
                   acc[s][LIVE + r] += su * d[LIVE + r] + m[r][s] * bu;
@@ -318,16 +420,78 @@ enum Qwen4ExpReplayFront {
             }
           }
           threadgroup_barrier(mem_flags::mem_threadgroup);
+        #if SETTLED
+          if (sid >= uint(LIVE)) return;
+          const bool live = ry + 8u * sid < own;                // lanes without a row stay: `replay_again` needs all of them
+        #else
           if (sid >= uint(LIVE) || ry + 8u * sid >= own) return;
+          constexpr bool live = true;
+        #endif
           float4 out[2];
           EACH(g, 2) {
             float4 n[8];
             EACH(h, 8) n[h] = hold[(h * 2u * LIVE + g * LIVE + sid) * 32u + lane];
             out[g] = ((n[0] + n[1]) + (n[2] + n[3])) + ((n[4] + n[5]) + (n[6] + n[7]));
           }
-          const bfloat4 a = bfloat4(out[0]), u = bfloat4(out[1]);
+          bfloat4 a = bfloat4(out[0]), u = bfloat4(out[1]);
+        #if SETTLED
+          const float2 far = float2(err[2u * tok[sid]], err[2u * tok[sid] + 1u]);
+          uint open = 0u;
+          if (live && far.x != 0.0f) {
+            EACH(g, 2) {
+              const uint4 t = *(const device uint4*)(top + e * 1024u + g * 512u + cb * 16u + kx);
+              float4 all = 0.0f;
+              EACH(h, 8) all += fabs(hold[(h * 2u * LIVE + g * LIVE + sid) * 32u + lane]);
+              // Step 2's last part: the four lanes' own last addition, two levels of the tree, its top, and the additions of D themselves.
+              const float4 v = out[g], D = (as_type<float4>(t << 16u) * far.x + as_type<float4>(t & 0xffff0000u) * far.y
+                + (3.0f * all + 2.0f * fabs(v)) * 0x1p-23f) * (1.0f + 0x1p-6f);
+              const bool4 same = as_type<ushort4>(bfloat4(v - D)) == as_type<ushort4>(bfloat4(v + D)) && D < INFINITY;
+              EACH(j, 4) open |= same[j] ? 0u : 1u << (4u * g + j);
+            }
+          }
+          if (__builtin_expect(simd_any(open != 0u), 0)) {
+            _Pragma("clang loop unroll(disable)")
+            while (true) {
+              const uint next = simd_min(open != 0u ? lane * 8u + ctz(open) : 256u);
+              if (next == 256u) break;
+              const uint of = next >> 3u, j = next & 3u, g = (next >> 2u) & 1u;
+              const uint col = 4u * ((of & 1u) + ((of >> 2) & 2u)) + j, row = ((of >> 1) & 3u) + ((of >> 2) & 4u) + 8u * sid;
+              const bfloat right = replay_again(xs, sums, panel, coef, e, list[f.y + row] >> 3u, cb, g, col, lane);
+              if (of == lane) { if (g == 0u) a[j] = right; else u[j] = right; open &= open - 1u; }
+            }
+          }
+        #endif
           const bfloat4 v = a * front_sigmoid(a);
-          *(device bfloat4*)(y + slot[sid] * 512u + cb * 16u + kx) = v * u;
+          if (live) *(device bfloat4*)(y + slot[sid] * 512u + cb * 16u + kx) = v * u;
+        }
+
+        """
+
+    static let againHeader = """
+        // One gate or up value in the packets' order, by a SIMD group: four products, the fours of a lane, scale and bias, four steps, 32 lanes.
+        __attribute__((noinline)) bfloat replay_again(
+            const device bfloat* xs, const device float* sums, const device uint* panel, const device ushort* coef,
+            uint e, uint token, uint cb, uint g, uint col, uint lane) {
+          const uint h = lane >> 2u, pr = (lane >> 1u) & 1u, s = lane & 1u, row = g * 512u + cb * 16u + col;
+          const uint base = ((col & 3u) << 1u) | ((col & 4u) << 2u);    // where the panel has a code: see `bankSource`
+          float acc = 0.0f;
+          _Pragma("clang loop unroll(disable)")
+          for (uint k = 0; k < 4u; ++k) {
+            const uint kb = 8u * k + h;
+            const device ushort* p = (const device ushort*)(panel + ((e * 32u + cb) * 32u + kb) * 288u + 32u + pr * 128u + 2u * s + g) + ((col >> 3u) & 1u);
+            float q = 0.0f;
+            EACH(i, 4) {
+              const uint c = p[(base | (i & 1u) | ((i & 2u) << 2u)) * 8u];
+              const float4 z = float4(float(half(ushort(c & 0x000Fu))), float(half(ushort(c & 0x00F0u))), float(half(ushort(c & 0x0F00u))), float(half(ushort(c & 0xF000u))));
+              const float4 a = float4(*(const device bfloat4*)(xs + token * 2048u + k * 512u + 16u * lane + 4u * i));
+              q += (a.x * z.x + a.y * z.y + a.z * z.z + a.w * z.w);
+            }
+            const device bfloat* c = (const device bfloat*)coef + ((e * 32u + (row >> 5u)) * 32u + kb) * 64u + (row & 31u);
+            acc += float(c[0]) * q + sums[token * 128u + k * 32u + lane] * float(c[32]);
+          }
+          acc += simd_shuffle_xor(acc, 1); acc += simd_shuffle_xor(acc, 2); acc += simd_shuffle_xor(acc, 4);
+          acc += simd_shuffle_xor(acc, 8); acc += simd_shuffle_xor(acc, 16);
+          return bfloat(acc);
         }
 
         """
@@ -338,14 +502,20 @@ enum Qwen4ExpReplayFront {
         const uint3 tg = threadgroup_position_in_grid;
         if (tg.y >= frag_count[0]) return;
         const uint3 f = uint3(frags[3u * tg.y], frags[3u * tg.y + 1u], frags[3u * tg.y + 2u]);
-        if (f.z <= 8u) replay_tile<1>(xs, sums, marks, panel, coef, list, y, hold, f, tg.x, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
-        else replay_tile<2>(xs, sums, marks, panel, coef, list, y, hold, f, tg.x, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+        if (f.z <= 8u) replay_tile<1>(xs, sums, MARKS, panel, coef, list, y, hold, f, tg.x, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+        else replay_tile<2>(xs, sums, MARKS, panel, coef, list, y, hold, f, tg.x, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
         """
     private static func makeTiles(_ name: String, _ text: String) -> MLXFast.MLXFastKernel {
         MLXFast.metalKernel(
             name: name, inputNames: ["xs", "sums", "marks", "panel", "coef", "frags", "list", "frag_count"], outputNames: ["y"],
-            source: tilesSource, header: matrixHeader + activation + text, ensureRowContiguous: true)
+            source: tilesSource, header: matrixHeader + "#define SETTLED 0\n#define MARKS marks\n" + activation + text, ensureRowContiguous: true)
     }
+    private static func makeSettledTiles(_ name: String, _ text: String) -> MLXFast.MLXFastKernel {
+        MLXFast.metalKernel(
+            name: name, inputNames: ["xs", "sums", "err", "panel", "coef", "frags", "list", "frag_count", "top"], outputNames: ["y"],
+            source: tilesSource, header: matrixHeader + "#define SETTLED 1\n#define MARKS err, top\n" + activation + againHeader + text, ensureRowContiguous: true)
+    }
+    private static let settledTilesKernel = makeSettledTiles("qwen4_replay_front_tiles_settled", tileHeader)
     private static let tilesKernel = makeTiles("qwen4_replay_front_tiles", tileHeader)
 
     // MARK: What the proof takes from the machine
@@ -375,7 +545,8 @@ enum Qwen4ExpReplayFront {
                 MLXArray(w, [count, 1024, 256]), MLXArray(s, [count, 1024, 32]).view(dtype: .bfloat16),
                 MLXArray(b, [count, 1024, 32]).view(dtype: .bfloat16),
             ]
-            replay = Bank(panel: MLXArray(panel, [count, 1024, 288]), coef: MLXArray(coef))
+            replay = Bank(
+                panel: MLXArray(panel, [count, 1024, 288]), coef: MLXArray(coef), top: Qwen4ExpReplayFront.topOf(bank[1], bank[2], rows: count * 1024))
         }
 
         static func weights() -> (w: [UInt32], s: [UInt16], b: [UInt16], panel: [UInt32], coef: [UInt16]) {
@@ -567,6 +738,57 @@ enum Qwen4ExpReplayFront {
         ("+ cb * 16u + kx) = v * u;", "+ cb * 16u + kx) = v;"),
     ]
 
+    /// As `sumsInput`, for sums that do NOT fit: a large number and up to fifteen that end below its spacing, sizes over 2^25 at random, large numbers that
+    /// cancel over small ones, and fifteen at or beside half a spacing that pull one way.
+    static func farInput(rows: Int) -> (x: [UInt16], unit: [Float]) {
+        var draw = Draw(state: 0xE703_7ED1_A0B4_28DB), x = [UInt16](repeating: 0, count: rows * 2048), unit = [Float](repeating: 0, count: rows * 128)
+        for q in 0 ..< rows * 128 {
+            let u = power([-52, -20, 18][q % 3]), large = draw.next(16), kind = q / 3 % 4
+            func odd() -> Float { Float(129 + 2 * draw.next(63)) * (draw.next(2) == 0 ? 1 : -1) }
+            for i in 0 ..< 16 {
+                let v: Float
+                switch kind {
+                case 0: v = i == large ? odd() * power(23) : (draw.next(4) == 0 ? odd() * power(draw.next(3)) : 0)
+                case 1: v = odd() * power(draw.next(25))
+                case 2: v = i / 2 == large / 2 ? (i % 2 == 0 ? 1 : -1) * 255 * power(24) : odd() * power(draw.next(6))
+                default: v = i == large ? 255 * power(23) : Float(128 + q / 12 % 2) * power(q / 24 % 4)
+                }
+                x[q * 16 + i] = bits(v * u)
+            }
+            unit[q] = u
+        }
+        return (x, unit)
+    }
+
+    /// How many of four sums are further from the whole numbers' than `prep` charges the units: 2 n spacings, or 15.
+    static let farHeader = """
+        inline float4 count_far(const device bfloat* xs, float unit, uint e, uint n, uint g, float4 sums) {
+          float4 wrong = 0.0f;
+          _Pragma("clang loop unroll(disable)")
+          for (uint j = 0; j < 4u; ++j) {
+            const uint row = n + j, p = (row + 37u * g + 11u * e) % 118u, alpha = p < 112u ? 0x80FF100u >> (4u * (p % 7u)) : 0xF84210u >> (4u * (p - 112u));
+            long sum = 0, up = 0, down = 0;
+            _Pragma("clang loop unroll(disable)")
+            for (uint i = 0; i < 16u; ++i) {
+              const uint code = (p < 112u && i == p / 7u ? 0x18F1FF1u >> (4u * (p % 7u)) : alpha) & 15u;
+              const long v = long(float(xs[i]) * float(1u << (4u * (i & 3u))) / unit);
+              sum += v * long(row % 64u == 63u ? 0u : code);
+              if (v > 0) up += v; else down -= v;
+            }
+            const float spacing = float(max(up, down)) * (15.0f * 0x1p-23f * (1.0f + 0x1p-12f));
+            uint fine = 0u;
+            for (uint i = 0; i < 16u; ++i) {
+              const long v = long(float(xs[i]) * float(1u << (4u * (i & 3u))) / unit);
+              fine += uint(v != 0 && float(v & -v) < spacing);
+            }
+            const long apart = long(sums[j] / unit) - sum;
+            wrong[j] = float(!(fabs(float(apart)) <= min(15.0f, 2.0f * float(fine)) * spacing));
+          }
+          return wrong;
+        }
+
+        """
+
     /// gate times its sigmoid for all 65,536 bf16 numbers, as `replay_tile` makes it (FOUR = 1) or as the packets do. Two launches: in one kernel the
     /// compiler finds both forms equal and drops the comparison.
     static let activationSource = """
@@ -628,6 +850,25 @@ enum Qwen4ExpReplayFront {
         try checkedEval(apart)
         let found = apart.map { $0.item(Int.self) }
         return found == [0, 0, 0, 0] ? nil : "the matrix units or the activation differ: \(found)"
+    }
+
+    /// For the settled form: whether the units stay within what it charges, on the sums of `farInput`, by its own text with accumulators that count.
+    static func farFault(rows w: Int, plan: Plan, built: Built) throws -> String? {
+        let changes = countChanges.map { ($0.from, $0.to.replacingOccurrences(of: "count_wrong", with: "count_far")) }
+        guard plan.settled, let text = changed(tileHeader, changes), let top = built.replay.top else { return "a text is not there" }
+        let far = farInput(rows: w), sums = sumsInput(rows: w), count = sums.frags.count / 3, room = 3 * mostFragments(w) - sums.frags.count
+        let xs = plan.prep([MLXArray(far.x, [1, w, 2048]).view(dtype: .bfloat16)])
+        guard room >= 0, xs.count == 3 else { return "a launch failed" }
+        let wrong = tilesLaunch(makeSettledTiles("qwen4_replay_front_count_far", farHeader + text), rows: w, filled: true)([
+            xs[0], MLXArray(far.unit, [w, 128]), MLXArray.zeros([w, 2]), built.replay.panel, built.replay.coef,
+            MLXArray(sums.frags + [UInt32](repeating: 0, count: room), [room / 3 + count, 3]), MLXArray(sums.list), MLXArray([UInt32(count)]), top,
+        ])
+        guard wrong.count == 1 else { return "a launch failed" }
+        let apart = (wrong[0] .!= MLXArray(Float(0)).asType(.bfloat16)).asType(.int32).sum()
+        let unmarked = (xs[2][0..., 0] .== MLXArray(Float(0))).asType(.int32).sum()  // every token has sums that do not fit
+        try checkedEval(apart, unmarked)
+        let found = [apart.item(Int.self), unmarked.item(Int.self)]
+        return found == [0, 0] ? nil : "the matrix units are further off than the bound has it: \(found)"
     }
 
     /// `text` with each change made, or nil if one of them is not there exactly once.

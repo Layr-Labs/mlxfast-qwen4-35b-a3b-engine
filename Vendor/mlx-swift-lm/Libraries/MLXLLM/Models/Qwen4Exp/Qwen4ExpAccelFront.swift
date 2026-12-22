@@ -135,6 +135,10 @@ enum Qwen4ExpAccelFront {
         let left: [MLXArray]  // the packets of the slots without a tile
         let tiles32, tiles16, count: MLXArray
         var place: MLXArray
+        /// What the tail's rows pass makes, where the front's last launch has made it already.
+        var prepared = [MLXArray]()
+        /// The routed experts' front was one launch (`Qwen4ExpReplayFront`).
+        var replayed = false
     }
 
     struct Plan {
@@ -780,6 +784,8 @@ enum Qwen4ExpAccelFront {
     /// outputs of a slot, which waits for its longest list.
     struct Closing {
         let prep, tile, finish: Launch
+        /// `finish` and the tail's rows pass in one (`Qwen4ExpAccelTail.joinedRows`): a launch and a barrier less.
+        var joined: Launch?
     }
 
     /// `DARKBLOOM_QWEN4_FRONT_TILE_CLOSES`: the widths whose tiles of 64 columns close their own values ("104,128", the default; "0": none).

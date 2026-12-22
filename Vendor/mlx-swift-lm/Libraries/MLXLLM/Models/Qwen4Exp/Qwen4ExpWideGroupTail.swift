@@ -28,6 +28,11 @@ enum Qwen4ExpWideGroupTail {
 	static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_GROUPED_TAIL")
 	/// `DARKBLOOM_QWEN4_WIDE_GROUPED_TAIL_SPLIT=0` keeps the monolithic `r2s2n16` projection.
 	static let splitEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_GROUPED_TAIL_SPLIT")
+    /// Without `DARKBLOOM_QWEN4_SHARED_ROWS_BESIDE_TAIL=0` the rows pass of the shared expert's down runs beside the routed tail's own, not beside the
+    /// front's last launch, which is short where the front's tiles close themselves. Behind the front in one launch, which is long, it runs beside
+    /// that launch as before, unless the switch is `replay`.
+    private static let besideTailMode = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SHARED_ROWS_BESIDE_TAIL"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "1"
+    private static func besideTailRows(replayed: Bool) -> Bool { replayed ? besideTailMode == "replay" : besideTailMode != "0" }
 
 	/// The launches over `rows` rows. `form`: 0 dense routed scales and
 	/// biases, 1 interleaved `(scale, bias)` words, 2 `SB20i` packets.
@@ -170,6 +175,15 @@ enum Qwen4ExpWideGroupTail {
 		}
 	}
 
+    /// The same before the front's last launch makes the tail's rows, which has the form of the table of norms.
+    static func leaveShortBound(rows: Int) -> Bool {
+        lock.withLock {
+            guard selected[rows]?.accel?.tables.short == true else { return false }
+            selected[rows]?.accel = nil
+            selected[rows]?.matrix?.settled = nil
+            return true
+        }
+    }
 	/// Where the tile serves with the short bound: without it and the closing sum behind it. True if that changed anything.
 	static func dropShortBound(rows: Int) -> Bool {
 		let dropped = lock.withLock {
@@ -344,16 +358,25 @@ enum Qwen4ExpWideGroupTail {
 			let yp: [MLXArray]
 			// The shared expert's activations are packed beside the front's last launch, not beside the packets.
 			var ready: [MLXArray]?, ends: [MLXArray]?, xr = a[4]
+            var beside: ((MLXArray) -> MLXArray?)?
 			if l.accel != nil, routed != nil, routedCount == 1, let matrix = l.matrix, Qwen4ExpWideGroupFront.sharedPlace(rows: l.rows) != .graph {
-				let x = depends(input: a[0], dependencies: [xr])
-				ends = sink.flatMap { matrix.pack(x, for: $0) }
-				let packed = ends ?? matrix.prep([x])
-				guard packed.count >= 2 else { return nil }
-				if ends == nil { ready = packed }
-				xr = depends(input: xr, dependencies: [packed[0]])
+                func pack(behind: MLXArray) -> MLXArray? {
+                    let x = depends(input: a[0], dependencies: [behind])
+                    ends = sink.flatMap { matrix.pack(x, for: $0) }
+                    let packed = ends ?? matrix.prep([x])
+                    guard packed.count >= 2 else { return nil }
+                    if ends == nil { ready = packed }
+                    return packed[0]
+                }
+                if besideTailRows(replayed: routed?.replayed == true) {
+                    beside = pack
+                } else {
+                    guard let first = pack(behind: xr) else { return nil }
+                    xr = depends(input: xr, dependencies: [first])
+                }
 			}
 			if let accel = l.accel, let routed, routedCount == 1,
-				let y = accel(xr, a[6], a[7], scores: a[8], routed)
+				let y = accel(xr, a[6], a[7], scores: a[8], routed, beside: beside)
 			{
 				yp = [y]
 			} else if let pairs = l.pairs, let bank = pairs.bank.lookup(a[6], metadata) {

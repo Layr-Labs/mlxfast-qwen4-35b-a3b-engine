@@ -5921,6 +5921,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
 		Qwen4ExpWideWindow.prepareWideQ8(model.layers)
 		Qwen4ExpGDNWideSplit.prepareParts(model.layers.compactMap(\.linearAttn))
 		Qwen4ExpSettledQ8.prepare(model.layers)
+        Qwen4ExpGDNWideSplit.prepareNormRows(model.layers.compactMap(\.linearAttn))
 		Qwen4ExpHCPrefillNax.preCheckStaged(model.layers.first?.attnHyperConnection)
 		Qwen4ExpHCPrefillNax.preCheckLate(model.layers.first?.attnHyperConnection)
 		Qwen4ExpHCPrefillNax.prepareResident(model.layers)
@@ -5940,6 +5941,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
 		prepareRouterGEMVSelfChecks()
 		Qwen4ExpRouterGEMV.prepareFoldedRouter(
 			model.layers.map { $0.mlp.gate }, widths: Array(CBv2CopiedWide.widths))
+        Qwen4ExpSettledRouter.prepare(model.layers.map { $0.mlp.gate })
 		if configuration.modelType.hasPrefix("qwen4_moe") {
 			CBv2ParallelArgMax.prepareGreedyWindows()
 		}

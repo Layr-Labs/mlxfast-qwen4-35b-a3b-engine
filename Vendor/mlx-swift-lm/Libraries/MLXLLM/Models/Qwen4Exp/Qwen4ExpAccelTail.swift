@@ -146,10 +146,18 @@ for (uint16_t i = 0; i < 32 / TAIL_PROBE_SG; ++i) {
 		let prep, main: Launch
 		let tables: Tables
 
-		func callAsFunction(_ xr: MLXArray, _ w: MLXArray, _ sb: MLXArray, scores: MLXArray, _ r: Qwen4ExpAccelFront.Routed) -> MLXArray? {
+        /// `beside`: what else to launch with the rows pass, behind the given output of it.
+        func callAsFunction(
+            _ xr: MLXArray, _ w: MLXArray, _ sb: MLXArray, scores: MLXArray, _ r: Qwen4ExpAccelFront.Routed, beside: ((MLXArray) -> MLXArray?)? = nil
+        ) -> MLXArray? {
 			guard let code = tables.lookup(w, sb) else { return nil }
-			let v = prep([xr, r.place] + (tables.short ? [code] : []))
-			guard v.count == 3 else { return nil }
+            // What the front's last launch made has the form of the table of norms.
+            var v = r.prepared.isEmpty || tables.short ? prep([xr, r.place] + (tables.short ? [code] : [])) : r.prepared
+            guard v.count == 3 else { return nil }
+            if let beside {
+                guard let other = beside(v[0]) else { return nil }
+                v[0] = depends(input: v[0], dependencies: [other])
+            }
 			Qwen4ExpServedLog.note(.tail, "matrix units and packets", (512, 2048, rows))
 			return main(v + [w, sb] + (tables.short ? [] : [code]) + [scores, xr, r.all[1]] + r.left + [r.tiles32, r.tiles16, r.count]).first
 		}
@@ -479,6 +487,55 @@ if ((lane & 3u) == 0u) {
 			name: "qwen4_accel_tail_rows", inputNames: ["xr", "place"] + (short ? ["norms"] : []), outputNames: ["rounded", "grp", "unsafeSlot"],
 			source: rowsSource, header: "using namespace metal;\n" + slotTest + boundForm(short) + rowsHeader + "\n", ensureRowContiguous: true)
 	}
+    /// The front's last launch where its tiles close (`Qwen4ExpAccelFront.Closing.finish`) with the rows pass behind it: a SIMD group has a slot's
+    /// 512 values from the packets or the tiles, writes them, and goes on with them. Outputs: `finish`'s, then the rows pass's three.
+    /// `DARKBLOOM_QWEN4_FRONT_JOINS_TAIL_ROWS=0`: two launches.
+    static let joinsRows = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FRONT_JOINS_TAIL_ROWS")
+    static func joinedRows(rows w: Int) -> Launch? {
+        guard joinsRows, let joinedKernel else { return nil }
+        let s = 8 * w
+        return joinedKernel.prepare(
+            grid: (32 * s, 1, 1), threadGroup: (128, 1, 1), outputShapes: [[s, 512], [s + 32, 512], [s + 32, 8, 4], [s]],
+            outputDTypes: [.bfloat16, .bfloat16, .float32, .uint32])
+    }
+    private static let joinedKernel: MLXFast.MLXFastKernel? = {
+        var text = rowsSource
+        for (from, to) in [
+            ("const uint pl = place[slot];\n", """
+                const uint pl = place[slot], fp = front_place[slot];
+                bfloat4 held[4];
+                if ((fp >> 31) == 0u) {
+                  _Pragma("clang loop unroll(full)")
+                  for (uint k = 0; k < 4u; ++k) held[k] = ((const device bfloat4*)(packed + slot * 512u + lane * 16u))[k];
+                } else {
+                  const device bfloat4* gate = (const device bfloat4*)(tiled + (fp & 0xffffu) * 1024u + lane * 16u);
+                  _Pragma("clang loop unroll(full)")
+                  for (uint k = 0; k < 4u; ++k) {
+                    const bfloat4 a = gate[k], b = gate[k + 128u];
+                    _Pragma("clang loop unroll(full)")
+                    for (uint c = 0; c < 4u; ++c) {
+                      const bfloat sv = accel_front_sigmoid(a[c]);
+                      const bfloat v = a[c] * sv;
+                      held[k][c] = v * b[c];
+                    }
+                  }
+                }
+                _Pragma("clang loop unroll(full)")
+                for (uint k = 0; k < 4u; ++k) ((device bfloat4*)(y + slot * 512u + lane * 16u))[k] = held[k];
+
+                """),
+            ("const device ushort4* p = (const device ushort4*)(xr + slot * 512u + lane * 16u);",
+             "ushort4 p[4]; _Pragma(\"clang loop unroll(full)\") for (uint k = 0; k < 4u; ++k) p[k] = as_type<ushort4>(held[k]);"),
+            ("const device bfloat4* src = (const device bfloat4*)(xr + slot * 512u + lane * 16u);", "const thread bfloat4* src = held;"),
+        ] {
+            guard text.components(separatedBy: from).count == 2 else { return nil }
+            text = text.replacingOccurrences(of: from, with: to)
+        }
+        return MLXFast.metalKernel(
+            name: "qwen4_accel_front_finish_tail_rows", inputNames: ["front_place", "packed", "tiled", "place"],
+            outputNames: ["y", "rounded", "grp", "unsafeSlot"], source: text,
+            header: Qwen4ExpAccelFront.header + "\n" + slotTest + rowsHeader + "\n", ensureRowContiguous: true)
+    }()
     private static let rowsHeader = """
 #define TAIL_UP16(v) ushort((as_type<uint>(v) + 0xffffu) >> 16)
 """ + "\n#define SIDES \(Qwen4ExpAccelFront.sides)\n#define CENTER \(center)\n"
