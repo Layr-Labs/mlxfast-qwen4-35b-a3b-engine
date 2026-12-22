@@ -424,10 +424,22 @@ enum Qwen4ExpKernelChoice {
         // The busy experts on the matrix units: forced on against off in whole decodes.
         "routed experts on the matrix units 104": true,
         "routed experts on the matrix units 128": true,
+        // Its joined tile with one bound factor a group. Switched from prompt to prompt in one load: 0.23 ms less a prompt at 128 rows, 0.19 at 104.
+        "routed front lean tile 104": true,
+        "routed front lean tile 128": true,
+        // The front in one launch, in place of those tiles and the packets.
+        "routed front replay 104": true,
+        "routed front replay 128": true,
         // The same for their down projection. Replayed with each launch on its own layer's weights: 243 -> 220 us at 128
         // rows, 199 -> 193 at 104, against the packets with fractional codes.
         "routed down on the matrix units 104": true,
         "routed down on the matrix units 128": true,
+        // Its tile with two bound factors a group, and the packets' threadgroups ahead of the tiles'. Switched from prompt to prompt in one load: the tile
+        // takes 0.25 ms less a prompt at 128 rows and 0.11 at 104, the order 0.03 less at 128.
+        "routed down lean tile 104": true,
+        "routed down lean tile 128": true,
+        "routed down tiles-first 104": false,
+        "routed down tiles-first 128": false,
         // Dense Q8 and KVI fragments: the default tile.
         "wide KVI fragments 104 p1q4": true,
         "wide KVI fragments 128 p2q2": true,
@@ -460,6 +472,9 @@ enum Qwen4ExpKernelChoice {
         "wide32 front sep_route_sh4 vs sep_route_sums": true,
         "wide32 front sep_route_sh4 vs sep_route_shared8": true,
         "wide32 front sep_route_sh4 vs sep_route_sums_shared8": true,
+        // The same front with codes as small halves. The race's rows are random, so nearly every row has experts of its own and the launch waits
+        // for memory; a copied passage shares them. Over 24 prompts with such a round, switched from prompt to prompt in one load: 0.27 ms less each.
+        "wide32 front sep_route_sh4_small vs sep_route_sh4": true,
         "compact grouped vs stock front 24": false,
         "folded router rows 104": true,
         "folded router rows 128": true,

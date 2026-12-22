@@ -85,6 +85,8 @@ enum Qwen4ExpSlotSum {
         let tables: Tables
         /// The layer's tables, for a compiled trace.
         var bound: [MLXArray]?
+        /// `tail` with the lean tile.
+        var lean: Qwen4ExpAccelTail.Lean?
         fileprivate let prep: Launch, tail: Launch, shared: Launch, sum: Launch
 
         /// `a`: the tail's inputs, form 1 (`Qwen4ExpWideGroupTail.run`). The barriers are those of the present launches: the rows of `xs` beside the
@@ -97,10 +99,14 @@ enum Qwen4ExpSlotSum {
             let r = prep([depends(input: a[0].reshaped([1, rows, 512]), dependencies: [a[4]])])
             guard r.count == 5 else { return nil }
             let xr = depends(input: a[4], dependencies: [r[0]])
-            guard let main = accel.inputs(xr, a[6], a[7], scores: a[8], routed), let yp = tail(main).first else { return nil }
+            func present() -> MLXArray? {
+                guard let main = accel.inputs(xr, a[6], a[7], scores: a[8], routed), let yp = tail(main).first else { return nil }
+                return yp
+            }
+            guard let yp = lean.map({ $0(xr, a[6], a[7], scores: a[8], routed) }) ?? present() else { return nil }
             let late = depends(inputs: [r[0], r[1], r[2]], dependencies: [yp])
             guard let ys = shared(late + t).first else { return nil }
-            Qwen4ExpServedLog.note(.tail, "matrix units and packets, open outputs in the slot sum", (512, 2048, rows))
+            Qwen4ExpServedLog.note(.tail, "matrix units\(lean == nil ? "" : ", two bound factors a group,") and packets, open outputs in the slot sum", (512, 2048, rows))
             return sum([yp, a[9], ys, a[8], a[5], a[6], a[7], a[4], a[0], t[0], t[1]]).first
         }
     }

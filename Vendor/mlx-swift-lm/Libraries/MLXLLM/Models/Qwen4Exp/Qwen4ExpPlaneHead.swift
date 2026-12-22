@@ -392,7 +392,7 @@ if out.count == 2 { return (out[0], out[1], nil) }
 }
 if let i8 = i8Screen(width) {
 let out = i8.run(mixed, bank.sources, seedTokens: seedTokens)
-if out.count == 3 { return (out[0], out[1], out[2]) }
+if out.count == 3 { return (out[0], out[1], i8.order == nil ? out[2] : nil) }  // the count of the shorter scan is not comparable either
 }
 guard let screen = wide.screen(mixed, launch: wide.runScan) else { return nil }
 let out = wide.run(screen, bank.sources, seedTokens: seedTokens)
@@ -2852,7 +2852,8 @@ prepareI8(served, rows: rows, sources: sources, probes8: probes8, limit: limit, 
 }
 }
 prepareI4(out, sources: sources, probes8: probes8, limit: limit)
-i8Lock.withLock { if i8Screens.isEmpty { i8Tables = nil } }
+prepareI8Cut(out, sources: sources, probes8: probes8, limit: limit)
+i8Lock.withLock { if i8Screens.values.allSatisfy({ $0.order != nil }) { i8Tables = nil } }
 }
 return out
 }
@@ -3572,10 +3573,12 @@ let limits: MLXFast.MLXFastKernel.Launch?
 let tail: Wide
 /// Opens parts, then tiles, then scores them.
 let rescue: MLXFast.MLXFastKernel.Launch
+/// Set: the codes hold the columns in this order, and the scan leaves the last block of them out.
+var order: MLXArray? = nil
 /// Tokens, flags and the merged state, as `Wide.run`; empty when a launch did not return all its outputs.
 func run(_ mixed: MLXArray, _ sources: [MLXArray], seedTokens: MLXArray?) -> [MLXArray] {
 guard tables.count == 5, sources.count == 3 else { return [] }
-let p = terms([mixed])  // terms, codes, meta, block scales, what the codes and the lane sums leave out
+let p = terms(order.map { [mixed, $0] } ?? [mixed])  // terms, codes, meta, block scales, what the codes and the lane sums leave out
 guard p.count == 5 else { return [] }
 let r: [MLXArray]  // largest values, seed tiles, part limits
 if let limits {
@@ -3603,11 +3606,9 @@ private static func i8Reset() { i8Lock.withLock { i8Screens = [:]; i8Tables = ni
 /// A width that lost its direct race serves slices or chunks and never reads its INT8 screen: drop the screen, and
 /// the packed head (+510.9 MB) with the last one.
 private static func i8Drop(_ width: Int) {
-i8Lock.withLock { if i8Screens.removeValue(forKey: width) != nil, i8Screens.isEmpty { i8Tables = nil } }
+i8Lock.withLock { if i8Screens.removeValue(forKey: width) != nil, i8Screens.values.allSatisfy({ $0.order != nil }) { i8Tables = nil } }
 }
-private static let i8PackKernel = MLXFast.metalKernel(
-name: "qwen4_plane_head_i8_pack", inputNames: ["w", "scales", "biases"],
-outputNames: ["w8", "tile_alpha", "rb", "cn"], source: """
+private static let i8PackSource = """
 const uint lane = thread_position_in_threadgroup.x;
 const uint block = thread_position_in_threadgroup.y & 7u, sub = thread_position_in_threadgroup.y >> 3u;  // 32 SIMD groups: 4 rows x 8 blocks
 const uint tile = threadgroup_position_in_grid.z, row = tile * 4u + sub;
@@ -3661,7 +3662,10 @@ if (lane == 0u && sub == 0u) {
   rb[tile * 8u + block] = plane_half_up(r);
   cn[tile * 8u + block] = plane_half_up(c);
 }
-""",
+"""
+private static let i8PackKernel = MLXFast.metalKernel(
+name: "qwen4_plane_head_i8_pack", inputNames: ["w", "scales", "biases"],
+outputNames: ["w8", "tile_alpha", "rb", "cn"], source: i8PackSource,
 header: headerV3, ensureRowContiguous: true)
 /// The largest `rb` and `cn` of each block over the 16 tiles of a part.
 private static let i8PartsKernel = MLXFast.metalKernel(
@@ -3674,7 +3678,7 @@ caps[part * 16u + j] = most;
 ensureRowContiguous: true)
 /// The FP4 screen's terms, with the window as INT8 codes in place of its FP16 copy. nil when that text has changed.
 /// `eps` holds, for each block, what the codes leave out plus the rounding of the head's bf16 lane sums (`lsum` against the FP32 sum).
-private static let i8TermsKernel: MLXFast.MLXFastKernel? = Qwen4ExpWideWindows.edited(termsPair8NAXSource, [
+private static let i8TermsSource = Qwen4ExpWideWindows.edited(termsPair8NAXSource, [
 ("const device T* xsrc = (t < 4u) ? a : b;", "const device T* xsrc = x;"),
 ("const uint tl = t & 3u;", "const uint tl = t;"),
 ("size += 12.0f * metal::sqrt(lost[k]);", ""),  // here `eps` pays for it, against the biases' own norm
@@ -3682,7 +3686,8 @@ private static let i8TermsKernel: MLXFast.MLXFastKernel? = Qwen4ExpWideWindows.e
 ("const device float4* cs4 = (const device float4*)(col_s + block * 256u + lane * 8u);", ""),
 ("hx[2u * lane] = half4((va * inv) * cs4[0]);", ""),
 ("hx[2u * lane + 1u] = half4((vb * inv) * cs4[1]);", i8Codes),
-]).map {
+])
+private static let i8TermsKernel: MLXFast.MLXFastKernel? = i8TermsSource.map {
 MLXFast.metalKernel(
 name: "qwen4_plane_terms_i8", inputNames: ["x"], outputNames: ["terms", "scan_x", "meta", "sx", "eps"],
 source: $0, header: headerV3, ensureRowContiguous: true)
@@ -3725,14 +3730,16 @@ private static let i8ScanKernel = i8Scan(unrolled: false), i8ScanUnrolledKernel 
 /// `DARKBLOOM_QWEN4_HEAD_INT8_SCREEN_TILES=0`: no.
 private static let i8TilesEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HEAD_INT8_SCREEN_TILES")
 private static let i8TilesKernel = i8Tiles(unrolled: false), i8TilesUnrolledKernel = i8Tiles(unrolled: true)
-private static func i8Tiles(unrolled: Bool) -> MLXFast.MLXFastKernel? {
+private static func i8Tiles(unrolled: Bool, blocks: Int = 8) -> MLXFast.MLXFastKernel? {
 guard let end = i8ScanSource.range(of: "threadgroup atomic_uint tg_row[WD]"),
 let text = readFirst(String(i8ScanSource[..<end.lowerBound]) + i8TilesEnd, codes: "w_i8", rowBytes: 2048) else { return nil }
 let loop = "for (int b = 0; b < 8; ++b) {"
+guard text.contains(loop) else { return nil }
 return MLXFast.metalKernel(
-name: "qwen4_plane_head_tiles_wide_i8" + (unrolled ? "_unrolled" : ""),
+name: "qwen4_plane_head_tiles_wide_i8" + (unrolled ? "_unrolled" : "") + (blocks < 8 ? "_\(blocks)" : ""),
 inputNames: ["scan_x", "w_i8", "alpha", "sx"], outputNames: ["raw"],
-source: unrolled ? text.replacingOccurrences(of: loop, with: "_Pragma(\"clang loop unroll_count(8)\")\n" + loop) : text,
+source: unrolled ? text.replacingOccurrences(of: loop, with: "_Pragma(\"clang loop unroll_count(8)\")\n" + loop)
+    : text.replacingOccurrences(of: loop, with: "for (int b = 0; b < \(blocks); ++b) {"),
 header: headerPair8NAX + i8Keys, ensureRowContiguous: true)
 }
 /// A layout other than the expected one, or a value that is not finite, writes infinity: the tile is opened.
@@ -3894,7 +3901,7 @@ if (tid < uint(WD)) {
 }
 """
 /// The paired rescue behind the INT8 scan, one group per eight positions and 32 parts. nil when the shipped text has changed.
-private static let i8RescueKernel: MLXFast.MLXFastKernel? = Qwen4ExpWideWindows.edited(widePairRescueBody, [
+private static let i8RescueSource: String? = Qwen4ExpWideWindows.edited(widePairRescueBody, [
 ("""
 const uint first = threadgroup_position_in_grid.z * 32u;
 uint wanted = 0u;
@@ -3946,10 +3953,7 @@ if (hits == 0u) continue;
 """),
 ("uint k2_rank = 0u;\nwhile (hits != 0u) {", "while (hits != 0u) {"),
 ]).map {
-MLXFast.metalKernel(
-name: "qwen4_plane_rescue_i8_parts",
-inputNames: ["all_terms", "raw", "plim", "bars", "meta", "eps", "rb", "cn", "w", "scales", "biases"],
-outputNames: ["states"], source: """
+"""
 const uint plane = threadgroup_position_in_grid.y;
 auto terms = all_terms + plane * 8u * 8u * 288u;
 auto tops = raw + plane * 8u * uint(LT);
@@ -3957,8 +3961,14 @@ auto parts = plim + plane * 8u * uint(PC);
 auto seeds = bars + plane * 8u;
 auto state = states + plane * 41u;
 
-""" + $0 + "\n}", header: headerV3 + widePairRescueHeader + "\n", ensureRowContiguous: true, atomicOutputs: true)
+""" + $0 + "\n}"
 }
+private static func i8Rescue(_ name: String, _ source: String) -> MLXFast.MLXFastKernel {
+MLXFast.metalKernel(
+name: name, inputNames: ["all_terms", "raw", "plim", "bars", "meta", "eps", "rb", "cn", "w", "scales", "biases"],
+outputNames: ["states"], source: source, header: headerV3 + widePairRescueHeader + "\n", ensureRowContiguous: true, atomicOutputs: true)
+}
+private static let i8RescueKernel = i8RescueSource.map { i8Rescue("qwen4_plane_rescue_i8_parts", $0) }
 /// Whole windows of `rows` positions from the 8-row probes.
 private static func i8Windows(_ probes8: [MLXArray], rows: Int) -> [MLXArray] {
 let planes = rows / 8
@@ -4088,6 +4098,157 @@ i8Lock.withLock { if faster { i8Screens[rows] = i8 } else if releaseIfEmpty && i
 let sgNote = " \(best.name)"
 Qwen4ExpWideWindows.report(
 "plane head wide \(rows) i8\(sgNote)", faster ? "bit-exact, used" : "bit-exact, slower, off")
+}
+}
+
+// MARK: INT8 scan without the head's smallest columns
+// `DARKBLOOM_QWEN4_HEAD_INT8_SCREEN_CUT=0`: off. At 104 and 128 positions the products of the INT8 scan above are what it takes. Here the codes hold
+// the columns in another order, the 256 below last, and the scan stops before them. Such a block has the codes zero, so what they leave out of
+// a row is the row's whole part there, and the limit pays for it as for the rounding of the other blocks:
+//   |x . (what the codes leave out)| <= sum over the blocks of |x's block| |the row's rest in the block|.
+// The rounding of the head's bf16 lane sums belongs to groups of the stored order: it is charged once for the row, on the block without codes.
+// More tiles stay open, and the rescue, which scores them exactly, deals them out over 16 SIMD groups.
+extension Qwen4ExpPlaneHead {
+private static let i8CutEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HEAD_INT8_SCREEN_CUT")
+/// Columns of the head whose terms are the smallest on average; they are left to the norm limit.
+private static let i8CutColumns: [UInt16] = [
+    1, 16, 18, 47, 61, 75, 83, 93, 100, 101, 106, 116, 121, 128, 130, 131, 142, 143, 144, 150, 152, 156, 162, 170,
+    172, 189, 194, 212, 231, 235, 236, 240, 250, 263, 265, 269, 284, 289, 306, 322, 324, 336, 338, 341, 348, 362, 376, 401,
+    404, 412, 428, 430, 436, 441, 455, 459, 480, 494, 502, 530, 538, 540, 542, 544, 550, 564, 566, 581, 587, 617, 619, 628,
+    632, 637, 646, 675, 683, 693, 714, 716, 718, 725, 728, 740, 748, 749, 751, 752, 757, 762, 768, 772, 780, 783, 794, 800,
+    806, 815, 818, 821, 834, 835, 863, 871, 874, 877, 901, 923, 932, 936, 939, 948, 959, 979, 980, 981, 991, 1003, 1022, 1054,
+    1055, 1065, 1074, 1091, 1094, 1097, 1106, 1108, 1122, 1165, 1171, 1177, 1183, 1192, 1197, 1204, 1210, 1215, 1234, 1236, 1239, 1243, 1251, 1256,
+    1275, 1287, 1291, 1299, 1308, 1310, 1314, 1322, 1324, 1325, 1327, 1329, 1335, 1338, 1347, 1355, 1359, 1362, 1368, 1380, 1384, 1385, 1391, 1393,
+    1407, 1417, 1420, 1425, 1439, 1442, 1462, 1463, 1472, 1491, 1497, 1503, 1519, 1521, 1545, 1552, 1556, 1558, 1568, 1569, 1580, 1584, 1589, 1600,
+    1604, 1608, 1612, 1619, 1637, 1640, 1647, 1654, 1660, 1664, 1673, 1686, 1688, 1699, 1704, 1708, 1718, 1722, 1724, 1746, 1756, 1757, 1768, 1775,
+    1777, 1778, 1779, 1785, 1791, 1792, 1801, 1823, 1831, 1846, 1857, 1858, 1859, 1862, 1871, 1872, 1880, 1896, 1900, 1901, 1906, 1914, 1917, 1919,
+    1923, 1925, 1935, 1940, 1947, 1950, 1952, 1959, 1981, 1984, 1997, 2001, 2005, 2011, 2013, 2038
+]
+private static let i8CutOrder: [UInt16] = {
+    let last = Set(i8CutColumns)
+    return (0 ..< 2048).map { UInt16($0) }.filter { !last.contains($0) } + i8CutColumns
+}()
+private static let i8CutPackKernel: MLXFast.MLXFastKernel? = Qwen4ExpWideWindows.edited(i8PackSource, [
+("const device ushort* src = (const device ushort*)w + row * 768u + block * 96u + lane * 3u;", """
+const bool coded = block < 7u;
+const device ushort* o = order + block * 256u + lane * 8u;
+const device ushort* src = (const device ushort*)w + row * 768u;
+"""),
+("const ulong bits = ulong(src[0]) | (ulong(src[1]) << 16) | (ulong(src[2]) << 32);\n", ""),
+("const uint idx = row * 32u + block * 4u + (lane >> 3u);\n", ""),
+("const float s_raw = float(scales[idx]), b_raw = float(biases[idx]);", "const float b_raw = float(biases[row * 32u + lane]);  // the row's 32 groups\nfloat size = 0.0f;"),
+("  const uint q = uint(bits >> (6 * i)) & 63u;\n  wx[i] = float(q) * s_raw + b_raw;\n  lmax = metal::max(lmax, metal::abs(wx[i]));", """
+  const uint c = o[i], bit = c * 6u, at = bit >> 4u, idx = row * 32u + (c >> 6u);
+  const uint two = uint(src[at]) | (uint(src[metal::min(at + 1u, 767u)]) << 16);
+  const float s = float(scales[idx]), z = float(biases[idx]), a2 = 63.0f * metal::abs(s) + metal::abs(z);
+  wx[i] = float((two >> (bit & 15u)) & 63u) * s + z;
+  size += a2 * a2;
+  if (coded) lmax = metal::max(lmax, metal::abs(wx[i]));
+"""),
+("float rest = 0.0f, hi_sq = 0.0f, cc = 0.0f, size = 0.0f;", "float rest = 0.0f, hi_sq = 0.0f, cc = 0.0f;"),
+("const float bb = simd_sum(b_raw * b_raw);", "const float bb = coded ? 0.0f : 8.0f * simd_sum(b_raw * b_raw);"),
+("const float c = metal::clamp(metal::rint(wx[i] / alpha), -127.0f, 127.0f);", "const float c = coded ? metal::clamp(metal::rint(wx[i] / alpha), -127.0f, 127.0f) : 0.0f;"),
+("  const float a2 = 63.0f * metal::abs(s_raw) + metal::abs(b_raw);\n  size += a2 * a2;\n", ""),
+]).map {
+MLXFast.metalKernel(
+name: "qwen4_plane_head_i8_pack_cut", inputNames: ["w", "scales", "biases", "order"],
+outputNames: ["w8", "tile_alpha", "rb", "cn"], source: $0, header: headerV3, ensureRowContiguous: true)
+}
+/// The terms stay in the stored order; codes, norms and scales are those of the blocks in the order of the codes.
+private static let i8CutTermsKernel: MLXFast.MLXFastKernel? = i8TermsSource.flatMap { Qwen4ExpWideWindows.edited($0, [
+("const float part = simd_sum(dot(va, va) + dot(vb, vb));", """
+const device T* line = xsrc + tl * 2048u;
+const device ushort* o = order + block * 256u + lane * 8u;
+const float4 ca = float4(line[o[0]], line[o[1]], line[o[2]], line[o[3]]);
+const float4 cb = float4(line[o[4]], line[o[5]], line[o[6]], line[o[7]]);
+const float part = simd_sum(dot(ca, ca) + dot(cb, cb));
+"""),
+("const float4 a0=va*inv, a1=vb*inv;", "const float4 a0=ca*inv, a1=cb*inv;"),
+("const float ld=(lsum-((va.x+va.y+va.z+va.w)+(vb.x+vb.y+vb.z+vb.w)))*inv;\n", ""),
+("const float err2=simd_sum(dot(e0,e0)+dot(e1,e1)), ld2=simd_sum(ld*ld);", "float left=simd_sum(dot(e0,e0)+dot(e1,e1));"),
+("eps[8u*t+block]=(sqrt(err2)+sqrt(ld2))*(1.f+0x1p-9f)+1.e-7f;", """
+ if (block == 7u) { left = 0.0f; for (uint k = 0; k < 8; ++k) left += lost[k] * inv * inv; }
+ eps[8u*t+block]=sqrt(left)*(1.f+0x1p-9f)+1.e-7f;
+"""),
+]) }.map {
+MLXFast.metalKernel(
+name: "qwen4_plane_terms_i8_cut", inputNames: ["x", "order"], outputNames: ["terms", "scan_x", "meta", "sx", "eps"],
+source: $0, header: headerV3, ensureRowContiguous: true)
+}
+private static let i8CutTilesKernel = i8Tiles(unrolled: false, blocks: 7)
+private static let i8CutRescueKernel = i8RescueSource
+    .flatMap { Qwen4ExpWideWindows.edited($0, [("(k2_rank++ & (TC == 8 ? 3u : 1u)) != k2_sg", "(k2_rank++ & 15u) != k2_sg")]) }
+    .map { i8Rescue("qwen4_plane_rescue_i8_parts_16", $0) }
+/// Load only, after the other screens: for 104 and 128 rows the shorter scan in place of the INT8 screen that serves, where its tokens and flags equal
+/// the FP4 screen's on every probe window and it wins on windows that leave as many tiles open as decoded ones.
+private static func prepareI8Cut(_ wides: [Int: Wide], sources: [MLXArray], probes8: [MLXArray], limit: Int) {
+let widths = [128, 104].filter { wides[$0] != nil && i8Screen($0) != nil }, pc = (limit + 63) / 64, limTiles = max(Self.tiles, pc * 16)
+guard i8CutEnabled, !widths.isEmpty, sources.count == 3, Set(i8CutOrder).count == 2048, i8CutOrder.count == 2048,
+let packKernel = i8CutPackKernel, let termsKernel = i8CutTermsKernel, let tilesKernel = i8CutTilesKernel, let rescueKernel = i8CutRescueKernel
+else { return }
+let order = MLXArray(i8CutOrder)
+let tables: [MLXArray]? = (try? withError { error -> [MLXArray]? in
+guard Memory.activeMemory + Self.n * 2048 + (16 << 30)
+    < min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory)) else { return nil }
+var t = packKernel(
+sources + [order], grid: (32, 32, Self.tiles), threadGroup: (32, 32, 1),
+outputShapes: [[Self.n, 2048], [Self.tiles], [Self.tiles, 8], [Self.tiles, 8]],
+outputDTypes: [.int8, .float32, .float16, .float16])
+guard t.count == 4 else { return nil }
+t += i8PartsKernel(
+[t[2], t[3]], grid: (16, Self.tiles / 16, 1), threadGroup: (16, 1, 1),
+outputShapes: [[Self.tiles / 16, 16]], outputDTypes: [.float16])
+try error.check()
+try checkedEval(t)
+return t.count == 5 ? t : nil
+}) ?? nil
+guard let tables else { Qwen4ExpWideWindows.report("plane head wide i8 cut", "off: memory or pack"); return }
+let scales: [Float] = { var s = [Float](repeating: 1, count: 2048); for c in i8CutColumns { s[Int(c)] = 0.43 }; return s }()
+for rows in widths {
+guard let wide = wides[rows], let served = i8Screen(rows) else { continue }
+let label = "plane head wide \(rows) i8 cut"
+let screen = WideI8(
+    tables: tables,
+    terms: termsKernel.prepare(
+        template: [("T", DType.bfloat16)], grid: (256, rows, 1), threadGroup: (256, 1, 1),
+        outputShapes: [[rows, 8, 288], [rows, 2048], [rows, 16], [rows, 8], [rows, 8]],
+        outputDTypes: [.float32, .int8, .float32, .float32, .float32]),
+    scan: tilesKernel.prepare(
+        template: [("LIMIT", limit), ("N_ROWS", Self.n), ("WD", rows), ("LT", limTiles), ("SG", 8)],
+        grid: (256, 1, pc), threadGroup: (256, 1, 1), outputShapes: [[rows / 8, limTiles, 8]], outputDTypes: [.float16]),
+    limits: i8LimitsKernel.prepare(
+        template: [("LIMIT", limit), ("LT", limTiles), ("PC", pc)], grid: (pc, rows / 8, 1), threadGroup: (128, 1, 1),
+        outputShapes: [[rows / 8, pc, 8], [rows / 8, pc, 8]], outputDTypes: [.uint32, .uint16]),
+    tail: served.tail,
+    rescue: rescueKernel.prepare(
+        template: [("T", DType.bfloat16), ("TC", 8), ("LIMIT", limit), ("LT", limTiles), ("PC", pc)],
+        grid: (32, 16 * (rows / 8), (pc + 31) / 32), threadGroup: (32, 16, 1),
+        outputShapes: [[rows / 8, 41]], outputDTypes: [.uint32], initValue: 0),
+    order: order)
+let timed = i4TimedWindows(rows: rows, sources: sources, limit: limit, columns: MLXArray(scales)), inputs = i8Windows(probes8, rows: rows)
+let exact = !inputs.isEmpty && ((try? withError { error -> Bool in
+try checkedEval(timed)
+for x in inputs + timed {
+guard let a = wide.screen(x, launch: wide.runScan) else { return false }
+let want = wide.run(a, sources, seedTokens: nil), got = screen.run(x, sources, seedTokens: nil)
+guard want.count == 3, got.count == 3 else { return false }
+try error.check()
+guard try Qwen4ExpWideWindows.bitEqual([want[0], want[1]], [got[0], got[1]]) else { return false }
+}
+return true
+}) ?? false)
+guard exact else { Qwen4ExpWideWindows.report(label, "MISMATCH, off"); continue }
+let faster = (try? withError { error -> Bool in
+let r = try Qwen4ExpKernelChoice.preferAlternative("\(label) vs i8", outputs: 2, trials: 12, cutoff: 0.985) { alt, i in
+let out = (alt ? screen : served).run(timed[i % timed.count], sources, seedTokens: nil)
+return out.count == 3 ? [out[0], out[1]] : []
+}
+try error.check()
+return r
+}) ?? false
+if faster { i8Lock.withLock { i8Screens[rows] = screen } }
+Qwen4ExpWideWindows.report(label, faster ? "bit-exact, used" : "bit-exact, slower, off")
+}
 }
 }
 
@@ -4314,7 +4475,7 @@ if let wide = wides[rows] { installI4(wide, tables: tables, rows: rows, sources:
 }
 /// Windows for the race alone: every position leans to a head row of its own and has the norm of a decoded row. As many tiles stay open as in
 /// decoded windows; the probes above, made for the comparison, keep tens of thousands open at their weakest positions.
-private static func i4TimedWindows(rows: Int, sources: [MLXArray], limit: Int) -> [MLXArray] {
+private static func i4TimedWindows(rows: Int, sources: [MLXArray], limit: Int, columns: MLXArray? = nil) -> [MLXArray] {
 let score: Float = 0.26, norm: Float = 115  // the head row's score for a window row of length one, and that row's length
 func unit(_ v: MLXArray) -> MLXArray { v / sqrt(sum(v * v, axis: -1, keepDims: true)) }
 return (0 ..< 3).map { g in
@@ -4322,7 +4483,8 @@ let at = MLXArray((0 ..< rows).map { Int32((g * 104_729 + $0 * 7_919 + 13) % lim
 let row = dequantized(sources[0][at], scales: sources[1][at], biases: sources[2][at], groupSize: 64, bits: 6).asType(.float32)
 let share = minimum(score / sqrt(sum(row * row, axis: -1, keepDims: true)), 0.7)
 let noise = unit(MLXRandom.normal([rows, 2048], key: MLXRandom.key(UInt64(0x504C_5100 + g))))
-return ((unit(row) * share + noise * sqrt(1 - share * share)) * norm).asType(.bfloat16).reshaped([1, rows, 2048])
+let mix = unit(row) * share + noise * sqrt(1 - share * share)
+return ((columns.map { unit(mix * $0) } ?? mix) * norm).asType(.bfloat16).reshaped([1, rows, 2048])
 }
 }
 private static func installI4(

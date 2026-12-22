@@ -94,9 +94,10 @@ enum Qwen4ExpSettledQ8 {
     /// `againSource` for it.
     private static let zList = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_Z_LIST")
     /// The input's z as a product of its own. Only z's pass reads it, so it runs beside the first pass, whose outputs the convolution and the
-    /// recurrence wait for, and no longer in front of it. `DARKBLOOM_QWEN4_SETTLED_Z_PRODUCT=0`: one product; `2`: z's product goes first;
-    /// `3`: it runs beside the recurrence instead, and z's pass behind the two.
-    private static let zProduct = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SETTLED_Z_PRODUCT"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "1"
+    /// recurrence wait for, and no longer in front of it. Of the two z's product goes first: its groups are few and long, and the pass, in
+    /// many short groups, takes the cores they leave. `DARKBLOOM_QWEN4_SETTLED_Z_PRODUCT=0`: one product; `1`: the pass goes
+    /// first; `3`: the product runs beside the recurrence instead, and z's pass behind the two.
+    private static let zProduct = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SETTLED_Z_PRODUCT"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "2"
     /// From `d7ebf452` (obra): other groups of tiles for the product, rows x columns of 16x32 tiles, one SIMD group each. They race at load against
     /// a shape's own `tiles`. `DARKBLOOM_QWEN4_SETTLED_EXTRA_TILES=0`: no.
     private static let extraTiles: [(rows: Int, side: Int)] = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_EXTRA_TILES") ? [(4, 1), (2, 2)] : []

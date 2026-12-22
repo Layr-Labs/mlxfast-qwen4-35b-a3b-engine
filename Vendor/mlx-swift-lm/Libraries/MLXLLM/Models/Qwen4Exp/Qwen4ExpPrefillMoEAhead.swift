@@ -1527,6 +1527,12 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
     /// `DARKBLOOM_QWEN4_PFMOE_PANEL_PIN_DOWN=0` races them again.
     private static let pinDownPanel = Qwen4ExpPrefillMoE.flag(
         "DARKBLOOM_QWEN4_PFMOE_PANEL_PIN_DOWN")
+    /// Gate/up serves `bn64-gx384-a1-b0-frac`, tiles first, without a race once its bit check
+    /// passes. Two races chose between it and the plain nibbles, and plain won in 17 of 131
+    /// loads. In eight of nine pairs of loads the prompt pass was then 0.3 to 0.6 ms longer.
+    /// `DARKBLOOM_QWEN4_PFMOE_PANEL_PIN_UP=0` races them again.
+    private static let pinUpPanel = Qwen4ExpPrefillMoE.flag(
+        "DARKBLOOM_QWEN4_PFMOE_PANEL_PIN_UP")
     /// The gate/up launch's strip width, reach and nibble form race on the route shaped
     /// like a prompt's. On the even and the skewed route one tile a strip wins, on a
     /// prompt's the long strip does. `DARKBLOOM_QWEN4_PFMOE_PANEL_PROMPT_RACE=0` races
@@ -1800,6 +1806,17 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                                 let pinned = try sb20Race(candidate)
                                 log("panels \(pinned.label) gateUp=false bit-exact, pinned")
                                 return try finalist(pinned)
+                            }
+                            if pinUpPanel, gateUp, !tournamentSB20, candidate.label == "bn64-gx384-a1-b0",
+                                try supportsFractions(bank)
+                            {
+                                var pinned = candidate
+                                pinned.fractional = true
+                                if try checkExact(pinned) {
+                                    log("panels \(pinned.label) gateUp=true bit-exact, pinned")
+                                    return try ordered(pinned)
+                                }
+                                log("panels \(pinned.label) gateUp=true mismatch")
                             }
                             var winner = candidate
                             let onPrompt = gateUp && racePanelOnPrompt

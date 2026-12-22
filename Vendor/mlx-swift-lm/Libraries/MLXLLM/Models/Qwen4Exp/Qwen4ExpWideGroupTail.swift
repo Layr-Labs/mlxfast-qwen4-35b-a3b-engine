@@ -1002,7 +1002,39 @@ enum Qwen4ExpWideGroupTail {
                 }
                 try fault.check()
                 note = "bit-exact on \(all.count) layers, \(won ? "selected" : "slower")"
-                return won ? candidate : nil
+                guard won, let lean = Qwen4ExpAccelTail.lean(accel) else { return won ? candidate : nil }
+                // The tail's tile with two bound factors a group: the same kinds of input and both lists, then a race against the present one. An error
+                // here leaves the slot sum as it is.
+                var trial = candidate, less = short
+                trial.slotSum?.lean = lean
+                less.slotSum?.lean = lean
+                let same = (try? withError { fault -> Bool in
+                    for i in all.indices {
+                        for (j, (route, scale)) in kinds.enumerated() {
+                            guard try agree(input(i, j + 40, route, scale), j < 2 ? [trial, less] : [trial]) else { return false }
+                        }
+                        if i % 5 == 0 {
+                            for (j, value) in [Float.infinity, -Float.infinity, Float.nan, 3e38, -1e30, 1e-38].enumerated() {
+                                guard try agree(with(value, input(i, j + 40, .uneven, 0.25)), [trial, less]) else { return false }
+                            }
+                        }
+                        try fault.check()
+                    }
+                    return true
+                }) ?? false
+                guard same else { note += "; lean tile differs"; return candidate }
+                let ahead = (try? withError { fault -> Bool in
+                    let won = try Qwen4ExpKernelChoice.preferAlternative(
+                        "routed down lean tile \(rows)", outputs: 1, timeGraphConstruction: false, trials: 16, cutoff: 1.0
+                    ) { alt, i in
+                        let (a, r) = cases[i % cases.count]
+                        return run(alt ? trial : candidate, a, packets: r.all, routed: r).map { [$0] } ?? []
+                    }
+                    try fault.check()
+                    return won
+                }) ?? false
+                note += "; lean tile bit-exact, \(ahead ? "selected" : "slower")"
+                return ahead ? trial : candidate
             }
         } catch {
             note = "error: \(String(describing: error).prefix(300))"
@@ -1605,7 +1637,10 @@ enum Qwen4ExpWideGroupTail {
           _Pragma("clang loop unroll(full)")
           for (uint j = 0; j < uint(C); ++j) {
             _Pragma("clang loop unroll(full)")
-            for (int h = 0; h < 4; ++h) xfloat[j][h] = float4(as_type<vec<T,4>>(xraw[j][h]));
+            for (int h = 0; h < 4; ++h) {
+              const float4 v = float4(as_type<vec<T,4>>(xraw[j][h]));
+              xfloat[j][h] = FRACTION ? v * float4(1.0f, 0.0625f, 1.0f, 0.0625f) : v;
+            }
           }
         #if GT_FORM == 2
           const uint lut = mt_r[lane];
@@ -1653,16 +1688,17 @@ enum Qwen4ExpWideGroupTail {
               float q[C] = {};
               _Pragma("clang loop unroll(full)")
               for (uint widx = 0u; widx < 2u; ++widx) {
-                const uint w = pw[widx];
-                // A nibble in the low bits of a half represents code * 2^-24.
+                const uint w = pw[widx], wh = w >> 8u;
+                // A nibble in the low bits of a half represents code * 2^-24, four bits higher 16 times that:
+                // x of those columns is divided by 16 above, exact for the exponents let through.
                 // Restore its exponent once per scale, keeping dot order intact.
                 const half2 da = FRACTION ? as_type<half2>(w & 0x000F000Fu)
                     : as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
-                const half2 db = FRACTION ? as_type<half2>((w >> 4u) & 0x000F000Fu)
+                const half2 db = FRACTION ? as_type<half2>(w & 0x00F000F0u)
                     : as_type<half2>(((w >> 4) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
-                const half2 dc = FRACTION ? as_type<half2>((w >> 8u) & 0x000F000Fu)
+                const half2 dc = FRACTION ? as_type<half2>(wh & 0x000F000Fu)
                     : as_type<half2>(((w >> 8) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
-                const half2 dd = FRACTION ? as_type<half2>((w >> 12u) & 0x000F000Fu)
+                const half2 dd = FRACTION ? as_type<half2>(wh & 0x00F000F0u)
                     : as_type<half2>(((w >> 12) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
                 const float4 wd0(float(da.x), float(db.x), float(dc.x), float(dd.x));
                 const float4 wd1(float(da.y), float(db.y), float(dc.y), float(dd.y));

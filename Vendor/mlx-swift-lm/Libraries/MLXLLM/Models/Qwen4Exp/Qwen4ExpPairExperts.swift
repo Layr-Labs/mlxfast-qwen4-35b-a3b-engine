@@ -1041,6 +1041,10 @@ extension Qwen4ExpPairExperts {
                 let routed = banks.routed.gateUp
                 plan.accel?.bound = accel.table(routed.weight, routed.scales, routed.biases)
             }
+            if let replay = plan.replay {
+                let routed = banks.routed.gateUp
+                plan.replay?.bound = replay.bank(routed.weight, routed.scales, routed.biases)
+            }
             if var matrix = plan.matrix {
                 let g = banks.gate, u = banks.up
                 matrix.bound = matrix.lookup([g.weight, g.scales, g.biases, u.weight, u.scales, u.biases])
@@ -1213,6 +1217,9 @@ extension Qwen4ExpPairExperts {
                             if let fRS = Qwen4ExpExpertFront.wideRoutedOnlyLaunch(rows: rows, precomputedSums: true) {
                                 frontCands.append(("sep_route_sums_sh4", fRS, wRoute, Qwen4ExpExpertFront.wideLaneSumsLaunch(rows: rows), sh4))
                             }
+                            if Qwen4ExpExpertFront.smallCodes, let fS = Qwen4ExpExpertFront.wideRoutedOnlyLaunch(rows: rows, small: true) {
+                                frontCands.append(("sep_route_sh4_small", fS, wRoute, nil, sh4))
+                            }
                         }
                         for c in frontCands {
                             let exact = attempt { () -> Bool? in
@@ -1293,6 +1300,18 @@ extension Qwen4ExpPairExperts {
                         Qwen4ExpWideGroupTail.settleSlotSum(experts, rows: rows, cut: own ?? route, tables: &slotSumTables)
                         if Qwen4ExpWideGroupTail.served(rows: rows)?.accel != nil { Qwen4ExpWideGroupFront.setTailRoute(own, rows: rows) }
                     }
+                    // Last, on top of the front as it is: the routed experts in one launch. It goes again if a whole block differs, before what follows.
+                    let replays = Qwen4ExpWideGroupFront.serveReplay(
+                        experts, rows: rows, panels: model.layers.map { $0.promptPanels.up },
+                        stock: { i, x, logits in
+                            ExpertBanks(experts[i]).flatMap {
+                                runWideFront(sel.front, route: sel.route, sums: sel.sums, sharedFour: sel.sharedFour, banks: $0, x: x, logits: logits)
+                            }
+                        })
+                    if replays {
+                        for l in model.layers { l.wideExperts.reset(windows: n) }
+                        if attempt({ try wideMatches(layers, windows: n) ? true : nil }) != true { Qwen4ExpWideGroupFront.dropReplay(rows: rows) }
+                    }
                     if Qwen4ExpWideGroupFront.served(rows: rows) != nil {
                         for l in model.layers { l.wideExperts.reset(windows: n) }
                         var groupedOK = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
@@ -1327,6 +1346,10 @@ extension Qwen4ExpPairExperts {
                 for l in model.layers { l.wideExperts.reset(windows: n) }
             }
             report.append("\(rows) \(ok ? "bit-exact" : "off")")
+        }
+        if let accelTailTables {
+            let lean = CBv2CopiedWide.widths.compactMap { Qwen4ExpWideGroupTail.served(rows: $0) }.filter { $0.accel != nil }.map { $0.slotSum?.lean != nil }
+            accelTailTables.keep(code: lean.contains(false), pair: lean.contains(true))
         }
         // Every served width must still hold all its traces: one lost here is rebuilt in the first timed round.
         let traced = CBv2CopiedWide.widths.sorted().map { rows in
