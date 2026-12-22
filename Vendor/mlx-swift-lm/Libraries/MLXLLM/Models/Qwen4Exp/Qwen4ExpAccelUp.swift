@@ -51,11 +51,11 @@ enum Qwen4ExpAccelUp {
     /// `DARKBLOOM_QWEN4_HC_UP_TILES`: tiles `rows x columns x SIMD groups` of the single product, apart by commas, that race against the small
     /// one at load; `0`: none.
     static let largeTiles: [Tile] = {
-        let text = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_UP_TILES"] ?? "64x32x4"
+        let text = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_UP_TILES"] ?? "64x32x4,32x128x4,16x256x4,16x128x2"
         return text.split(separator: ",").compactMap { part -> Tile? in
             let v = part.split(separator: "x").compactMap { Int($0) }
             // One bit an output in a lane's mark, and whole pieces of the mix.
-            guard v.count == 3, [16, 32, 64].contains(v[0]), [32, 64, 128].contains(v[1]), [1, 2, 4].contains(v[2]),
+            guard v.count == 3, [16, 32, 64].contains(v[0]), [32, 64, 128, 256].contains(v[1]), [1, 2, 4].contains(v[2]),
                 v[0] * v[1] <= 1024 * v[2], v[0] * v[1] <= 4096
             else { return nil }
             return Tile(rows: v[0], columns: v[1], groups: v[2])
@@ -69,7 +69,7 @@ enum Qwen4ExpAccelUp {
     /// Its choice for `w` rows first.
     static func togetherTiles(_ w: Int) -> [Tile] {
         guard !["0", "false", "off", "no"].contains(togetherMode) else { return [] }
-        return ([104: [7, 2], 128: [4, 2]][w] ?? []).map { Tile(rows: 16, columns: 32, groups: 1, together: $0) }
+        return ([104: [7, 2], 128: [4, 8, 2]][w] ?? []).map { Tile(rows: 16, columns: 32, groups: 1, together: $0) }
     }
 
     static func say(_ text: String) {
@@ -406,7 +406,8 @@ enum Qwen4ExpAccelUp {
         // The mix: output 32 (c / 8) + 8 s + c % 8 of the bank is column c of stream s. The gates times the normed streams, the explicit zero and the
         // three additions as the reference has them. Four columns of one row a lane.
         static_assert(MT * NT / 16 <= 32, "a lane for every piece");
-        const uint r = lane % uint(MT), m = m0 + r, part = lane / uint(MT);
+        constexpr uint PARTS = uint(NT) / 16u;
+        const uint r = lane / PARTS, m = m0 + r, part = lane % PARTS;
         if (lane < uint(MT * NT / 16) && m >= from) {
           const uint col = (n0 >> 2u) + part * 4u, base = r * uint(NT) + (part >> 1u) * 32u + (part & 1u) * 4u;
           bfloat4 g[4];
@@ -559,8 +560,9 @@ enum Qwen4ExpAccelUp {
         }
         // The mix: output 32 (c / 8) + 8 s + c % 8 of the bank is column c of stream s. The gates times the normed streams, the explicit zero and the
         // three additions as the reference has them. Four columns of one row a lane.
+        constexpr uint PARTS = uint(NT) / 16u;
         for (uint piece = me; piece < uint(MT * NT / 16); piece += 32u * uint(SG)) {
-          const uint r = piece % uint(MT), m = m0 + r, part = piece / uint(MT);
+          const uint r = piece / PARTS, m = m0 + r, part = piece % PARTS;
           if (m < from) continue;
           const uint col = (n0 >> 2u) + part * 4u, base = r * uint(NT) + (part >> 1u) * 32u + (part & 1u) * 4u;
           bfloat4 g[4];

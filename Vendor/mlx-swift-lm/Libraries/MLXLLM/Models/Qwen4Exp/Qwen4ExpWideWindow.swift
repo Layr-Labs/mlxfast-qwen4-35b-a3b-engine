@@ -2194,7 +2194,8 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
         }
         // Both from one settled product instead, where that is faster with the keys beside it.
         Qwen4ExpSettledQ8.prepareQueries(all.map { a in
-            (a.qProj, Dictionary(uniqueKeysWithValues: parts.compactMap { w in kept[w]?.keysBeside(a).map { (w, $0) } }))
+            (a.qProj, Dictionary(uniqueKeysWithValues: parts.compactMap { w in kept[w]?.keysBeside(a).map { (w, $0) } }),
+                [a.kProj, a.vProj, a.indexer.denseKeyOnlyLinear()].compactMap { $0 })
         })
         stateLock.withLock { splitQSA = kept; splitParts = parts }
     }
@@ -3581,9 +3582,9 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
         return w
     }
 
-    static func experts(_ layer: Qwen4ExpDecoderLayer, _ x: MLXArray) -> MLXArray? {
+    static func experts(_ layer: Qwen4ExpDecoderLayer, _ x: MLXArray, sink: Qwen4ExpSettledQ8.Sink? = nil) -> MLXArray? {
         guard CBv2CopiedWide.widths.contains(rows), x.shape == [1, rows, 2048] else { return nil }
-        return layer.wideExperts.run(layer.mlp, contiguous(x))?.first
+        return layer.wideExperts.run(layer.mlp, contiguous(x), sink: sink)?.first
     }
 }
 
@@ -3615,6 +3616,16 @@ enum Qwen4ExpWidePrewarm {
         (49152, 0, 1), (32768, 0, 1), (24704, 0, 1), (24576, 0, 1), (16384, 9, 1), (16384, 0, 7),
         (8192, 0, 1), (4096, 0, 4), (1024, 0, 3),
     ]
+    /// What the first 5 ms of a round of 128 rows allocated all the same, in the order of need: 1.5 ms of the host's time. The sizes follow from
+    /// the row count. They come before the others and have room of their own. (At 104 rows, behind an opening, the same cost more than it saved.)
+    /// `DARKBLOOM_QWEN4_WIDE_PREWARM_FIRST=0`: without them.
+    private static let firstNeeded = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_PREWARM_FIRST")
+    static let first: [Int: [(bytes: Int, count: Int)]] = [
+        128: [
+            (98304, 7), (589_824, 6), (65536, 19), (81920, 6), (4_325_376, 3), (278_528, 3), (212_992, 5), (131_072, 19), (1_081_344, 3),
+            (147_456, 7), (2_113_536, 4), (3_162_112, 2), (3_145_728, 3), (1_179_648, 1), (32768, 12), (49152, 1), (262_144, 1),
+        ],
+    ]
     /// `DARKBLOOM_QWEN4_WIDE_PREWARM_MB` (default 50, covers layer 0+1 at W=104/128; at most 64).
     static let capBytes: Int = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_PREWARM_MB"]?
@@ -3627,12 +3638,13 @@ enum Qwen4ExpWidePrewarm {
             configuration.linearNumKeyHeads * configuration.linearKeyHeadDim == 2048,
             configuration.linearNumValueHeads * configuration.linearValueHeadDim == 4096
         else { return }
-        var sizes: [Int] = []
-        var total = 0
+        var sizes: [Int] = firstNeeded ? (first[width] ?? []).flatMap { Array(repeating: $0.bytes, count: $0.count) } : []
+        let early = sizes.reduce(0, +)
+        var total = early
         fill: for entry in layers {
             for _ in 0 ..< entry.count {
                 let bytes = (width + entry.extraRows) * entry.bytes
-                guard total + bytes <= capBytes else { break fill }
+                guard total - early + bytes <= capBytes else { break fill }
                 sizes.append(bytes)
                 total += bytes
             }

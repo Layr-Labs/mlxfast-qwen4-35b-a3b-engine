@@ -80,11 +80,15 @@ enum Qwen4ExpHCFront {
             ? [TileGroup(tm: 1, tn: 1), TileGroup(tm: 2, tn: 1), TileGroup(tm: 4, tn: 1), TileGroup(tm: 2, tn: 2), TileGroup(tm: 4, tn: 2)]
             : [TileGroup(tm: 1, tn: 1)]
     }
-    /// The groups of form `runs`: four tiles below each other, and from `82ec2509` (Mahmoud) 2 x 2 tiles
+    /// The groups of form `runs`: four tiles below each other, and 2D shared-weight/activation groups
     /// (`DARKBLOOM_QWEN4_HC_FRONT_2D=0`: the first alone).
     private static let runsGroup = TileGroup(tm: 4, tn: 1)
     static let runsGroups: [TileGroup] =
-        [runsGroup] + (Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_2D") ? [TileGroup(tm: 2, tn: 2)] : [])
+        [runsGroup] + (Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_2D")
+            ? [TileGroup(tm: 2, tn: 2), TileGroup(tm: 4, tn: 2), TileGroup(tm: 2, tn: 4)] : [])
+    /// Four SIMD groups per token (1 SG per injection column) sharing the normed row in L1.
+    /// `DARKBLOOM_QWEN4_HC_FRONT_SPLIT_INJECT=0`: 1 SG per token across all 4 injection columns.
+    private static let splitInject = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_SPLIT_INJECT")
     /// Four factors a group: the norm of w, a zero (the product takes whole sixteens), |b| and |b + 128 s|.
     private static let factors = 4 * groups
     /// From `fe3935ed` (akki-rock05): form `pieces` loads two groups at a time at 104 rows (`DARKBLOOM_QWEN4_HC_FRONT_PAIR_STEPS=0`: one), and
@@ -283,11 +287,16 @@ enum Qwen4ExpHCFront {
                 outputShapes: [[w, pieces, 2, n]], outputDTypes: [.float32])
         }
         let inject = MLXFast.metalKernel(
-            name: "qwen4_hc_front_inject", inputNames: ["x", "inject_w", "inject_s", "inject_b"], outputNames: ["combined"],
-            source: "hc_lane_project<T, 4, 256, 4, 1>(x, inject_w, inject_s, inject_b, combined, combined, 0u, threadgroup_position_in_grid.y, thread_index_in_simdgroup);",
+            name: splitInject ? "qwen4_hc_front_inject_split" : "qwen4_hc_front_inject",
+            inputNames: ["x", "inject_w", "inject_s", "inject_b"], outputNames: ["combined"],
+            source: splitInject
+                ? "hc_lane_project<T, 4, 256, 1, 1>(x, inject_w, inject_s, inject_b, combined, combined, simdgroup_index_in_threadgroup, threadgroup_position_in_grid.y, thread_index_in_simdgroup);"
+                : "hc_lane_project<T, 4, 256, 4, 1>(x, inject_w, inject_s, inject_b, combined, combined, 0u, threadgroup_position_in_grid.y, thread_index_in_simdgroup);",
             header: "#include <metal_simdgroup_matrix>\n" + Qwen4ExpHCFused.frontLaneHeader, ensureRowContiguous: true
         ).prepare(
-            template: [("T", DType.bfloat16)], grid: (32, w, 1), threadGroup: (32, 1, 1), outputShapes: [[1, w, 260]], outputDTypes: [.bfloat16])
+            template: [("T", DType.bfloat16)],
+            grid: (splitInject ? 128 : 32, w, 1), threadGroup: (splitInject ? 128 : 32, 1, 1),
+            outputShapes: [[1, w, 260]], outputDTypes: [.bfloat16])
         let runsLine: String = split ? "" : "#define HC_FRONT_RUNS \(runs)\n"
         let listsLine: String = halfLists ? "#define HALF_LISTS 1\n" : ""
         let closeHeader: String = "using namespace metal;\n" + Qwen4ExpAccelQ8.upLoss + runsLine + listsLine + layout + qwen4HCActHeader

@@ -795,7 +795,7 @@ enum Qwen4ExpAccelQ8 {
     private static let singleTileChecked: [TileSpec: Bool] = Dictionary(singleTiles.map { ($0, checkSingle($0.mt, $0.nt, $0.sg)) }) { a, _ in a }
 
     static func checkSingle(_ mt: Int, _ nt: Int = 32, _ groups: Int? = nil) -> Bool {
-        guard [16, 32, 64].contains(mt), [32, 64].contains(nt), !["0", "false", "off", "no"].contains(
+        guard [16, 32, 64].contains(mt), [32, 64, 128, 256].contains(nt), !["0", "false", "off", "no"].contains(
             (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SINGLE_DOT"] ?? "").lowercased()) else { return false }
         let sg = groups ?? (mt == 16 ? 1 : 2)
         return (try? withError { fault -> Bool in
@@ -852,7 +852,7 @@ enum Qwen4ExpAccelQ8 {
                 let j = i / 64
                 code[i] = j % 7 == 0 ? -128 : (j % 7 == 1 ? 127 : Int8((i * 97 + j * 51) % 256 - 128))
             }
-            let ones = MLXArray.ones([64, 128], dtype: .bfloat16)
+            let ones = MLXArray.ones([max(mt, nt), 128], dtype: .bfloat16)
             let out = test([MLXArray(x, [tiles * mt, 64]).asType(.bfloat16), MLXArray(code, [tiles * nt, 64]), ones, ones],
                            template: [("MT", mt), ("NT", nt), ("SG", sg)], grid: (32 * sg * tiles, 1, 1), threadGroup: (32 * sg, 1, 1),
                            outputShapes: [[size], [size]], outputDTypes: [.uint32, .float32])
