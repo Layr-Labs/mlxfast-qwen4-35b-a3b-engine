@@ -72,12 +72,13 @@ enum Qwen4ExpWideGroupFront {
     struct SharedPair {
         let bank: Qwen4ExpWideWindow.MatrixBank
         let prep: Launch, dot: Launch
+        /// The tables of the launch that serves, for one layer.
         var bound: [MLXArray]?
-        /// Both products, the activation and the gate logit on the matrix units instead (`Qwen4ExpSettledGateUp`), where the product comes first.
-        var settled: Qwen4ExpSettledGateUp.Plan? = nil
-        var settledBound: [MLXArray]? = nil
+        /// Its form on the matrix units, in place of `prep` and `dot`.
+        var settled: Qwen4ExpSettledShared.Plan?
 
         func lookup(_ a: [MLXArray]) -> [MLXArray]? {
+            if let settled { return settled.tables.lookup(a) }
             guard bank.stream == .default, a.count == 6,
                 let g = Qwen4ExpWideWindow.MatrixBank.key(a[0], a[1], a[2]),
                 let u = Qwen4ExpWideWindow.MatrixBank.key(a[3], a[4], a[5]),
@@ -86,13 +87,16 @@ enum Qwen4ExpWideGroupFront {
             return gate + up
         }
 
-        func apply(_ x: MLXArray, _ a: [MLXArray]) -> [MLXArray]? { apply(prep([x]), x, a) }
+        func apply(_ x: MLXArray, _ a: [MLXArray]) -> [MLXArray]? { apply(packed(x), x, a) }
 
-        /// `packed`: what `prep` made of `x`.
+        /// What the product reads of `x`; empty: `x` has another shape.
+        func packed(_ x: MLXArray) -> [MLXArray] { settled?.prep(x) ?? prep([x]) }
+
+        /// `packed`: what `packed` made of `x`.
         func apply(_ packed: [MLXArray], _ x: MLXArray, _ a: [MLXArray]) -> [MLXArray]? {
-            guard bank.stream == .default, x.dtype == .bfloat16,
-                let weights = bound ?? lookup(Array(a[1 ... 6])), weights.count == 4
-            else { return nil }
+            guard bank.stream == .default, x.dtype == .bfloat16, let weights = bound ?? lookup(Array(a[1 ... 6])) else { return nil }
+            if settled != nil { return start(packed, x, a).flatMap { finish($0, packed, x, a) } }
+            guard weights.count == 4 else { return nil }
             var args = packed
             guard args.count == 2 else { return nil }
             args.append(contentsOf: weights)
@@ -100,6 +104,18 @@ enum Qwen4ExpWideGroupFront {
             args.append(contentsOf: a[7 ..< 10])
             let y = dot(args)
             return y.count == 2 ? y : nil
+        }
+
+        /// The settled form in its two launches. The first: the product, for `finish`.
+        func start(_ packed: [MLXArray], _ x: MLXArray, _ a: [MLXArray]) -> [MLXArray]? {
+            guard let settled, x.dtype == .bfloat16, let weights = bound ?? lookup(Array(a[1 ... 6])) else { return nil }
+            return settled.start(packed, x, weights, logit: Array(a[7 ..< 10]))
+        }
+
+        /// The second: its open outputs and the activation. Returns what `apply` does.
+        func finish(_ started: [MLXArray], _ packed: [MLXArray], _ x: MLXArray, _ a: [MLXArray]) -> [MLXArray]? {
+            guard let settled, let weights = bound ?? lookup(Array(a[1 ... 6])) else { return nil }
+            return settled.finish(started, packed, x, weights)
         }
     }
 
@@ -608,8 +624,8 @@ enum Qwen4ExpWideGroupFront {
         // The shared expert's activations, ready for its product.
         var ready = [MLXArray](), scoresInput = logits
         if place == .router, let matrix = l.matrix {
-            ready = matrix.prep([after([logits])])
-            guard ready.count == 2 else { return nil }
+            ready = matrix.packed(after([logits]))
+            guard !ready.isEmpty else { return nil }
             scoresInput = depends(input: logits, dependencies: [ready[0]])
         }
         let rs = l.router([scoresInput])
@@ -653,8 +669,8 @@ enum Qwen4ExpWideGroupFront {
                 scaled = l.prep([x])
                 guard scaled.count == 2 else { return nil }
                 if place == .tiles || place == .finish {
-                    ready = matrix.prep([after([packets[0]])])
-                    guard ready.count == 2 else { return nil }
+                    ready = matrix.packed(after([packets[0]]))
+                    guard !ready.isEmpty else { return nil }
                 }
             }
             if shared.isEmpty, place == .graph, routed == nil {
@@ -704,15 +720,18 @@ enum Qwen4ExpWideGroupFront {
         let p: [MLXArray]
         var own = packets
         var tiles = [MLXArray]()
+        var begun: (values: [MLXArray], read: [MLXArray])?
         if let accel = l.accel, let table, let routed {
             // The product reads what `prep` writes beside the rows, so the barrier before the tiles is before the product too.
             func product(_ rows: MLXArray) -> MLXArray? {
-                if let matrix = l.matrix, let settled = matrix.settled {
-                    guard let output = settled.apply(after([rows]), a, bound: matrix.settledBound) else { return nil }
-                    shared = output
-                    return output[0]
+                guard let matrix = l.matrix else { return nil }
+                let read = matrix.packed(after([rows]))
+                if matrix.settled != nil {
+                    guard let started = matrix.start(read, x, a) else { return nil }
+                    begun = (started, read)
+                    return started[0]
                 }
-                guard let matrix = l.matrix, let output = matrix.apply(matrix.prep([after([rows])]), x, a) else { return nil }
+                guard let output = matrix.apply(read, x, a) else { return nil }
                 shared = output
                 return output[0]
             }
@@ -738,6 +757,12 @@ enum Qwen4ExpWideGroupFront {
         }
         guard p.count == 1 else { return nil }
         var yr = p[0]
+        if let begun, let matrix = l.matrix {
+            // The shared product's open outputs, beside the launch that forms the tiles' open values again: behind the packets, before that one.
+            guard let output = matrix.finish(depends(inputs: begun.values, dependencies: [yr]), begun.read, x, a) else { return nil }
+            shared = output
+            yr = depends(input: yr, dependencies: [output[0]])
+        }
         if shared.isEmpty, place != .finish {
             // Beside the tiles and the packets, as the last of them: `yr` lets `finish` start only after it.
             let late = after([yr])
@@ -774,7 +799,7 @@ enum Qwen4ExpWideGroupFront {
     static func prepare(
         _ blocks: [Qwen35SparseMoeBlock], rows: Int, resident: inout Coefficients?,
         rowTiles: inout RowTiles?, accelTables: inout Qwen4ExpAccelFront.Tables?,
-        sharedBank: Qwen4ExpWideWindow.MatrixBank? = nil,
+        sharedTables: inout Qwen4ExpSettledShared.Tables?, sharedBank: Qwen4ExpWideWindow.MatrixBank? = nil,
         stock: ([MLXArray]) -> [MLXArray]
     ) {
         _ = drop(rows: rows)
@@ -1087,6 +1112,7 @@ enum Qwen4ExpWideGroupFront {
             }
         }
         if wins { accelerate(&l, blocks, rows: rows, banks: banks, tables: &accelTables, stock: stock) }
+        if wins { settle(&l, blocks, rows: rows, tables: &sharedTables) }
         if wins { lock.withLock { selected[rows] = l } }
         report(rows, "bit-exact \(wins ? "selected" : "slower")")
     }
@@ -1267,68 +1293,68 @@ enum Qwen4ExpWideGroupFront {
         report(rows, "matrix units: \(note)")
     }
 
-    /// The shared expert's gate and up on the matrix units, after the rest of the front is chosen: alone against the present pair on every
-    /// layer, then whole fronts against the one chosen so far, then a race of those two, one run behind the other as in a round.
-    static func settleShared(_ blocks: [Qwen35SparseMoeBlock], rows: Int, tables: inout Qwen4ExpSettledGateUp.Table?) {
-        guard Qwen4ExpSettledGateUp.enabled, Qwen4ExpSettledGateUp.widths.contains(rows), sharedPlace(rows: rows) == .first, !sharedLate,
-            let prior = served(rows: rows), let matrix = prior.matrix, prior.accel != nil else { return }
-        guard Qwen4ExpSettledGateUp.nearest else { return Qwen4ExpSettledGateUp.say("the matrix units do not round to nearest") }
+    /// The shared expert's product on the matrix units. Every layer is compared with the launch chosen so far, both outputs, bit for bit, on all
+    /// kinds of `Qwen4ExpSettledQ8.probes`; then each form is raced in the whole front, as in `accelerate`, against the best so far.
+    private static func settle(
+        _ l: inout Launches, _ blocks: [Qwen35SparseMoeBlock], rows: Int, tables: inout Qwen4ExpSettledShared.Tables?
+    ) {
+        typealias Settled = Qwen4ExpSettledShared
+        guard Settled.enabled, Settled.widths.contains(rows), let present = l.matrix else { return }
         let all = blocks.compactMap { bankInputs($0) }
-        let layers = blocks.compactMap { b -> [MLXArray]? in
-            guard let gate = Qwen4ExpSettledGateUp.checked(b.sharedExpert.gateProj, k: 2048, n: 512),
-                let up = Qwen4ExpSettledGateUp.checked(b.sharedExpert.upProj, k: 2048, n: 512) else { return nil }
-            return gate + up
-        }
-        guard all.count == blocks.count, layers.count == blocks.count else { return Qwen4ExpSettledGateUp.say("a layer has another shape or range") }
-        var note = "a launch failed"
+        guard all.count == blocks.count else { return }
+        var note = "error"
         let made = try? withError { fault -> Launches? in
-            if tables == nil { tables = try Qwen4ExpSettledGateUp.pack(layers) }
-            guard let table = tables else { note = "no room"; return nil }
+            if tables == nil { tables = try Settled.Tables.make(all.map { Array($0[0 ..< 6]) }, present.bank) }
             try fault.check()
-            guard let plan = try Qwen4ExpSettledGateUp.plan(
-                w: rows, fronts: all.map { Array($0[0 ..< 9]) }, tables: table, present: { a in matrix.apply(matrix.prep([a[0]]), a[0], a) })
-            else { note = "a layer differs"; return nil }
-            try fault.check()
-            var candidate = prior
-            candidate.matrix?.settled = plan
+            guard let tables else { note = "no table"; return nil }
+            let kinds = Qwen4ExpSettledQ8.probes(w: rows, Settled.shape), zero = MLXArray(Float(0)).asType(.bfloat16)
+            try checkedEval(kinds.map(\.x))
             let cases = (0 ..< 8).map { i in
-                frontInputs(all[(2 * i + 1) * all.count / 16], rows: rows, route: .uneven, seed: 0x4746_7800 + i, scale: 0.25)
+                frontInputs(all[(2 * i + 1) * all.count / 16], rows: rows, route: .uneven, seed: 0x4746_6A00 + i, scale: 0.25)
             }
-            for a in cases {
-                guard let want = run(prior, a), let got = run(candidate, a), try Qwen4ExpExpertFront.matches(want, got)
-                else { note = "a whole front differs"; return nil }
-            }
-            let zero = MLXArray(Float(0)).asType(.bfloat16)
-            var last: MLXArray?, calls = 0
-            let won = try Qwen4ExpSettledGateUp.mode == "force" || Qwen4ExpKernelChoice.preferAlternative(
-                "settled shared gate and up \(rows)", outputs: 5, timeGraphConstruction: false, trials: 24, cutoff: 0.993
-            ) { alt, i in
-                var a = cases[(calls / 6 * 3 + i) % cases.count]
-                calls += 1
-                if i > 0, let last {
-                    a[0] = a[0] + last
-                    a[13] = a[13] + last
+            var best = l, serving = "slower"
+            for tall in Settled.tileRows[rows] ?? [] {
+                guard let plan = Settled.makePlan(rows, tables, rows: tall) else { note = "no launch"; return nil }
+                var trial = best
+                trial.matrix?.settled = plan
+                guard let next = trial.matrix else { return nil }
+                for (i, bank) in all.enumerated() {
+                    var equal = [MLXArray]()
+                    for kind in kinds {
+                        let a = [kind.x] + bank
+                        guard let want = present.apply(kind.x, a), let got = next.apply(kind.x, a) else { note = "no output"; return nil }
+                        equal += zip(want, got).map(Qwen4ExpSettledQ8.alike)
+                    }
+                    try checkedEval(equal)
+                    if let j = equal.firstIndex(where: { !$0.item(Bool.self) }) {
+                        note = "layer \(i) differs on \(kinds[j / 2].name), \(plan.form)"
+                        return nil
+                    }
                 }
-                guard let out = run(alt ? candidate : prior, a) else { return [] }
-                last = out[2][0, 0] * zero
-                return out
+                try fault.check()
+                let incumbent = best
+                var last: MLXArray?, calls = 0
+                let won = try Qwen4ExpKernelChoice.preferAlternative(
+                    "settled shared gate/up \(plan.form) \(rows)", outputs: 5, timeGraphConstruction: false, trials: 16, cutoff: 0.99
+                ) { alt, i in
+                    var a = cases[(calls / 6 * 3 + i) % cases.count]
+                    calls += 1
+                    if i > 0, let last {
+                        a[0] = a[0] + last
+                        a[13] = a[13] + last
+                    }
+                    guard let out = run(alt ? trial : incumbent, a) else { return [] }
+                    last = out[2][0, 0] * zero
+                    return out
+                }
+                try fault.check()
+                if won { (best, serving) = (trial, "in \(plan.form), selected") }
             }
-            try fault.check()
-            note = "bit-exact on \(all.count) layers, \(won ? "selected" : "slower")"
-            return won ? candidate : nil
+            note = "bit-exact on \(all.count) layers, \(serving)"
+            return best
         }
-        if let made = made ?? nil { lock.withLock { selected[rows] = made } }
-        Qwen4ExpSettledGateUp.say("W=\(rows): \(note)")
-    }
-
-    /// Back to the present pair. True if that changed anything.
-    static func dropSettledShared(rows: Int) -> Bool {
-        lock.withLock {
-            guard selected[rows]?.matrix?.settled != nil else { return false }
-            selected[rows]?.matrix?.settled = nil
-            Qwen4ExpSettledGateUp.say("W=\(rows): dropped, a whole block differs")
-            return true
-        }
+        if let made { l = made }
+        report(rows, "shared expert on the matrix units: \(note)")
     }
 
     private static func report(_ rows: Int, _ text: String) {
