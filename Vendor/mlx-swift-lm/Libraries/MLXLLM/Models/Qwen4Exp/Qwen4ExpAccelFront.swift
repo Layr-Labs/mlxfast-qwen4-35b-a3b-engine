@@ -617,84 +617,84 @@ const uint e = tiles[2u * tile] & 255u, q0 = tiles[2u * tile + 1u] & 0xffffu, ow
 	/// `reopen`: a value (row to[1], column to[0]) whose place in the product is not the expected one. `settle`: what follows a word's bounds.
 	/// `counted`: the row factors are `countedRowsSource`'s.
 	private static func tileText(reopen: String, settle: String, counted: Bool = false) -> String { """
-        tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> L(const_cast<device bfloat*>(rounded) + q0 * uint(K), dextents<int32_t, 2>(K, MT));
-        tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> Y((device uchar*)const_cast<device uint*>(w_r + (e * 1024u + n0) * 256u), dextents<int32_t, 2>(K, NT));
-        constexpr auto desc = matmul2d_descriptor(MT, NT, 64, false, true, false, matmul2d_descriptor::mode::multiply);
-        matmul2d<desc, execution_simdgroups<SG>> op;
-        auto l0 = L.template slice<64, MT>(0, 0); auto y0 = Y.template slice<64, NT>(0, 0);
-        auto il = op.template get_destination_cooperative_tensor<decltype(l0), decltype(y0), float>();
-        constexpr uint C = uint(MT * NT) / uint(32 * SG);
-        #define HOLDS(T, i) (uint(i) < uint(T.get_capacity()) && T.is_valid_element(uint16_t(i)))
-        #define PLACED(T, i, m, n) (HOLDS(T, i) && uint(T.get_multidimensional_index(uint16_t(i))[0]) == uint(n) && uint(T.get_multidimensional_index(uint16_t(i))[1]) == uint(m))
-        #define REOPEN(i) { const auto to = il.get_multidimensional_index(uint16_t(i)); \(reopen) }
-        using Real = vec<float, VEC>;
-        using Word = vec<bfloat, VEC>;
-        using Flags = vec<bool, VEC>;
-        Real tot[C / VEC], run[C / VEC]; ushort mi[C / VEC], ni[C / VEC]; bool fits[C / VEC];
-        _Pragma("clang loop unroll(full)")
-        for (uint16_t c = 0; c < C / VEC; ++c) {
-          const auto at = il.get_multidimensional_index(uint16_t(VEC * c)); tot[c] = 0; run[c] = 0; ni[c] = ushort(at[0]); mi[c] = ushort(at[1]);
-          bool ok = (ni[c] & uint(VEC - 1)) == 0u;
-          _Pragma("clang loop unroll(full)")
-          for (uint16_t j = 0; j < VEC; ++j) ok = ok && PLACED(il, VEC * c + j, mi[c], ni[c] + j);
-          fits[c] = ok;
-        }
-        _Pragma("clang loop unroll(disable)")
-        for (int g = 0; g < K / 64; ++g) {
-          auto ls = L.template slice<64, MT>(g * 64, 0); auto ys = Y.template slice<64, NT>(g * 64, 0);
-          op.run(ls, ys, il);
-          _Pragma("clang loop unroll(full)")
-          for (uint16_t c = 0; c < C / VEC; ++c) {
-            const uint n = n0 + ni[c], at = ((e * 32u + (n >> 5u)) * 32u + uint(g)) * 64u + (n & 31u);
-            const Real sv = Real(*(const device Word*)(coef + at)), bv = Real(*(const device Word*)(coef + at + 32u));
-            const float2 gx = ((const device float2*)grp)[(q0 + mi[c]) * 32u + uint(g)];
-            // s sum(rounded * (c - 8)) + (b + 8 s) sum(x). Counted: s sum(x c) + b sum(x).
-            Real dot;
-            _Pragma("clang loop unroll(full)")
-            for (uint16_t j = 0; j < VEC; ++j) dot[j] = il[VEC * c + j];
-            \(counted ? """
-              // |t|: its own rounding and three levels of the closing tree, over sums of whole groups; the last level is |tot|, added below.
-              const Real t = fma(dot, sv, gx.x * bv);
-              tot[c] += t;
-              run[c] += fma(abs(t), 4.0f, abs(tot[c]));
-              """ : """
-              const Real dg = dot + gx.y;
-              const Real t = fma(dg, sv, gx.x * fma(sv, 8.0f, bv));
-              tot[c] += t;
-              run[c] += fma(abs(t), 6.0f, abs(tot[c]));
-              """)
-          }
-        }
-        // The rest of the allowance: sum over the groups of row factor * column factor, all non-negative and rounded up; the 2^-6 covers its own rounding.
-        tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> P(const_cast<device bfloat*>(lim) + q0 * 96u, dextents<int32_t, 2>(96, MT));
-        tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> Z(const_cast<device bfloat*>(caps) + (e * 1024u + n0) * 96u, dextents<int32_t, 2>(96, NT));
-        constexpr auto small = matmul2d_descriptor(MT, NT, 96, false, true, false, matmul2d_descriptor::mode::multiply);
-        matmul2d<small, execution_simdgroups<SG>> bop;
-        auto ps = P.template slice<96, MT>(0, 0); auto zs = Z.template slice<96, NT>(0, 0);
-        auto ib = bop.template get_destination_cooperative_tensor<decltype(ps), decltype(zs), float>();
-        bop.run(ps, zs, ib);
-        _Pragma("clang loop unroll(full)")
-        for (uint16_t c = 0; c < C / VEC; ++c) {
-          bool ok = fits[c];
-          _Pragma("clang loop unroll(full)")
-          for (uint16_t j = 0; j < VEC; ++j) ok = ok && PLACED(ib, VEC * c + j, mi[c], ni[c] + j);
-          if (!ok) {
-            for (uint16_t j = 0; j < VEC; ++j) if (HOLDS(il, VEC * c + j)) REOPEN(VEC * c + j)
-            continue;
-          }
-          if (uint(mi[c]) >= own) continue;
-          const uint q = q0 + mi[c], n = n0 + ni[c];
-          Real allowance;
-          _Pragma("clang loop unroll(full)")
-          for (uint16_t j = 0; j < VEC; ++j) allowance[j] = ib[VEC * c + j];
-          const Real d = ((1.0f + 0x1p-6f) * 0x1p-24f) * (run[c] + abs(tot[c]) + allowance);
-          const Word a = Word(tot[c] - d), b = Word(tot[c] + d);
-          *(device Word*)(y1 + q * 1024u + n) = a;
-          const Flags same = a == b && isfinite(d) && isfinite(a) && abs(tot[c]) > 0x1p-60f;
-          \(settle)
-        }
-        for (uint i = C; i < uint(il.get_capacity()); ++i) if (HOLDS(il, i)) REOPEN(i)
-        """ }
+		tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> L(const_cast<device bfloat*>(rounded) + q0 * uint(K), dextents<int32_t, 2>(K, MT));
+		tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> Y((device uchar*)const_cast<device uint*>(w_r + (e * 1024u + n0) * 256u), dextents<int32_t, 2>(K, NT));
+		constexpr auto desc = matmul2d_descriptor(MT, NT, 64, false, true, false, matmul2d_descriptor::mode::multiply);
+		matmul2d<desc, execution_simdgroups<SG>> op;
+		auto l0 = L.template slice<64, MT>(0, 0); auto y0 = Y.template slice<64, NT>(0, 0);
+		auto il = op.template get_destination_cooperative_tensor<decltype(l0), decltype(y0), float>();
+		constexpr uint C = uint(MT * NT) / uint(32 * SG);
+		#define HOLDS(T, i) (uint(i) < uint(T.get_capacity()) && T.is_valid_element(uint16_t(i)))
+		#define PLACED(T, i, m, n) (HOLDS(T, i) && uint(T.get_multidimensional_index(uint16_t(i))[0]) == uint(n) && uint(T.get_multidimensional_index(uint16_t(i))[1]) == uint(m))
+		#define REOPEN(i) { const auto to = il.get_multidimensional_index(uint16_t(i)); \(reopen) }
+		using Real = vec<float, VEC>;
+		using Word = vec<bfloat, VEC>;
+		using Flags = vec<bool, VEC>;
+		Real tot[C / VEC], run[C / VEC]; ushort mi[C / VEC], ni[C / VEC]; bool fits[C / VEC];
+		_Pragma("clang loop unroll(full)")
+		for (uint16_t c = 0; c < C / VEC; ++c) {
+		  const auto at = il.get_multidimensional_index(uint16_t(VEC * c)); tot[c] = 0; run[c] = 0; ni[c] = ushort(at[0]); mi[c] = ushort(at[1]);
+		  bool ok = (ni[c] & uint(VEC - 1)) == 0u;
+		  _Pragma("clang loop unroll(full)")
+		  for (uint16_t j = 0; j < VEC; ++j) ok = ok && PLACED(il, VEC * c + j, mi[c], ni[c] + j);
+		  fits[c] = ok;
+		}
+		_Pragma("clang loop unroll(disable)")
+		for (int g = 0; g < K / 64; ++g) {
+		  auto ls = L.template slice<64, MT>(g * 64, 0); auto ys = Y.template slice<64, NT>(g * 64, 0);
+		  op.run(ls, ys, il);
+		  _Pragma("clang loop unroll(full)")
+		  for (uint16_t c = 0; c < C / VEC; ++c) {
+		    const uint n = n0 + ni[c], at = ((e * 32u + (n >> 5u)) * 32u + uint(g)) * 64u + (n & 31u);
+		    const Real sv = Real(*(const device Word*)(coef + at)), bv = Real(*(const device Word*)(coef + at + 32u));
+		    const float2 gx = ((const device float2*)grp)[(q0 + mi[c]) * 32u + uint(g)];
+		    // s sum(rounded * (c - 8)) + (b + 8 s) sum(x). Counted: s sum(x c) + b sum(x).
+		    Real dot;
+		    _Pragma("clang loop unroll(full)")
+		    for (uint16_t j = 0; j < VEC; ++j) dot[j] = il[VEC * c + j];
+		    \(counted ? """
+		      // |t|: its own rounding and three levels of the closing tree, over sums of whole groups; the last level is |tot|, added below.
+		      const Real t = fma(dot, sv, gx.x * bv);
+		      tot[c] += t;
+		      run[c] += fma(abs(t), 4.0f, abs(tot[c]));
+		      """ : """
+		      const Real dg = dot + gx.y;
+		      const Real t = fma(dg, sv, gx.x * fma(sv, 8.0f, bv));
+		      tot[c] += t;
+		      run[c] += fma(abs(t), 6.0f, abs(tot[c]));
+		      """)
+		  }
+		}
+		// The rest of the allowance: sum over the groups of row factor * column factor, all non-negative and rounded up; the 2^-6 covers its own rounding.
+		tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> P(const_cast<device bfloat*>(lim) + q0 * 96u, dextents<int32_t, 2>(96, MT));
+		tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> Z(const_cast<device bfloat*>(caps) + (e * 1024u + n0) * 96u, dextents<int32_t, 2>(96, NT));
+		constexpr auto small = matmul2d_descriptor(MT, NT, 96, false, true, false, matmul2d_descriptor::mode::multiply);
+		matmul2d<small, execution_simdgroups<SG>> bop;
+		auto ps = P.template slice<96, MT>(0, 0); auto zs = Z.template slice<96, NT>(0, 0);
+		auto ib = bop.template get_destination_cooperative_tensor<decltype(ps), decltype(zs), float>();
+		bop.run(ps, zs, ib);
+		_Pragma("clang loop unroll(full)")
+		for (uint16_t c = 0; c < C / VEC; ++c) {
+		  bool ok = fits[c];
+		  _Pragma("clang loop unroll(full)")
+		  for (uint16_t j = 0; j < VEC; ++j) ok = ok && PLACED(ib, VEC * c + j, mi[c], ni[c] + j);
+		  if (!ok) {
+		    for (uint16_t j = 0; j < VEC; ++j) if (HOLDS(il, VEC * c + j)) REOPEN(VEC * c + j)
+		    continue;
+		  }
+		  if (uint(mi[c]) >= own) continue;
+		  const uint q = q0 + mi[c], n = n0 + ni[c];
+		  Real allowance;
+		  _Pragma("clang loop unroll(full)")
+		  for (uint16_t j = 0; j < VEC; ++j) allowance[j] = ib[VEC * c + j];
+		  const Real d = ((1.0f + 0x1p-6f) * 0x1p-24f) * (run[c] + abs(tot[c]) + allowance);
+		  const Word a = Word(tot[c] - d), b = Word(tot[c] + d);
+		  *(device Word*)(y1 + q * 1024u + n) = a;
+		  const Flags same = a == b && isfinite(d) && isfinite(a) && abs(tot[c]) > 0x1p-60f;
+		  \(settle)
+		}
+		for (uint i = C; i < uint(il.get_capacity()); ++i) if (HOLDS(il, i)) REOPEN(i)
+		""" }
 	private static let tileKernel = MLXFast.metalKernel(
 		name: "qwen4_accel_front_tile", inputNames: ["rounded", "grp", "lim", "w_r", "coef", "caps", "tiles", "tile_count"],
 		outputNames: ["y1", "mask"], source: tileSource, header: header, ensureRowContiguous: true)
@@ -857,36 +857,54 @@ const uint q = pl & 0xffffu, first = ((pl >> 16) & 255u) * 1024u + block * 32u;
 	/// which `Counted` tests against the sums themselves, counts it.
 	private static func countedRowsHold(_ count: Int) -> Bool {
 		let m = 16, x = Qwen4ExpAccelTail.Counted.hardRows(4 * m)
-		var picks = [UInt32](repeating: 0, count: 8 * m)
-		for row in 0 ..< m { picks[8 * row] = UInt32(row) | 0x8000_0000 }
-		let rows: MLXArray = x.reshaped([m, 2048]), picked = MLXArray(picks)
-		let shapes: [[Int]] = [[m, 2048], [m, 32, 2], [m, 96], [m]], types: [DType] = [.bfloat16, .float32, .bfloat16, .uint32]
 		return (try? withError { fault -> Bool in
-			let out: [MLXArray] = closingKernels[count].0(
-				[rows, picked], grid: (128 * m, 1, 1), threadGroup: (128, 1, 1), outputShapes: shapes, outputDTypes: types)
+			// Typed in parts: as one expression some compilers give up on it.
+			var places = [UInt32](repeating: 0, count: 8 * m)
+			for i in 0 ..< m { places[8 * i] = UInt32(i) | UInt32(0x8000_0000) }
+			let inputs: [MLXArray] = [x.reshaped([m, 2048]), MLXArray(places)]
+			let shapes: [[Int]] = [[m, 2048], [m, 32, 2], [m, 96], [m]]
+			let types: [DType] = [.bfloat16, .float32, .bfloat16, .uint32]
+			let rowsKernel: MLXFast.MLXFastKernel = closingKernels[count].0
+			let out: [MLXArray] = rowsKernel(inputs, grid: (128 * m, 1, 1), threadGroup: (128, 1, 1), outputShapes: shapes, outputDTypes: types)
 			let tail = Qwen4ExpAccelTail.Counted.rows(x, 4 * m, count)
 			guard out.count == 4, tail.count == 3 else { return false }
-			let floats = [x.asType(.float32), out[1], out[2].asType(.float32), tail[1]]
+			let floats: [MLXArray] = [x.asType(.float32), out[1], out[2].asType(.float32), tail[1]]
 			try checkedEval(floats)
 			try fault.check()
-			let v = floats.map { $0.asArray(Float.self) }
+			let v: [[Float]] = floats.map { $0.asArray(Float.self) }
 			for g in 0 ..< 32 * m {
-				let a = v[0][g * 64 ..< g * 64 + 64].map(Double.init), total = v[1][g * 2], at = g / 32 * 96 + g % 32
+				let first: Int = g * 64
+				let a: [Double] = v[0][first ..< first + 64].map { Double($0) }
+				let total: Float = v[1][g * 2]
+				let at: Int = (g / 32) * 96 + g % 32
 				func no(_ test: String, _ have: Float, _ want: Double) -> Bool { Qwen4ExpAccelTail.Counted.no("the front's \(test) \(count)", g, have, want) }
 				guard total.isNaN == v[3][g * 4 + 1].isNaN else { return no("range", total, 0) }
 				if total.isNaN { continue }
-				let norm = a.reduce(0, { $0 + $1 * $1 }).squareRoot() * Double(8 - count - max(g % 32 / 8, 1)), sum = a.reduce(0, +), size = a.reduce(0, { $0 + abs($1) })
+				var squares: Double = 0, sum: Double = 0, size: Double = 0
+				for y in a { squares += y * y; sum += y; size += abs(y) }
+				let steps: Int = 8 - count - max((g % 32) / 8, 1)
+				let norm: Double = squares.squareRoot() * Double(steps)
 				var bias = 0.0
 				for lane in 0 ..< 4 {
 					var s: Float = 0
-					for c in stride(from: g * 64 + lane * 16, to: g * 64 + lane * 16 + 16, by: 4) { s += ((v[0][c] + v[0][c + 1]) + v[0][c + 2]) + v[0][c + 3] }
-					let size = Double(abs(s))
-					bias += (count == 1 ? size : 0) + (s.bitPattern & 255 != 0 ? size : 0)
+					for k in 0 ..< 4 {
+						let c: Int = first + lane * 16 + k * 4
+						let two: Float = v[0][c] + v[0][c + 1]
+						let three: Float = two + v[0][c + 2]
+						s += three + v[0][c + 3]
+					}
+					let part = Double(abs(s))
+					let own: Double = count == 1 ? part : 0
+					let step: Double = s.bitPattern & 255 != 0 ? part : 0
+					bias += own + step
 				}
-				guard Double(v[2][at]) >= norm - 0x1p-100 else { return no("norm", v[2][at], norm) }
-				guard v[2][at + 32] * 16 >= v[3][g * 4] * 0.996 else { return no("sums' loss", v[2][at + 32] * 16, Double(v[3][g * 4])) }
-				guard Double(v[2][at + 64]) >= bias - 0x1p-100 else { return no("bias", v[2][at + 64], bias) }
-				guard abs(Double(total) - sum) <= 0x1p-18 * size + 0x1p-100 else { return no("sum", total, sum) }
+				let least: Double = 0x1p-100
+				guard Double(v[2][at]) >= norm - least else { return no("norm", v[2][at], norm) }
+				let loss: Float = v[2][at + 32] * 16, wanted: Float = v[3][g * 4]
+				guard loss >= wanted * 0.996 else { return no("sums' loss", loss, Double(wanted)) }
+				guard Double(v[2][at + 64]) >= bias - least else { return no("bias", v[2][at + 64], bias) }
+				let apart: Double = abs(Double(total) - sum), room: Double = 0x1p-18 * size + least
+				guard apart <= room else { return no("sum", total, sum) }
 			}
 			return true
 		}) ?? false
@@ -912,82 +930,89 @@ const uint q = pl & 0xffffu, first = ((pl >> 16) & 255u) * 1024u + block * 32u;
 		return next
 	}
 
-	private static let closingKernels = (0 ... 2).map { count in (MLXFast.metalKernel(
-		name: "qwen4_accel_front_rows_tokens" + Qwen4ExpAccelTail.names[count], inputNames: ["x", "place"], outputNames: ["rounded", "grp", "lim", "token"],
-		source: (count > 0 ? countedRowsSource : rowsSource) + "\n" + """
+	private static let closingKernels: [(MLXFast.MLXFastKernel, MLXFast.MLXFastKernel)] = [closingPair(0), closingPair(1), closingPair(2)]
+	private static func closingPair(_ count: Int) -> (MLXFast.MLXFastKernel, MLXFast.MLXFastKernel) {
+		let tokens: String = """
 // The token of each of its slots on a tile.
 if (step == 0u && lane < 8u) { const uint pl = place[m * 8u + lane]; if ((pl >> 31) != 0u) token[pl & 0xffffu] = m; }
-""",
-		header: header + "\n#define SIDES \(sides)\n#define COUNTED \(count)\n", ensureRowContiguous: true), closingTile(count)) }
+"""
+		let rows: String = count > 0 ? countedRowsSource : rowsSource
+		let text: String = rows + "\n" + tokens
+		let top: String = header + "\n#define SIDES \(sides)\n#define COUNTED \(count)\n"
+		let name: String = "qwen4_accel_front_rows_tokens" + Qwen4ExpAccelTail.names[count]
+		let rowsKernel: MLXFast.MLXFastKernel = MLXFast.metalKernel(
+			name: name, inputNames: ["x", "place"], outputNames: ["rounded", "grp", "lim", "token"], source: text, header: top, ensureRowContiguous: true)
+		return (rowsKernel, closingTile(count))
+	}
 
 	private static func closingTileHeader(_ count: Int) -> String { header + "\n#define COUNTED \(count)\n" + """
-        // open: two words for each row, a bit a column; behind them the count of the rows taken.
-        template<int VEC, int MT, int NT, int K, int SG>
-        inline void front_tile_bounds(
-            const device bfloat* rounded, const device float2* grp, const device bfloat* lim,
-            const device uint* w_r, const device ushort* coef, const device bfloat* caps, device bfloat* y1,
-            uint e, uint q0, uint own, uint n0, threadgroup atomic_uint* open) {
-          \(tileText(
-            reopen: "if (uint(to[1]) < own) atomic_fetch_or_explicit(&open[2u * uint(to[1]) + (uint(to[0]) >> 5u)], ((1u << VEC) - 1u) << (uint(to[0]) & 31u & ~uint(VEC - 1)), memory_order_relaxed);",
-            settle: """
-                uint bits = 0;
-                _Pragma("clang loop unroll(full)")
-                for (uint16_t j = 0; j < VEC; ++j) bits |= same[j] ? 0u : (1u << j);
-                if (bits != 0u) atomic_fetch_or_explicit(&open[2u * uint(mi[c]) + (uint(ni[c]) >> 5u)], bits << (uint(ni[c]) & 31u), memory_order_relaxed);
-              """, counted: count > 0))
-        #undef REOPEN
-        #undef PLACED
-        #undef HOLDS
-        }
-        // The open values in the present kernel's order: four products, the fours, the steps, 32 lanes. A SIMD group takes a row at a time.
-        inline void front_tile_close(
-            const device bfloat* xs, const device float* sums, const device uint* w_r, const device bfloat* s_r, const device bfloat* b_r,
-            const device uint* token, device bfloat* y1, uint e, uint q0, uint own, uint n0, threadgroup atomic_uint* open, uint lane) {
-          while (true) {
-            const uint m = simd_broadcast(lane == 0u ? atomic_fetch_add_explicit(&open[64], 1u, memory_order_relaxed) : 0u, 0);
-            if (m >= own) break;
-            const uint2 marked = uint2(atomic_load_explicit(&open[2u * m], memory_order_relaxed), atomic_load_explicit(&open[2u * m + 1u], memory_order_relaxed));
-            if ((marked.x | marked.y) == 0u) continue;
-            const uint t = token[q0 + m];
-            bfloat4 xv[16]; float sum[4];
-            _Pragma("clang loop unroll(full)")
-            for (uint k = 0; k < 4u; ++k) {
-              _Pragma("clang loop unroll(full)")
-              for (uint h = 0; h < 4u; ++h) xv[k * 4u + h] = ((const device bfloat4*)(xs + t * 2048u + k * 512u + lane * 16u))[h];
-              sum[k] = sums[t * 128u + k * 32u + lane];
-            }
-            for (uint h = 0; h < 2u; ++h) {
-              uint bits = marked[h];
-              while (bits != 0u) {
-                const uint n = n0 + h * 32u + ctz(bits), row = e * 1024u + n; bits &= bits - 1u;
-                float acc = 0.0f;
-                _Pragma("clang loop unroll(full)")
-                for (uint k = 0; k < 4u; ++k) {
-                  const uint2 pw = *(const device uint2*)(w_r + row * 256u + k * 64u + lane * 2u);
-                  float fours = 0.0f;
-                  _Pragma("clang loop unroll(full)")
-                  for (uint j = 0; j < 2u; ++j) {
-                    const ushort2 pair = as_type<ushort2>(pw[j]);
-                    const ushort4 lo = ushort4(pair.x) & ushort4(15, 240, 3840, 61440), hi = ushort4(pair.y) & ushort4(15, 240, 3840, 61440);
-                    const float4 c0 = float4(half4(lo)), c1 = float4(half4(hi)), x0 = float4(xv[k * 4u + j * 2u]), x1 = float4(xv[k * 4u + j * 2u + 1u]);
-                    fours += (x0.x * c0.x + x0.y * c0.y + x0.z * c0.z + x0.w * c0.w);
-                    fours += (x1.x * c1.x + x1.y * c1.y + x1.z * c1.z + x1.w * c1.w);
-                  }
-                  const float sc = float(s_r[row * 32u + k * 8u + (lane >> 2u)]), bi = float(b_r[row * 32u + k * 8u + (lane >> 2u)]);
-        #if COUNTED == 2
-                  acc += fma(sc, fours, sum[k] * bi);
-        #else
-                  acc += sc * fours + sum[k] * bi;
-        #endif
-                }
-                acc += simd_shuffle_xor(acc, 1); acc += simd_shuffle_xor(acc, 2); acc += simd_shuffle_xor(acc, 4);
-                acc += simd_shuffle_xor(acc, 8); acc += simd_shuffle_xor(acc, 16);
-                if (lane == 0u) y1[(q0 + m) * 1024u + n] = bfloat(acc);
-              }
-            }
-          }
-        }
-        """ }
+		// open: two words for each row, a bit a column; behind them the count of the rows taken.
+		template<int VEC, int MT, int NT, int K, int SG>
+		inline void front_tile_bounds(
+		    const device bfloat* rounded, const device float2* grp, const device bfloat* lim,
+		    const device uint* w_r, const device ushort* coef, const device bfloat* caps, device bfloat* y1,
+		    uint e, uint q0, uint own, uint n0, threadgroup atomic_uint* open) {
+		  \(tileText(
+		    reopen: "if (uint(to[1]) < own) atomic_fetch_or_explicit(&open[2u * uint(to[1]) + (uint(to[0]) >> 5u)], ((1u << VEC) - 1u) << (uint(to[0]) & 31u & ~uint(VEC - 1)), memory_order_relaxed);",
+		    settle: """
+		        uint bits = 0;
+		        _Pragma("clang loop unroll(full)")
+		        for (uint16_t j = 0; j < VEC; ++j) bits |= same[j] ? 0u : (1u << j);
+		        if (bits != 0u) atomic_fetch_or_explicit(&open[2u * uint(mi[c]) + (uint(ni[c]) >> 5u)], bits << (uint(ni[c]) & 31u), memory_order_relaxed);
+		      """, counted: count > 0))
+		#undef REOPEN
+		#undef PLACED
+		#undef HOLDS
+		}
+		// The open values in the present kernel's order: four products, the fours, the steps, 32 lanes. A SIMD group takes a row at a time.
+		inline void front_tile_close(
+		    const device bfloat* xs, const device float* sums, const device uint* w_r, const device bfloat* s_r, const device bfloat* b_r,
+		    const device uint* token, device bfloat* y1, uint e, uint q0, uint own, uint n0, threadgroup atomic_uint* open, uint lane) {
+		  while (true) {
+		    const uint m = simd_broadcast(lane == 0u ? atomic_fetch_add_explicit(&open[64], 1u, memory_order_relaxed) : 0u, 0);
+		    if (m >= own) break;
+		    const uint2 marked = uint2(atomic_load_explicit(&open[2u * m], memory_order_relaxed), atomic_load_explicit(&open[2u * m + 1u], memory_order_relaxed));
+		    if ((marked.x | marked.y) == 0u) continue;
+		    const uint t = token[q0 + m];
+		    bfloat4 xv[16]; float sum[4];
+		    _Pragma("clang loop unroll(full)")
+		    for (uint k = 0; k < 4u; ++k) {
+		      _Pragma("clang loop unroll(full)")
+		      for (uint h = 0; h < 4u; ++h) xv[k * 4u + h] = ((const device bfloat4*)(xs + t * 2048u + k * 512u + lane * 16u))[h];
+		      sum[k] = sums[t * 128u + k * 32u + lane];
+		    }
+		    for (uint h = 0; h < 2u; ++h) {
+		      uint bits = marked[h];
+		      while (bits != 0u) {
+		        const uint n = n0 + h * 32u + ctz(bits), row = e * 1024u + n; bits &= bits - 1u;
+		        float acc = 0.0f;
+		        _Pragma("clang loop unroll(full)")
+		        for (uint k = 0; k < 4u; ++k) {
+		          const uint2 pw = *(const device uint2*)(w_r + row * 256u + k * 64u + lane * 2u);
+		          float fours = 0.0f;
+		          _Pragma("clang loop unroll(full)")
+		          for (uint j = 0; j < 2u; ++j) {
+		            const ushort2 pair = as_type<ushort2>(pw[j]);
+		            const ushort4 lo = ushort4(pair.x) & ushort4(15, 240, 3840, 61440), hi = ushort4(pair.y) & ushort4(15, 240, 3840, 61440);
+		            const float4 c0 = float4(half4(lo)), c1 = float4(half4(hi)), x0 = float4(xv[k * 4u + j * 2u]), x1 = float4(xv[k * 4u + j * 2u + 1u]);
+		            fours += (x0.x * c0.x + x0.y * c0.y + x0.z * c0.z + x0.w * c0.w);
+		            fours += (x1.x * c1.x + x1.y * c1.y + x1.z * c1.z + x1.w * c1.w);
+		          }
+		          const float sc = float(s_r[row * 32u + k * 8u + (lane >> 2u)]), bi = float(b_r[row * 32u + k * 8u + (lane >> 2u)]);
+		#if COUNTED == 2
+		          acc += fma(sc, fours, sum[k] * bi);
+		#else
+		          acc += sc * fours + sum[k] * bi;
+		#endif
+		        }
+		        acc += simd_shuffle_xor(acc, 1); acc += simd_shuffle_xor(acc, 2); acc += simd_shuffle_xor(acc, 4);
+		        acc += simd_shuffle_xor(acc, 8); acc += simd_shuffle_xor(acc, 16);
+		        if (lane == 0u) y1[(q0 + m) * 1024u + n] = bfloat(acc);
+		      }
+		    }
+		  }
+		}
+		""" }
 
 	private static func closingTile(_ count: Int) -> MLXFast.MLXFastKernel { MLXFast.metalKernel(
 		name: "qwen4_accel_front_tile_closing" + Qwen4ExpAccelTail.names[count],

@@ -553,8 +553,11 @@ enum Qwen4ExpSettledQ8 {
 	/// For `Qwen4ExpFirstUse`: every launch that serves, once on every layer, so that a request is not the first to read a layer's tables
 	/// since the load checks. One layer at a time, so that the next one takes its buffers. Returns the last layer's results.
 	static func firstUse() -> [MLXArray] {
-		lock.withLock { states }.values.flatMap { now in
-			(Array(now.plans.values) + Array(now.absorbing.values) + Array(now.gates.values)).flatMap { plan -> [MLXArray] in
+		lock.withLock { states }.values.flatMap { now -> [MLXArray] in
+			var plans: [Plan] = Array(now.plans.values)
+			plans.append(contentsOf: now.absorbing.values)
+			plans.append(contentsOf: now.gates.values)
+			return plans.flatMap { plan -> [MLXArray] in
 				let x = MLXRandom.normal([1, plan.w, plan.shape.k], key: MLXRandom.key(UInt64(0x5351_4000 + plan.w))).asType(.bfloat16)
 				var last = [MLXArray]()
 				for layer in now.layers.values {
