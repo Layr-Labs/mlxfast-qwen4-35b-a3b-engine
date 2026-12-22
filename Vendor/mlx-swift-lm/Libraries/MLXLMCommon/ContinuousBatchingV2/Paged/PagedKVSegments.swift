@@ -314,21 +314,7 @@ final class PagedKVSegment {
             return array
         }
         let bound = try layout.allocationBytes(forSegment: index)
-        var ready: PagedKVSegmentBacking?
-        if prefilled != nil {
-            ready = try? PagedKVSegmentBacking(storage, allocationBound: bound)
-        }
-        if prefilled != nil, ready == nil, PagedKVPool.stepperFillAfter > 0 {
-            // A fill encoded behind other work may have signalled only just now,
-            // with its completion handler still holding a reference. Give that
-            // handler a moment before draining the submissions queued behind it.
-            let limit = DispatchTime.now().uptimeNanoseconds + 300_000
-            while ready == nil, DispatchTime.now().uptimeNanoseconds < limit {
-                sched_yield()
-                ready = try? PagedKVSegmentBacking(storage, allocationBound: bound)
-            }
-        }
-        if let ready {
+        if prefilled != nil, let ready = try? PagedKVSegmentBacking(storage, allocationBound: bound) {
             self.backing = ready
         } else {
             if prefilled != nil { allocationStream.stream.synchronize() }

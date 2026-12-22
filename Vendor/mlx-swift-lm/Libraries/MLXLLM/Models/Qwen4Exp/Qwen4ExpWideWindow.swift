@@ -1401,15 +1401,15 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
         return Qwen4ExpAccelQ8.apart(q, qb, x, k: k, n: n, checking: checking)
     }
 
-    /// `packed`: x in the fragment layout, already made for the KVI (`widePacked`). `made`: as in `Qwen4ExpSettledQ8.serve`.
+    /// `packed`: x in the fragment layout, already made for the KVI (`widePacked`).
     static func applyWideQ8(
-        _ linear: Linear, _ x: MLXArray, plain: Bool, sums: MLXArray? = nil, packed: [MLXArray]? = nil, made: [MLXArray] = []
+        _ linear: Linear, _ x: MLXArray, plain: Bool, sums: MLXArray? = nil, packed: [MLXArray]? = nil
     ) -> MLXArray? {
         let w = x.dim(1)
         guard plain, w >= 24, w % 8 == 0, x.dtype == .bfloat16,
             let (q, qb, k, n) = asQ8(linear) else { return nil }
         // Chosen last, against whatever the rest of this function serves.
-        if let y = Qwen4ExpSettledQ8.serve(q, qb, x, k: k, n: n, made: made) { return y }
+        if let y = Qwen4ExpSettledQ8.serve(q, qb, x, k: k, n: n) { return y }
         if let y = Qwen4ExpAccelQ8.serve(q, qb, x, k: k, n: n) { return y }
         // A checked fragment plan serves first (`prepareDirectFragments`);
         // any miss falls through to the projection it was checked against.
@@ -3497,25 +3497,14 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
             }
         }
         for w in [8] + eligible { _ = timeWidth(w) }
-        // A width counts with its fastest pass, so one disturbed pass cannot
-        // change which widths open.
-        let passCount = 6, passStart = DispatchTime.now().uptimeNanoseconds
-        var passes = [Int: [Double]]()
-        for it in 0 ..< passCount {
-            for w in (it % 2 == 0 ? [8] + eligible : eligible + [8]) { passes[w, default: []].append(timeWidth(w)) }
+        var tot = [Int: Double]()
+        for it in 0 ..< 2 {
+            for w in (it % 2 == 0 ? [8] + eligible : eligible + [8]) { tot[w, default: 0] += timeWidth(w) }
         }
-        let passMs = Double(DispatchTime.now().uptimeNanoseconds - passStart) / 1e6
-        func cost(_ w: Int) -> Double { (passes[w]?.min() ?? 0) + (sdpaAdd[w] ?? 0) }
-        let spread = ([8] + eligible).map { w -> String in
-            let t = (passes[w] ?? []).sorted()
-            return String(format: "W=%d %.3f/%.3f", w, t.first ?? 0, t.isEmpty ? 0 : t[t.count / 2])
-        }.joined(separator: ", ")
-        FileHandle.standardError.write(Data((String(format: "[qwen4-wide-race] %d passes, fastest/median ms without attention: ", passCount)
-            + spread + String(format: "; %.0f ms\n", passMs)).utf8))
-        let w8PerTok = cost(8) / 8.0
+        let w8PerTok = ((tot[8] ?? 0) * 0.5 + (sdpaAdd[8] ?? 0)) / 8.0
         var passed = Set<Int>()
         for w in eligible {
-            let wPerTok = cost(w) / Double(w)
+            let wPerTok = ((tot[w] ?? 0) * 0.5 + (sdpaAdd[w] ?? 0)) / Double(w)
             let ratio = w8PerTok > 0 ? wPerTok / w8PerTok : 9.9
             let ok = ratio < raceCutoff
             if ok { passed.insert(w) }
@@ -3550,6 +3539,7 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
         // device. Compare at the same total row count, including SDPA.
         if passed.contains(128) {
             let split = passed.contains(24) && passed.contains(104) ? [24, 104] : [32, 96]
+            func cost(_ w: Int) -> Double { (tot[w] ?? 0) * 0.5 + (sdpaAdd[w] ?? 0) }
             let base = split.reduce(0.0) { $0 + cost($1) }
             let ratio = base > 0 ? cost(128) / base : 9.9
             if !split.allSatisfy({ passed.contains($0) }) || !(ratio > 0 && ratio < 0.955) {
@@ -3582,9 +3572,9 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
         return w
     }
 
-    static func experts(_ layer: Qwen4ExpDecoderLayer, _ x: MLXArray) -> MLXArray? {
+    static func experts(_ layer: Qwen4ExpDecoderLayer, _ x: MLXArray, sink: Qwen4ExpSettledQ8.Sink? = nil) -> MLXArray? {
         guard CBv2CopiedWide.widths.contains(rows), x.shape == [1, rows, 2048] else { return nil }
-        return layer.wideExperts.run(layer.mlp, contiguous(x))?.first
+        return layer.wideExperts.run(layer.mlp, contiguous(x), sink: sink)?.first
     }
 }
 
@@ -3616,8 +3606,9 @@ enum Qwen4ExpWidePrewarm {
         (49152, 0, 1), (32768, 0, 1), (24704, 0, 1), (24576, 0, 1), (16384, 9, 1), (16384, 0, 7),
         (8192, 0, 1), (4096, 0, 4), (1024, 0, 3),
     ]
-    /// From `a389043d` (Meganpark980320). What the first 5 ms of a round of 128 rows allocated all the same, in the order of need. The sizes
-    /// follow from the row count. They come before the others and have room of their own. `DARKBLOOM_QWEN4_WIDE_PREWARM_FIRST=0`: without them.
+    /// What the first 5 ms of a round of 128 rows allocated all the same, in the order of need: 1.5 ms of the host's time. The sizes follow from
+    /// the row count. They come before the others and have room of their own. (At 104 rows, behind an opening, the same cost more than it saved.)
+    /// `DARKBLOOM_QWEN4_WIDE_PREWARM_FIRST=0`: without them.
     private static let firstNeeded = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_PREWARM_FIRST")
     static let first: [Int: [(bytes: Int, count: Int)]] = [
         128: [

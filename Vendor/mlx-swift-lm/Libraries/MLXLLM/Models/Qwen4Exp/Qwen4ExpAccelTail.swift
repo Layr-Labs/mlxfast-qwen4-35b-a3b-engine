@@ -7,8 +7,8 @@
 //
 // `DARKBLOOM_QWEN4_WIDE_TAIL_ACCEL=0` turns it off.
 //
-//   rows:  xr bf16 [S, 512], place -> rounded bf16 [S + 32, 512], grp f32 [S + 32, 8, 4], by place
-//   main:  rounded, grp, w_r, sb_r, code, scores, xr, slots, jobs2, slots2, count2, tiles32, tiles16, tile_count
+//   rows:  xr bf16 [S, 512], place, norms -> rounded bf16 [S + 32, 512], grp f32 [S + 32, 8, 4], by place
+//   main:  rounded, grp, w_r, sb_r, code (only without the short bound), scores, xr, slots, jobs2, slots2, count2, tiles32, tiles16, tile_count
 //          -> yp bf16 [S, 2048], by slot, times the slot's score
 import Foundation
 import MLX
@@ -28,15 +28,23 @@ enum Qwen4ExpAccelTail {
     /// result. Fewer values have to be computed again. `DARKBLOOM_QWEN4_WIDE_TAIL_CENTER=0`: the codes as stored.
     static let center = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_TAIL_CENTER")
 
+    /// The tile's allowance takes the largest code norms of the expert instead of those of each row and group. It is about 1.2 times as wide,
+    /// so a few more values are computed again, but the tile no longer reads the table of norms. Where this form does not serve, the one with the
+    /// table is tried. `DARKBLOOM_QWEN4_WIDE_TAIL_SHORT_BOUND=0`: only the table.
+    static let shortBound = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_TAIL_SHORT_BOUND")
+    private static func boundForm(_ short: Bool) -> String { "#define TAIL_SHORT_BOUND \(short ? 1 : 0)\n" }
+
     /// `DARKBLOOM_QWEN4_ACCEL_TAIL_OPT=0` (iwantaname21, cc4a68d3): the matrix-unit tail on two SIMD groups a threadgroup, packets
     /// then tiles. Otherwise four SIMD groups a threadgroup, strips of packet and tile work interleaved.
     private static let interleave = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_ACCEL_TAIL_OPT"] != "0"
 
     // MARK: Tables
 
-    /// One word for each output row and 64 columns of every layer's bank: the sum of the codes and two norms.
+    /// One word for each output row and 64 columns of every layer's bank: the sum of the codes and two norms. With `short` only the
+    /// largest of each norm by expert is kept, FP32 [256, 2].
     struct Tables {
         private struct Entry { let w, sb, code: MLXArray }
+        let short: Bool
         let columnsPerLane: Int
         private let stream: StreamOrDevice
         private let entries: [ObjectIdentifier: Entry]
@@ -47,7 +55,7 @@ enum Qwen4ExpAccelTail {
         }
 
         /// `banks`: each layer's `w_r, sb_r`. nil when a layer is outside the range the allowance was derived for, or without room.
-        static func make(_ banks: [[MLXArray]]) throws -> Tables? {
+        static func make(_ banks: [[MLXArray]], short: Bool) throws -> Tables? {
             let cap = min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory)), each = 256 * 2048 * 8 * 4
             guard !banks.isEmpty, banks.count <= 64, Device.defaultDevice().deviceType == .gpu,
                 Memory.activeMemory + (banks.count + 2) * each + min(25 << 30, cap / 3) < cap,
@@ -57,14 +65,17 @@ enum Qwen4ExpAccelTail {
             for bank in banks {
                 guard bank.count == 2, bank[0].dtype == .uint32, bank[0].shape == [256, 2048, 64],
                     bank[1].dtype == .uint32, bank[1].shape == [256, 2048, 8], entries[ObjectIdentifier(bank[0])] == nil,
-                    let code = table(bank).first
+                    let words = table(bank).first
                 else { return nil }
-                let inside = all(code .!= MLXArray(UInt32.max))
+                let inside = all(words .!= MLXArray(UInt32.max))
+                let code = !short ? words : stacked([10, 18].map {
+                    ((words >> MLXArray(UInt32($0))) & MLXArray(UInt32(255))).max(axes: [1, 2])
+                }, axis: 1).asType(.float32)
                 try checkedEval([code, inside])
                 guard inside.item(Bool.self) else { return nil }
                 entries[ObjectIdentifier(bank[0])] = Entry(w: bank[0], sb: bank[1], code: code)
             }
-            return Tables(columnsPerLane: columnsPerLane, stream: .default, entries: entries)
+            return Tables(short: short, columnsPerLane: columnsPerLane, stream: .default, entries: entries)
         }
     }
 
@@ -134,60 +145,41 @@ enum Qwen4ExpAccelTail {
         let rows: Int
         let prep, main: Launch
         let tables: Tables
-        let tilesFirst: Bool
 
         func callAsFunction(_ xr: MLXArray, _ w: MLXArray, _ sb: MLXArray, scores: MLXArray, _ r: Qwen4ExpAccelFront.Routed) -> MLXArray? {
-            guard let a = inputs(xr, w, sb, scores: scores, r) else { return nil }
-            Qwen4ExpServedLog.note(.tail, "matrix units and packets", (512, 2048, rows))
-            return main(a).first
-        }
-
-        /// The rows pass, and all that `main` reads.
-        func inputs(_ xr: MLXArray, _ w: MLXArray, _ sb: MLXArray, scores: MLXArray, _ r: Qwen4ExpAccelFront.Routed) -> [MLXArray]? {
             guard let code = tables.lookup(w, sb) else { return nil }
-            let v = prep([xr, r.place])
+            let v = prep([xr, r.place] + (tables.short ? [code] : []))
             guard v.count == 3 else { return nil }
-            return v + [w, sb, code, scores, xr, r.all[1]] + r.left + [r.tiles32, r.tiles16, r.count]
+            Qwen4ExpServedLog.note(.tail, "matrix units and packets", (512, 2048, rows))
+            return main(v + [w, sb] + (tables.short ? [] : [code]) + [scores, xr, r.all[1]] + r.left + [r.tiles32, r.tiles16, r.count]).first
         }
     }
 
     static func makePlan(rows w: Int, tables: Tables, tilesFirst: Bool = false) -> Plan? {
-        guard enabled, Qwen4ExpAccelFront.widths.contains(w), let mainKernel else { return nil }
+        guard enabled, Qwen4ExpAccelFront.widths.contains(w), let mainKernel = tables.short ? shortMain : tableMain else { return nil }
         let s = 8 * w
+        let threads = interleave ? 128 : 64
         return Plan(
             rows: w,
-            prep: rowsKernel.prepare(
+            prep: (tables.short ? shortRows : tableRows).prepare(
                 grid: (32 * s, 1, 1), threadGroup: (128, 1, 1),
                 outputShapes: [[s + 32, 512], [s + 32, 8, 4], [s]], outputDTypes: [.bfloat16, .float32, .uint32]),
-            main: launch(mainKernel, rows: w, tables, tilesFirst: tilesFirst),
-            tables: tables, tilesFirst: tilesFirst)
-    }
-
-    /// One threadgroup for each piece of work: at most (S + 3 * 256) / 4 packets of 16 pieces, and a tile has no more
-    /// than the packets of its rows would.
-    private static func launch(_ kernel: MLXFast.MLXFastKernel, rows w: Int, _ tables: Tables, tilesFirst: Bool) -> Launch {
-        let s = 8 * w, threads = interleave ? 128 : 64
-        return kernel.prepare(
-            template: [("VEC", tables.columnsPerLane), ("TILES_FIRST", tilesFirst ? 1 : 0)],
-            grid: (threads * 4 * (s + 768), 1, 1), threadGroup: (threads, 1, 1),
-            outputShapes: [[s, 2048]], outputDTypes: [.bfloat16])
-    }
-
-    /// `main` of `plan` with `Qwen4ExpSlotSum.words` for the open outputs, which the tiles then do not form.
-    static func wordsLaunch(_ plan: Plan) -> Launch? {
-        guard plan.tables.columnsPerLane == 4, let wordsKernel else { return nil }
-        return launch(wordsKernel, rows: plan.rows, plan.tables, tilesFirst: plan.tilesFirst)
+            // One threadgroup for each piece of work: at most (S + 3 * 256) / 4 packets of 16 pieces, and a tile has no more
+            // than the packets of its rows would.
+            main: mainKernel.prepare(
+                template: [("VEC", tables.columnsPerLane), ("TILES_FIRST", tilesFirst ? 1 : 0)],
+                grid: (threads * 4 * (s + 768), 1, 1), threadGroup: (threads, 1, 1),
+                outputShapes: [[s, 2048]], outputDTypes: [.bfloat16]),
+            tables: tables)
     }
 
     // MARK: Kernels
 
     /// The packets' own header first: the redo and the packets use its functions.
-    private static let header = makeHeader("")
-    private static func makeHeader(_ first: String) -> String? { Qwen4ExpExpertTail.wideGroupedHeader(sb20i: false).map { base -> String in
-        let start: String = base + "\n" + first + slotTest
-        return start + "#define GT_FORM 1\n" + Qwen4ExpWideGroupTail.groupHeader + "\n#define GT_ROTATE 1\n"
+    private static let header: String? = Qwen4ExpExpertTail.wideGroupedHeader(sb20i: false).map {
+        $0 + "\n" + slotTest + "#define GT_FORM 1\n" + Qwen4ExpWideGroupTail.groupHeader + "\n#define GT_ROTATE 1\n"
             + Qwen4ExpWideGroupTail.splitPacketHeader + "\n" + (interleave ? "#define QWEN4_TAIL_INTERLEAVE 1\n" : "") + own + "\n"
-    } }
+    }
     static let own = """
         #include <metal_tensor>
         #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -200,13 +192,16 @@ enum Qwen4ExpAccelTail {
         // bf16 value, the value is computed again below as the packets compute it. Rows past `own` belong to the next expert: read, never written.
         template<int VEC>
         inline void tail_tile(
-            const device bfloat* rounded, const device float4* grp, const device uint* w_r, const device uint* sb_r, const device uint* code,
+            const device bfloat* rounded, const device float4* grp, const device uint* w_r, const device uint* sb_r,
+        #if !TAIL_SHORT_BOUND
+            const device uint* code,
+        #endif
             const device bfloat* scores, const device bfloat* xr, const device ushort* slot, device bfloat* yp, uint e, uint p0, uint own, uint n0,
             uint lane, uint sid, threadgroup ushort* open, threadgroup atomic_uint* tally) {
         #ifdef QWEN4_TAIL_INTERLEAVE
-          constexpr int MT = 16, NT = 64; constexpr uint C = 8u, C_GROUPS = 4u;
+          constexpr int MT = 16, NT = 64; constexpr uint C = 8u;
         #else
-          constexpr int MT = 16, NT = 64; constexpr uint C = 16u, C_GROUPS = 2u;
+          constexpr int MT = 16, NT = 64; constexpr uint C = 16u;
         #endif
           const uint row0 = e * 2048u + n0;
           tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> L(const_cast<device bfloat*>(rounded) + p0 * 512u, dextents<int32_t, 2>(512, MT));
@@ -246,9 +241,14 @@ enum Qwen4ExpAccelTail {
             _Pragma("clang loop unroll(full)")
             for (uint16_t c = 0; c < C / VEC; ++c) {
               const uint r = (row0 + ni[c]) * 8u + uint(g);
-              Bits pr, info;
+              Bits pr;
             _Pragma("clang loop unroll(full)")
-            for (uint16_t j = 0; j < VEC; ++j) { pr[j] = sb_r[r + j * 8u]; info[j] = code[r + j * 8u]; }
+            for (uint16_t j = 0; j < VEC; ++j) pr[j] = sb_r[r + j * 8u];
+        #if !TAIL_SHORT_BOUND
+              Bits info;
+            _Pragma("clang loop unroll(full)")
+            for (uint16_t j = 0; j < VEC; ++j) info[j] = code[r + j * 8u];
+        #endif
             const Real sv = as_type<Real>(pr << 16u), bv = as_type<Real>(pr & 0xffff0000u);
               const uint4 gx = ((const device uint4*)grp)[(p0 + mi[c]) * 8u + uint(g)];
               Real pv;
@@ -260,15 +260,18 @@ enum Qwen4ExpAccelTail {
             const Real whole = pv + 8.0f * as_type<float>(gx.w & 0xffff0000u);
             const Real t = fma(whole, sv, as_type<float>(gx.y) * bv);
               tot[c] += t;
+        #if TAIL_SHORT_BOUND
+              // |s| and |b| against one number each, see `rowsSource`; 4 |s whole| <= 4 |t| + 4 |b sum(x)|.
+              run[c] += abs(sv) * as_type<float>(gx.x) + 2.0f * (abs(bv) * as_type<float>(gx.w << 16u) + 18.0f * abs(t));
+        #else
               run[c] += abs(sv) * (4.0f * abs(whole) + as_type<float>(gx.x) + as_type<float>(gx.z << 16u) * Real((info >> 10u) & 255u) + as_type<float>(gx.z & 0xffff0000u) * Real((info >> 18u) & 255u))
                 + 2.0f * (abs(bv) * as_type<float>(gx.w << 16u) + 16.0f * abs(t));
+        #endif
             }
           }
-        #ifndef QWEN4_TAIL_WORDS
           if (sid == 0u && lane == 0u) atomic_store_explicit(tally, 0u, memory_order_relaxed);
           threadgroup_barrier(mem_flags::mem_threadgroup);
           if (!placed) atomic_fetch_or_explicit(tally, 1u << 31, memory_order_relaxed);
-        #endif
           _Pragma("clang loop unroll(full)")
           for (uint16_t c = 0; c < C / VEC; ++c) {
             const uint r = mi[c], n = ni[c];
@@ -283,20 +286,6 @@ enum Qwen4ExpAccelTail {
             const Word values = Word(Real(a) * score);
             const Word upper = Word(Real(b) * score);
             using Raw = vec<ushort, VEC>;
-        #ifdef QWEN4_TAIL_WORDS
-            // A bound that is not finite gives ends that are no plain values, and no interval.
-            const Flags same = (as_type<Raw>(values) == as_type<Raw>(upper)) && plain4(as_type<Raw>(values)) && abs(tot[c]) > 0x1p-60f;
-            *(device Raw*)(yp + uint(slot[r]) * 2048u + n0 + n) = word4(same, as_type<Raw>(values), as_type<Raw>(a), as_type<Raw>(b));
-          }
-          // One lane elsewhere than expected: nothing is known of the whole tile, behind all words above.
-          const bool away = simd_any(!placed);
-          if (lane == 0u) open[sid] = away ? 1 : 0;
-          threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-          ushort lost = 0;
-          for (uint i = 0; i < C_GROUPS; ++i) lost |= open[i];
-          if (lost != 0)
-            for (uint i = sid * 32u + lane; i < own * uint(NT); i += C_GROUPS * 32u) yp[uint(slot[i / uint(NT)]) * 2048u + n0 + i % uint(NT)] = bfloat(0.0f);
-        #else
             const Flags same = (as_type<Raw>(values) == as_type<Raw>(upper))
                 && isfinite(d) && isfinite(a) && isfinite(b) && isfinite(values)
                 && abs(tot[c]) > 0x1p-60f;
@@ -343,7 +332,6 @@ enum Qwen4ExpAccelTail {
             const bfloat value = bfloat(qwen4_lane_sum<4>(acc, lane));
             if (lane < 4u && k + lane < total) yp[to[lane]] = bfloat(float(value) * score[lane]);
           }
-        #endif
         }
         """
 
@@ -447,6 +435,16 @@ enum Qwen4ExpAccelTail {
         const float nx = sqrt(quad_sum(sq)) * up, nw = sqrt(quad_sum(exact ? 0.0f : wq)) * up;
         float x4 = sum; x4 += quad_shuffle_xor(x4, 1); x4 += quad_shuffle_xor(x4, 2);   // two additions deep, whichever lane reads it
         const float lx = quad_sum(abs(sum)), all = total;
+        #if TAIL_SHORT_BOUND
+        if ((lane & 3u) == 0u) {
+          // The residual's and the two norms' allowances in one number, with the expert's largest code norms; sum of x; its factor of |b| (low half,
+          // with 2 |sum of x| for the tile's own product) and `kept` (high half). NaN: every value is computed again.
+          const uint first = 2u * ((pl >> 16u) & 255u);
+          const float most = (err + (nw * norms[first] + 3.0f * nx * norms[first + 1u]) * up) * up;
+          ((device uint4*)grp)[q * 8u + (lane >> 2u)] = uint4(as_type<uint>(most), as_type<uint>(ok ? x4 : NAN), 0u,
+            uint(TAIL_UP16(usable ? (4.0f * lx + 4.0f * abs(x4) + 0x1.4p-5f * all) * up : 0.0f)) | (uint(as_type<ushort>(bfloat(kept))) << 16u));
+        }
+        #else
         if ((lane & 3u) == 0u) {
           // absolute residual allowance; sum of x; the allowance's factors of the norm of c and of the norm of c + b / s; its factor of |b| (low half) and `kept` (high half). NaN: every value is computed again.
           const float a0 = nw, a1 = 3.0f * nx;
@@ -454,10 +452,14 @@ enum Qwen4ExpAccelTail {
             usable ? uint(TAIL_UP16(a0)) | (uint(TAIL_UP16(a1)) << 16u) : 0u,
             uint(TAIL_UP16(usable ? (4.0f * lx + 2.0f * abs(x4) + 0x1.4p-5f * all) * up : 0.0f)) | (uint(as_type<ushort>(bfloat(kept))) << 16u));
         }
+        #endif
         """
-    private static let rowsKernel = MLXFast.metalKernel(
-        name: "qwen4_accel_tail_rows", inputNames: ["xr", "place"], outputNames: ["rounded", "grp", "unsafeSlot"],
-        source: rowsSource, header: "using namespace metal;\n" + slotTest + rowsHeader + "\n", ensureRowContiguous: true)
+    private static let shortRows = rowsKernel(short: true), tableRows = rowsKernel(short: false)
+    private static func rowsKernel(short: Bool) -> MLXFast.MLXFastKernel {
+        MLXFast.metalKernel(
+            name: "qwen4_accel_tail_rows", inputNames: ["xr", "place"] + (short ? ["norms"] : []), outputNames: ["rounded", "grp", "unsafeSlot"],
+            source: rowsSource, header: "using namespace metal;\n" + slotTest + boundForm(short) + rowsHeader + "\n", ensureRowContiguous: true)
+    }
     private static let rowsHeader = """
         #define TAIL_UP16(v) ushort((as_type<uint>(v) + 0xffffu) >> 16)
         """ + "\n#define SIDES \(Qwen4ExpAccelFront.sides)\n#define CENTER \(center)\n"
@@ -562,20 +564,22 @@ enum Qwen4ExpAccelTail {
         threadgroup ushort open[1024]; threadgroup atomic_uint tally;
         const device uint2* list = (const device uint2*)(tile < wide ? tiles32 : tiles16);
         const uint2 d = list[tile < wide ? tile >> 1u : tile - wide];           // expert | its first packet << 8, first place | rows << 16
-        tail_tile<VEC>(rounded, (const device float4*)grp, w_r, sb_r, code, scores, xr, (const device ushort*)slots + 4u * (d.x >> 8u) + skip, yp,
+        tail_tile<VEC>(rounded, (const device float4*)grp, w_r, sb_r,
+        #if !TAIL_SHORT_BOUND
+          code,
+        #endif
+          scores, xr, (const device ushort*)slots + 4u * (d.x >> 8u) + skip, yp,
           d.x & 255u, (d.y & 0xffffu) + skip, min(16u, (d.y >> 16u) - skip), part * 64u, lane, sid, open, &tally);
         """
-    private static let mainKernel = header.map { kernel(interleave ? "qwen4_accel_tail_interleave" : "qwen4_accel_tail_main", $0) }
-    private static let wordsKernel = makeHeader(
-        Qwen4ExpSlotSum.words + "#define QWEN4_TAIL_WORDS 1\n#define GT_STORED(v) as_type<T>(plain1(as_type<ushort>(v)))\n"
-    ).map { kernel("qwen4_accel_tail_words", $0) }
-    private static func kernel(_ name: String, _ header: String) -> MLXFast.MLXFastKernel {
-        MLXFast.metalKernel(
-            name: name,
-            inputNames: [
-                "rounded", "grp", "unsafeSlot", "w_r", "sb_r", "code", "scores", "xr", "slots", "jobs2", "slots2", "count2",
-                "tiles32", "tiles16", "tile_count",
-            ],
-            outputNames: ["yp"], source: mainSource, header: header, ensureRowContiguous: true)
+    private static let shortMain = mainKernel(short: true), tableMain = mainKernel(short: false)
+    private static func mainKernel(short: Bool) -> MLXFast.MLXFastKernel? {
+        header.map {
+            MLXFast.metalKernel(
+                name: interleave ? "qwen4_accel_tail_interleave" : "qwen4_accel_tail_main",
+                inputNames: ["rounded", "grp", "unsafeSlot", "w_r", "sb_r"] + (short ? [] : ["code"]) + [
+                    "scores", "xr", "slots", "jobs2", "slots2", "count2", "tiles32", "tiles16", "tile_count",
+                ],
+                outputNames: ["yp"], source: mainSource, header: boundForm(short) + $0, ensureRowContiguous: true)
+        }
     }
 }
