@@ -56,17 +56,15 @@ enum Qwen4ExpAccelFront {
             return asked.valid ? asked : own
         }
     }
-    /// Off: on recorded routes the front loses 5 us a layer with 10 and 15 to 17 with 8, and the tail, which shared its route, gains 2.5 at most.
-    /// `DARKBLOOM_QWEN4_WIDE_FRONT_LEAST_RACE=1`: one cut of 12 for both, raced at load against 10 and 8, as before.
+    /// Off by default (per 5e03d35 empirical recorded-route measurements): separate 14/10 front/tail cuts save 4-5 us/layer (~0.20 ms/round) and avoid front regressions from 10/8 cuts.
     static let leastRaceEnabled = ["1", "on", "true", "yes"].contains(
         (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_FRONT_LEAST_RACE"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
-    /// A tile of 16 rows costs the front as much as one of 32, the tail half as much: each has its own cut and route launch, side by side. From the
-    /// route to the tail 4 to 5 us a layer less than with one cut of 12 (recorded routes, 104 and 128 rows).
     static let frontCut = Cut.named("FRONT", Cut(least: leastRaceEnabled ? 12 : 14, split: 16))
     static let tailCut = Cut.named("TAIL", Cut(least: leastRaceEnabled ? 12 : 10, split: 16))
     static let unified64Enabled = enabled && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_FRONT_UNIFIED_NT64")
-    /// The joined launch with 32 columns on two SIMD groups (`fe3935ed`, akki-rock05), raced after the one with 64.
     static let unified32Enabled = unified64Enabled && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_FRONT_UNIFIED_NT32")
+    /// Pair-joined 48-factor allowance (Cauchy-Schwarz L2 + sum*max, 2x smaller caps & bound matmul), raced on 4 layers before full table build.
+    static let shortBoundEnabled = enabled && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_ACCEL_FRONT_SHORT_BOUND")
 
     /// The codes are never negative, so every partial sum of x c lies between -15 times the negative and 15 times the positive
     /// part of |x|: the common grid follows the larger of the two instead of their sum, is often one bit finer, and fewer values
@@ -82,6 +80,7 @@ enum Qwen4ExpAccelFront {
     }
 
     struct Tables {
+        let factors: Int
         let columnsPerLane: Int
         let columnsPerLane64: Int?
         private let stream: StreamOrDevice
@@ -94,13 +93,14 @@ enum Qwen4ExpAccelFront {
         }
 
         /// nil when a layer's coefficients are outside the range the allowance was derived for, or without room.
-        static func make(_ banks: [[MLXArray]]) throws -> Tables? {
-            let cap = min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory)), each = 256 * 1024 * (64 + 96) * 2
+        static func make(_ banks: [[MLXArray]], join: Int = 1) throws -> Tables? {
+            let factors = join == 2 ? 48 : 96
+            let cap = min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory)), each = 256 * 1024 * (64 + factors) * 2
             guard !banks.isEmpty, banks.count <= 64, Device.defaultDevice().deviceType == .gpu,
                 Memory.activeMemory + (banks.count + 2) * each + min(25 << 30, cap / 3) < cap,
-                let columnsPerLane = try vectorWidth(nt: 32)
+                let columnsPerLane = try vectorWidth(nt: 32, factors: factors)
             else { return nil }
-            let columnsPerLane64 = unified64Enabled ? (try? vectorWidth(nt: 64, groups: 4)) : nil
+            let columnsPerLane64 = unified64Enabled ? (try? vectorWidth(nt: 64, groups: 4, factors: factors)) : nil
             var entries = [Qwen4ExpWideWindow.MatrixBank.Key: Table](), snapshots = [MLXArray]()
             for bank in banks {
                 guard bank.count == 12 else { return nil }
@@ -113,7 +113,7 @@ enum Qwen4ExpAccelFront {
                     let size: MLXArray = abs(a.asType(.float32))
                     return all((size .== 0) .|| ((size .>= Float(0x1p-40)) .&& (size .<= Float(256))))
                 }
-                let inside = within(s) .&& within(b), out = columns([w, s, b])
+                let inside = within(s) .&& within(b), out = columns([w, s, b], factors: factors)
                 guard out.count == 2 else { return nil }
                 try checkedEval(out + [inside])
                 guard inside.item(Bool.self) else { return nil }
@@ -124,7 +124,7 @@ enum Qwen4ExpAccelFront {
                 }
                 entries[id] = Table(coef: out[0], caps: out[1])
             }
-            return Tables(columnsPerLane: columnsPerLane, columnsPerLane64: columnsPerLane64, stream: .default, snapshots: snapshots, entries: entries)
+            return Tables(factors: factors, columnsPerLane: columnsPerLane, columnsPerLane64: columnsPerLane64, stream: .default, snapshots: snapshots, entries: entries)
         }
     }
 
@@ -175,7 +175,7 @@ enum Qwen4ExpAccelFront {
 
         /// `packed`: the present packets' output over `tiles(...).left`.
         func join(_ done: [MLXArray], packed: MLXArray, scaled: [MLXArray], bank: [MLXArray], _ r: Routed) -> MLXArray? {
-            Qwen4ExpServedLog.note(.front, unified ? "matrix units, joined launch, then packets" : "matrix units, then packets", (2048, 1024, rows))
+            Qwen4ExpServedLog.note(.front, unified ? "matrix units joint grid, then packets" : "matrix units, then packets", (2048, 1024, rows))
             return finish(scaled + bank + [r.place, packed] + done).first
         }
     }
@@ -196,24 +196,27 @@ enum Qwen4ExpAccelFront {
             outputDTypes: Array(repeating: .uint32, count: 10))
     }
 
-    static func makePlan(rows w: Int, tables: Tables, cut: Cut = frontCut, unified64: Bool = false, columns nt: Int = 64) -> Plan? {
+    static func makePlan(rows w: Int, tables: Tables, cut: Cut = frontCut, unified64: Bool = false, panelWidth: Int = 64) -> Plan? {
         guard enabled, widths.contains(w), cut.valid else { return nil }
         let s = 8 * w
+        let factors = tables.factors
         let prepLaunch = rowsKernel.prepare(
+            template: [("FACTORS", factors)],
             grid: (128 * w, 1, 1), threadGroup: (128, 1, 1),
-            outputShapes: [[s + 32, 2048], [s + 32, 32, 2], [s + 32, 96]],
+            outputShapes: [[s + 32, 2048], [s + 32, 32, 2], [s + 32, factors]],
             outputDTypes: [.bfloat16, .float32, .bfloat16])
         if unified64 {
-            guard nt == 64 || (nt == 32 && unified32Enabled),
-                let vec64 = nt == 64 ? tables.columnsPerLane64 : Optional(tables.columnsPerLane) else { return nil }
-            let threads = 2 * nt  // a SIMD group for sixteen columns
+            guard unified64Enabled, panelWidth == 32 || panelWidth == 64,
+                let vec64 = panelWidth == 32 ? Optional(tables.columnsPerLane) : tables.columnsPerLane64
+            else { return nil }
+            let groups = panelWidth / 16, threads = 32 * groups
             // The two lists consume disjoint slots. A full tile takes 32,
             // a partial large tile more than split, and a small tile at
             // least cut.least slots. One grid can use their joint bound.
             let tileLimit = s / min(cut.least, cut.split + 1)
             let uni = unifiedTileKernel.prepare(
-                template: [("K", 2048), ("NT", nt), ("SG", nt / 16), ("VEC", vec64)],
-                grid: (threads * tileLimit, 1024 / nt, 1), threadGroup: (threads, 1, 1),
+                template: [("K", 2048), ("NT", panelWidth), ("SG", groups), ("VEC", vec64), ("FACTORS", factors)],
+                grid: (threads * tileLimit, 1024 / panelWidth, 1), threadGroup: (threads, 1, 1),
                 outputShapes: [[s, 1024], [s, 1024 / vec64]], outputDTypes: [.bfloat16, .uint8])
             let fin = unifiedFinishKernel.prepare(
                 template: [("VEC", vec64)], grid: (128, s, 4), threadGroup: (128, 1, 1),
@@ -222,7 +225,7 @@ enum Qwen4ExpAccelFront {
         }
         func tile(_ m: Int) -> Launch {
             tileKernel.prepare(
-                template: [("K", 2048), ("MT", m), ("NT", tileColumns), ("SG", 2), ("VEC", tables.columnsPerLane)],
+                template: [("K", 2048), ("MT", m), ("NT", tileColumns), ("SG", 2), ("VEC", tables.columnsPerLane), ("FACTORS", factors)],
                 grid: (64 * (m == 32 ? w / 2 : w), 1024 / tileColumns, 1), threadGroup: (64, 1, 1),
                 outputShapes: [[s, 1024], [s, 1024 / tables.columnsPerLane]], outputDTypes: [.bfloat16, .uint8])
         }
@@ -313,20 +316,20 @@ enum Qwen4ExpAccelFront {
 
     // Verify the reduction on whole numbers with low-order bits spread across
     // the group. Inspect both matrix layouts before forming vector loads.
-    private static func vectorWidth(nt: Int, groups: Int = 2) throws -> Int? {
+    private static func vectorWidth(nt: Int, groups: Int = 2, factors: Int = 96) throws -> Int? {
         let probe = MLXFast.metalKernel(
-            name: "qwen4_accel_front_layout_n\(nt)", inputNames: ["x", "w", "px", "pw"],
+            name: "qwen4_accel_front_layout_n\(nt)_f\(factors)", inputNames: ["x", "w", "px", "pw"],
             outputNames: ["places"], source: """
                 tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> X(const_cast<device bfloat*>(x), dextents<int32_t, 2>(2048, MT));
                 tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> Y((device uchar*)const_cast<device uint*>(w), dextents<int32_t, 2>(2048, NT));
-                tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> P(const_cast<device bfloat*>(px), dextents<int32_t, 2>(96, MT));
-                tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> Z(const_cast<device bfloat*>(pw), dextents<int32_t, 2>(96, NT));
+                tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> P(const_cast<device bfloat*>(px), dextents<int32_t, 2>(FACTORS, MT));
+                tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> Z(const_cast<device bfloat*>(pw), dextents<int32_t, 2>(FACTORS, NT));
                 constexpr auto a = matmul2d_descriptor(MT, NT, 64, false, true, false, matmul2d_descriptor::mode::multiply);
-                constexpr auto b = matmul2d_descriptor(MT, NT, 96, false, true, false, matmul2d_descriptor::mode::multiply);
+                constexpr auto b = matmul2d_descriptor(MT, NT, FACTORS, false, true, false, matmul2d_descriptor::mode::multiply);
                 matmul2d<a, execution_simdgroups<SG>> op;
                 matmul2d<b, execution_simdgroups<SG>> cap;
                 auto u = X.template slice<64, MT>(0, 0); auto v = Y.template slice<64, NT>(0, 0);
-                auto p = P.template slice<96, MT>(0, 0); auto q = Z.template slice<96, NT>(0, 0);
+                auto p = P.template slice<FACTORS, MT>(0, 0); auto q = Z.template slice<FACTORS, NT>(0, 0);
                 auto y = op.template get_destination_cooperative_tensor<decltype(u), decltype(v), float>();
                 auto z = cap.template get_destination_cooperative_tensor<decltype(p), decltype(q), float>();
                 op.run(u, v, y); cap.run(p, q, z);
@@ -342,7 +345,7 @@ enum Qwen4ExpAccelFront {
                         const uint word = w[n * 256u + (j >> 3u)];
                         dot += int(float(x[m * 2048u + j])) * int((word >> (4u * (j & 7u))) & 15u);
                       }
-                      if (float(y[i]) == float(dot) && float(z[i]) == 96.0f) index = m * uint(NT) + n;
+                      if (float(y[i]) == float(dot) && float(z[i]) == float(FACTORS)) index = m * uint(NT) + n;
                     }
                   }
                   places[thread_position_in_grid.x * C + i] = index;
@@ -360,12 +363,12 @@ enum Qwen4ExpAccelFront {
                 words[i * 256 + j / 8] |= UInt32(code) << (4 * (j % 8))
             }
         }
-        let onesX = MLXArray.ones([32, 96], dtype: .bfloat16)
-        let onesW = MLXArray.ones([nt, 96], dtype: .bfloat16)
+        let onesX = MLXArray.ones([32, factors], dtype: .bfloat16)
+        let onesW = MLXArray.ones([nt, factors], dtype: .bfloat16)
         let inputs = [MLXArray(x, [32, 2048]).asType(.bfloat16), MLXArray(words, [nt, 256]), onesX, onesW]
         var width = 4
         for m in [16, 32] {
-            let a = probe(inputs, template: [("MT", m), ("NT", nt), ("SG", groups)], grid: (32 * groups, 1, 1), threadGroup: (32 * groups, 1, 1),
+            let a = probe(inputs, template: [("MT", m), ("NT", nt), ("SG", groups), ("FACTORS", factors)], grid: (32 * groups, 1, 1), threadGroup: (32 * groups, 1, 1),
                           outputShapes: [[m * nt]], outputDTypes: [.uint32])
             guard a.count == 1 else { return nil }
             try checkedEval(a)
@@ -422,13 +425,25 @@ enum Qwen4ExpAccelFront {
         coef[at] = as_type<ushort>(s0); coef[at + 32u] = as_type<ushort>(b0);
         const float grow = 1.0f + 0x1p-20f;
         const float norm = sqrt(whole) * grow, codes = 8.0f * abs(s), level = max(abs(b), abs(shifted) * grow);
-        caps[row * 96u + g] = UP16(norm); caps[row * 96u + 32u + g] = UP16(codes); caps[row * 96u + 64u + g] = UP16(level);
+        if (FACTORS == 48) {
+          const float norm1 = simd_shuffle_xor(norm, 1);
+          const float nm = max(norm, norm1);
+          const float norm_p = nm > 0.0f ? nm * sqrt((norm / nm) * (norm / nm) + (norm1 / nm) * (norm1 / nm)) * grow : 0.0f;
+          const float codes_p = max(codes, simd_shuffle_xor(codes, 1));
+          const float level_p = max(level, simd_shuffle_xor(level, 1));
+          if ((g & 1u) == 0u) {
+            const uint p = g >> 1u;
+            caps[row * 48u + p] = UP16(norm_p); caps[row * 48u + 16u + p] = UP16(codes_p); caps[row * 48u + 32u + p] = UP16(level_p);
+          }
+        } else {
+          caps[row * 96u + g] = UP16(norm); caps[row * 96u + 32u + g] = UP16(codes); caps[row * 96u + 64u + g] = UP16(level);
+        }
         """
-    private static func columns(_ a: [MLXArray]) -> [MLXArray] {
+    private static func columns(_ a: [MLXArray], factors: Int = 96) -> [MLXArray] {
         MLXFast.metalKernel(
             name: "qwen4_accel_front_columns", inputNames: ["w_r", "s_r", "b_r"], outputNames: ["coef", "caps"],
             source: columnsSource, header: header, ensureRowContiguous: true
-        )(a, grid: (32, 1024, 256), threadGroup: (32, 1, 1), outputShapes: [[256 * 32 * 32 * 64], [256 * 1024 * 96]],
+        )(a, template: [("FACTORS", factors)], grid: (32, 1024, 256), threadGroup: (32, 1, 1), outputShapes: [[256 * 32 * 32 * 64], [256 * 1024 * factors]],
             outputDTypes: [.uint16, .bfloat16])
     }
 
@@ -506,6 +521,12 @@ enum Qwen4ExpAccelFront {
         const float flat = usable ? (3.0f * abs(total) + 2.0f * along + walk + 2.0f * rmass + 0x1p-10f * mass + (exact ? 0.0f : 2.0f * part + 6.0f * along + 36.0f * rmass)) * grow : INFINITY;
         const bool safe = usable && (!some || active) && units <= (SIDES ? 2097152.0f : 1048640.0f);
         const float2 row = float2(safe ? total : NAN, -8.0f * center);
+        const float w_raw = usable ? weight : 0.0f, l_raw = usable ? left : 0.0f, f_raw = usable ? flat : 0.0f;
+        const float w_other = simd_shuffle_xor(w_raw, 4), l_other = simd_shuffle_xor(l_raw, 4), f_other = simd_shuffle_xor(f_raw, 4);
+        const float wm = max(w_raw, w_other);
+        const bfloat w_pair = UP16(wm > 0.0f ? wm * sqrt((w_raw / wm) * (w_raw / wm) + (w_other / wm) * (w_other / wm)) * (1.0f + 0x1p-20f) : 0.0f);
+        const bfloat l_pair = UP16((l_raw + l_other) * (1.0f + 0x1p-20f));
+        const bfloat f_pair = UP16((f_raw + f_other) * (1.0f + 0x1p-20f));
         for (uint k = 0; k < 8u; ++k) {
           const uint pl = place[m * 8u + k];
           if ((pl >> 31) == 0u) continue;
@@ -516,7 +537,14 @@ enum Qwen4ExpAccelFront {
           }
           if ((lane & 3u) == 0u) {
             ((device float2*)grp)[q * 32u + g] = row;
-            lim[q * 96u + g] = UP16(usable ? weight : 0.0f); lim[q * 96u + 32u + g] = UP16(usable ? left : 0.0f); lim[q * 96u + 64u + g] = UP16(usable ? flat : 0.0f);
+            if (FACTORS == 48) {
+              if ((lane & 7u) == 0u) {
+                const uint p = g >> 1u;
+                lim[q * 48u + p] = w_pair; lim[q * 48u + 16u + p] = l_pair; lim[q * 48u + 32u + p] = f_pair;
+              }
+            } else {
+              lim[q * 96u + g] = UP16(w_raw); lim[q * 96u + 32u + g] = UP16(l_raw); lim[q * 96u + 64u + g] = UP16(f_raw);
+            }
           }
         }
         """
@@ -575,11 +603,11 @@ enum Qwen4ExpAccelFront {
           }
         }
         // The rest of the allowance: sum over the groups of row factor * column factor, all non-negative and rounded up; the 2^-6 covers its own rounding.
-        tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> P(const_cast<device bfloat*>(lim) + q0 * 96u, dextents<int32_t, 2>(96, MT));
-        tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> Z(const_cast<device bfloat*>(caps) + (e * 1024u + n0) * 96u, dextents<int32_t, 2>(96, NT));
-        constexpr auto small = matmul2d_descriptor(MT, NT, 96, false, true, false, matmul2d_descriptor::mode::multiply);
+        tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> P(const_cast<device bfloat*>(lim) + q0 * uint(FACTORS), dextents<int32_t, 2>(FACTORS, MT));
+        tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> Z(const_cast<device bfloat*>(caps) + (e * 1024u + n0) * uint(FACTORS), dextents<int32_t, 2>(FACTORS, NT));
+        constexpr auto small = matmul2d_descriptor(MT, NT, FACTORS, false, true, false, matmul2d_descriptor::mode::multiply);
         matmul2d<small, execution_simdgroups<SG>> bop;
-        auto ps = P.template slice<96, MT>(0, 0); auto zs = Z.template slice<96, NT>(0, 0);
+        auto ps = P.template slice<FACTORS, MT>(0, 0); auto zs = Z.template slice<FACTORS, NT>(0, 0);
         auto ib = bop.template get_destination_cooperative_tensor<decltype(ps), decltype(zs), float>();
         bop.run(ps, zs, ib);
         _Pragma("clang loop unroll(full)")
@@ -707,7 +735,7 @@ enum Qwen4ExpAccelFront {
         source: finishSource, header: header, ensureRowContiguous: true)
 
     private static let unifiedTileHeader = header + "\n" + """
-        template<int VEC, int MT, int NT, int K, int SG>
+        template<int VEC, int MT, int NT, int K, int SG, int FACTORS>
         inline void front_tile_body(
             const device bfloat* rounded, const device float2* grp, const device bfloat* lim,
             const device uint* w_r, const device ushort* coef, const device bfloat* caps,
@@ -729,11 +757,11 @@ enum Qwen4ExpAccelFront {
             if (tile >= n32 + n16) return;
             if (tile < n32) {
               const uint e = tiles32[2u * tile] & 255u, q0 = tiles32[2u * tile + 1u] & 0xffffu, own = tiles32[2u * tile + 1u] >> 16;
-              front_tile_body<VEC, 32, NT, K, SG>(rounded, (const device float2*)grp, lim, w_r, coef, caps, y1, mask, e, q0, own, n0);
+              front_tile_body<VEC, 32, NT, K, SG, FACTORS>(rounded, (const device float2*)grp, lim, w_r, coef, caps, y1, mask, e, q0, own, n0);
             } else {
               const uint t = tile - n32;
               const uint e = tiles16[2u * t] & 255u, q0 = tiles16[2u * t + 1u] & 0xffffu, own = tiles16[2u * t + 1u] >> 16;
-              front_tile_body<VEC, 16, NT, K, SG>(rounded, (const device float2*)grp, lim, w_r, coef, caps, y1, mask, e, q0, own, n0);
+              front_tile_body<VEC, 16, NT, K, SG, FACTORS>(rounded, (const device float2*)grp, lim, w_r, coef, caps, y1, mask, e, q0, own, n0);
             }
             """,
         header: unifiedTileHeader, ensureRowContiguous: true)

@@ -12,8 +12,8 @@
 // The single form takes x itself through one product, as `Qwen4ExpAccelQ8` does for its split projections, with that form's rows pass and
 // allowance. `DARKBLOOM_QWEN4_SINGLE_DOT_UP=0`: the product of the bytes and the one of the rest, as before.
 //
-// A tile of 16 rows and 32 outputs reads as many bytes for each product as the memory delivers, so the launch waits for reads. Larger tiles,
-// each shared by several SIMD groups, read the codes and the rows less often: `DARKBLOOM_QWEN4_HC_UP_TILES`.
+// A SIMD group forms a tile of 16 rows x 32 outputs by itself. The tiles of a threadgroup lie below each other, so they read the same codes at
+// about the same time: `together(w)` of them in the single form, one in the other. `DARKBLOOM_QWEN4_HC_UP_TOGETHER=0`: one everywhere.
 //
 // `DARKBLOOM_QWEN4_HC_UP_ACCEL=0` turns it off.
 //
@@ -32,27 +32,15 @@ enum Qwen4ExpAccelUp {
     static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_ACCEL") && Qwen4ExpAccelQ8.enabled && !Qwen4ExpAccelQ8.three
     static let singleEnabled = enabled && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SINGLE_DOT_UP")
     static let widths: Set<Int> = [32, 104, 128]
-    private static let k = 256, n = 8192
-
-    /// What one threadgroup forms, and the SIMD groups that share it.
-    struct Tile: Hashable {
-        let rows, columns, groups: Int
-        var name: String { "\(rows)x\(columns)s\(groups)" }
-        static let small = Tile(rows: 16, columns: 32, groups: 1)
+    private static let k = 256, n = 8192, tile = (rows: 16, columns: 32)
+    private static let togetherEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_TOGETHER")
+    /// Tiles a threadgroup: four of the eight at 128 rows, all seven at 104. A mixer takes about 2 and 3 us less than with one.
+    static func together(_ w: Int) -> Int { togetherEnabled ? [104: 7, 128: 4][w] ?? 1 : 1 }
+    /// Extra 2D tile groups (TM row-tiles x TN col-tiles of 16x32, <= 16 KiB TGP) for single-product AccelUp.
+    static func extra2DGrids(_ w: Int) -> [(tm: Int, tn: Int)] {
+        guard togetherEnabled, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_2D"), w == 104 || w == 128 else { return [] }
+        return (w == 104 ? [(4, 1)] : []) + [(2, 2), (4, 2), (2, 4)]
     }
-    /// `DARKBLOOM_QWEN4_HC_UP_TILES`: tiles `rows x columns x SIMD groups` of the single product, apart by commas, that race against the small
-    /// one at load; `0`: none.
-    static let largeTiles: [Tile] = {
-        let text = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_UP_TILES"] ?? "64x32x4"
-        return text.split(separator: ",").compactMap { part -> Tile? in
-            let v = part.split(separator: "x").compactMap { Int($0) }
-            // One bit an output in a lane's mark, and whole pieces of the mix.
-            guard v.count == 3, [16, 32, 64].contains(v[0]), [32, 64, 128].contains(v[1]), [1, 2, 4].contains(v[2]),
-                v[0] * v[1] <= 1024 * v[2], v[0] * v[1] <= 4096
-            else { return nil }
-            return Tile(rows: v[0], columns: v[1], groups: v[2])
-        }
-    }()
 
     static func say(_ text: String) {
         FileHandle.standardError.write(Data("[qwen4-accel-up] \(k)x\(n) \(text)\n".utf8))
@@ -136,7 +124,7 @@ enum Qwen4ExpAccelUp {
     struct Plan {
         let width: Int
         let single: Bool
-        let tile: Tile
+        let together: Int
         fileprivate let rows, main, probe, all: Launch
         fileprivate let tables: Tables
 
@@ -150,7 +138,7 @@ enum Qwen4ExpAccelUp {
             else { return nil }
             let y = main([r[0], r[1], r[2], t.codes, t.pairs, t.singleCaps, tables.gate, a[0], a[4], r[0]])
             guard y.count == 2 else { return nil }
-            Qwen4ExpServedLog.note(.hcUp, "matrix units, one product, late sums, \(tile.name)", (k, n, width))
+            Qwen4ExpServedLog.note(.hcUp, "matrix units, one product, late sums", (k, n, width))
             return y
         }
 
@@ -162,7 +150,7 @@ enum Qwen4ExpAccelUp {
             guard r.count == 4 else { return nil }
             let y = launch((single ? Array(r[0 ..< 3]) : r) + [t.codes, t.pairs, single ? t.singleCaps : t.caps, tables.gate, a[0], a[4], a[5]])
             guard y.count == 2 else { return nil }
-            Qwen4ExpServedLog.note(.hcUp, single ? "matrix units, one product, \(tile.name)" : "matrix units", (k, n, width))
+            Qwen4ExpServedLog.note(.hcUp, single ? "matrix units, one product" : "matrix units", (k, n, width))
             return y
         }
 
@@ -216,21 +204,20 @@ enum Qwen4ExpAccelUp {
         }
     }
 
-    static func makePlan(rows w: Int, tables: Tables, single: Bool = false, tile: Tile = .small) -> Plan? {
-        guard enabled, widths.contains(w) else { return nil }
+    static func makePlan(rows w: Int, tables: Tables, single: Bool = false, together: Int = 1, togetherN: Int = 1) -> Plan? {
+        guard enabled, widths.contains(w), together >= 1, togetherN >= 1, (n / tile.columns) % togetherN == 0 else { return nil }
         guard w >= tile.rows else { return nil }
-        // The allowance of a tile's product rests on the check of that very shape (`checkedSixteen` for the small one).
-        guard tile == .small || (single && Qwen4ExpAccelQ8.checkSingle(tile.rows, tile.columns, tile.groups)) else { return nil }
         let own = single ? (singleEnabled ? Qwen4ExpAccelQ8.singleRowsLaunch(w: w, k: k) : nil) : Qwen4ExpAccelQ8.rowsLaunch(w: w, padded: w, k: k)
         guard let own else { return nil }
+        let blocks = (w + tile.rows - 1) / tile.rows, sgs = together * togetherN, gx = (blocks + together - 1) / together
         func main(probe: Int = 0, all: Int = 0) -> Launch {
             (single ? singleKernel : mainKernel).prepare(
-                template: [("K", k), ("W", w), ("MT", tile.rows), ("NT", tile.columns), ("SG", tile.groups), ("PROBE", probe), ("ALL", all)],
-                grid: (32 * tile.groups * ((w + tile.rows - 1) / tile.rows), n / tile.columns, 1), threadGroup: (32 * tile.groups, 1, 1),
+                template: [("K", k), ("W", w), ("MT", tile.rows), ("NT", tile.columns), ("TOGETHER", together), ("TOGETHER_N", togetherN), ("BLOCKS", blocks), ("PROBE", probe), ("ALL", all)],
+                grid: (32 * sgs * gx, (n / tile.columns) / togetherN, 1), threadGroup: (32 * sgs, 1, 1),
                 outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16])
         }
         return Plan(
-            width: w, single: single, tile: tile, rows: own, main: main(), probe: main(probe: 1), all: main(all: 1), tables: tables)
+            width: w, single: single, together: sgs, rows: own, main: main(), probe: main(probe: 1), all: main(all: 1), tables: tables)
     }
 
     // MARK: Kernels
@@ -259,14 +246,17 @@ enum Qwen4ExpAccelUp {
         """
 
     private static let mainSource = """
-        const uint lane = thread_index_in_simdgroup, sid = simdgroup_index_in_threadgroup, me = sid * 32u + lane;
+        const uint lane = thread_index_in_simdgroup, own_tile = simdgroup_index_in_threadgroup;
         // 104 rows are no whole number of tiles: the last one starts eight rows early and leaves the rows before `from` to its neighbour.
-        const uint from = threadgroup_position_in_grid.x * uint(MT), m0 = min(from, uint(W - MT)), n0 = threadgroup_position_in_grid.y * uint(NT);
-        threadgroup bfloat gates[MT * NT];
-        threadgroup ushort open[MT * NT];
-        threadgroup uint counts[SG];
-        uint count = 0u, marks = 0u, to = 0u; bool every = false;
-        ushort where[MT * NT / (128 * SG)];
+        const uint tile_m = threadgroup_position_in_grid.x * uint(TOGETHER) + own_tile % uint(TOGETHER);
+        const uint tile_n = threadgroup_position_in_grid.y * uint(TOGETHER_N) + own_tile / uint(TOGETHER);
+        if (tile_m >= uint(BLOCKS)) return;
+        const uint from = tile_m * uint(MT), m0 = min(from, uint(W - MT)), n0 = tile_n * uint(NT);
+        threadgroup bfloat gates_[MT * NT * TOGETHER * TOGETHER_N];
+        threadgroup ushort open_[MT * NT * TOGETHER * TOGETHER_N];
+        threadgroup bfloat* gates = gates_ + own_tile * uint(MT * NT);
+        threadgroup ushort* open = open_ + own_tile * uint(MT * NT);
+        uint count = 0u; bool every = false;
         {
           #if !SINGLE
           tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> H(const_cast<device int8_t*>(top) + m0 * uint(K), dextents<int32_t, 2>(K, MT));
@@ -274,7 +264,7 @@ enum Qwen4ExpAccelUp {
           tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> L(const_cast<device bfloat*>(rest) + m0 * uint(K), dextents<int32_t, 2>(K, MT));
           tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> Y(const_cast<device int8_t*>(codes) + n0 * uint(K), dextents<int32_t, 2>(K, NT));
           constexpr auto desc = matmul2d_descriptor(MT, NT, 64, false, true, false, matmul2d_descriptor::mode::multiply);
-          matmul2d<desc, execution_simdgroups<SG>> op;
+          matmul2d<desc, metal::execution_simdgroup> op;
           auto l0 = L.template slice<64, MT>(0, 0); auto y0 = Y.template slice<64, NT>(0, 0);
           auto il = op.template get_destination_cooperative_tensor<decltype(l0), decltype(y0), float>();
           #if SINGLE
@@ -287,11 +277,11 @@ enum Qwen4ExpAccelUp {
           tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> P(const_cast<device bfloat*>(lim) + m0 * 16u, dextents<int32_t, 2>(16, MT));
           tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> Z(const_cast<device bfloat*>(caps) + n0 * 16u, dextents<int32_t, 2>(16, NT));
           constexpr auto small = matmul2d_descriptor(MT, NT, 16, false, true, false, matmul2d_descriptor::mode::multiply);
-          matmul2d<small, execution_simdgroups<SG>> bop;
+          matmul2d<small, metal::execution_simdgroup> bop;
           auto ps = P.template slice<16, MT>(0, 0); auto zs = Z.template slice<16, NT>(0, 0);
           auto ib = bop.template get_destination_cooperative_tensor<decltype(ps), decltype(zs), float>();
           // Where each result sits is the library's choice: MT * NT / 32 a thread, four neighbouring outputs of one row together, alike in the three products.
-          constexpr uint C = uint(MT * NT / (32 * SG)); static_assert(C <= 32u, "one bit an output");
+          constexpr uint C = uint(MT * NT / 32);
           float4 tot[C / 4], run[C / 4]; ushort mi[C / 4], ni[C / 4];
           bool placed = simd_all(uint(ih.get_capacity()) == C && uint(il.get_capacity()) == C && uint(ib.get_capacity()) == C);
           if (placed) _Pragma("clang loop unroll(full)")
@@ -310,7 +300,8 @@ enum Qwen4ExpAccelUp {
           }
           // Results in other places: nothing below reads or stores them, and every value goes through the reference's order.
           every = ALL != 0 || !simd_all(placed);
-          if (PROBE != 0) { if (me == 0u && from == 0u && n0 == 0u) injection[0] = bfloat(every ? 1.0f : 0.0f); return; }
+          if (PROBE != 0) { if (lane == 0u && from == 0u && n0 == 0u) injection[0] = bfloat(every ? 1.0f : 0.0f); return; }
+          uint marks = 0u;
           if (!every) {
           _Pragma("clang loop unroll(disable)")
           for (int g = 0; g < K / 64; ++g) {
@@ -351,24 +342,14 @@ enum Qwen4ExpAccelUp {
             marks |= m0 + mi[c] < from ? 0u : ((same.x ? 0u : 1u) | (same.y ? 0u : 2u) | (same.z ? 0u : 4u) | (same.w ? 0u : 8u)) << (4u * c);
           }
           }
-          _Pragma("clang loop unroll(full)")
-          for (uint c = 0; c < C / 4; ++c) where[c] = ushort(uint(mi[c]) * uint(NT) + ni[c]);
-          const uint own = popcount(marks); to = simd_prefix_exclusive_sum(own); count = simd_sum(own);
-          if (lane == 0u) counts[sid] = every ? 0xffffffffu : count;
+          const uint own = popcount(marks); uint to = simd_prefix_exclusive_sum(own);
+          count = every ? uint(MT * NT) : simd_sum(own);
+          while (marks != 0u) { const uint i = ctz(marks); marks &= marks - 1u; open[to++] = ushort(uint(mi[i >> 2u]) * uint(NT) + ni[i >> 2u] + (i & 3u)); }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        {
-          uint total = 0u; bool any = false;
-          _Pragma("clang loop unroll(full)")
-          for (uint s = 0; s < uint(SG); ++s) { any = any || counts[s] == 0xffffffffu; to += s < sid ? counts[s] : 0u; total += counts[s]; }
-          every = any; count = any ? uint(MT * NT) : total;
-          if (!any) while (marks != 0u) { const uint i = ctz(marks); marks &= marks - 1u; open[to++] = ushort(where[i >> 2u] + (i & 3u)); }
-        }
-        if (count != 0u) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
         // The open values again, four at a time, as the reference adds them: octets, scale and bias, then 32 lanes in pairs.
         _Pragma("clang loop unroll(disable)")
-        for (uint k = sid * 4u; k < count; k += 4u * uint(SG)) {
+        for (uint k = 0; k < count; k += 4u) {
           float acc[4]; ushort to[4];
           _Pragma("clang loop unroll(full)")
           for (uint i = 0; i < 4u; ++i) {
@@ -387,13 +368,12 @@ enum Qwen4ExpAccelUp {
           const bfloat value = bfloat(qwen4_lane_sum<4>(acc, lane));
           if (lane < 4u && k + lane < count) gates[to[lane]] = gate[as_type<ushort>(value)];
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
         // The mix: output 32 (c / 8) + 8 s + c % 8 of the bank is column c of stream s. The gates times the normed streams, the explicit zero and the
         // three additions as the reference has them. Four columns of one row a lane.
-        for (uint piece = me; piece < uint(MT * NT / 16); piece += 32u * uint(SG)) {
-          const uint r = piece % uint(MT), m = m0 + r, part = piece / uint(MT);
-          if (m < from) continue;
+        static_assert(MT * NT / 16 <= 32, "a lane for every piece");
+        const uint r = lane % uint(MT), m = m0 + r, part = lane / uint(MT);
+        if (lane < uint(MT * NT / 16) && m >= from) {
           const uint col = (n0 >> 2u) + part * 4u, base = r * uint(NT) + (part >> 1u) * 32u + (part & 1u) * 4u;
           bfloat4 g[4];
           _Pragma("clang loop unroll(full)")
@@ -401,7 +381,7 @@ enum Qwen4ExpAccelUp {
             g[s] = *(const threadgroup bfloat4*)(gates + base + s * 8u) * *(const device bfloat4*)(normed + m * 8192u + s * 2048u + col) + bfloat(0);
           *(device bfloat4*)(mixed + m * 2048u + col) = (g[3] + (g[2] + (g[1] + g[0]))) * bfloat(0.25f);
         }
-        if (n0 == 0u) for (uint a = me; a < uint(MT * 4); a += 32u * uint(SG)) {
+        if (n0 == 0u) for (uint a = lane; a < uint(MT * 4); a += 32u) {
           const uint t = m0 + a / 4u;
           if (t >= from) injection[t * 4u + a % 4u] = bfloat(2.0f) * gate[as_type<ushort>(combined[t * 260u + 256u + a % 4u] / bfloat(4.0f))];
         }

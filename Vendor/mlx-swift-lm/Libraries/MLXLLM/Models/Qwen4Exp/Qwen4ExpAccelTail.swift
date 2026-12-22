@@ -20,9 +20,6 @@ enum Qwen4ExpAccelTail {
 
     static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_TAIL_ACCEL")
     static let tilesFirst = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_TAIL_TILES_FIRST")
-    /// From `fe3935ed` (akki-rock05): the rows pass tests a packet slot's exponents once, instead of each of the packets' 32 strips by itself.
-    /// `DARKBLOOM_QWEN4_WIDE_TAIL_SLOT_TEST=0`: the strips do.
-    private static let slotTest = "#define SLOT_TEST \(Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_TAIL_SLOT_TEST") ? 1 : 0)\n"
 
     /// The rounding of the activations is held against centered codes (at most 8 instead of 15): 8 times its signed sum goes into the
     /// result. Fewer values have to be computed again. `DARKBLOOM_QWEN4_WIDE_TAIL_CENTER=0`: the codes as stored.
@@ -166,7 +163,7 @@ enum Qwen4ExpAccelTail {
 
     /// The packets' own header first: the redo and the packets use its functions.
     private static let header: String? = Qwen4ExpExpertTail.wideGroupedHeader(sb20i: false).map {
-        $0 + "\n" + slotTest + "#define GT_FORM 1\n" + Qwen4ExpWideGroupTail.groupHeader + "\n#define GT_ROTATE 1\n"
+        $0 + "\n#define GT_FORM 1\n" + Qwen4ExpWideGroupTail.groupHeader + "\n#define GT_ROTATE 1\n"
             + Qwen4ExpWideGroupTail.splitPacketHeader + "\n" + (interleave ? "#define QWEN4_TAIL_INTERLEAVE 1\n" : "") + own + "\n"
     }
     static let own = """
@@ -341,8 +338,8 @@ enum Qwen4ExpAccelTail {
         // One slot per SIMD group, 16 columns a lane (one lane of the packets), four lanes to a 64-column group. Slots on a tile are written at their place.
         const uint slot = threadgroup_position_in_grid.x * 4u + simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
         const uint pl = place[slot];
-        #if SLOT_TEST
-        // The packets' test over all 512 entries of a slot; this SIMD group has the whole slot.
+        // The packet tests the same 512 entries for each of 32 output strips. This SIMD
+        // group already owns all of one slot. Keep its unsigned exponent test verbatim.
         if ((pl >> 31) == 0u) {
           const device ushort4* p = (const device ushort4*)(xr + slot * 512u + lane * 16u);
           ushort4 largest = ushort4(0);
@@ -352,9 +349,7 @@ enum Qwen4ExpAccelTail {
           if (lane == 0u) unsafeSlot[slot] = bad ? 1u : 0u;
           return;
         }
-        #endif
         if (lane == 0u) unsafeSlot[slot] = 0u;
-        if ((pl >> 31) == 0u) return;
         const uint q = pl & 0xffffu;
         const device bfloat4* src = (const device bfloat4*)(xr + slot * 512u + lane * 16u);
         float4 x[4]; float sum = 0.0f, l1 = 0.0f, sq = 0.0f, big = 0.0f, low = INFINITY, wq = 0.0f, plus = 0.0f, minus = 0.0f;
@@ -421,7 +416,7 @@ enum Qwen4ExpAccelTail {
         """
     private static let rowsKernel = MLXFast.metalKernel(
         name: "qwen4_accel_tail_rows", inputNames: ["xr", "place"], outputNames: ["rounded", "grp", "unsafeSlot"],
-        source: rowsSource, header: "using namespace metal;\n" + slotTest + rowsHeader + "\n", ensureRowContiguous: true)
+        source: rowsSource, header: "using namespace metal;\n" + rowsHeader + "\n", ensureRowContiguous: true)
     private static let rowsHeader = """
         #define TAIL_UP16(v) ushort((as_type<uint>(v) + 0xffffu) >> 16)
         """ + "\n#define SIDES \(Qwen4ExpAccelFront.sides)\n#define CENTER \(center)\n"
@@ -479,23 +474,11 @@ enum Qwen4ExpAccelTail {
           const uint2 ps(slots2[2u * job], slots2[2u * job + 1u]);
           const uint sl[4] = {ps.x & 65535u, ps.x >> 16u, ps.y & 65535u, ps.y >> 16u};
           // Codes as FP16 fractions (code * 2^-24, the scale takes 2^24) where the exponents of all activations of the SIMD group allow it, see `splitRoutedSource`.
-          bool odd = false;
-          #if SLOT_TEST
+          // OR over the active slots is the same as a SIMD-wide OR over their union.
+          uint bad = 0u;
           _Pragma("clang loop unroll(full)")
-          for (uint j = 0; j < 4u; ++j) if (j < cnt) odd = odd || unsafeSlot[sl[j]] != 0u;
-          #else
-          ushort4 largest = ushort4(0);
-          _Pragma("clang loop unroll(full)")
-          for (uint j = 0; j < 4u; ++j) {
-            if (j < cnt) {
-              const device ushort4* p = (const device ushort4*)(xr + sl[j] * 512u + lane * 16u);
-              _Pragma("clang loop unroll(full)")
-              for (uint k = 0; k < 4u; ++k) largest = max(largest, ushort4((p[k] & ushort4(0x7fff)) - ushort4(34u << 7)));
-            }
-          }
-          odd = simd_any(any(largest >= ushort4(202u << 7)));
-          #endif
-          if (!odd) {
+          for (uint j = 0; j < 4u; ++j) if (j < cnt) bad |= unsafeSlot[sl[j]];
+          if (bad == 0u) {
         #ifdef QWEN4_TAIL_INTERLEAVE
             if (cnt == 4u) gt_routed_packet<bfloat, 4, 2, 32, true>(xr, w_r, sb_r, scores, sl, cnt, ebase, nb, lane, yp);
             else if (cnt == 3u) gt_routed_packet<bfloat, 3, 2, 32, true>(xr, w_r, sb_r, scores, sl, cnt, ebase, nb, lane, yp);
