@@ -1241,9 +1241,6 @@ extension Qwen4ExpPairExperts {
 							if let fRS = Qwen4ExpExpertFront.wideRoutedOnlyLaunch(rows: rows, precomputedSums: true) {
 								frontCands.append(("sep_route_sums_sh4", fRS, wRoute, Qwen4ExpExpertFront.wideLaneSumsLaunch(rows: rows), sh4))
 							}
-							if Qwen4ExpExpertFront.smallCodes, let fS = Qwen4ExpExpertFront.wideRoutedOnlyLaunch(rows: rows, small: true) {
-								frontCands.append(("sep_route_sh4_small", fS, wRoute, nil, sh4))
-							}
 						}
 						for c in frontCands {
 							let exact = attempt { () -> Bool? in
@@ -1375,6 +1372,7 @@ extension Qwen4ExpPairExperts {
 					}
 					for l in model.layers { l.wideExperts.reset(windows: n) }
 				}
+				serveSmallCodes(experts, layers, windows: n) { for l in model.layers { l.wideExperts.reset(windows: n) } }
 				_ = attempt { try warmWideTraces(model.layers, windows: n) ? true : nil }
 				if useSB { anySB = true }; if tailSB20 { anySB20i = true }
 			} else {
@@ -1429,6 +1427,54 @@ extension Qwen4ExpPairExperts {
 			reset()
 		}
 		Settled.say("W=\(rows): \(note)")
+	}
+
+	/// The routed experts' launch with its codes as small halves (`wideRoutedOnlyLaunch(small:)`) in place of the one that serves. It serves once every
+	/// layer gives that launch's bits on every kind of input, also where the operands overflow, and whole blocks theirs. No race.
+	private static func serveSmallCodes(_ blocks: [Qwen35SparseMoeBlock], _ layers: [Qwen4ExpDecoderLayer], windows n: Int, reset: () -> Void) {
+		let rows = 4 * n
+		guard Qwen4ExpExpertFront.smallCodes, rows <= 32, Qwen4ExpWideGroupFront.served(rows: rows) == nil,
+			let sel = wideLock.withLock({ wideSelected[n] }), let route = sel.route, sel.sharedFour != nil, sel.sums == nil,
+			let small = Qwen4ExpExpertFront.wideRoutedOnlyLaunch(rows: rows, small: true)
+		else { return }
+		// Bits written over some values of the input, 0: none. One value a row at the edge of the operands' range or past it, and subnormal numbers.
+		let edges: [Float] = [0x1p104, 0x1p103, .infinity, .nan, -3e38, -0x1p104, 0]
+		var single = [UInt16](repeating: 0, count: rows * 2048), tiny = single
+		for r in 0 ..< rows {
+			single[r * 2048 + (331 * r) % 2048] = UInt16(truncatingIfNeeded: edges[r % 7].bitPattern >> 16)
+			for c in stride(from: r % 3, to: 2048, by: 3) { tiny[r * 2048 + c] = UInt16((r + c) % 127 + 1) | (c % 2 == 0 ? 0x8000 : 0) }
+		}
+		let written = [single, tiny].map { MLXArray($0, [1, rows, 2048]) }
+		let large = MLXArray((0 ..< rows).map { $0 % 3 == 0 ? Float(0x1p106) : 1 }, [1, rows, 1])
+		var note = "a launch failed"
+		let same = attempt { () -> Bool? in
+			for (i, block) in blocks.enumerated() {
+				let normal = MLXRandom.normal([1, rows, 2048], key: MLXRandom.key(UInt64(0x5C0D_0000 + 64 * n + i)))
+				let x = normal.asType(.bfloat16)
+				guard let bank = ExpertBanks(block)?.routed.gateUp, let logits = Qwen4ExpRouterGEMV.applyWide(block.gate, x) else { return nil }
+				let r = route([logits])
+				guard r.count == 2 else { return nil }
+				let inputs = [x, (normal * large).asType(.bfloat16), (normal * Float(0x1p-120)).asType(.bfloat16)]
+					+ written.map { which($0 .== 0, x.view(dtype: .uint16), $0).view(dtype: .bfloat16) }
+				let want = inputs.flatMap { sel.front([$0, bank.weight, bank.scales, bank.biases, r[0]]) }
+				let got = inputs.flatMap { small([$0, bank.weight, bank.scales, bank.biases, r[0]]) }
+				guard want.count == inputs.count else { return nil }
+				guard try Qwen4ExpExpertFront.matches(want, got) else { note = "layer \(i) differs"; return false }
+			}
+			return true
+		}
+		if same == true {
+			wideLock.withLock { wideSelected[n]?.front = small }
+			reset()
+			if attempt({ try wideMatches(layers, windows: n) ? true : nil }) == true {
+				note = "bit-exact on \(blocks.count) layers, serves"
+			} else {
+				wideLock.withLock { wideSelected[n]?.front = sel.front }
+				note = "a whole block differs"
+			}
+			reset()
+		}
+		FileHandle.standardError.write(Data("[qwen4-small-codes] W=\(rows): \(note)\n".utf8))
 	}
 
 	private static func wideMatches(_ layers: [Qwen4ExpDecoderLayer], windows n: Int) throws -> Bool {

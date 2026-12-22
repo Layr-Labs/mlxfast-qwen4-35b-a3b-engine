@@ -387,6 +387,8 @@ inline void replay_tile(
   const uint kx = 4u * ((lane & 1u) + ((lane >> 2) & 2u)), ry = ((lane >> 1) & 3u) + ((lane >> 2) & 4u);
   const uint ic = (e * 32u + (cb >> 1u)) * 2048u + (cb & 1u) * 16u + kx;
   const device uint* codes = panel + ((e * 32u + cb) * 32u + 2u * sid) * 288u + 32u + 4u * lane;
+  // The place of a step's codes, rolled on by addition (6176b421): four steps 2,304 words apart, then the next pair's start, at last 0 again.
+  uint place = 0u;
   uint4 next = *(const device uint4*)codes;            // asked for before anything is waited for
   uint slot[LIVE], tok[LIVE], own_marks[LIVE], evs = 0u;
   EACH(r, LIVE) {
@@ -408,13 +410,14 @@ inline void replay_tile(
     float4 acc[2][2 * LIVE];
     EACH(s, 2) EACH(v, 2 * LIVE) acc[s][v] = 0.0f;
     // The loop twice: a pair of lanes in which no sum is marked runs the copy without the marked path.
+    const uint np = (pair + 1u) & 3u, start = (np >> 1u) * 288u + (np & 1u) * 128u;
     auto steps = [&](auto marked) {
     constexpr bool MARKED = decltype(marked)::value;
     _Pragma("clang loop unroll(disable)")
     for (uint k = 0; k < 4u; ++k) {
       const uint4 w4 = next;
-      const uint after = min(4u * pair + k + 1u, 15u);  // the next step's codes, into the next pair too
-      next = *(const device uint4*)(codes + ((after & 3u) * 8u + (after >> 3u)) * 288u + ((after >> 2u) & 1u) * 128u);
+      place = k == 3u ? start : place + 2304u;          // the next step's codes, into the next pair too
+      next = *(const device uint4*)(codes + place);
       const device bfloat* c = (const device bfloat*)coef + ic + (8u * k + h) * 64u;
       const float4 sg = float4(*(const device bfloat4*)c), bg = float4(*(const device bfloat4*)(c + 32));
       const float4 su = float4(*(const device bfloat4*)(c + 16u * 2048u)), bu = float4(*(const device bfloat4*)(c + 16u * 2048u + 32u));

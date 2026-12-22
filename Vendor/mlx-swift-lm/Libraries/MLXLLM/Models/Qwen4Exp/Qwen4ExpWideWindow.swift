@@ -2564,7 +2564,10 @@ if (sid<Out) {
 					eval(eq); ok = eq.item(Bool.self)
 				}
 				var ratio = 0.0
-				if ok && wideQ8Mode == "race" {
+				// A race of two sweeps, on which the accelerated plans at 104 and 128 rows rest: one disturbed load read 1.013 at 4096x2048, where 68 others
+				// read 0.34 to 0.91, and every copied round took 13 to 22 % longer. The bit check above still decides.
+				let pinned = Qwen4ExpKernelChoice.fixed("wide Q8 32 \(k)x\(n) vs base") == true
+				if ok && wideQ8Mode == "race" && !pinned {
 					let xs = (0 ..< 2).map { (MLXRandom.normal([1, w, k], key: MLXRandom.key(UInt64(0x5751_4000 + w * 97 + k + n + $0))) * 0.25).asType(.bfloat16) }
 					eval(xs)
 					func sweep(_ f: Bool) -> Double {
@@ -2582,7 +2585,7 @@ if (sid<Out) {
 					ratio = bt > 0 ? ft / bt : 9.9; ok = ratio < 0.985
 				}
 				if ok { kept[q8Key(w, k, n)] = fn }
-				FileHandle.standardError.write(Data(String(format: "[qwen4-wide-q8] W=%d %dx%d: ratio=%.4f -> %@\n", w, k, n, ratio, ok ? "ENABLED" : "off").utf8))
+				FileHandle.standardError.write(Data(String(format: "[qwen4-wide-q8] W=%d %dx%d: ratio=%.4f -> %@\n", w, k, n, ratio, ok ? (pinned ? "ENABLED, fixed" : "ENABLED") : "off").utf8))
 				// Only where stock passed its check and serves: the pair kernels replace stock.
 				if wideQ8PairMode != "off", ok {
 					switch pairCandidates(w: w, k: k, n: n, all: all, banks: banks, stock: fn, base: base) {

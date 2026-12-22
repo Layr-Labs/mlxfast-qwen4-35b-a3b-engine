@@ -178,9 +178,10 @@ for (uint16_t i = 0; i < 32 / TAIL_PROBE_SG; ++i) {
 		/// The rows pass by itself, for a race at load.
 		func rowsAlone(_ xr: MLXArray, _ place: MLXArray) -> [MLXArray] { prep([xr, place] + (tables.brief ? [tables.some].compactMap { $0 } : [])) }
 
-		/// `beside`: what else to launch with the rows pass, behind the given output of it.
+		/// `beside`: what else to launch with the rows pass, behind the given output of it. `first`: a launch that goes ahead of the tiles.
 		func callAsFunction(
-			_ xr: MLXArray, _ w: MLXArray, _ sb: MLXArray, scores: MLXArray, _ r: Qwen4ExpAccelFront.Routed, beside: ((MLXArray) -> MLXArray?)? = nil
+			_ xr: MLXArray, _ w: MLXArray, _ sb: MLXArray, scores: MLXArray, _ r: Qwen4ExpAccelFront.Routed, beside: ((MLXArray) -> MLXArray?)? = nil,
+			first: (() -> MLXArray?)? = nil
 		) -> MLXArray? {
 			guard let code = tables.lookup(w, sb) else { return nil }
 			var v = tables.brief ? prep([xr, r.place, code]) : r.prepared.isEmpty ? prep([xr, r.place]) : r.prepared
@@ -189,6 +190,7 @@ for (uint16_t i = 0; i < 32 / TAIL_PROBE_SG; ++i) {
 				guard let other = beside(v[0]) else { return nil }
 				v[0] = depends(input: v[0], dependencies: [other])
 			}
+			if let first, let other = first() { v[0] = depends(input: v[0], dependencies: [other]) }
 			Qwen4ExpServedLog.note(.tail, "matrix units and packets", (512, 2048, rows))
 			return main(v + [w, sb] + (tables.brief ? [] : [code]) + [scores, xr, r.all[1]] + r.left + [r.tiles32, r.tiles16, r.count]).first
 		}
@@ -361,19 +363,19 @@ Real tot[C / VEC], run[C / VEC]; ushort mi[C / VEC], ni[C / VEC];
   }
   #endif
   threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);   // yp: an open value is written again below, by another thread
-  // Four open values at a time, in the packets' order: fours, the fours of a lane, scale and bias, 32 lanes.
+  // Two open values at a time (akki-rock05's `8c968c8c`), in the packets' order: fours, the fours of a lane, scale and bias, 32 lanes.
   const uint seen = atomic_load_explicit(tally, memory_order_relaxed);
   const bool every = (seen >> 31) != 0u;
   const uint total = every ? own * uint(NT) : seen;
   _Pragma("clang loop unroll(disable)")
 #ifdef QWEN4_TAIL_INTERLEAVE
-  for (uint k = sid * 4u; k < total; k += 16u) {
+  for (uint k = sid * 2u; k < total; k += 8u) {
 #else
-  for (uint k = sid * 4u; k < total; k += 8u) {
+  for (uint k = sid * 2u; k < total; k += 4u) {
 #endif
-    float acc[4]; uint to[4]; float score[4];
+    float acc[2]; uint to[2]; float score[2];
     _Pragma("clang loop unroll(full)")
-    for (uint i = 0; i < 4u; ++i) {
+    for (uint i = 0; i < 2u; ++i) {
       const uint at = min(k + i, total - 1u), id = every ? at : uint(open[at]), sl = slot[id / uint(NT)], n = n0 + id % uint(NT);
       to[i] = sl * 2048u + n; score[i] = float(scores[sl]);
       const device bfloat4* src = (const device bfloat4*)(xr + sl * 512u + lane * 16u);
@@ -402,8 +404,8 @@ Real tot[C / VEC], run[C / VEC]; ushort mi[C / VEC], ni[C / VEC];
       acc[i] = sc * q + xsum * bi;
 #endif
     }
-    const bfloat value = bfloat(qwen4_lane_sum<4>(acc, lane));
-    if (lane < 4u && k + lane < total) yp[to[lane]] = bfloat(float(value) * score[lane]);
+    const bfloat value = bfloat(qwen4_lane_sum<2>(acc, lane));
+    if (lane < 2u && k + lane < total) yp[to[lane]] = bfloat(float(value) * score[lane]);
   }
 }
 """

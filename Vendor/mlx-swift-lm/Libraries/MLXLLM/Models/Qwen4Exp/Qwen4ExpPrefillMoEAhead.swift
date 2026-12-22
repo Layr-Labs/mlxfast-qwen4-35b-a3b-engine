@@ -510,17 +510,35 @@ METAL_FUNC void ahead_loop(
           constexpr uint bits = FRACTION ? 0u : 0x64006400u;
           constexpr half base = FRACTION ? 0.0h : 1024.0h;
           const half2 n0 = as_type<half2>((wp & 0x000F000Fu) | bits) - half2(base);
-          const half2 n1 = as_type<half2>(((wp >> 4u) & 0x000F000Fu) | bits) - half2(base);
-          const half2 n2 = as_type<half2>(((wp >> 8u) & 0x000F000Fu) | bits) - half2(base);
-          const half2 n3 = as_type<half2>(((wp >> 12u) & 0x000F000Fu) | bits) - half2(base);
+#ifdef QWEN4_CODES_IN_PLACE
+          constexpr bool in_place = FRACTION && EPI;
+#else
+          constexpr bool in_place = false;
+#endif
+          half2 n1, n2, n3;
+          float o0 = s0, o1 = s1;
+          if constexpr (in_place) {
+            // The second and fourth code stay where they lie: 16 c as a half fraction is at most 240 * 2^-24, exact, and with a sixteenth
+            // of the scale the product has the same value before its one rounding.
+            const uint hi = wp >> 8u;
+            n1 = as_type<half2>(wp & 0x00F000F0u);
+            n2 = as_type<half2>(hi & 0x000F000Fu);
+            n3 = as_type<half2>(hi & 0x00F000F0u);
+            o0 = s0 * 0x1p-4f;
+            o1 = s1 * 0x1p-4f;
+          } else {
+            n1 = as_type<half2>(((wp >> 4u) & 0x000F000Fu) | bits) - half2(base);
+            n2 = as_type<half2>(((wp >> 8u) & 0x000F000Fu) | bits) - half2(base);
+            n3 = as_type<half2>(((wp >> 12u) & 0x000F000Fu) | bits) - half2(base);
+          }
           ct_b[p * 8 + 0] = static_cast<T>(s0 * float(n0.x) + b0);
-          ct_b[p * 8 + 1] = static_cast<T>(s0 * float(n1.x) + b0);
+          ct_b[p * 8 + 1] = static_cast<T>(o0 * float(n1.x) + b0);
           ct_b[p * 8 + 2] = static_cast<T>(s0 * float(n2.x) + b0);
-          ct_b[p * 8 + 3] = static_cast<T>(s0 * float(n3.x) + b0);
+          ct_b[p * 8 + 3] = static_cast<T>(o0 * float(n3.x) + b0);
           ct_b[p * 8 + 4] = static_cast<T>(s1 * float(n0.y) + b1);
-          ct_b[p * 8 + 5] = static_cast<T>(s1 * float(n1.y) + b1);
+          ct_b[p * 8 + 5] = static_cast<T>(o1 * float(n1.y) + b1);
           ct_b[p * 8 + 6] = static_cast<T>(s1 * float(n2.y) + b1);
-          ct_b[p * 8 + 7] = static_cast<T>(s1 * float(n3.y) + b1);
+          ct_b[p * 8 + 7] = static_cast<T>(o1 * float(n3.y) + b1);
         }
       }
       if constexpr (kF > 0) {
@@ -1376,6 +1394,12 @@ qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES, true>(
 		Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PANEL_STRIP")
 		? "#define QWEN4_PANEL_STRIP 1\n" : ""
 
+	/// Gate/up's fraction form reads the second and fourth code of a 16-bit word where they lie, with a sixteenth of the scale: two shifts fewer for
+	/// eight weights, same products and order. 0.142 ms a prompt (standard error 0.009, 47 visits); the down projection gains nothing and keeps its form.
+	/// The bit check of the pinned panel runs on this text. `DARKBLOOM_QWEN4_PFMOE_CODES_IN_PLACE=0`: every code shifted down first.
+	private static let codesInPlace = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_CODES_IN_PLACE")
+	private static let codesHeader: String = codesInPlace ? "#define QWEN4_CODES_IN_PLACE 1\n" : ""
+
 	private static let panelKernel = MLXFast.metalKernel(
 		name: "qwen4_pfmoe_panels_nax",
 		inputNames: ["x", "panels", "tiles", "tile_count", "row_map"], outputNames: ["y"],
@@ -1385,7 +1409,7 @@ qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTE
     x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y,
     tg, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
 """,
-		header: MiMoV26NAXMetalSources.mlxHeader + "\n" + stripHeader + header,
+		header: MiMoV26NAXMetalSources.mlxHeader + "\n" + stripHeader + codesHeader + header,
 		ensureRowContiguous: true, mathMode: .safe)
 
 	// Unroll two 64-column blocks together and issue a load in
@@ -2025,6 +2049,8 @@ qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES>(
 				installed += 1
 			}
 			log("panels \(winner.label) gateUp=\(gateUp) installed=\(installed)")
+			let inPlace = codesInPlace && gateUp && winner.fractional && !winner.merged && !winner.pairedK && !winner.sb20 && !winner.bn256
+			if inPlace { log("gate/up reads its codes where they lie, same bits") }
 		}
 		serveOneRow(layers, probes, gateUp: true)
 		if oneRowDown { serveOneRow(layers, probes, gateUp: false) }

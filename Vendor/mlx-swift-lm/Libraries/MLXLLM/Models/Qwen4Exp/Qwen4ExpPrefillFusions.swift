@@ -144,8 +144,8 @@ enum Qwen4ExpMoEPrefillCombine {
 						try fault.check()
 						return qwen4Shot4Mismatches(wide, got) == 0
 					}) ?? false
-				}
 			}
+		}
 		}
 		let serves = four && checked == 9 && failed == 0
 		lock.withLock {
