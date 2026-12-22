@@ -48,8 +48,8 @@ enum Qwen4ExpWideGroupFront {
     /// 69.3 / 86.6 ms on an M5 Max with graph, 68.9 / 85.7 with router, 68.8 / 85.9 with finish, 68.6 / 85.3 with tiles.
     static let sharedPlace = SharedPlace(
         rawValue: (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_SHARED_PLACE"] ?? "").lowercased()) ?? .tiles
-    /// `DARKBLOOM_QWEN4_WIDE_SHARED_PLACE_ALL=1`: the same in the fronts without tiles.
-    static let sharedPlaceAll = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_SHARED_PLACE_ALL"] == "1"
+    /// `DARKBLOOM_QWEN4_WIDE_SHARED_PLACE_ALL=0`: keep the fronts without tiles on the graph order; default on.
+    static let sharedPlaceAll = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_SHARED_PLACE_ALL"] != "0"
 
     /// `DARKBLOOM_QWEN4_WIDE_SHARED_SUM8=0`: disable piggybacked `sums8` + multi-SG shared front.
     static let sharedSum8Enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_SHARED_SUM8")
@@ -966,7 +966,7 @@ enum Qwen4ExpWideGroupFront {
         }
         // A layout alone can miss its cutoff even when the combination
         // wins. Compare the full projection with whichever path is active.
-        if wins, rows == 104 || rows == 128, let pair = l.paired, rowTilesFraction,
+        if wins, (rows == 24 || rows == 104 || rows == 128), let pair = l.paired, rowTilesFraction,
             Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_FOUR_ROWS"),
             Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_FRACTION"),
             let alt = launches(rows: rows, shared: shared, packetBand: l.packetBand,

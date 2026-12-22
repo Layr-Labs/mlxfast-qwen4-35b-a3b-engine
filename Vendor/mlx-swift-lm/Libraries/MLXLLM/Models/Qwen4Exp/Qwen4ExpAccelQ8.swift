@@ -774,7 +774,7 @@ enum Qwen4ExpAccelQ8 {
     /// More tiles for the single product, `MTxNTxSG` apart by commas, each checked at load as the 16-row one and raced against the
     /// winner so far: `DARKBLOOM_QWEN4_WIDE_Q8_SINGLE_TILES=0` keeps the 16x32 tile alone.
     static let singleTiles: [TileSpec] = {
-        let text = (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_Q8_SINGLE_TILES"] ?? "16x64x2,32x64x4,64x32x2").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let text = (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_Q8_SINGLE_TILES"] ?? "16x64x2,32x64x4,64x32x2,64x64x4").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !["0", "false", "off", "no", ""].contains(text) else { return [] }
         return text.split(separator: ",").compactMap { item -> TileSpec? in
             let f = item.split(separator: "x").compactMap { Int($0) }

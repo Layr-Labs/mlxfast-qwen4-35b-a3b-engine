@@ -1303,7 +1303,8 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
         }
         // Preserve the original reference and the winning fallback. Only
         // the order of the scale and bias reads differs from the striped tile.
-        if let table, let prior = best, w == 24 || w == 104 || w == 128,
+        if let table, let prior = best,
+            w == 24 || w == 64 || w == 96 || w == 104 || w == 128,
             let tiled = makeSumPair(
                 w: w, k: k, n: n, r: 8, t: 4, sg: rowGroups, striped: true,
                 tiled: table, fallback: prior),
@@ -2722,7 +2723,9 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
                 var table: AffineTable?
                 if flagOn("DARKBLOOM_QWEN4_WIDE_Q8_SUM8"), flagOn("DARKBLOOM_QWEN4_WIDE_Q8_STRIPE"),
                     flagOn("DARKBLOOM_QWEN4_WIDE_Q8_AFFINE_TILE"),
-                    CBv2CopiedWide.widths.contains(where: { $0 == 24 || $0 == 104 || $0 == 128 })
+                    CBv2CopiedWide.widths.contains(where: {
+                        $0 == 24 || $0 == 64 || $0 == 96 || $0 == 104 || $0 == 128
+                    })
                 {
                     table = try? withError { fault -> AffineTable? in
                         let bank = try AffineTable.packQ8(all, k: k, n: n)
