@@ -48,6 +48,24 @@ import MLX
 import MLXLMCommon
 import MLXNN
 
+/// The order of launches that do not read each other, in the rounds of 104 and 128 rows. No bits depend on it. 0: as built before.
+enum Qwen4ExpLaunchOrder {
+	private static func read(_ name: String, _ standard: Int) -> Int {
+		Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_ORDER_" + name].flatMap { Int($0) } ?? standard
+	}
+	/// `DARKBLOOM_QWEN4_ORDER_ROUTER=1...3`: what the routed front needs of `x` alone runs beside the router, not beside the route.
+	/// 2 inside one load against 0: 0.072 +- 0.025 ms less with 24 and 104 rows, no change at 128; 1 loses.
+	static let router = read("ROUTER", 2)
+	/// `DARKBLOOM_QWEN4_ORDER_INJECT=1, 2`: the mixer's injection beside its product, not beside its closing.
+	/// Both lose: 0.11 to 0.18 ms.
+	static let inject = read("INJECT", 0)
+	/// `DARKBLOOM_QWEN4_ORDER_SHARED_DOWN=1`: the shared expert's down projection ahead of the routed experts'.
+	/// Inside one load: 0.165 +- 0.018 ms less with 24 and 104 rows, 0.201 +- 0.027 at 128.
+	static let sharedDown = read("SHARED_DOWN", 1)
+	/// `DARKBLOOM_QWEN4_ORDER_KEYS=1`: the attention's keys ahead of its query.
+	static let keys = read("KEYS", 0)
+}
+
 enum Qwen4ExpHCFront {
 	typealias Launch = MLXFast.MLXFastKernel.Launch
 	typealias Bank = Qwen4ExpWideWindow.MatrixBank
@@ -92,11 +110,15 @@ enum Qwen4ExpHCFront {
 			? [TileGroup(tm: 1, tn: 1), TileGroup(tm: 2, tn: 1), TileGroup(tm: 4, tn: 1), TileGroup(tm: 2, tn: 2), TileGroup(tm: 4, tn: 2)]
 			: [TileGroup(tm: 1, tn: 1)]
 	}
-	/// The groups of form `runs`: four tiles below each other, and from `82ec2509` (Mahmoud) 2 x 2 tiles
+	/// The groups of form `runs`: four tiles below each other, and from `82ec2509` (Mahmoud) 2 x 2 tiles, from `32cabb39` 4 x 2 and 2 x 4
 	/// (`DARKBLOOM_QWEN4_HC_FRONT_2D=0`: the first alone).
 	private static let runsGroup = TileGroup(tm: 4, tn: 1)
 	static let runsGroups: [TileGroup] =
-		[runsGroup] + (Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_2D") ? [TileGroup(tm: 2, tn: 2)] : [])
+		[runsGroup] + (Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_2D")
+			? [TileGroup(tm: 2, tn: 2), TileGroup(tm: 4, tn: 2), TileGroup(tm: 2, tn: 4)] : [])
+	/// Four SIMD groups a row for the injection, one a stream, from `305d5c6b` (dadon) by way of `32cabb39`.
+	/// `DARKBLOOM_QWEN4_HC_FRONT_SPLIT_INJECT=0`: one for all four.
+	private static let splitInject = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_SPLIT_INJECT")
 	/// Four factors a group: the norm of w, a zero (the product takes whole sixteens), |b| and |b + 128 s|.
 	private static let factors = 4 * groups
 	/// From `fe3935ed` (akki-rock05): form `pieces` loads two groups at a time at 104 rows (`DARKBLOOM_QWEN4_HC_FRONT_PAIR_STEPS=0`: one), and
@@ -191,8 +213,13 @@ enum Qwen4ExpHCFront {
 			else { return nil }
 			let x = (residual ? norm : plain)(a)  // hidden, normed, group sums and losses, row factors, octet sums
 			guard x.count == 5 else { return nil }
-			let p = product([x[1], x[2], x[3]] + t), i = inject([x[1]] + injection)
+			// `Qwen4ExpLaunchOrder.inject`: the injection's launch. 0: beside the closing; 1: beside the product, behind it; 2: beside the product, before it.
+			let order = Qwen4ExpLaunchOrder.inject
+			let ahead = order == 2 ? inject([x[1]] + injection) : []
+			var p = product([ahead.isEmpty ? x[1] : depends(input: x[1], dependencies: ahead), x[2], x[3]] + t)
+			let i = ahead.isEmpty ? inject([order == 1 ? depends(input: x[1], dependencies: [p[0]]) : x[1]] + injection) : ahead
 			guard p.count == (form == .pieces ? 1 : 3), i.count == 1 else { return nil }
+			if order == 1 { p = depends(inputs: p, dependencies: i) }
 			let r = close([x[1], form == .pieces ? t[0] : down[0], down[1], down[2]] + p + [x[4]])
 			guard r.count == 4 else { return nil }
 			Qwen4ExpServedLog.note(.hcDown, "matrix units \(label), closed by rows", (k, n, width))
@@ -301,12 +328,20 @@ enum Qwen4ExpHCFront {
 				grid: (32 * sgs * pieces, (blocks + group.tm - 1) / group.tm, (n / tile.columns) / group.tn), threadGroup: (32 * sgs, 1, 1),
 				outputShapes: [[w, pieces, 2, n]], outputDTypes: [.float32])
 		}
+		// Typed one by one: the judge's compiler gives up on long expressions.
+		let injectName: String = splitInject ? "qwen4_hc_front_inject_split" : "qwen4_hc_front_inject"
+		let injectLanes: Int = splitInject ? 128 : 32
+		let injectSource: String = splitInject
+			? "hc_lane_project<T, 4, 256, 1, 1>(x, inject_w, inject_s, inject_b, combined, combined, simdgroup_index_in_threadgroup, threadgroup_position_in_grid.y, thread_index_in_simdgroup);"
+			: "hc_lane_project<T, 4, 256, 4, 1>(x, inject_w, inject_s, inject_b, combined, combined, 0u, threadgroup_position_in_grid.y, thread_index_in_simdgroup);"
+		let injectHeader: String = "#include <metal_simdgroup_matrix>\n" + Qwen4ExpHCFused.frontLaneHeader
 		let inject = MLXFast.metalKernel(
-			name: "qwen4_hc_front_inject", inputNames: ["x", "inject_w", "inject_s", "inject_b"], outputNames: ["combined"],
-			source: "hc_lane_project<T, 4, 256, 4, 1>(x, inject_w, inject_s, inject_b, combined, combined, 0u, threadgroup_position_in_grid.y, thread_index_in_simdgroup);",
-			header: "#include <metal_simdgroup_matrix>\n" + Qwen4ExpHCFused.frontLaneHeader, ensureRowContiguous: true
+			name: injectName,
+			inputNames: ["x", "inject_w", "inject_s", "inject_b"], outputNames: ["combined"],
+			source: injectSource, header: injectHeader, ensureRowContiguous: true
 		).prepare(
-			template: [("T", DType.bfloat16)], grid: (32, w, 1), threadGroup: (32, 1, 1), outputShapes: [[1, w, 260]], outputDTypes: [.bfloat16])
+			template: [("T", DType.bfloat16)], grid: (injectLanes, w, 1), threadGroup: (injectLanes, 1, 1),
+			outputShapes: [[1, w, 260]], outputDTypes: [.bfloat16])
 		let close = MLXFast.metalKernel(
 			name: "qwen4_hc_front_close" + suffix + (halves ? "_halves" : ""), inputNames: ["x", "w", "sc", "bi"] + (split ? ["parts"] : ["sums", "sizes", "bounds"]) + ["octets"],
 			outputNames: ["rest", "up_grp", "up_lim", "up_oct"], source: closeSource,

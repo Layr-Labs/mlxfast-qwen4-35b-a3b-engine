@@ -286,7 +286,7 @@ enum Qwen4ExpHCPrefillNax {
 		tokens: Int, hidden: Int
 	) -> [MLXArray] {
 		// Four 16-row tiles per group of four SIMD groups at 512 rows (`residentBanded`).
-		let band = tokens == 512 ? residentBanded : nil
+		let band = tokens == 512 ? (upSquares ? residentSquares ?? residentBanded : residentBanded) : nil
 		let groups = band == nil ? 1 : 4
 		let gridX: Int = (hidden / 16) * 32
 		let gridY: Int = (tokens + 15) / 16
@@ -821,19 +821,31 @@ out[3] = static_cast<T>(scale * float(bytes[3]) + bias);
 			.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 		return !["0", "off", "false", "no"].contains(raw ?? "")
 	}()
-	private static let residentBanded: MLXFast.MLXFastKernel? = {
+	private static let residentBanded: MLXFast.MLXFastKernel? = makeBanded(squares: false)
+	/// From `364e3057` (iwantaname21): a group takes 32 rows of two adjacent column tiles instead of 64 rows of one, under the same check and race.
+	/// `DARKBLOOM_QWEN4_HC_UP_SQUARES=0`: no.
+	private static let upSquares = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_SQUARES")
+	private static let residentSquares: MLXFast.MLXFastKernel? = makeBanded(squares: true)
+	private static func makeBanded(squares: Bool) -> MLXFast.MLXFastKernel? {
 		guard residentBandEnabled else { return nil }
+		let place: String = squares ? """
+const int span = 4*(int(act_shape[0])/32);
+const int tg_x = (linear / span * 4 + linear % 4) * 2 + int(sg) % 2;
+const int y = (linear % span / 4) * 32;
+""" : """
+const int span = 4*(int(act_shape[0])/64);
+const int tg_x = linear / span * 4 + linear % 4;
+const int y = (linear % span / 4) * 64;
+"""
+		let row: String = squares ? "const int m = y + (int(sg) / 2) * 16;" : "const int m = y + int(sg) * 16;"
 		let edits: [(String, String)] = [
 			("const uint t = thread_index_in_threadgroup;\n", ""),
 			("""
 const int span = 2*(int(act_shape[0])/16);
 const int tg_x = linear / span * 2 + linear % 2;
 const int y = (linear % span / 2) * 16;
-""", """
-const int span = 4*(int(act_shape[0])/64);
-const int tg_x = linear / span * 4 + linear % 4;
-const int y = (linear % span / 4) * 64;
-"""),
+""", place),
+			("const int m = y + int(sg) * 16;", row),
 			("""
   for (int i = int(t); i < 16 * 4; i += 32) {
     const size_t idx = size_t(y) * 4u + uint(i);
@@ -851,13 +863,13 @@ const int y = (linear % span / 4) * 64;
 			text = text.replacingOccurrences(of: old, with: new)
 		}
 		return MLXFast.metalKernel(
-			name: "qwen4_hc_band_up_tail_nax_panel",
+			name: squares ? "qwen4_hc_square_up_tail_nax_panel" : "qwen4_hc_band_up_tail_nax_panel",
 			inputNames: ["act", "w", "xn", "raw"],
 			outputNames: ["mixed", "inj"],
 			source: text,
 			header: header,
 			ensureRowContiguous: true)
-	}()
+	}
 
 	// Direct resident-BF16 up+tail: 0 B TGP, 0 barriers, ~58 live 32-bit GPRs.
 	private static let directUpKernel = MLXFast.metalKernel(

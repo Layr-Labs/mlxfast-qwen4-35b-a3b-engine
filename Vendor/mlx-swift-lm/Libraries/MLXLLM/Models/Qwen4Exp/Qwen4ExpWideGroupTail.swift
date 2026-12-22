@@ -339,6 +339,7 @@ enum Qwen4ExpWideGroupTail {
 			// The shared expert's activations are packed beside the front's last launch, not beside the packets.
 			var ready: [MLXArray]?, ends: [MLXArray]?, xr = a[4]
 			var beside: ((MLXArray) -> MLXArray?)?
+			var made: [MLXArray]?
 			if l.accel != nil, routed != nil, routedCount == 1, let matrix = l.matrix, Qwen4ExpWideGroupFront.sharedPlace(rows: l.rows) != .graph {
 				func pack(behind: MLXArray) -> MLXArray? {
 					let x = depends(input: a[0], dependencies: [behind])
@@ -346,6 +347,11 @@ enum Qwen4ExpWideGroupTail {
 					let packed = ends ?? matrix.prep([x])
 					guard packed.count >= 2 else { return nil }
 					if ends == nil { ready = packed }
+					// `Qwen4ExpLaunchOrder.sharedDown` 1: the shared expert's product ahead of the routed experts' in their group.
+					if Qwen4ExpLaunchOrder.sharedDown == 1, ends != nil {
+						made = matrix.settledProduct(packed, a)
+						return made?.first
+					}
 					return packed[0]
 				}
 				if besideTailRows {
@@ -376,7 +382,7 @@ enum Qwen4ExpWideGroupTail {
 			}
 			guard yp.count == 1 else { return nil }
 			if let matrix = l.matrix {
-				if let ends, let sink, let y = matrix.close(a, yp[0], a[8 + routedCount], packed: ends, sink) { return y }
+				if let ends, let sink, let y = matrix.close(a, yp[0], a[8 + routedCount], packed: ends, sink, made: made) { return y }
 				return matrix.apply(a, yp[0], a[8 + routedCount], packed: ready)
 			}
 			if let finish = l.sharedReduce {
@@ -1117,13 +1123,18 @@ enum Qwen4ExpWideGroupTail {
 			return settled.product.pack(x)
 		}
 
+		func settledProduct(_ packed: [MLXArray], _ a: [MLXArray]) -> [MLXArray]? {
+			guard let settled, let table = settled.bound ?? settled.product.table(a[1], a[2], a[3]) else { return nil }
+			return settled.product(packed, table)
+		}
+
 		/// `down` and `sum` for a sum that `sink` alone reads. The residual has the bits it gets from those two, the sum itself may not.
 		func close(
-			_ a: [MLXArray], _ routed: MLXArray, _ gate: MLXArray, packed: [MLXArray], _ sink: Qwen4ExpSettledQ8.Sink
+			_ a: [MLXArray], _ routed: MLXArray, _ gate: MLXArray, packed: [MLXArray], _ sink: Qwen4ExpSettledQ8.Sink, made: [MLXArray]? = nil
 		) -> MLXArray? {
 			guard let settled, a[0].dtype == .bfloat16, a[0].size == rows * 512, routed.dtype == .bfloat16, routed.size == rows * 8 * 2048,
 				gate.dtype == .bfloat16, gate.size == rows, let table = settled.bound ?? settled.product.table(a[1], a[2], a[3]),
-				let ends = settled.product(depends(inputs: packed, dependencies: [routed]), table)
+				let ends = made ?? settled.product(depends(inputs: packed, dependencies: [routed]), table)
 			else { return nil }
 			return settled.sum([routed, gate] + ends + [sink.hyper, sink.injection, a[0], a[1], a[2], a[3]]).first
 		}

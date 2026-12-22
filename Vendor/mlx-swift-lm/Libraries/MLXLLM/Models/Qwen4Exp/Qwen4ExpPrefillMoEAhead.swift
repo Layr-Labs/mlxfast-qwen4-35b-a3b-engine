@@ -1305,7 +1305,10 @@ if (l == 0u) bad[index] = any_bad;
 		ensureRowContiguous: true, mathMode: .safe)
 
 	/// `TILES_FIRST`: one line of threadgroups, every tile's first 64 columns, then every tile's next 64. The kernels then see strips of one tile.
+	/// `DARKBLOOM_QWEN4_PFMOE_TILE_STRIPS=0`: every tile before the next 64 columns.
+	private static let tileStrips = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_TILE_STRIPS")
 	private static let panelOrder = """
+constexpr bool TILE_STRIPS = \(tileStrips);
 uint3 tg = threadgroup_position_in_grid;
 if (TILES_FIRST) {
   const uint count = tile_count[0], blocks = uint(N_C) / 64u;
@@ -1319,7 +1322,15 @@ if (TILES_FIRST) {
     const uint tile = pair - band * count;
     tg = uint3(0u, tile * blocks + (band << 1u) + (tg.y & 1u), 0u);
   } else {
-    tg = uint3(0u, (tg.y % count) * blocks + tg.y / count, 0u);
+    // Strips from `32cabb39` (akki-rock05); TILE_STRIPS 0: the whole list is one strip.
+    // Group 288 gate/up tiles or 256 down tiles. Reverse alternate strips
+    // of the down projection, including the last partial strip.
+    const uint span = TILE_STRIPS ? (EPI ? 288u : 256u) : max(count, 1u);
+    const uint base = tg.y / (span * blocks) * span;
+    const uint h = min(span, count - base), rem = tg.y - base * blocks;
+    const uint col = rem / h, off = rem - col * h;
+    const uint tile = base + ((TILE_STRIPS && !EPI && (col & 1u)) ? h - 1u - off : off);
+    tg = uint3(0u, tile * blocks + col, 0u);
   }
 }
 """

@@ -795,17 +795,43 @@ const float sc = coeff.x, bi = coeff.y;
 		func after(_ ready: [MLXArray]) -> MLXArray {  // as in `runWithPackets`
 			depends(input: x.reshaped([l.rows, 2048]).reshaped([1, l.rows, 2048]), dependencies: ready)
 		}
-		let rs = l.router([a[13]])
+		// `Qwen4ExpLaunchOrder.router`: what needs `x` alone, `prep` and the shared expert's rows. 0: beside the route; 1: beside the router's choice, behind it;
+		// 2: beside the router's product, behind it; 3: beside the product, no order given.
+		let order = Qwen4ExpLaunchOrder.router
+		let logits = a[13], shape = logits.shape
+		func behindLogits(_ ready: [MLXArray]) -> MLXArray { depends(input: logits.reshaped([-1]).reshaped(shape), dependencies: ready) }
+		var early: (scaled: [MLXArray], packed: [MLXArray])?
+		func makeEarly(_ behind: MLXArray?) -> Bool {
+			guard replaySharedLast, let settled = matrix.settled else { return false }
+			let scaled = replay.prep([behind.map { after([$0]) } ?? x])
+			guard scaled.count == 3, let packed = settled.prep(after([scaled[0]])), !packed.isEmpty else { return false }
+			early = (scaled, packed); return true
+		}
+		var rs: [MLXArray]
+		switch order {
+		case 1:
+			rs = l.router([logits])
+			guard rs.count == 2, makeEarly(rs[0]), let early else { return nil }
+			rs[0] = depends(input: rs[0], dependencies: [early.scaled[0], early.packed[0]])
+		case 2:
+			guard makeEarly(logits), let early else { return nil }
+			rs = l.router([behindLogits([early.scaled[0], early.packed[0]])])
+		case 3:
+			guard makeEarly(nil), let early else { return nil }
+			rs = l.router([behindLogits([early.scaled[0], early.packed[0]])])
+		default:
+			rs = l.router([logits])
+		}
 		guard rs.count == 2, let tail = Qwen4ExpAccelFront.routed(l.tailRoute ?? replay.tail, rs[0]) else { return nil }
-		let route = replay.route([rs[0]]), scaled = replay.prep([x])
+		let route = replay.route([rs[0]]), scaled = early?.scaled ?? replay.prep([x])
 		guard route.count == 3, scaled.count == 3 else { return nil }
 		// One barrier each: route, the tail's cut, prep and the packing of the shared expert's activations side by side; then its product and `tiles`.
 		// MLX places a launch by its longest way to the output, so without the dependency `prep` would come beside the product, and `tiles` behind both.
-		let cut = (depends(input: route[0], dependencies: [tail.place]), route[1], route[2])
+		let cut = (depends(input: route[0], dependencies: [tail.place]), route[1], route[2])  // `early`: it stands behind both already
 		var frags = cut.0, ready = [MLXArray](), shared = [MLXArray]()
 		let late = replaySharedLast && matrix.settled != nil, first = !late && sharedPlace(rows: l.rows) == .first
 		if late, let settled = matrix.settled {
-			guard let packed = settled.prep(after([cut.0, scaled[0]])) else { return nil }
+			guard let packed = early?.packed ?? settled.prep(after([cut.0, scaled[0]])) else { return nil }
 			ready = packed
 			frags = depends(input: frags, dependencies: [ready[0]])
 		} else if first {
@@ -1192,6 +1218,9 @@ const float sc = coeff.x, bi = coeff.y;
 		report(rows, "packets, words \(words): " + (same ? "bit-exact on \(all.count) layers, serves" : "differs, not used"))
 	}
 
+	/// At 128 rows the front's tiles start at 12 slots instead of 14, from `32cabb39` (akki-rock05). `DARKBLOOM_QWEN4_FRONT_CUT_12=0`: no.
+	private static let lowCut = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FRONT_CUT_12")
+
 	/// The matrix units for the busy experts. Every layer is compared with the front chosen so far, all outputs, bit for
 	/// bit; then the two are raced on routes as uneven as a real window's. Anything else leaves the present front.
 	private static func accelerate(
@@ -1205,7 +1234,14 @@ const float sc = coeff.x, bi = coeff.y;
 		let made = try? withError { fault -> Launches? in
 			if tables == nil { tables = try Qwen4ExpAccelFront.Tables.make(all) }
 			try fault.check()
-			guard let tables, let plan = Qwen4ExpAccelFront.makePlan(rows: rows, tables: tables) else {
+			// Use the lower break-even point only for the full window with
+			// independent routing. Retain the common cut for shared routes.
+			let initial = Qwen4ExpAccelFront.frontCut
+			let canLower = lowCut && rows == 128 && initial.least == 14 && initial.split == 16
+				&& initial != Qwen4ExpAccelFront.tailCut
+				&& Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_FRONT_TILE_LEAST"] == nil
+			let cut = canLower ? Qwen4ExpAccelFront.Cut(least: 12, split: 16) : initial
+			guard let tables, let plan = Qwen4ExpAccelFront.makePlan(rows: rows, tables: tables, cut: cut) else {
 				note = "no table"; return nil
 			}
 			var candidate = prior
@@ -1244,7 +1280,6 @@ const float sc = coeff.x, bi = coeff.y;
 				return out
 			}
 			try fault.check()
-			let cut = Qwen4ExpAccelFront.frontCut
 			guard won else {
 				note = "cut \(cut.least)/\(cut.split), bit-exact on \(all.count) layers, slower"
 				return nil

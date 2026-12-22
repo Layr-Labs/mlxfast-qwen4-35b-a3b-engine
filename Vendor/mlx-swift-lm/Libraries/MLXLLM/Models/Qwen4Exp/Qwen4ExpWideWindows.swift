@@ -291,6 +291,18 @@ extension Qwen35GatedDeltaNet {
 	func projectInputsApart(_ inputs: MLXArray, checking: Bool = false) -> (
 		whole: (qkv: MLXArray, z: MLXArray, b: MLXArray, a: MLXArray), channels: Qwen4ExpGDNWideSplit.Channels
 	)? {
+		if Qwen4ExpSettledQ8.smallZPlace != 0, !checking, qkNormalization == .qwen4L2, keyDim == 2048, valueDim == 4096, numVHeads == 32, headVDim == 128,
+			inputs.ndim == 3, inputs.dim(0) == 1, inputs.dim(1) == 24, Qwen4ExpWideWindow.rows == 24, prepareFusedInputProjection(),
+			let fused = Qwen4ExpGDNWideSplit.fusedInput(self) as? QuantizedLinear, let biases = fused.biases,
+			let (y, late) = Qwen4ExpSettledQ8.smallApart(fused, biases, inputs), let z = late([y])
+		{
+			let shape = [1, 24, numVHeads, headVDim], qkv = y[0..., 0..., 0 ..< 8192]
+			return (
+				(qkv, z.reshaped(shape), y[0..., 0..., 12_288 ..< 12_320], y[0..., 0..., 12_320 ..< 12_352]),
+				Qwen4ExpGDNWideSplit.Channels(
+					qk: qkv[0..., 0..., 0 ..< 4096], v: qkv[0..., 0..., 4096...], lateZ: { late($0)?.reshaped(shape) }, place: Qwen4ExpSettledQ8.smallZPlace)
+			)
+		}
 		guard qkNormalization == .qwen4L2, keyDim == 2048, valueDim == 4096, numVHeads == 32, headVDim == 128,
 			inputs.ndim == 3, Qwen4ExpAccelQ8.partWidths.contains(inputs.dim(1)),
 			prepareFusedInputProjection(), let fused = Qwen4ExpGDNWideSplit.fusedInput(self),
@@ -315,6 +327,8 @@ enum Qwen4ExpGDNWideSplit {
 	struct Channels {
 		let qk, v: MLXArray
 		let lateZ: Qwen4ExpAccelQ8.Late?
+		/// At 24 rows, where q, k and v are one array: z beside the launch that makes the tape (1) or beside the recurrence (2).
+		var place = 0
 	}
 
 	static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_WIDE_SPLIT")
@@ -750,9 +764,15 @@ enum Qwen4ExpGDNWideSplit {
 		let (p, r, n) = launch(qkv.dim(1))
 		let two = p.apart == nil ? nil : apart
 		let rows = p([two?.qk ?? qkv, a, b, convState, gdn.conv1d.weight, gdn.aLog, gdn.dtBias, qScale.reshaped([1])], v: two?.v)
-		let state = r([ssm, rows[1], rows[2]])
+		var tape = rows[1], own: MLXArray?
+		if let apart, apart.place == 1, let beside = apart.lateZ?([rows[1]]) {
+			own = beside
+			tape = depends(input: tape, dependencies: [beside])
+		}
+		let state = r([ssm, tape, rows[2]])
+		if let apart, apart.place == 2 { own = apart.lateZ?([state[0]]) }
 		// z's recompute right behind the recurrence's launch and in its group: only the norm reads either.
-		let gated = two?.lateZ?([state[0]]) ?? z
+		let gated = own ?? two?.lateZ?([state[0]]) ?? z
 		let out = n([state[0], gated, gdn.norm.weight, ResidualRMSNorm.Constants.shared.epsilon(gdn.norm.eps)])
 		let history = p.finalOnly
 			? Qwen4ExpGDNDeferred.ConvReplay(previous: convState, projected: two?.qk ?? qkv, rest: two?.v) : nil

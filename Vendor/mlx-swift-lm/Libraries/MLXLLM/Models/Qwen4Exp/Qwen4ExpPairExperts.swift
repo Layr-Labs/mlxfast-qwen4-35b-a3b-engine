@@ -227,6 +227,7 @@ enum Qwen4ExpPairExperts {
 		let layers = spread(model.layers)
 		Qwen4ExpExpertFront.prepareOneGroupR4(layers)
 		Qwen4ExpExpertFront.prepareSingleSB20(model.layers)
+		Qwen4ExpExpertFront.prepareSmallCodes(model.layers)
 		guard Qwen4ExpCopyPrefix.adjacentLayers > 0, enabled,
 			Device.defaultDevice().deviceType == .gpu, Qwen4ExpAffineQMV.isEnabled()
 		else {
@@ -991,12 +992,38 @@ extension Qwen4ExpPairExperts {
 		return f.count == 5 ? f : nil
 	}
 
+	/// The shared expert's rows beside the router and its gate and up beside the route (`DARKBLOOM_QWEN4_SHARED_BESIDE_ROUTE=1`), not beside the
+	/// route and the routed experts. The same launches, so the same bits.
+	private static let sharedBesideRoute = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SHARED_BESIDE_ROUTE"] == "1"
+
 	/// `runWideFront` with the shared expert's gate and up settled on the matrix units. The rows' pass and the lane sums run beside the route, the
 	/// product beside the routed experts: as many barriers as before. `bound`: the layer's tables, looked up before a trace.
 	private static func runSettledFront(
 		_ front: Launch, route: Launch, sums: Launch?, settled: Qwen4ExpSettledGateUp.Plan, bound: [MLXArray]?,
 		banks: ExpertBanks, x: MLXArray, logits: MLXArray
 	) -> [MLXArray]? {
+		if sharedBesideRoute {
+			// Rows' pass and lane sums beside the router, the product beside the route, both of which leave cores idle; then the routed experts alone.
+			let own: MLXArray = depends(input: x.reshaped([settled.w, 2048]).reshaped([1, settled.w, 2048]), dependencies: [logits])
+			guard var ready = settled.prep(own) else { return nil }
+			var tied = [ready[0]]
+			var inputs = [x, banks.routed.gateUp.weight, banks.routed.gateUp.scales, banks.routed.gateUp.biases]
+			if let sums {
+				guard let s = sums([depends(input: own, dependencies: [ready[0]])]).first else { return nil }
+				inputs.append(s)
+				tied.append(s)
+			}
+			let r = route([depends(input: logits, dependencies: tied)])
+			guard r.count == 2 else { return nil }
+			ready[0] = depends(input: ready[0], dependencies: [r[0]])
+			var a = [x]
+			for q in [banks.gate, banks.up, banks.gateLogit] { a += [q.weight, q.scales, q.biases] }
+			guard let shared = settled.apply(ready: ready, a, bound: bound) else { return nil }
+			inputs.insert(depends(input: r[0], dependencies: [shared[0]]), at: 4)
+			let y = front(inputs)
+			guard y.count == 1 else { return nil }
+			return [shared[0], shared[1], y[0], r[0], r[1]]
+		}
 		let routed = banks.routed.gateUp, r = route([logits])
 		guard r.count == 2 else { return nil }
 		// The input of a compiled trace has no stream of its own: a reshape puts it on this one.
@@ -1213,6 +1240,9 @@ extension Qwen4ExpPairExperts {
 							}
 							if let fRS = Qwen4ExpExpertFront.wideRoutedOnlyLaunch(rows: rows, precomputedSums: true) {
 								frontCands.append(("sep_route_sums_sh4", fRS, wRoute, Qwen4ExpExpertFront.wideLaneSumsLaunch(rows: rows), sh4))
+							}
+							if Qwen4ExpExpertFront.smallCodes, let fS = Qwen4ExpExpertFront.wideRoutedOnlyLaunch(rows: rows, small: true) {
+								frontCands.append(("sep_route_sh4_small", fS, wRoute, nil, sh4))
 							}
 						}
 						for c in frontCands {
