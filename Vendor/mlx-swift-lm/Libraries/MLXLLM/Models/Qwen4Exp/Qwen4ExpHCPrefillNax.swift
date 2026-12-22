@@ -286,7 +286,7 @@ enum Qwen4ExpHCPrefillNax {
 		tokens: Int, hidden: Int
 	) -> [MLXArray] {
 		// Four 16-row tiles per group of four SIMD groups at 512 rows (`residentBanded`).
-		let band = tokens == 512 ? (upSquares ? residentSquares ?? residentBanded : residentBanded) : nil
+		let band = tokens == 512 ? residentBanded : nil
 		let groups = band == nil ? 1 : 4
 		let gridX: Int = (hidden / 16) * 32
 		let gridY: Int = (tokens + 15) / 16
@@ -816,36 +816,36 @@ out[3] = static_cast<T>(scale * float(bytes[3]) + bias);
 	/// and inject banks keep `DARKBLOOM_QWEN4_HC_PREFILL_RESIDENT`);
 	/// `DARKBLOOM_QWEN4_HC_RESIDENT_BANDS=0` turns it off. Off as well when a line it rewrites is
 	/// not in the direct source.
+	/// Since 364e3057 (iwantaname21) the group takes 32 rows of two neighbouring column tiles instead: 0.095 ms a prompt (standard error 0.011).
+	/// `DARKBLOOM_QWEN4_HC_UP_SQUARES=0`: 64 rows of one.
 	static let residentBandEnabled: Bool = {
 		let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_RESIDENT_BANDS"]?
 			.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 		return !["0", "off", "false", "no"].contains(raw ?? "")
 	}()
-	private static let residentBanded: MLXFast.MLXFastKernel? = makeBanded(squares: false)
-	/// From `364e3057` (iwantaname21): a group takes 32 rows of two adjacent column tiles instead of 64 rows of one, under the same check and race.
-	/// `DARKBLOOM_QWEN4_HC_UP_SQUARES=0`: no.
-	private static let upSquares = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_SQUARES")
-	private static let residentSquares: MLXFast.MLXFastKernel? = makeBanded(squares: true)
-	private static func makeBanded(squares: Bool) -> MLXFast.MLXFastKernel? {
+	private static let residentBanded: MLXFast.MLXFastKernel? = {
 		guard residentBandEnabled else { return nil }
-		let place: String = squares ? """
-const int span = 4*(int(act_shape[0])/32);
-const int tg_x = (linear / span * 4 + linear % 4) * 2 + int(sg) % 2;
-const int y = (linear % span / 4) * 32;
-""" : """
+		let squares: Bool = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_SQUARES")
+		let rows64 = """
 const int span = 4*(int(act_shape[0])/64);
 const int tg_x = linear / span * 4 + linear % 4;
 const int y = (linear % span / 4) * 64;
 """
+		let rows32 = """
+const int span = 4*(int(act_shape[0])/32);
+const int tg_x = (linear / span * 4 + linear % 4) * 2 + int(sg) % 2;
+const int y = (linear % span / 4) * 32;
+"""
+		let walk: String = squares ? rows32 : rows64
 		let row: String = squares ? "const int m = y + (int(sg) / 2) * 16;" : "const int m = y + int(sg) * 16;"
 		let edits: [(String, String)] = [
 			("const uint t = thread_index_in_threadgroup;\n", ""),
+			("const int m = y + int(sg) * 16;", row),
 			("""
 const int span = 2*(int(act_shape[0])/16);
 const int tg_x = linear / span * 2 + linear % 2;
 const int y = (linear % span / 2) * 16;
-""", place),
-			("const int m = y + int(sg) * 16;", row),
+""", walk),
 			("""
   for (int i = int(t); i < 16 * 4; i += 32) {
     const size_t idx = size_t(y) * 4u + uint(i);
@@ -869,7 +869,7 @@ const int y = (linear % span / 2) * 16;
 			source: text,
 			header: header,
 			ensureRowContiguous: true)
-	}
+	}()
 
 	// Direct resident-BF16 up+tail: 0 B TGP, 0 barriers, ~58 live 32-bit GPRs.
 	private static let directUpKernel = MLXFast.metalKernel(

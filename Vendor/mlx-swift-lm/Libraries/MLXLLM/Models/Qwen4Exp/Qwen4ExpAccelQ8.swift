@@ -367,14 +367,14 @@ enum Qwen4ExpAccelQ8 {
 	/// was finished with the query.
 	static func queryApart(
 		_ q: QuantizedLinear, _ biases: MLXArray, _ x: MLXArray, k: Int, n: Int, beside: Beside
-	) -> (parts: [MLXArray], late: Late?, beside: [MLXArray])? {
+	) -> (parts: [MLXArray], late: Late?, beside: [MLXArray], steps: CBv2LateGate.Steps?)? {
 		guard queryPartsEnabled, n == 8192 else { return nil }
 		if k == Qwen4ExpSettledQ8.query.k, trialTile == nil, let y = Qwen4ExpSettledQ8.queryApart(q, biases, x, beside: beside) {
-			return (y.parts, nil, y.beside)
+			return (y.parts, nil, y.beside, y.steps)
 		}
 		guard let (site, served) = find(q, biases, x, k: k, n: n) else { return nil }
 		let plan = trialTile.flatMap { i in lock.withLock { queryTiles[x.dim(1)]?[i] } } ?? served
-		return plan.apart(x, site.table, beside, lastFirst: false).map { ($0.parts, $0.late, $0.beside) }
+		return plan.apart(x, site.table, beside, lastFirst: false).map { ($0.parts, $0.late, $0.beside, nil) }
 	}
 
 	private static func find(_ q: QuantizedLinear, _ biases: MLXArray, _ x: MLXArray, k: Int, n: Int) -> (Site, Plan)? {

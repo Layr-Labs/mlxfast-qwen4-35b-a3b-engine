@@ -179,7 +179,7 @@ enum Qwen4ExpReplayFront {
 			route: routeKernel.prepare(
 				template: [("W", w)], grid: (256, 1, 1), threadGroup: (256, 1, 1),
 				outputShapes: [[frags, 3], [s], [1]], outputDTypes: [.uint32, .uint32, .uint32], initValue: filled ? 0 : nil),
-			prep: prepKernel.prepare(
+			prep: (small && markWord ? wordPrepKernel : prepKernel).prepare(
 				grid: (128, w, 1), threadGroup: (128, 1, 1),
 				outputShapes: [[w, 2048], [w, 128], [w, 4]], outputDTypes: [.bfloat16, .float32, .uint32], initValue: filled ? 0 : nil),
 			tiles: tilesLaunch(kernel, rows: w, filled: filled),
@@ -376,6 +376,40 @@ if (lane == 0u) marks[token * 4u + step] = (wild[0] | wild[1] | wild[2] | wild[3
 	private static let prepKernel = MLXFast.metalKernel(
 		name: "qwen4_replay_front_prep", inputNames: ["x"], outputNames: ["xs", "sums", "marks"],
 		source: prepSource, header: plainHeader + numbers, ensureRowContiguous: true)
+	/// `prepSource` with the marks by SIMD group: word s of a token has byte k for step k.
+	private static let wordPrepSource = """
+// One token a threadgroup, 512 columns a SIMD group, 16 a lane: what a lane of the packets adds in one step.
+const uint token = threadgroup_position_in_grid.y, step = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+const uint at = token * 2048u + step * 512u + lane * 16u;
+threadgroup uint wild[4], words[4];
+float sum = 0.0f, up = 0.0f, down = 0.0f; int low = 1000, high = 0;
+EACH(h, 4) {
+  const bfloat4 b = *(const device bfloat4*)(x + at + 4u * h);
+  const float4 v = float4(b), p = max(v, 0.0f), n = max(-v, 0.0f);
+  sum += v[0] + v[1] + v[2] + v[3];
+  up += (p.x + p.y) + (p.z + p.w); down += (n.x + n.y) + (n.z + n.w);
+  const uint4 m = uint4(as_type<ushort4>(b)) & 0x7fffu, e = m >> 7u, sig = (m & 127u) | select(uint4(0u), uint4(128u), e != 0u);
+  const int4 bit = select(int4(max(e, 1u) + ctz(sig | 256u)) - 134, int4(1000), sig == 0u);
+  low = min(low, min(min(bit.x, bit.y), min(bit.z, bit.w))); high = max(high, int(max(max(e.x, e.y), max(e.z, e.w))));
+  *(device bfloat4*)(xs + at + 4u * h) = replay_numbers(v);
+}
+sums[token * 128u + step * 32u + lane] = sum;
+// Outside 2^-60 ... 2^60 nothing is claimed, for the whole token. (low = 1000: sixteen zeros.) The factor's 2^-18 covers the roundings of up and down.
+const bool tame = low == 1000 || (low > -60 && high < 187);
+const bool exact = low == 1000 || (max(up, down) * (15.0f * (1.0f + 0x1p-18f)) < as_type<float>(uint(clamp(low, -60, 60) + 24 + 127) << 23));
+const uint word = simd_or(uint(!exact) << lane), outside = simd_or(uint(!tame));
+if (lane == 0u) { wild[step] = outside; words[step] = word; }
+threadgroup_barrier(mem_flags::mem_threadgroup);
+// Each output word now collects one SIMD group's byte from all four steps.
+if (lane == 0u) {
+  uint mask = 0u;
+  EACH(k, 4) mask |= ((words[k] >> (8u * step)) & 255u) << (8u * k);
+  marks[token * 4u + step] = (wild[0] | wild[1] | wild[2] | wild[3]) != 0u ? 0xffffffffu : mask;
+}
+"""
+	private static let wordPrepKernel = MLXFast.metalKernel(
+		name: "qwen4_replay_front_prep_words", inputNames: ["x"], outputNames: ["xs", "sums", "marks"],
+		source: wordPrepSource, header: plainHeader + numbers, ensureRowContiguous: true)
 
 	static let tileHeader = """
 // LIVE: rows a lane holds. 1 for up to 8 rows, 2 for up to 16. A 16 x 16 fragment gives a lane four columns from kx on and rows ry, ry + 8.
@@ -387,6 +421,8 @@ inline void replay_tile(
   const uint kx = 4u * ((lane & 1u) + ((lane >> 2) & 2u)), ry = ((lane >> 1) & 3u) + ((lane >> 2) & 4u);
   const uint ic = (e * 32u + (cb >> 1u)) * 2048u + (cb & 1u) * 16u + kx;
   const device uint* codes = panel + ((e * 32u + cb) * 32u + 2u * sid) * 288u + 32u + 4u * lane;
+  // The place of a step's codes, rolled on by addition (6176b421): four steps 2,304 words apart, then the next pair's start, at last 0 again.
+  uint place = 0u;
   uint4 next = *(const device uint4*)codes;            // asked for before anything is waited for
   uint slot[LIVE], tok[LIVE], own_marks[LIVE], evs = 0u;
   EACH(r, LIVE) {
@@ -408,13 +444,14 @@ inline void replay_tile(
     float4 acc[2][2 * LIVE];
     EACH(s, 2) EACH(v, 2 * LIVE) acc[s][v] = 0.0f;
     // The loop twice: a pair of lanes in which no sum is marked runs the copy without the marked path.
+    const uint np = (pair + 1u) & 3u, start = (np >> 1u) * 288u + (np & 1u) * 128u;
     auto steps = [&](auto marked) {
     constexpr bool MARKED = decltype(marked)::value;
     _Pragma("clang loop unroll(disable)")
     for (uint k = 0; k < 4u; ++k) {
       const uint4 w4 = next;
-      const uint after = min(4u * pair + k + 1u, 15u);  // the next step's codes, into the next pair too
-      next = *(const device uint4*)(codes + ((after & 3u) * 8u + (after >> 3u)) * 288u + ((after >> 2u) & 1u) * 128u);
+      place = k == 3u ? start : place + 2304u;          // the next step's codes, into the next pair too
+      next = *(const device uint4*)(codes + place);
       const device bfloat* c = (const device bfloat*)coef + ic + (8u * k + h) * 64u;
       const float4 sg = float4(*(const device bfloat4*)c), bg = float4(*(const device bfloat4*)(c + 32));
       const float4 su = float4(*(const device bfloat4*)(c + 16u * 2048u)), bu = float4(*(const device bfloat4*)(c + 16u * 2048u + 32u));
@@ -498,13 +535,101 @@ if (tg.y >= frag_count[0]) return;
 if (f.z <= 8u) replay_tile<1>(xs, sums, marks, panel, coef, list, y, hold, (threadgroup float*)spare + 160u * simdgroup_index_in_threadgroup, f, tg.x, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
 else replay_tile<2>(xs, sums, marks, panel, coef, list, y, hold, (threadgroup float*)spare + 160u * simdgroup_index_in_threadgroup, f, tg.x, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
 """
+	/// Three savings of the tile with 20-bit pairs, each its own switch: `sumLate`: a row's sum is read where it is added; `rowShare`: a SIMD
+	/// group reads each row's slot and marks once; `markWord`: the marks a SIMD group needs lie in one word. The order of all FP32 steps stays.
+	/// `DARKBLOOM_QWEN4_REPLAY_SUM_LATE=0`, `..._ROW_SHARE=0`, `..._MARK_WORD=0`; all three off: the tile without them.
+	private static let sumLate = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_SUM_LATE")
+	private static let rowShare = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_ROW_SHARE")
+	private static let markWord = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_MARK_WORD")
+
 	/// `text`: `tileHeader`, or for `small` the one with `smallChanges`.
 	private static func makeTiles(_ name: String, _ text: String, small: Bool = false) -> MLXFast.MLXFastKernel? {
-		(small ? changed(tilesSource, smallSource) : tilesSource).map {
-			MLXFast.metalKernel(
-				name: name, inputNames: ["xs", "sums", "marks", "panel", "coef"] + (small ? ["pairs", "keys"] : []) + ["frags", "list", "frag_count"], outputNames: ["y"],
-				source: $0, header: matrixHeader + activation + codes + (small ? unpack : "") + text, ensureRowContiguous: true)
+		guard let body = small ? changed(tilesSource, smallSource) : tilesSource else { return nil }
+		var head = matrixHeader + activation + codes + (small ? unpack : "") + text
+		var label = name
+		if small {
+			if sumLate || rowShare || markWord {
+				// The codes stay live across steps. Keep the tile and all of its helpers in the kernel.
+				head = head.replacingOccurrences(of: "inline ", with: "[[clang::always_inline]] inline ")
+				head = head.replacingOccurrences(of: "[&](auto marked)", with: "[&] [[clang::always_inline]] (auto marked)")
+			}
+			func replace(_ source: inout String, _ before: String, _ after: String, _ count: Int) -> Bool {
+				guard source.components(separatedBy: before).count == count + 1 else { return false }
+				source = source.replacingOccurrences(of: before, with: after)
+				return true
+			}
+			label += (sumLate ? "_s1" : "_s0") + (rowShare ? "r1" : "r0") + (markWord ? "m1" : "m0")
+			if sumLate {
+				guard replace(&head, """
+      float2 m[LIVE];
+      EACH(r, LIVE) m[r] = *(const device float2*)(sums + tok[r] * 128u + k * 32u + 4u * h + 2u * pr);
+
+""", "", 1) else { return nil }
+				guard replace(&head, "          acc[s][r] += ", "          const float ms = sums[tok[r] * 128u + k * 32u + l];\n          acc[s][r] += ", 1) else { return nil }
+				guard replace(&head, "m[r][s]", "ms", 2) else { return nil }
+			}
+			if rowShare && markWord {
+				guard replace(&head, """
+  EACH(r, LIVE) {
+    const uint at = ry + 8u * r; slot[r] = list[f.y + min(at, own - 1u)]; tok[r] = slot[r] >> 3u;
+    const uint4 b = (*(const device uint4*)(marks + tok[r] * 4u) >> (8u * sid)) & 255u;
+    own_marks[r] = at < own ? (b.x | (b.y << 8u)) | ((b.z << 16u) | (b.w << 24u)) : 0u;
+    evs |= own_marks[r];
+  }
+
+""", """
+  // Lanes 0 through own-1 each read one slot and one vector of marks.
+  uint ticket = 0u, packed = 0u;
+  if (lane < own) {
+    ticket = list[f.y + lane];
+    packed = marks[(ticket >> 3u) * 4u + sid];
+  }
+  EACH(r, LIVE) {
+    const uint at = ry + 8u * r;
+    slot[r] = simd_shuffle(ticket, ushort(min(at, own - 1u)));
+    tok[r] = slot[r] >> 3u;
+    own_marks[r] = simd_shuffle(packed, ushort(at));
+    evs |= own_marks[r];
+  }
+
+""", 1) else { return nil }
+			} else if rowShare {
+				guard replace(&head, """
+  EACH(r, LIVE) {
+    const uint at = ry + 8u * r; slot[r] = list[f.y + min(at, own - 1u)]; tok[r] = slot[r] >> 3u;
+    const uint4 b = (*(const device uint4*)(marks + tok[r] * 4u) >> (8u * sid)) & 255u;
+    own_marks[r] = at < own ? (b.x | (b.y << 8u)) | ((b.z << 16u) | (b.w << 24u)) : 0u;
+    evs |= own_marks[r];
+  }
+
+""", """
+  // Lanes 0 through own-1 each read one slot and one vector of marks.
+  uint ticket = 0u, packed = 0u;
+  if (lane < own) {
+    ticket = list[f.y + lane];
+    const uint4 b = (((const device uint4*)marks)[ticket >> 3u] >> (8u * sid)) & 255u;
+    packed = (b.x | (b.y << 8u)) | ((b.z << 16u) | (b.w << 24u));
+  }
+  EACH(r, LIVE) {
+    const uint at = ry + 8u * r;
+    slot[r] = simd_shuffle(ticket, ushort(min(at, own - 1u)));
+    tok[r] = slot[r] >> 3u;
+    own_marks[r] = simd_shuffle(packed, ushort(at));
+    evs |= own_marks[r];
+  }
+
+""", 1) else { return nil }
+			} else if markWord {
+				guard replace(&head, """
+    const uint4 b = (*(const device uint4*)(marks + tok[r] * 4u) >> (8u * sid)) & 255u;
+    own_marks[r] = at < own ? (b.x | (b.y << 8u)) | ((b.z << 16u) | (b.w << 24u)) : 0u;
+
+""", "    own_marks[r] = at < own ? marks[tok[r] * 4u + sid] : 0u;\n", 1) else { return nil }
+			}
 		}
+		return MLXFast.metalKernel(
+			name: label, inputNames: ["xs", "sums", "marks", "panel", "coef"] + (small ? ["pairs", "keys"] : []) + ["frags", "list", "frag_count"], outputNames: ["y"],
+			source: body, header: head, ensureRowContiguous: true)
 	}
 	private static let tilesKernel = makeTiles("qwen4_replay_front_tiles", tileHeader)
 	private static let smallTilesKernel = changed(tileHeader, smallChanges).flatMap { makeTiles("qwen4_replay_front_tiles_20", $0, small: true) }
@@ -696,13 +821,18 @@ else replay_tile<2>(xs, sums, marks, panel, coef, list, y, hold, (threadgroup fl
 
 	/// Marks for the same rows: in every token one sum of each pair of lanes, so that every pair of every tile runs the loop with the marked path. Those
 	/// sums come from the shader, the others from the matrix units, and all of them fit but the last token's, of which nothing is asked.
-	static func marksForSums(rows: Int) -> [UInt32] {
+	static func marksForSums(rows: Int, byGroup: Bool) -> [UInt32] {
 		var marks = [UInt32](repeating: 0, count: 4 * rows)
 		for t in 0 ..< rows {
 			for pair in 0 ..< 16 {
 				let word: Int = 4 * t + (t + pair) % 4
 				let bit: Int = 2 * pair + (t / 70) % 2
-				marks[word] |= UInt32(1) << UInt32(bit)
+				if byGroup {
+					let place = 8 * (word % 4) + bit % 8
+					marks[4 * t + bit / 8] |= UInt32(1) << UInt32(place)
+				} else {
+					marks[word] |= UInt32(1) << UInt32(bit)
+				}
 			}
 		}
 		return marks
@@ -852,7 +982,7 @@ value[thread_position_in_grid.y * 65536u + x] = isnan(product) ? 0x7FC00000u : a
 		let counter = tilesLaunch(countKernel, rows: w, filled: true)
 		let unit = MLXArray(sums.unit, [w, 128]), list = MLXArray(sums.list), number = MLXArray([UInt32(count)])
 		let frags = MLXArray(sums.frags + [UInt32](repeating: 0, count: room), [room / 3 + count, 3])
-		let wrong = [[UInt32](repeating: 0, count: 4 * w), marksForSums(rows: w)].flatMap {
+		let wrong = [[UInt32](repeating: 0, count: 4 * w), marksForSums(rows: w, byGroup: plan.small && markWord)].flatMap {
 			counter([xs[0], unit, MLXArray($0, [w, 4])] + coefs + [frags, list, number])
 		}
 		let kernel = MLXFast.metalKernel(

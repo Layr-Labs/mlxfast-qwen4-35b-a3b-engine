@@ -14,7 +14,9 @@
 // 69 - 8 i + 31 + 16 times, and the sum of their sizes is at most the product of the two norms. The row factor is the norm times 11 - max(i, 1),
 // the column factor the norm times the rest of the weight; both are rounded up.
 //
-// From `974daa50` (ercumentyildirim), as written there but for the barrier in front of the open scores: another lane writes them again.
+// From `974daa50` (ercumentyildirim), as written there. After `8c968c8c` (akki-rock05) every score has one writer: a row that two tiles share is
+// written by the first of them, and the lane that wrote an open score writes it again, so no barrier has to order the two.
+// `DARKBLOOM_QWEN4_SETTLED_ROUTER_ONE_WRITER=0`: both tiles write the shared rows, one lane writes all open scores, behind a barrier.
 // `DARKBLOOM_QWEN4_SETTLED_ROUTER=0`: the present launch. Load log: `[qwen4-settled-router]`.
 import Foundation
 import MLX
@@ -24,6 +26,7 @@ import MLXNN
 enum Qwen4ExpSettledRouter {
 	private typealias Launch = MLXFast.MLXFastKernel.Launch
 	private static let k = 2048, n = 256
+	private static let oneWriter = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_ROUTER_ONE_WRITER")
 	private struct Site {
 		let linear: Linear  // held, so that its identity stays its own
 		let caps: MLXArray
@@ -51,8 +54,8 @@ enum Qwen4ExpSettledRouter {
 	private static func makePlan(_ w: Int) -> Plan {
 		Plan(
 			product: MLXFast.metalKernel(
-				name: "qwen4_settled_router", inputNames: ["w", "caps", "x"], outputNames: ["y"], source: source,
-				header: Qwen4ExpSettledQ8.matrixHeader, ensureRowContiguous: true
+				name: "qwen4_settled_router" + (oneWriter ? "_own" : ""), inputNames: ["w", "caps", "x"], outputNames: ["y"], source: source,
+				header: Qwen4ExpSettledQ8.matrixHeader + (oneWriter ? "#define ONE_WRITER 1\n" : ""), ensureRowContiguous: true
 			).prepare(
 				template: [("K", k), ("N", n), ("W", w), ("PARTS", 8)], grid: (32 * 8 * ((w + 15) / 16), n / 32, 1),
 				threadGroup: (32 * 8, 1, 1), outputShapes: [[w, n]], outputDTypes: [.bfloat16]))
@@ -166,7 +169,12 @@ caps[(n >> 5u) * 256u + i * 32u + (n & 31u)] = as_type<bfloat>(ushort((as_type<u
 #define EACH ALL for (uint c = 0; c < 4u; ++c)
 const uint lane = thread_index_in_simdgroup, p = simdgroup_index_in_threadgroup, mt = threadgroup_position_in_grid.x, nt = threadgroup_position_in_grid.y;
 constexpr uint Runs = uint(K / 32 / PARTS);
-// The last tile ends with the last row: at 104 rows it shares eight with the tile before, which writes them.
+// The last tile ends with the last row: at 104 rows it shares eight with the tile before.
+#ifdef ONE_WRITER
+#define MINE(row) ((row) >= mt * 16u)
+#else
+#define MINE(row) true
+#endif
 const uint top = min(mt * 16u, uint(W) - 16u);
 constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
 matmul2d<desc, execution_simdgroup> op;
@@ -212,13 +220,16 @@ EACH if (c == p) {
   D = (D + 3.0f * fabs(v)) * (0x1p-24f * (1.0f + 0x1p-10f));
   const bool4 same = (as_type<ushort4>(bfloat4(v - D)) == as_type<ushort4>(bfloat4(v + D))) && D > 0x1p-100f && D < INFINITY;
   const uint row = top + mi[c], n0 = nt * 32u + ni[c];
-  if (row >= mt * 16u) {
+  if (MINE(row)) {
     *(device bfloat4*)(y + row * uint(N) + n0) = bfloat4(v);
     const uint4 bit = select(uint4(1u, 2u, 4u, 8u), uint4(0u), same);
     left |= (bit.x | bit.y | bit.z | bit.w) << (4u * c);
   }
 }
-// The open ones in the engine's order, one after the other.
+// The open ones in the engine's order, one after the other. Each has been written already, by lane `first` below.
+#ifndef ONE_WRITER
+simdgroup_barrier(mem_flags::mem_device);
+#endif
 while (true) {
   const uint first = simd_min(left != 0u ? lane : 32u);
   if (first == 32u) break;
@@ -233,7 +244,12 @@ while (true) {
     s += l.x * r.x; s += l.y * r.y; s += l.z * r.z; s += l.w * r.w;
   }
   ALL for (ushort j = 16; j > 0; j >>= 1) s += simd_shuffle_xor(s, j);
-  if (lane == first) y[(which >> 16u) * uint(N) + (which & 0xffffu)] = bfloat(s);  // the lane that wrote it above: no barrier needed
+  #ifdef ONE_WRITER
+  const bool writes = lane == first;
+  #else
+  const bool writes = lane == 0u;
+  #endif
+  if (writes) y[(which >> 16u) * uint(N) + (which & 0xffffu)] = bfloat(s);
 }
 """
 }
