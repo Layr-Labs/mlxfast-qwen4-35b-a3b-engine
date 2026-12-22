@@ -62,11 +62,43 @@ enum Qwen4ExpSettledDown {
         var note = "a launch failed"
         let plan: Plan? = try? withError { fault -> Plan? in
             guard let bank = try tables(banks) else { note = "a layer has another shape or range, or no room"; return nil }
-            let plan = Plan(rows: rows, bank: bank, made: Qwen4ExpSettledQ8.makePlan(shape, w: rows, ends: true))
-            let wrong = try difference(plan, banks, present)
+            var best = Plan(rows: rows, bank: bank, made: Qwen4ExpSettledQ8.makePlan(shape, w: rows, ends: true))
+            let wrong = try difference(best, banks, present)
             try fault.check()
-            note = wrong ?? "the engine's values lie within their ends on \(banks.count) layers"
-            return wrong == nil ? plan : nil
+            guard wrong == nil else { note = wrong!; return nil }
+            var tag = ""
+            if Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_DOWN_TILES") {
+                let locals: [Int] = rows == 128 ? [2, 4, 8] : (rows == 104 ? [2, 4, 7] : [])
+                let xs = (0 ..< 2).map { i -> MLXArray in
+                    contiguous((MLXRandom.normal([1, rows, shape.k], key: MLXRandom.key(UInt64(0x5344_0000 + rows * 4 + i))) * Float(0.25)).asType(.bfloat16))
+                }
+                let zero = MLXArray(Float(0)).asType(.bfloat16)
+                try checkedEval(xs + [zero])
+                for loc in locals {
+                    let cand = Plan(rows: rows, bank: bank, made: Qwen4ExpSettledQ8.makePlan(shape, w: rows, local: loc, ends: true))
+                    guard (try difference(cand, banks, present)) == nil else { continue }
+                    try fault.check()
+                    let won = try Qwen4ExpKernelChoice.preferAlternative(
+                        "settled shared down reg\(loc) \(rows)", outputs: 5, trials: 10, cutoff: 0.99
+                    ) { alt, t in
+                        var out = [MLXArray](), last: MLXArray?
+                        let p = alt ? cand : best
+                        for j in 0 ..< 5 {
+                            let b = banks[(5 * t + j) % banks.count]
+                            guard let tbl = p.table(b.0, b.1, b.2) else { return [] }
+                            let x = last.map { xs[j % 2] + $0 * zero } ?? xs[j % 2]
+                            guard let pk = p.pack(x), let y = p(pk, tbl), let y0 = y.first else { return [] }
+                            last = y0[0, 0, 0]
+                            out.append(y0)
+                        }
+                        return out
+                    }
+                    try fault.check()
+                    if won { best = cand; tag = " [reg\(loc)]" }
+                }
+            }
+            note = "the engine's values lie within their ends on \(banks.count) layers\(tag)"
+            return best
         }
         say(note)
         return plan

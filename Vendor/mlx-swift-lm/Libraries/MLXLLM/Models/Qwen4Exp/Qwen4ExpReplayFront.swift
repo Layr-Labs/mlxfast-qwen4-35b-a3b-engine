@@ -39,7 +39,13 @@ enum Qwen4ExpReplayFront {
     typealias Launch = MLXFast.MLXFastKernel.Launch
 
     static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_FRONT_REPLAY")
+    static let replay32Enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_FRONT_REPLAY32")
     static let widths = [104, 128]
+    /// Layers that keep the front beside it. Layer 0's activations span so many powers of two that 6 % of its sums of sixteen fail `prep`'s test (0.05 to
+    /// 0.3 % in the next eleven layers), and the shader forms those itself: its `tiles` took 1.12 ms at 128 rows where the other layers' took 0.36.
+    /// `DARKBLOOM_QWEN4_REPLAY_SKIPS`: their numbers, "0" by default; "": none.
+    static let skips = Set((Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_REPLAY_SKIPS"] ?? "0").split(separator: ",")
+        .compactMap { Int($0.trimmingCharacters(in: .whitespaces)) })
 
     // MARK: Banks
 
@@ -64,7 +70,8 @@ enum Qwen4ExpReplayFront {
         ) throws -> Banks? {
             guard !banks.isEmpty, banks.count == panels.count else { return nil }
             var entries = [Qwen4ExpWideWindow.MatrixBank.Key: Bank]()
-            for (bank, found) in zip(banks, panels) {
+            for (idx, (bank, found)) in zip(banks, panels).enumerated() {
+                if skips.contains(idx) { continue }
                 guard bank.count == 12, let panel = found, panel.gateUp, !panel.bytePairs, !panel.sb20,
                     panel.data.dtype == .uint32, panel.data.shape == [256, 1024, 288],
                     let table = tables.lookup(bank[9], bank[10], bank[11]),
@@ -93,24 +100,30 @@ enum Qwen4ExpReplayFront {
         let banks: Banks
         /// Resolved before a trace, where arrays have no identity.
         var bound: Bank?
+        /// The blocks of `skips`.
+        var without = Set<ObjectIdentifier>()
 
         func bank(_ w: MLXArray, _ s: MLXArray, _ b: MLXArray) -> Bank? { bound ?? banks.lookup(w, s, b) }
     }
 
     /// `filled`, for the comparison at load: every output holds a value of its own before the launch writes, 0 for route and prep and -2^30 for y. What a
     /// launch leaves out cannot pass as what an earlier one left in the same memory.
-    static func makePlan(rows w: Int, banks: Banks, filled: Bool = false) -> Plan? {
-        guard enabled, widths.contains(w) else { return nil }
-        let s = 8 * w, frags = mostFragments(w)
+    static func makePlan(rows w: Int, banks: Banks, filled: Bool = false, maxRows: Int = 16, fast: Bool = false) -> Plan? {
+        guard enabled, widths.contains(w), maxRows == 16 || maxRows == 32 else { return nil }
+        let s = 8 * w, frags = maxRows == 32 ? (s / 32 + 256) : mostFragments(w)
+        let rKern = maxRows == 32 ? routeKernel32 : routeKernel
+        let tKern = maxRows == 32 ? tilesKernel32 : (fast ? tilesKernel16Fast : tilesKernel)
         return Plan(
             rows: w,
-            route: routeKernel.prepare(
+            route: rKern.prepare(
                 template: [("W", w)], grid: (256, 1, 1), threadGroup: (256, 1, 1),
                 outputShapes: [[frags, 3], [s], [1]], outputDTypes: [.uint32, .uint32, .uint32], initValue: filled ? 0 : nil),
             prep: prepKernel.prepare(
                 grid: (128, w, 1), threadGroup: (128, 1, 1),
                 outputShapes: [[w, 2048], [w, 128], [w, 4]], outputDTypes: [.bfloat16, .float32, .uint32], initValue: filled ? 0 : nil),
-            tiles: tilesLaunch(tilesKernel, rows: w, filled: filled),
+            tiles: tKern.prepare(
+                grid: (32 * 128, frags, 1), threadGroup: (128, 1, 1), outputShapes: [[s, 512]], outputDTypes: [.bfloat16],
+                initValue: filled ? -0x1p30 : nil),
             tail: Qwen4ExpAccelFront.routeLaunch(rows: w, Qwen4ExpAccelFront.tailCut), banks: banks)
     }
 
@@ -200,6 +213,13 @@ enum Qwen4ExpReplayFront {
     private static let routeKernel = MLXFast.metalKernel(
         name: "qwen4_replay_front_route", inputNames: ["ids"], outputNames: ["frags", "list", "frag_count"],
         source: routeSource, header: plainHeader, ensureRowContiguous: true)
+    private static let routeSource32: String = routeSource
+        .replacingOccurrences(of: "(count + 15u) / 16u", with: "(count + 31u) / 32u")
+        .replacingOccurrences(of: "16u * q", with: "32u * q")
+        .replacingOccurrences(of: "min(16u,", with: "min(32u,")
+    private static let routeKernel32 = MLXFast.metalKernel(
+        name: "qwen4_replay_front_route_32", inputNames: ["ids"], outputNames: ["frags", "list", "frag_count"],
+        source: routeSource32, header: plainHeader, ensureRowContiguous: true)
 
     static let prepSource = """
         // One token a threadgroup, 512 columns a SIMD group, 16 a lane: what a lane of the packets adds in one step.
@@ -256,10 +276,11 @@ enum Qwen4ExpReplayFront {
             float4 acc[2][2 * LIVE];
             EACH(s, 2) EACH(v, 2 * LIVE) acc[s][v] = 0.0f;
             const device uint* src = panel + ((e * 32u + cb) * 32u + h) * 288u + 32u + pr * 128u + 4u * lane;
-
+            uint4 next = *(const device uint4*)src;
             _Pragma("clang loop unroll(disable)")
             for (uint k = 0; k < 4u; ++k) {
-              const uint4 w4 = *(const device uint4*)(src + k * 8u * 288u);
+              const uint4 w4 = next;
+              if (k < 3u) next = *(const device uint4*)(src + (k + 1u) * 8u * 288u);
               const device bfloat* c = (const device bfloat*)coef + ic + (8u * k + h) * 64u;
               const float4 sg = float4(*(const device bfloat4*)c), bg = float4(*(const device bfloat4*)(c + 32));
               const float4 su = float4(*(const device bfloat4*)(c + 16u * 2048u)), bu = float4(*(const device bfloat4*)(c + 16u * 2048u + 32u));
@@ -347,6 +368,174 @@ enum Qwen4ExpReplayFront {
             source: tilesSource, header: matrixHeader + activation + text, ensureRowContiguous: true)
     }
     private static let tilesKernel = makeTiles("qwen4_replay_front_tiles", tileHeader)
+
+    /// Fast 4-slot half-TGP replay body supporting LIVE = 1..4 (up to 32 rows/fragment) and compile-time CLEAN (evs==0) loop specialization.
+    /// Exact bit-for-bit FP32 addition order: ((n0+n1)+(n2+n3)) + ((n4+n5)+(n6+n7)) via per-SG pre-sum into 4-slot hold.
+    static let tileFastHeader = """
+        template <int LIVE, bool CLEAN>
+        inline void replay_tile_fast_loop(
+            const device bfloat* xs, const device float* sums, const device uint* marks, const device uint* panel, const device ushort* coef,
+            const device uint* list, threadgroup float4* hold, uint3 f, uint cb, uint sid, uint lane,
+            thread const uint (&tok)[LIVE], uint evs, uint kx, uint ry) {
+          const uint e = f.x, own = f.z;
+          constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply);
+          matmul2d<desc, execution_simdgroup> op;
+          auto ca = op.template get_left_input_cooperative_tensor<bfloat, half, float>();
+          auto cw = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
+          auto q = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(ca)>, remove_addrspace_t<decltype(cw)>, float>();
+          const uint ic = (e * 32u + (cb >> 1u)) * 2048u + (cb & 1u) * 16u + kx;
+          float4 half_hold[2 * LIVE];
+          _Pragma("clang loop unroll(disable)")
+          for (uint pair = 0; pair < 4u; ++pair) {
+            const uint h = 2u * sid + (pair >> 1u), pr = pair & 1u;
+            float4 acc[2][2 * LIVE];
+            EACH(s, 2) EACH(v, 2 * LIVE) acc[s][v] = 0.0f;
+            const device uint* src = panel + ((e * 32u + cb) * 32u + h) * 288u + 32u + pr * 128u + 4u * lane;
+            uint4 next = *(const device uint4*)src;
+            _Pragma("clang loop unroll(disable)")
+            for (uint k = 0; k < 4u; ++k) {
+              const uint4 w4 = next;
+              if (k < 3u) next = *(const device uint4*)(src + (k + 1u) * 8u * 288u);
+              const device bfloat* c = (const device bfloat*)coef + ic + (8u * k + h) * 64u;
+              const float4 sg = float4(*(const device bfloat4*)c), bg = float4(*(const device bfloat4*)(c + 32));
+              const float4 su = float4(*(const device bfloat4*)(c + 16u * 2048u)), bu = float4(*(const device bfloat4*)(c + 16u * 2048u + 32u));
+              float2 m[LIVE];
+              EACH(r, LIVE) m[r] = *(const device float2*)(sums + tok[r] * 128u + k * 32u + 4u * h + 2u * pr);
+              EACH(s, 2) {
+                const uint l = 4u * h + 2u * pr + s;
+                const uint2 w = s == 0u ? w4.xy : w4.zw;
+                EACH(p, 2) {
+                  const uint lo = w[p];
+                  const half2 n0 = half2(as_type<ushort2>(lo & 0x000F000Fu)), n1 = half2(as_type<ushort2>(lo & 0x000F00F0u));
+                  const half2 n2 = half2(as_type<ushort2>(lo & 0x0F000F00u)), n3 = half2(as_type<ushort2>(lo & 0xF000F000u));
+                  cw[8 * p + 0] = n0.x; cw[8 * p + 1] = n1.x; cw[8 * p + 2] = n2.x; cw[8 * p + 3] = n3.x;
+                  cw[8 * p + 4] = n0.y; cw[8 * p + 5] = n1.y; cw[8 * p + 6] = n2.y; cw[8 * p + 7] = n3.y;
+                }
+                float4 d[2 * LIVE];
+                // First 16 rows (r = 0 ..< min(LIVE, 2))
+                {
+                  constexpr uint R0 = LIVE < 2 ? uint(LIVE) : 2u;
+                  EACH(r, 2) {
+                    const bfloat4 a = r < R0 ? *(const device bfloat4*)(xs + tok[min(r, R0 - 1u)] * 2048u + k * 512u + 16u * l + kx) : bfloat4(0);
+                    EACH(j, 4) ca[4 * r + j] = a[j];
+                  }
+                  op.run(ca, cw, q);
+                  EACH(r, R0) EACH(j, 4) { d[r][j] = q[4 * r + j]; d[LIVE + r][j] = q[8 + 4 * r + j]; }
+                }
+                // Second 16 rows (r = 2 ..< LIVE), reusing unpacked cw and loaded sg/bg/su/bu in registers!
+                if constexpr (LIVE > 2) {
+                  constexpr uint R1 = uint(LIVE - 2);
+                  EACH(sr, 2) {
+                    const bfloat4 a = sr < R1 ? *(const device bfloat4*)(xs + tok[2u + min(sr, R1 - 1u)] * 2048u + k * 512u + 16u * l + kx) : bfloat4(0);
+                    EACH(j, 4) ca[4 * sr + j] = a[j];
+                  }
+                  op.run(ca, cw, q);
+                  EACH(sr, R1) EACH(j, 4) { d[2u + sr][j] = q[4 * sr + j]; d[LIVE + 2u + sr][j] = q[8 + 4 * sr + j]; }
+                }
+                if constexpr (!CLEAN) {
+                  const uint bit = 2u * pair + s;
+                  if (__builtin_expect(((evs >> (8u * k + bit)) & 1u) != 0u, 0)) {
+                    _Pragma("clang loop unroll(disable)")
+                    for (uint row = 0; row < min(own, 8u * uint(LIVE)); ++row) {
+                      const uint t = list[f.y + row] >> 3u;
+                      if (((marks[t * 4u + k] >> (8u * sid + bit)) & 1u) == 0u) continue;
+                      const float4 a = float4(*(const device bfloat4*)(xs + t * 2048u + k * 512u + 16u * l + kx));
+                      float4 four;
+                      EACH(i, 4) {
+                        const float4 z = float4(float(half(cw[4 * i])), float(half(cw[4 * i + 1])), float(half(cw[4 * i + 2])), float(half(cw[4 * i + 3])));
+                        four[i] = (a.x * z.x + a.y * z.y + a.z * z.z + a.w * z.w);
+                      }
+                      const uint base = lane & ~9u;
+                      float4 whole = 0.0f + simd_shuffle(four, ushort(base));
+                      whole += simd_shuffle(four, ushort(base | 1u)); whole += simd_shuffle(four, ushort(base | 8u)); whole += simd_shuffle(four, ushort(base | 9u));
+                      EACH(j, 4) {
+                        const uint col = kx + j, cy = col & 7u;
+                        const float4 got = simd_shuffle(whole, ushort(((cy & 3u) << 1u) | ((cy & 4u) << 2u)));
+                        if (row % 8u == ry) { const uint r = row >> 3u; d[r][j] = got[col >> 3u]; d[LIVE + r][j] = got[2u + (col >> 3u)]; }
+                      }
+                    }
+                  }
+                }
+                EACH(r, LIVE) {
+                  acc[s][r] += sg * d[r] + m[r][s] * bg;
+                  acc[s][LIVE + r] += su * d[LIVE + r] + m[r][s] * bu;
+                }
+              }
+            }
+            EACH(v, 2 * LIVE) {
+              const float4 two = acc[0][v] + acc[1][v];
+              if (pr == 0u) {
+                half_hold[v] = two;
+              } else {
+                const float4 nh = half_hold[v] + two;
+                threadgroup float4& to = hold[(sid * 2u * uint(LIVE) + v) * 32u + lane];
+                to = (pair == 1u) ? nh : (to + nh);
+              }
+            }
+          }
+        }
+
+        template <int LIVE>
+        inline void replay_tile_fast(
+            const device bfloat* xs, const device float* sums, const device uint* marks, const device uint* panel, const device ushort* coef,
+            const device uint* list, device bfloat* y, threadgroup float4* hold, uint3 f, uint cb, uint sid, uint lane) {
+          const uint own = f.z;
+          const uint kx = 4u * ((lane & 1u) + ((lane >> 2) & 2u)), ry = ((lane >> 1) & 3u) + ((lane >> 2) & 4u);
+          uint slot[LIVE], tok[LIVE], evs = 0u;
+          EACH(r, LIVE) {
+            const uint at = ry + 8u * r; slot[r] = list[f.y + min(at, own - 1u)]; tok[r] = slot[r] >> 3u;
+            if (at < own) EACH(k, 4) evs |= ((marks[tok[r] * 4u + k] >> (8u * sid)) & 255u) << (8u * k);
+          }
+          evs = simd_or(evs);
+          // Barrier-free per-SIMD-group dispatch: all 4 SIMD groups reconverge at the single barrier below.
+          if (evs == 0u) {
+            replay_tile_fast_loop<LIVE, true>(xs, sums, marks, panel, coef, list, hold, f, cb, sid, lane, tok, 0u, kx, ry);
+          } else {
+            replay_tile_fast_loop<LIVE, false>(xs, sums, marks, panel, coef, list, hold, f, cb, sid, lane, tok, evs, kx, ry);
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          if (sid >= uint(LIVE) || ry + 8u * sid >= own) return;
+          float4 out[2];
+          EACH(g, 2) {
+            float4 n[4];
+            EACH(s, 4) n[s] = hold[(s * 2u * uint(LIVE) + g * uint(LIVE) + sid) * 32u + lane];
+            out[g] = (n[0] + n[1]) + (n[2] + n[3]);
+          }
+          const bfloat4 a = bfloat4(out[0]), u = bfloat4(out[1]);
+          const bfloat4 v = a * front_sigmoid(a);
+          *(device bfloat4*)(y + slot[sid] * 512u + cb * 16u + kx) = v * u;
+        }
+        """
+
+    private static let tilesKernel16Fast = MLXFast.metalKernel(
+        name: "qwen4_replay_front_tiles_16_fast",
+        inputNames: ["xs", "sums", "marks", "panel", "coef", "frags", "list", "frag_count"], outputNames: ["y"],
+        source: """
+            threadgroup float4 hold[4 * 2 * 2 * 32];
+            const uint3 tg = threadgroup_position_in_grid;
+            if (tg.y >= frag_count[0]) return;
+            const uint3 f = uint3(frags[3u * tg.y], frags[3u * tg.y + 1u], frags[3u * tg.y + 2u]);
+            const uint sid = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+            if (f.z <= 8u) replay_tile_fast<1>(xs, sums, marks, panel, coef, list, y, hold, f, tg.x, sid, lane);
+            else replay_tile_fast<2>(xs, sums, marks, panel, coef, list, y, hold, f, tg.x, sid, lane);
+            """,
+        header: matrixHeader + activation + tileFastHeader, ensureRowContiguous: true)
+
+    private static let tilesKernel32 = MLXFast.metalKernel(
+        name: "qwen4_replay_front_tiles_32",
+        inputNames: ["xs", "sums", "marks", "panel", "coef", "frags", "list", "frag_count"], outputNames: ["y"],
+        source: """
+            threadgroup float4 hold[4 * 2 * 4 * 32];
+            const uint3 tg = threadgroup_position_in_grid;
+            if (tg.y >= frag_count[0]) return;
+            const uint3 f = uint3(frags[3u * tg.y], frags[3u * tg.y + 1u], frags[3u * tg.y + 2u]);
+            const uint sid = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+            if (f.z <= 8u) replay_tile_fast<1>(xs, sums, marks, panel, coef, list, y, hold, f, tg.x, sid, lane);
+            else if (f.z <= 16u) replay_tile_fast<2>(xs, sums, marks, panel, coef, list, y, hold, f, tg.x, sid, lane);
+            else if (f.z <= 24u) replay_tile_fast<3>(xs, sums, marks, panel, coef, list, y, hold, f, tg.x, sid, lane);
+            else replay_tile_fast<4>(xs, sums, marks, panel, coef, list, y, hold, f, tg.x, sid, lane);
+            """,
+        header: matrixHeader + activation + tileFastHeader, ensureRowContiguous: true)
 
     // MARK: What the proof takes from the machine
 

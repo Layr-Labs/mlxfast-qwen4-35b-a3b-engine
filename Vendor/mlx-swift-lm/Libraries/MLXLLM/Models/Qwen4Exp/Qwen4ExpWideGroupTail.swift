@@ -933,6 +933,33 @@ enum Qwen4ExpWideGroupTail {
 						}
 					}
 				}
+				if won, Qwen4ExpAccelTail.mt32Enabled,
+					let plan32 = Qwen4ExpAccelTail.makePlan(rows: rows, tables: tables, tilesFirst: !orderNote.isEmpty, mt32: true)
+				{
+					var cand32 = chosen
+					cand32.accel = plan32
+					var exact32 = true
+					for (a, r) in cases {
+						guard let want = run(chosen, a, packets: r.all, routed: r),
+							let got = run(cand32, a, packets: r.all, routed: r),
+							try Qwen4ExpExpertFront.matches([want], [got])
+						else { exact32 = false; break }
+					}
+					try fault.check()
+					if exact32 {
+						let won32 = try Qwen4ExpKernelChoice.preferAlternative(
+							"routed down mt32 \(rows)", outputs: 1, timeGraphConstruction: false, trials: 16, cutoff: 0.99
+						) { alt, i in
+							let (a, r) = cases[i % cases.count]
+							return run(alt ? cand32 : chosen, a, packets: r.all, routed: r).map { [$0] } ?? []
+						}
+						try fault.check()
+						if won32 {
+							chosen = cand32
+							orderNote += ", mt32 selected"
+						}
+					}
+				}
 				note = "cut \(shape.least)/\(shape.split), bit-exact on \(all.count) layers, \(won ? "selected" : "slower")\(orderNote)"
 				return won ? chosen : nil
 			}

@@ -163,6 +163,7 @@ enum Qwen4ExpHCFront {
 		fileprivate var inject: Launch
 		fileprivate let tables: Tables
 		fileprivate let pairedNorm: Bool
+		fileprivate var fusedClose: Launch? = nil
 		var form: Form { tables.form }
 		var label: String {
 			form == .pieces ? "\(group.label) in \(form.name)"
@@ -185,6 +186,46 @@ enum Qwen4ExpHCFront {
 			return plan
 		}
 
+		/// Multi-token register-reused injection (TPG=4: 4x fewer weight reads and 4x fewer threadgroups). Kill: `DARKBLOOM_QWEN4_HC_FRONT_INJECT_OPT=0`.
+		func injectingByTPG4() -> Plan? {
+			guard Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_INJECT_OPT"), width % 4 == 0 else { return nil }
+			var plan = self
+			plan.fusedClose = nil
+			plan.inject = MLXFast.metalKernel(
+				name: "qwen4_hc_front_inject_tpg4", inputNames: ["x", "inject_w", "inject_s", "inject_b"], outputNames: ["combined"],
+				source: "hc_lane_project<T, 4, 256, 4, 4>(x, inject_w, inject_s, inject_b, combined, combined, 0u, threadgroup_position_in_grid.y * 4u, thread_index_in_simdgroup);",
+				header: "#include <metal_simdgroup_matrix>\n" + Qwen4ExpHCFused.frontLaneHeader,
+				ensureRowContiguous: true
+			).prepare(
+				template: [("T", DType.bfloat16)], grid: (32, width / 4, 1), threadGroup: (32, 1, 1),
+				outputShapes: [[1, width, 260]], outputDTypes: [.bfloat16])
+			return plan
+		}
+
+		/// Zero-launch fused injection: idle SIMD groups sid=1..4 at the end of closeSource compute the 4 injection rows in parallel with sid=0's up-proj rows pass, reusing L1-hot x. Eliminates 80 Metal launches/step. Kill: `DARKBLOOM_QWEN4_HC_FRONT_INJECT_OPT=0`.
+		func fusingInjectIntoClose() -> Plan? {
+			guard Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_INJECT_OPT") else { return nil }
+			let split = form == .pieces
+			let suffix = split ? "" : "_runs"
+			let strips = split && closeFour && width == 128 ? 4 : (halfLists && width == 104 ? 6 : 8)
+			let runsLine: String = split ? "" : "#define HC_FRONT_RUNS \(runs)\n"
+			let listsLine: String = halfLists ? "#define HALF_LISTS 1\n" : ""
+			let closeHeader: String = "#include <metal_simdgroup_matrix>\nusing namespace metal;\n#define FUSE_INJECT 1\n"
+				+ Qwen4ExpAccelQ8.upLoss + runsLine + listsLine + layout + Qwen4ExpHCFused.frontLaneHeader
+			var plan = self
+			plan.fusedClose = MLXFast.metalKernel(
+				name: "qwen4_hc_front_close_inj" + suffix,
+				inputNames: ["x", "w", "sc", "bi"] + (split ? ["parts"] : ["sums", "sizes", "bounds"]) + ["octets", "inj_w", "inj_s", "inj_b"],
+				outputNames: ["rest", "up_grp", "up_lim", "up_oct", "combined"],
+				source: closeSource, header: closeHeader, ensureRowContiguous: true
+			).prepare(
+				template: [("K", k), ("N", n), ("W", width), ("STRIPS", strips)],
+				grid: (32 * strips * width, 1, 1), threadGroup: (32 * strips, 1, 1),
+				outputShapes: [[1, width, n], [width, 4, 2], [width, 16], [width, 36], [1, width, 260]],
+				outputDTypes: [.bfloat16, .float32, .bfloat16, .float32, .bfloat16])
+			return plan
+		}
+
 		/// `a`: hyper, branch, inject, gains, eps, inv, as the mixers' norm launch takes them. `down`, `injection`: weight, scales, biases.
 		/// Of `combined` [1, W, 260] the injection's four columns alone are written. `rows`: as `Qwen4ExpAccelQ8.lateRowsLaunch` gives them.
 		func callAsFunction(_ a: [MLXArray], residual: Bool, down: [MLXArray], injection: [MLXArray])
@@ -195,8 +236,16 @@ enum Qwen4ExpHCFront {
 			else { return nil }
 			let x = (residual ? norm : plain)(a)  // hidden, normed, group sums and losses, row factors, octet sums
 			guard x.count == 5 else { return nil }
-			let p = product([x[1], x[2], x[3]] + t), i = inject([x[1]] + injection)
-			guard p.count == (form == .pieces ? 1 : 3), i.count == 1 else { return nil }
+			let p = product([x[1], x[2], x[3]] + t)
+			guard p.count == (form == .pieces ? 1 : 3) else { return nil }
+			if let fusedClose {
+				let r = fusedClose([x[1], form == .pieces ? t[0] : down[0], down[1], down[2]] + p + [x[4]] + injection)
+				guard r.count == 5 else { return nil }
+				Qwen4ExpServedLog.note(.hcDown, "matrix units \(label), closed+inject", (k, n, width))
+				return (x[0], x[1], r[4], Array(r[0 ..< 4]))
+			}
+			let i = inject([x[1]] + injection)
+			guard i.count == 1 else { return nil }
 			let r = close([x[1], form == .pieces ? t[0] : down[0], down[1], down[2]] + p + [x[4]])
 			guard r.count == 4 else { return nil }
 			Qwen4ExpServedLog.note(.hcDown, "matrix units \(label), closed by rows", (k, n, width))
@@ -907,6 +956,17 @@ if (total != 0u) {
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 // The rows pass of the up projection, statement for statement `Qwen4ExpAccelQ8.rowsSource` with SINGLE, FENCE 0 and K = 256, one SIMD group.
+#ifdef FUSE_INJECT
+if (SGS >= 5u) {
+  if (sid >= 1u && sid <= 4u) {
+    hc_lane_project<bfloat, 4, 256, 1, 1>(x, inj_w, inj_s, inj_b, combined, combined, sid - 1u, m, lane);
+  }
+} else {
+  if (sid == 1u || sid == 2u) {
+    hc_lane_project<bfloat, 4, 256, 2, 1>(x, inj_w, inj_s, inj_b, combined, combined, (sid - 1u) * 2u, m, lane);
+  }
+}
+#endif
 if (sid != 0u) return;
 const uint col = lane * 8u;
 const bfloat4 r0 = acts[lane * 2u], r1 = acts[lane * 2u + 1u];

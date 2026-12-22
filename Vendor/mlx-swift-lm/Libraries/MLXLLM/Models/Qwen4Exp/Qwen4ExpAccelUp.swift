@@ -54,7 +54,7 @@ enum Qwen4ExpAccelUp {
 	/// `DARKBLOOM_QWEN4_HC_UP_TILES`: tiles `rows x columns x SIMD groups` of the single product, apart by commas, that race against the small
 	/// one at load; `0`: none.
 	static let largeTiles: [Tile] = {
-		let text = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_UP_TILES"] ?? "64x32x4,32x128x4,16x256x4,16x128x2"
+		let text = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_UP_TILES"] ?? "64x32x4,32x64x4,64x64x4,32x64x2,32x128x4,16x256x4,16x128x2"
 		return text.split(separator: ",").compactMap { part -> Tile? in
 			let v = part.split(separator: "x").compactMap { Int($0) }
 			// One bit an output in a lane's mark, and whole pieces of the mix.
@@ -72,7 +72,7 @@ enum Qwen4ExpAccelUp {
 	/// Its choice for `w` rows first.
 	static func togetherTiles(_ w: Int) -> [Tile] {
 		guard !["0", "false", "off", "no"].contains(togetherMode) else { return [] }
-		return ([104: [7, 2], 128: [4, 8, 2]][w] ?? []).map { Tile(rows: 16, columns: 32, groups: 1, together: $0) }
+		return ([32: [2], 104: [7, 2], 128: [4, 8, 2]][w] ?? []).map { Tile(rows: 16, columns: 32, groups: 1, together: $0) }
 	}
 	/// From `82ec2509` (Mahmoud), as in 1c817c95: tiles beside each other too. `DARKBLOOM_QWEN4_HC_UP_2D=0`: none.
 	static func besideTiles(_ w: Int) -> [Tile] {

@@ -280,8 +280,10 @@ enum Qwen4ExpSettledQ8 {
 	/// `absorb`: the outputs that share a list, for a plan that serves a `Sink`. At 24 rows there are no lists. `gates`: as in `Plan`.
 	/// `ends`: the product returns both ends of every open output, for a caller that forms again what it needs (`Qwen4ExpSettledDown`).
 	/// `columns`: the outputs the tables are for, where that is more than the shape has; the pairs lie behind all of them.
+	/// Cold-race multi-tile 1D/2D zero-TGP register tiles across all wide Q8 shapes. Kill: `DARKBLOOM_QWEN4_SETTLED_Q8_TILE_RACE=0`.
+	static let tileRaceEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_Q8_TILE_RACE")
 	static func makePlan(
-		_ shape: Shape, w: Int, counts: Bool = false, local: Int? = nil, absorb: Int? = nil, gates: Bool = false, ends: Bool = false, columns all: Int? = nil
+		_ shape: Shape, w: Int, counts: Bool = false, local: Int? = nil, beside: Int = 1, absorb: Int? = nil, gates: Bool = false, ends: Bool = false, columns all: Int? = nil
 	) -> Plan {
 		let (k, n, groups) = (shape.k, shape.n, shape.groups), bound = [("JOIN", shape.join)], tiles = local ?? shape.tiles[w] ?? 2
 		let one = w == small, block = one ? w : 16, blocks = (w + block - 1) / block, rows = blocks * block
@@ -307,11 +309,13 @@ enum Qwen4ExpSettledQ8 {
 			).prepare(
 				template: template + bound, grid: (128, n / 16, 1), threadGroup: (128, 1, 1),
 				outputShapes: [[1, w, n]], outputDTypes: [.bfloat16]) : MLXFast.metalKernel(
-				name: "qwen4_settled_product" + form + (local == nil ? "" : "_registers"),
+				name: "qwen4_settled_product" + form + (local == nil ? "" : "_registers") + (beside > 1 ? "_b\(beside)" : ""),
 				inputNames: ["xp", "gx", "lim", "cs", "co", "caps"] + (absorb == nil ? [] : ["hyper", "inject"]), outputNames: ["y", "opened"] + (ends ? ["high"] : []),
 				source: productSource(local != nil), header: matrixHeader + test + tests, ensureRowContiguous: true
 			).prepare(
-				template: template + bound + [("TILES", tiles)], grid: (32 * blocks, n / 32, 1), threadGroup: (32 * tiles, 1, 1),
+				template: template + bound + [("TILES", tiles), ("BESIDE", beside), ("BLOCKS", blocks)],
+				grid: (beside == 1 && (local == nil || blocks % tiles == 0) ? 32 * blocks : 32 * tiles * beside * ((blocks + tiles - 1) / tiles), (n / 32 + beside - 1) / beside, 1),
+				threadGroup: (32 * tiles * beside, 1, 1),
 				outputShapes: [[1, w, n], [w, n / 32]] + (ends ? [[w, n]] : []), outputDTypes: [.bfloat16, .uint32] + (ends ? [.bfloat16] : [])),
 			again: (one ? [] : Array(zip(shape.passes, absorb.map { [$0] } ?? shape.lists))).map { words, span in
 				let part = template + [("FIRST", words.lowerBound), ("WORDS", words.count)], listed = span > 0, paired = listed && shape.paired
@@ -599,7 +603,7 @@ enum Qwen4ExpSettledQ8 {
 			} else {
 				groups = w == 128 && shape.n == query.n && registers != "out" ? 4 : nil
 			}
-			var counts = false, local: Int?
+			var counts = false, local: Int?, beside = 1
 			for (name, wanted) in [("lists from prefix counts", prefixCounts && listed), ("sums in registers", !["0", "false", "off", "no"].contains(registers) && groups != nil)]
 			where wanted && faster == true && !plan.again.isEmpty {
 				let last = name == "sums in registers", next = makePlan(shape, w: w, counts: last ? counts : true, local: last ? groups : nil, columns: columns)
@@ -607,11 +611,24 @@ enum Qwen4ExpSettledQ8 {
 				if wrong == "" { (plans[w], counts, local) = (next, last ? counts : true, last ? groups : local) }
 				say("W=\(w), \(name): " + (wrong == "" ? "bit-exact on \(layers.count) layers, serves" : wrong ?? "a launch failed"))
 			}
+			if tileRaceEnabled, faster == true, !plan.again.isEmpty, var cur = plans[w] {
+				let tileCands: [(l: Int, b: Int)] = w == 128
+					? [(4, 1), (8, 1), (2, 2), (4, 2)]
+					: (w == 104 ? [(7, 1), (4, 1), (2, 2), (4, 2)] : [])
+				for c in tileCands where (c.l != local || c.b != beside) && (shape.n / 32) % c.b == 0 {
+					let cand = makePlan(shape, w: w, counts: counts, local: c.l, beside: c.b, columns: columns)
+					guard attempt({ try difference(cand, layers) ?? "" }) == "" else { continue }
+					if attempt({ try race(cand, layers, against: cur) }) == true {
+						(cur, plans[w], local, beside) = (cand, cand, c.l, c.b)
+						say("W=\(w), reg-tile \(c.l)x\(c.b): bit-exact on \(layers.count) layers, serves")
+					}
+				}
+			}
 			say("W=\(w): " + (differs == "" ? "bit-exact on \(layers.count) layers" : differs ?? "a launch failed")
 				+ (faster == true ? ", serves" : ", present kernel stays"))
 			// The same product, and less of it formed again.
 			if faster == true, shape.name == query.name, gateEnabled {
-				let next = makePlan(shape, w: w, counts: counts, local: local, gates: true, columns: columns), wrong = attempt { try gatesDiffer(next, plan, layers) ?? "" }
+				let next = makePlan(shape, w: w, counts: counts, local: local, beside: beside, gates: true, columns: columns), wrong = attempt { try gatesDiffer(next, plan, layers) ?? "" }
 				if wrong == "" { gates[w] = next }
 				say("W=\(w), absorbing gates: " + (wrong == "" ? "query and sigmoid of the gate bit-exact on \(layers.count) layers, serves" : wrong ?? "a launch failed"))
 			}
@@ -627,10 +644,11 @@ enum Qwen4ExpSettledQ8 {
 			}
 			// The keys in the same product, in the form that serves a decoder layer, against that form without them.
 			if !others.isEmpty, shape.banks.isEmpty, joint.enabled, var now = plans[w], now.keys.isEmpty {
-				let one = makePlan(joint, w: w, counts: counts, local: local)
+				let jb = (joint.n / 32) % beside == 0 ? beside : 1
+				let one = makePlan(joint, w: w, counts: counts, local: local, beside: jb)
 				var next = one, wrong = attempt { try difference(one, layers) ?? "" }
 				if wrong == "", let absorbed = gates[w] {
-					(now, next) = (absorbed, makePlan(joint, w: w, counts: counts, local: local, gates: true))
+					(now, next) = (absorbed, makePlan(joint, w: w, counts: counts, local: local, beside: jb, gates: true))
 					wrong = attempt { try gatesDiffer(next, one, layers) ?? "" }
 				}
 				let wins = wrong == "" ? attempt { try race(next, layers, against: now) } : nil
@@ -642,7 +660,7 @@ enum Qwen4ExpSettledQ8 {
 				say("W=\(w), the keys in the product: " + found + (wins == true ? ", serves" : ", they stay beside it"))
 			}
 			guard faster == true, shape.name == output.name, absorbEnabled, shape.lists[0] > 0 else { continue }
-			let next = makePlan(shape, w: w, counts: counts, local: local, absorb: absorbSpan), wrong = attempt { try residualDiffers(next, plan, layers) ?? "" }
+			let next = makePlan(shape, w: w, counts: counts, local: local, beside: beside, absorb: absorbSpan), wrong = attempt { try residualDiffers(next, plan, layers) ?? "" }
 			if wrong == "" { absorbing[w] = next }
 			say("W=\(w), absorbing in lists of \(absorbSpan): " + (wrong == "" ? "residuals bit-exact on \(layers.count) layers, serves" : wrong ?? "a launch failed"))
 		}
@@ -1058,7 +1076,9 @@ using namespace mpp::tensor_ops;
 	/// The last factor of D covers the FP32 roundings of the bound itself and the terms of second order, together below 2^-15 of it.
     private static func productSource(_ local: Bool) -> String { """
 const uint lane = thread_index_in_simdgroup, own = simdgroup_index_in_threadgroup;
-const uint mt = threadgroup_position_in_grid.x * uint(TILES) + own, nt = threadgroup_position_in_grid.y;
+const uint mt = threadgroup_position_in_grid.x * uint(TILES) + own % uint(TILES);
+const uint nt = threadgroup_position_in_grid.y * uint(BESIDE) + own / uint(TILES);
+if (mt >= uint(BLOCKS) || nt >= uint(N / 32)) return;
 constexpr uint C = 4u, G = uint(K / 64);      // a lane holds C vectors of four outputs
 constexpr int Factors = K / 16 / JOIN;
 constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
@@ -1072,7 +1092,7 @@ auto d = op.template get_destination_cooperative_tensor<AT, YT, float>();
 ushort ni[C], mi[C];
 float size[C];      // sizes of the running sums, added up: the largest of a vector's four each time
 // Finished nodes wait in threadgroup memory, or in registers (`local`).
-\(local ? "float4 ev[C], first[C];" : "threadgroup float4 hold_[2 * C * 32 * TILES]; threadgroup float4* hold = hold_ + own * (2u * C * 32u) + lane;")
+\(local ? "float4 ev[C], first[C];" : "threadgroup float4 hold_[2 * C * 32 * TILES * BESIDE]; threadgroup float4* hold = hold_ + own * (2u * C * 32u) + lane;")
 EACH {
   const auto at = d.get_multidimensional_index(uint16_t(4 * c));
   ni[c] = ushort(at[0]);

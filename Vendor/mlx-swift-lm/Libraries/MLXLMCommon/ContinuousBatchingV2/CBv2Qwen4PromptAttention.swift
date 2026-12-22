@@ -23,6 +23,11 @@ public enum CBv2Qwen4PromptAttention {
     }()
     private static let lock = NSLock()
     nonisolated(unsafe) private static var chosen = false
+    nonisolated(unsafe) private static var chosenConfig: (r: Int, sg: Int) = (16, 4)
+    private static let tileRaceEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PROMPT_ATTENTION_TILES"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
     public static var isServed: Bool { lock.withLock { chosen } }
 
     /// `queries` `[1, 16, 512, 256]`, `keys` and `values` `[1, 2, 512, 256]`, `gate` `[1, 512, 16, 256]` -> `[1, 16, 512, 256]`, gated with a
@@ -35,11 +40,13 @@ public enum CBv2Qwen4PromptAttention {
         return launch(queries, keys, values, gate)
     }
 
-    private static func launch(_ q: MLXArray, _ k: MLXArray, _ v: MLXArray, _ gate: MLXArray?) -> MLXArray {
-        kernel(
+    private static func launch(_ q: MLXArray, _ k: MLXArray, _ v: MLXArray, _ gate: MLXArray?, r: Int? = nil, sg: Int? = nil) -> MLXArray {
+        let cfg = (r: r ?? chosenConfig.r, sg: sg ?? chosenConfig.sg)
+        let tg = cfg.sg * 32
+        return kernel(
             [q, k, v, gate ?? q],
-            template: [("T", DType.bfloat16), ("L", rows), ("HQ", heads), ("HK", keyHeads), ("R", 16), ("SG", 4), ("ORDER", 1), ("GATE", gate == nil ? 0 : 1)],
-            grid: (heads * rows / 16 * 128, 1, 1), threadGroup: (128, 1, 1), outputShapes: [[1, rows, heads, headDim]],
+            template: [("T", DType.bfloat16), ("L", rows), ("HQ", heads), ("HK", keyHeads), ("R", cfg.r), ("SG", cfg.sg), ("ORDER", 1), ("GATE", gate == nil ? 0 : 1)],
+            grid: (heads * (rows / cfg.r) * tg, 1, 1), threadGroup: (tg, 1, 1), outputShapes: [[1, rows, heads, headDim]],
             outputDTypes: [.bfloat16])[0].transposed(0, 2, 1, 3)
     }
 
@@ -59,7 +66,7 @@ public enum CBv2Qwen4PromptAttention {
     /// At load: random inputs in the engine's own views, small and large, with and without the gate, against the blocks; then a race of
     /// three layers, each waiting for the one before it.
     public static func prepare(heads: Int, kvHeads: Int) {
-        lock.withLock { chosen = false }
+        lock.withLock { chosen = false; chosenConfig = (16, 4) }
         guard enabled, heads == Self.heads, kvHeads == keyHeads, CBv2Qwen4CausalSoftmax.isVerified, Device.defaultDevice().deviceType == .gpu
         else { return }
         let start = DispatchTime.now().uptimeNanoseconds
@@ -73,7 +80,7 @@ public enum CBv2Qwen4PromptAttention {
             ]
         }
         var probes = 0, same = 0
-        let result = try? withError { fault -> (won: Bool, ratio: Double) in
+        let result = try? withError { fault -> (won: Bool, ratio: Double, cfg: (r: Int, sg: Int)) in
             for (i, size) in [Float(0.25), 1, 1, 2, 6].enumerated() {
                 let x = inputs(UInt64(i), size)
                 for gate in [x[3], nil] {
@@ -85,7 +92,7 @@ public enum CBv2Qwen4PromptAttention {
                 }
             }
             try fault.check()
-            guard same == probes else { return (false, 1) }
+            guard same == probes else { return (false, 1, (16, 4)) }
             let sets = (0 ..< 3).map { inputs(UInt64(20 + $0), 1) }, zero = MLXArray(Float(0)).asType(.bfloat16)
             try checkedEval(sets.flatMap { $0 } + [zero])
             func pass(_ one: Bool) throws -> UInt64 {
@@ -102,14 +109,48 @@ public enum CBv2Qwen4PromptAttention {
             }
             try fault.check()
             let ratio = ratios.sorted()[ratios.count / 2]
-            return (ratio <= 0.97, ratio)
+            var bestCfg = (r: 16, sg: 4)
+            if ratio <= 0.97, tileRaceEnabled {
+                func passCfg(_ cfg: (r: Int, sg: Int)) throws -> UInt64 {
+                    var last = sets[0][0]
+                    for x in sets { last = x[0] + launch(last, x[1], x[2], x[3], r: cfg.r, sg: cfg.sg) * zero }
+                    let t = DispatchTime.now().uptimeNanoseconds
+                    try checkedEval(last)
+                    return DispatchTime.now().uptimeNanoseconds - t
+                }
+                for cand in [(r: 32, sg: 4), (r: 32, sg: 8), (r: 16, sg: 8)] {
+                    var ok = true
+                    for (i, size) in [Float(0.25), 1, 1, 2, 6].enumerated() where ok {
+                        let x = inputs(UInt64(i), size)
+                        for gate in [x[3], nil] {
+                            let a = launch(x[0], x[1], x[2], gate, r: cand.r, sg: cand.sg), b = blocks(x[0], x[1], x[2], gate)
+                            let equal = arrayEqual(contiguous(a).view(dtype: .uint16), contiguous(b).view(dtype: .uint16))
+                            try checkedEval(equal)
+                            if !equal.item(Bool.self) { ok = false; break }
+                        }
+                    }
+                    guard ok else { continue }
+                    var cRatios = [Double]()
+                    for i in 0 ..< 12 {
+                        let firstCand = i % 2 == 0
+                        let a = try passCfg(firstCand ? cand : bestCfg)
+                        let b = try passCfg(firstCand ? bestCfg : cand)
+                        if i >= 2 { cRatios.append(firstCand ? Double(a) / Double(b) : Double(b) / Double(a)) }
+                    }
+                    if cRatios.sorted()[cRatios.count / 2] <= 0.99 { bestCfg = cand }
+                }
+            }
+            return (ratio <= 0.97, ratio, bestCfg)
         }
-        lock.withLock { chosen = result?.won == true }
+        lock.withLock {
+            chosen = result?.0 == true
+            if let cfg = result?.2 { chosenConfig = cfg }
+        }
         FileHandle.standardError.write(
             Data(
                 String(
                     format: "[qwen4-prompt-attention] %d of %d probes same bits, one launch against the blocks %.4f: %@, %.0f ms\n", same, probes,
-                    result?.ratio ?? 0, result == nil ? "launch error, blocks kept" : (isServed ? "served" : "blocks kept"),
+                    result?.ratio ?? 0, result == nil ? "launch error, blocks kept" : (isServed ? "served R=\(chosenConfig.r) SG=\(chosenConfig.sg)" : "blocks kept"),
                     Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
                 ).utf8))
     }

@@ -6295,26 +6295,42 @@ else {
 					}
 				}
 			}
-			// The front that serves against itself with another launch for the injection, which runs beside the product.
-			if let now = chosen, let front = now.set.front, let other = front.injectingByColumn() {
-				let xs = mk(w, 2, 0x5748_5000)
-				let streams = cold.enumerated().compactMap { i, m in
-					Qwen4ExpHCFront.recordedLike(m, xs[i % 2].0).map { ($0, xs[i % 2].1, xs[i % 2].2) }
-				}
-				eval(streams.map { $0.0 })
-				var present = now.set, set = now.set
-				present.lateOnly = true
-				set.lateOnly = true
-				set.front = other
-				if let fault = frontFault(other, now.set, mixers: banked, inputs: [samples[0].0] + Qwen4ExpHCFront.probes(w), branch: samples[0].1, inject: samples[0].2)
-					?? (exact(set) == nil ? "the whole mixer differs" : nil)
-				{
-					Qwen4ExpHCFront.say("W=\(w), injection by column: not used, \(fault)")
-				} else if streams.count == cold.count, let times = chainedTimes([present, set], mixers: cold, inputs: streams) {
-					let serves = times[1] < 0.995 * times[0]
-					set.lateOnly = false
-					if serves { chosen = (name: now.name + "+inject4", set: set) }
-					Qwen4ExpHCFront.say(String(format: "W=%d, injection by column: bit-exact, %.1f us a mixer against %.1f, ", w, times[1], times[0]) + (serves ? "serves" : "stays out"))
+			// Race injection variants (column, TPG=4, and zero-launch fused into close) against the winning front.
+			if let now = chosen, let front = now.set.front {
+				let injAlts: [(tag: String, plan: Qwen4ExpHCFront.Plan)] = [
+					front.injectingByColumn().map { ("inject4", $0) },
+					front.injectingByTPG4().map { ("inject_tpg4", $0) },
+					front.fusingInjectIntoClose().map { ("inject_fused", $0) },
+				].compactMap { $0 }
+				if !injAlts.isEmpty {
+					let xs = mk(w, 2, 0x5748_5000)
+					let streams = cold.enumerated().compactMap { i, m in
+						Qwen4ExpHCFront.recordedLike(m, xs[i % 2].0).map { ($0, xs[i % 2].1, xs[i % 2].2) }
+					}
+					eval(streams.map { $0.0 })
+					let probeIn = [samples[0].0] + Qwen4ExpHCFront.probes(w)
+					var verified = [(tag: String, set: WideSet)]()
+					for alt in injAlts {
+						var s = now.set; s.lateOnly = true; s.front = alt.plan
+						if let fault = frontFault(alt.plan, now.set, mixers: banked, inputs: probeIn, branch: samples[0].1, inject: samples[0].2)
+							?? (exact(s) == nil ? "the whole mixer differs" : nil)
+						{
+							Qwen4ExpHCFront.say("W=\(w), \(alt.tag): not used, \(fault)")
+						} else {
+							verified.append((alt.tag, s))
+						}
+					}
+					var present = now.set; present.lateOnly = true
+					if !verified.isEmpty, streams.count == cold.count, let times = chainedTimes([present] + verified.map(\.set), mixers: cold, inputs: streams) {
+						let bestIdx = verified.indices.min { times[$0 + 1] < times[$1 + 1] }!
+						let serves = times[bestIdx + 1] < 0.995 * times[0]
+						if serves {
+							var kept = verified[bestIdx].set; kept.lateOnly = false
+							chosen = (name: now.name + "+" + verified[bestIdx].tag, set: kept)
+						}
+						let detail = verified.indices.map { String(format: "%@ %.1f", verified[$0].tag, times[$0 + 1]) }.joined(separator: ", ")
+						Qwen4ExpHCFront.say(String(format: "W=%d, inject race: base %.1f [%@] -> ", w, times[0], detail) + (serves ? verified[bestIdx].tag + " serves" : "base stays"))
+					}
 				}
 			}
 			// In a round this front makes the rows pass of the up projection, so the checked forms of the up race once more behind it, on the streams

@@ -1347,37 +1347,71 @@ const float sc = coeff.x, bi = coeff.y;
 			if tables == nil { tables = try Qwen4ExpSettledGateUp.pack(layers) }
 			guard let table = tables else { note = "no room"; return nil }
 			try fault.check()
-			guard let plan = try Qwen4ExpSettledGateUp.plan(
-				w: rows, fronts: all.map { Array($0[0 ..< 9]) }, tables: table, present: { a in matrix.apply(matrix.prep([a[0]]), a[0], a) })
-			else { note = "a layer differs"; return nil }
-			try fault.check()
-			var candidate = prior
-			candidate.matrix?.settled = plan
+			let variants: [(tile: Int, even: Bool)] = Qwen4ExpSettledGateUp.tileRaceEnabled
+				? [(16, false), (16, true)] + (Qwen4ExpSettledGateUp.nearest32 && rows >= 32 ? [(32, true)] : [])
+				: [(16, false)]
+			var verifiedPlans = [Qwen4ExpSettledGateUp.Plan]()
+			for v in variants {
+				if let p = try Qwen4ExpSettledGateUp.plan(
+					w: rows, fronts: all.map { Array($0[0 ..< 9]) }, tables: table,
+					present: { a in matrix.apply(matrix.prep([a[0]]), a[0], a) }, tile: v.tile, even: v.even)
+				{ verifiedPlans.append(p) }
+				try fault.check()
+			}
+			guard !verifiedPlans.isEmpty else { note = "a layer differs"; return nil }
 			let cases = (0 ..< 8).map { i in
 				frontInputs(all[(2 * i + 1) * all.count / 16], rows: rows, route: .uneven, seed: 0x4746_7800 + i, scale: 0.25)
 			}
-			for a in cases {
-				guard let want = run(prior, a), let got = run(candidate, a), try Qwen4ExpExpertFront.matches(want, got)
-				else { note = "a whole front differs"; return nil }
-			}
+			var bestCand: Launches?
+			var bestPlan: Qwen4ExpSettledGateUp.Plan?
 			let zero = MLXArray(Float(0)).asType(.bfloat16)
-			var last: MLXArray?, calls = 0
-			let won = try Qwen4ExpSettledGateUp.mode == "force" || Qwen4ExpKernelChoice.preferAlternative(
-				"settled shared gate and up \(rows)", outputs: 5, timeGraphConstruction: false, trials: 24, cutoff: 0.993
-			) { alt, i in
-				var a = cases[(calls / 6 * 3 + i) % cases.count]
-				calls += 1
-				if i > 0, let last {
-					a[0] = a[0] + last
-					a[13] = a[13] + last
+			for plan in verifiedPlans {
+				var cand = prior
+				cand.matrix?.settled = plan
+				var ok = true
+				for a in cases {
+					guard let want = run(prior, a), let got = run(cand, a), try Qwen4ExpExpertFront.matches(want, got)
+					else { ok = false; break }
 				}
-				guard let out = run(alt ? candidate : prior, a) else { return [] }
-				last = out[2][0, 0] * zero
-				return out
+				guard ok else { continue }
+				if bestCand == nil {
+					var last: MLXArray?, calls = 0
+					let won = try Qwen4ExpSettledGateUp.mode == "force" || Qwen4ExpKernelChoice.preferAlternative(
+						"settled shared gate and up \(rows)", outputs: 5, timeGraphConstruction: false, trials: 24, cutoff: 0.993
+					) { alt, i in
+						var a = cases[(calls / 6 * 3 + i) % cases.count]
+						calls += 1
+						if i > 0, let last {
+							a[0] = a[0] + last
+							a[13] = a[13] + last
+						}
+						guard let out = run(alt ? cand : prior, a) else { return [] }
+						last = out[2][0, 0] * zero
+						return out
+					}
+					try fault.check()
+					if won { bestCand = cand; bestPlan = plan }
+				} else if let cur = bestCand {
+					var last: MLXArray?, calls = 0
+					let won = try Qwen4ExpKernelChoice.preferAlternative(
+						"settled shared gate and up \(plan.label) \(rows)", outputs: 5, timeGraphConstruction: false, trials: 16, cutoff: 0.99
+					) { alt, i in
+						var a = cases[(calls / 6 * 3 + i) % cases.count]
+						calls += 1
+						if i > 0, let last {
+							a[0] = a[0] + last
+							a[13] = a[13] + last
+						}
+						guard let out = run(alt ? cand : cur, a) else { return [] }
+						last = out[2][0, 0] * zero
+						return out
+					}
+					try fault.check()
+					if won { bestCand = cand; bestPlan = plan }
+				}
 			}
-			try fault.check()
-			note = "bit-exact on \(all.count) layers, \(won ? "selected" : "slower")"
-			return won ? candidate : nil
+			note = "bit-exact on \(all.count) layers, \(bestPlan.map { "selected (\($0.label))" } ?? "slower")"
+			return bestCand
 		}
 		if let made = made ?? nil { lock.withLock { selected[rows] = made } }
 		Qwen4ExpSettledGateUp.say("W=\(rows): \(note)")
@@ -1477,6 +1511,7 @@ const float sc = coeff.x, bi = coeff.y;
 				MLXRandom.uniform(0.0 ..< 1.0, [1, 1, 2048], key: MLXRandom.key(0x4746_6000)) .< Float(0.004), Float(64), Float(1))
 			let routes: [Route] = [.uneven, .mixed, .same, .copy, .random, .singles], scales: [Float] = [0.25, 1, 4, 0.05, 1e-36, 0]  // 0: large columns
 			for (i, bank) in all.enumerated() {
+				if Qwen4ExpReplayFront.skips.contains(i) { continue }
 				let scale = scales[(i + i / 6) % 6]
 				var b = frontInputs(bank, rows: rows, route: routes[i % 6], seed: 0x4746_7400 + i, scale: scale == 0 ? 1 : scale)
 				if scale == 0 { b[0] = contiguous((b[0].asType(.float32) * tall).asType(.bfloat16)) }
@@ -1507,7 +1542,69 @@ const float sc = coeff.x, bi = coeff.y;
 				return out
 			}
 			try fault.check()
-			note = "\(checked), \(won ? "selected" : "slower")"
+			var chosenPlan = plan
+			var variantNote = ""
+			if won, Qwen4ExpReplayFront.replay32Enabled {
+				let variants: [(name: String, maxRows: Int, fast: Bool)] = [("16_fast", 16, true), ("32_fast", 32, true)]
+				for v in variants {
+					guard let vPlan = Qwen4ExpReplayFront.makePlan(rows: rows, banks: banks, maxRows: v.maxRows, fast: v.fast),
+						let vFilled = Qwen4ExpReplayFront.makePlan(rows: rows, banks: banks, filled: true, maxRows: v.maxRows, fast: v.fast)
+					else { continue }
+					var vCand = prior
+					vCand.replay = vPlan
+					func vReplayed(_ a: [MLXArray], bank: Qwen4ExpReplayFront.Bank? = nil) -> [MLXArray]? {
+						(bank ?? vFilled.bank(a[10], a[11], a[12])).flatMap { runReplay(vCand, vFilled, $0, a)?.outputs }
+					}
+					if let wrong = try Qwen4ExpReplayFront.machineFault(
+						rows: rows, plan: vFilled, built: built,
+						packets: { run(plainly, [$0] + beside + [logits($1)]) },
+						whole: { vReplayed([$0] + beside + [logits($1)], bank: built.replay) })
+					{
+						report(rows, "replay front (\(v.name)): \(wrong)")
+						continue
+					}
+					var vOk = true
+					for (i, bank) in all.enumerated() {
+						if Qwen4ExpReplayFront.skips.contains(i) { continue }
+						let scale = scales[(i + i / 6) % 6]
+						var b = frontInputs(bank, rows: rows, route: routes[i % 6], seed: 0x4746_7400 + i, scale: scale == 0 ? 1 : scale)
+						if scale == 0 { b[0] = contiguous((b[0].asType(.float32) * tall).asType(.bfloat16)) }
+						let telling = Qwen4ExpReplayFront.tellingInputs(rows: rows, layer: i), a = [input(telling.x)] + bank + [logits(telling.ids)]
+						guard let now = run(prior, a), let got = vReplayed(a),
+							let nowB = run(prior, b), let gotB = vReplayed(b),
+							try Qwen4ExpExpertFront.matches(now + nowB, got + gotB)
+						else { vOk = false; break }
+						try fault.check()
+					}
+					guard vOk else {
+						report(rows, "replay front (\(v.name)): layer differs")
+						continue
+					}
+					var bestCand = prior
+					bestCand.replay = chosenPlan
+					var vLast: MLXArray?, vCalls = 0
+					let vWon = try Qwen4ExpKernelChoice.preferAlternative(
+						"replay front \(v.name) \(rows)", outputs: 5, timeGraphConstruction: false, trials: 20, cutoff: 0.99
+					) { alt, i in
+						var a = cases[(vCalls / 6 * 3 + i) % cases.count]
+						vCalls += 1
+						if i > 0, let vLast {
+							a[0] = a[0] + vLast
+							a[13] = a[13] + vLast
+						}
+						guard let out = run(alt ? vCand : bestCand, a) else { return [] }
+						vLast = out[2][0, 0] * zero
+						return out
+					}
+					try fault.check()
+					if vWon {
+						chosenPlan = vPlan
+						variantNote = " [\(v.name)]"
+					}
+				}
+				candidate.replay = chosenPlan
+			}
+			note = "\(checked), \(won ? "selected\(variantNote)" : "slower")"
 			return won ? candidate : nil
 		}
 		if let made { lock.withLock { selected[rows] = made } }
