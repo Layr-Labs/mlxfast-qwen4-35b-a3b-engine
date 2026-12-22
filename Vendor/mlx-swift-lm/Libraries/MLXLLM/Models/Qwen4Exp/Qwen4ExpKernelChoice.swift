@@ -69,7 +69,8 @@ enum Qwen4ExpKernelChoice {
 				Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_ROUND_PINS"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
 			)
 			let rounds = roundsOff ? base : base.merging(roundCalibrated) { _, new in new }
-			return fragmentsOff ? rounds : rounds.merging(fragmentCalibrated) { _, new in new }
+			let filed = fragmentsOff ? rounds : rounds.merging(fragmentCalibrated) { _, new in new }
+			return Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_STEADY_PINS") ? filed.merging(steadyCalibrated) { _, new in new } : filed
 		}
 		var table = [String: Bool]()
 		for entry in raw.split(separator: ";") {
@@ -78,6 +79,44 @@ enum Qwen4ExpKernelChoice {
 		}
 		return table
 	}()
+	/// Choices that the noise of one short race at load could turn. `DARKBLOOM_QWEN4_STEADY_PINS=0`: raced. Read after the bit checks.
+	private static let steadyCalibrated: [String: Bool] = [
+		// The record's own. Switched from request to request inside one load, 3 and 4 rows of the first take 2.6 ms less of 619 (28 of 28 pairs).
+		"HC window 4p rows=3": true,
+		"HC window 4p rows=4": true,
+		"paired routed down rows 24": false,
+		"mtp fuse embed+inputs T=1": true,
+		"index query norm+rope 0-tg fast vs baseline": true,
+		// From `f209fc24` (Meganpark980320), about 300 loads: medians 0.973, 0.984, 0.993, 1.004, 1.007; 0.980 and 0.982; 0.982 and 0.972.
+		"rotated fractional tail on uneven routes 104": true,
+		"gdn paired store rows=128": true,
+		"gdn paired store rows=24": true,
+		"routed down tiles-first 104": false,
+		"routed down tiles-first 128": false,
+		"routed front unified nt64 104": true,
+		"routed front unified nt64 128": true,
+		"routed front unified nt32 104": false,
+		"routed front unified nt32 128": false,
+		"settled shared gate and up 104": true,
+		"settled shared gate and up 128": true,
+		// From `e682b63a` (bellum19), nine loads: the router at 128 rows 0.83, 2.09, 0.83; the fold split for 4 to 8 steps 0.92, once 2.20.
+		"plane head wide 24 i4 vs i8": true,
+		"gdn fold split k1-3/s4": true,
+		"gdn fold split k4-8/s2": true,
+		"gdn fold split k9-16/s2": true,
+		"gdn quad fold 6": true,
+		"settled router 104": true,
+		"settled router 128": true,
+		// Ours: the settled products against the launches before them, six to ten loads each, none lost; the query at 128 rows once 0.954 of 0.97.
+		"settled GDN in 24": true,
+		"settled GDN in 104": true,
+		"settled GDN in 128": true,
+		"settled query 24": true,
+		"settled query 104": true,
+		"settled query 128": true,
+		"settled out 104": true,
+		"settled out 128": true,
+	]
 	/// M5 Max (40-core GPU), 120 balanced pairs per choice in each of two
 	/// model loads; `true` where the mean of the two medians is below 0.985.
 	/// Two entries follow the median over 40 further M5 Max loads instead,
