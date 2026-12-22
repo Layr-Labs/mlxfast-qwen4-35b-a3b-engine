@@ -774,6 +774,11 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
                 #if defined(HC_DOWN_FRAGMENTS)
                     // Keep the four injection rows on their original four-column path.
                     // The remaining groups consume normalized input without transposing it.
+                    #if defined(HC_SPLIT_INJECTION)
+                    constexpr bool SPLIT_INJECT = true;
+                    #else
+                    constexpr bool SPLIT_INJECT = false;
+                    #endif
                     constexpr uint injectGroups = SPLIT_INJECT ? W/2 : (W+31)/32;
                     const uint group = threadgroup_position_in_grid.y;
                     if (group < injectGroups) {
@@ -1973,14 +1978,18 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
             return (site, input)
         }
 
+        /// The launches for the keys, as they run beside the query's.
+        func keysBeside(_ a: Qwen4ExpAttention) -> Qwen4ExpAccelQ8.Beside? {
+            guard besideProduct, let fragment, let tables = sites[ObjectIdentifier(a)]?.tables else { return nil }
+            return Qwen4ExpAccelQ8.Beside(first: { fragment.pack([$0]) }, second: { fragment.launch($0 + tables) })
+        }
+
         /// The query's columns, the gate's, then the keys as in `apply`: rows, pack | query, key fragments | gate, the query's
         /// recompute, and the gate's recompute beside what follows. `late`: the gate again, its recompute behind given launches.
-        func applyParts(_ a: Qwen4ExpAttention, _ x: MLXArray) -> (arrays: [MLXArray], late: Qwen4ExpAccelQ8.Late)? {
-            guard besideProduct, let fragment, let (site, _) = find(a, x), a.headDim == 256, a.attentionHeads == 16,
+        /// Or both from one settled product, without `late`.
+        func applyParts(_ a: Qwen4ExpAttention, _ x: MLXArray) -> (arrays: [MLXArray], late: Qwen4ExpAccelQ8.Late?)? {
+            guard find(a, x) != nil, let beside = keysBeside(a), a.headDim == 256, a.attentionHeads == 16,
                 let (q, qb, k, n) = asQ8(a.qProj), k == 2048, n == 8192 else { return nil }
-            let tables = site.tables
-            let beside = Qwen4ExpAccelQ8.Beside(
-                first: { fragment.pack([$0]) }, second: { fragment.launch($0 + tables) })
             guard let y = Qwen4ExpAccelQ8.queryApart(q, qb, x, k: k, n: n, beside: beside),
                 y.parts.count == 2, y.beside.count == 3 else { return nil }
             return (y.parts + y.beside, y.late)
@@ -2150,7 +2159,7 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
                 for a in all {
                     for x in xs {
                         guard let whole = split.apply(a, x), let parts = split.applyParts(a, x), whole.count == 4, parts.arrays.count == 5,
-                            let late = parts.late([parts.arrays[0]]) else { return false }
+                            let late = parts.late?([parts.arrays[0]]) else { return false }
                         var y = parts.arrays
                         y.append(late)
                         let halves = whole[0].reshaped(1, w, a.attentionHeads, -1).split(parts: 2, axis: -1)
@@ -2183,6 +2192,11 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
                 }
             }
         }
+        // Both from one settled product instead, where that is faster with the keys beside it (including 24 rows).
+        let settledWidths = Set(parts).union(kept.keys.filter { $0 == Qwen4ExpSettledQ8.small })
+        Qwen4ExpSettledQ8.prepareQueries(all.map { a in
+            (a.qProj, Dictionary(uniqueKeysWithValues: settledWidths.compactMap { w in kept[w]?.keysBeside(a).map { (w, $0) } }))
+        })
         stateLock.withLock { splitQSA = kept; splitParts = parts }
     }
 

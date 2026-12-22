@@ -12,6 +12,9 @@
 // The single form takes x itself through one product, as `Qwen4ExpAccelQ8` does for its split projections, with that form's rows pass and
 // allowance. `DARKBLOOM_QWEN4_SINGLE_DOT_UP=0`: the product of the bytes and the one of the rest, as before.
 //
+// A SIMD group forms a tile of 16 rows x 32 outputs by itself. The tiles of a threadgroup lie below each other, so they read the same codes at
+// about the same time: `together(w)` of them in the single form, one in the other. `DARKBLOOM_QWEN4_HC_UP_TOGETHER=0`: one everywhere.
+//
 // `DARKBLOOM_QWEN4_HC_UP_ACCEL=0` turns it off.
 //
 //   rows: act bf16 [1, W, 256] -> top int8 [W, 256], rest bf16 [W, 256], grp f32 [W, 4, 2], lim bf16 [W, 16]
@@ -30,6 +33,9 @@ enum Qwen4ExpAccelUp {
     static let singleEnabled = enabled && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SINGLE_DOT_UP")
     static let widths: Set<Int> = [32, 104, 128]
     private static let k = 256, n = 8192, tile = (rows: 16, columns: 32)
+    private static let togetherEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_TOGETHER")
+    /// Tiles a threadgroup: four of the eight at 128 rows, all seven at 104. A mixer takes about 2 and 3 us less than with one.
+    static func together(_ w: Int) -> Int { togetherEnabled ? [104: 7, 128: 4][w] ?? 1 : 1 }
 
     static func say(_ text: String) {
         FileHandle.standardError.write(Data("[qwen4-accel-up] \(k)x\(n) \(text)\n".utf8))
@@ -113,6 +119,7 @@ enum Qwen4ExpAccelUp {
     struct Plan {
         let width: Int
         let single: Bool
+        let together: Int
         fileprivate let rows, main, probe, all: Launch
         fileprivate let tables: Tables
 
@@ -192,19 +199,19 @@ enum Qwen4ExpAccelUp {
         }
     }
 
-    static func makePlan(rows w: Int, tables: Tables, single: Bool = false) -> Plan? {
+    static func makePlan(rows w: Int, tables: Tables, single: Bool = false, together: Int = 1) -> Plan? {
         guard enabled, widths.contains(w) else { return nil }
         guard w >= tile.rows else { return nil }
         let own = single ? (singleEnabled ? Qwen4ExpAccelQ8.singleRowsLaunch(w: w, k: k) : nil) : Qwen4ExpAccelQ8.rowsLaunch(w: w, padded: w, k: k)
         guard let own else { return nil }
         func main(probe: Int = 0, all: Int = 0) -> Launch {
             (single ? singleKernel : mainKernel).prepare(
-                template: [("K", k), ("W", w), ("MT", tile.rows), ("NT", tile.columns), ("PROBE", probe), ("ALL", all)],
-                grid: (32 * ((w + tile.rows - 1) / tile.rows), n / tile.columns, 1), threadGroup: (32, 1, 1),
+                template: [("K", k), ("W", w), ("MT", tile.rows), ("NT", tile.columns), ("TOGETHER", together), ("PROBE", probe), ("ALL", all)],
+                grid: (32 * ((w + tile.rows - 1) / tile.rows), n / tile.columns, 1), threadGroup: (32 * together, 1, 1),
                 outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16])
         }
         return Plan(
-            width: w, single: single, rows: own, main: main(), probe: main(probe: 1), all: main(all: 1), tables: tables)
+            width: w, single: single, together: together, rows: own, main: main(), probe: main(probe: 1), all: main(all: 1), tables: tables)
     }
 
     // MARK: Kernels
@@ -233,11 +240,13 @@ enum Qwen4ExpAccelUp {
         """
 
     private static let mainSource = """
-        const uint lane = thread_index_in_simdgroup;
+        const uint lane = thread_index_in_simdgroup, own_tile = simdgroup_index_in_threadgroup;
         // 104 rows are no whole number of tiles: the last one starts eight rows early and leaves the rows before `from` to its neighbour.
-        const uint from = threadgroup_position_in_grid.x * uint(MT), m0 = min(from, uint(W - MT)), n0 = threadgroup_position_in_grid.y * uint(NT);
-        threadgroup bfloat gates[MT * NT];
-        threadgroup ushort open[MT * NT];
+        const uint from = (threadgroup_position_in_grid.x * uint(TOGETHER) + own_tile) * uint(MT), m0 = min(from, uint(W - MT)), n0 = threadgroup_position_in_grid.y * uint(NT);
+        threadgroup bfloat gates_[MT * NT * TOGETHER];
+        threadgroup ushort open_[MT * NT * TOGETHER];
+        threadgroup bfloat* gates = gates_ + own_tile * uint(MT * NT);
+        threadgroup ushort* open = open_ + own_tile * uint(MT * NT);
         uint count = 0u; bool every = false;
         {
           #if !SINGLE
