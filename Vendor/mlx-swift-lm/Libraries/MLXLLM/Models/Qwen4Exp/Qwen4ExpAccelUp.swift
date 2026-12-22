@@ -72,13 +72,6 @@ enum Qwen4ExpAccelUp {
 		return ([104: [7, 2], 128: [4, 2]][w] ?? []).map { Tile(rows: 16, columns: 32, groups: 1, together: $0) }
 	}
 
-	/// At 128 rows the four small tiles serve once they passed the checks, whichever form the short races put first: those lie within 1 % of each
-	/// other. `DARKBLOOM_QWEN4_HC_UP_PIN_128=0`: the fastest of the races, as at the other widths.
-	static func pinned(_ w: Int, among tiles: [Tile]) -> Int? {
-		guard w == 128, !togetherForced, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_PIN_128") else { return nil }
-		return tiles.firstIndex(of: Tile(rows: 16, columns: 32, groups: 1, together: 4))
-	}
-
 	static func say(_ text: String) {
 		FileHandle.standardError.write(Data("[qwen4-accel-up] \(k)x\(n) \(text)\n".utf8))
 	}
@@ -165,15 +158,6 @@ enum Qwen4ExpAccelUp {
 		fileprivate let rows, main, probe, all: Launch
 		fileprivate let tables: Tables
 
-		/// Several small tiles a threadgroup. Close the open values two at a time with the same tree for each sum.
-		/// `DARKBLOOM_QWEN4_HC_OPEN2=0` keeps four. Check the product's places and the all-open form with the same kernel.
-		func openPairs() -> Plan? {
-			let widths = [104, 128]
-			guard widths.contains(width), single, tile.together > 1, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_OPEN2"),
-				let two = togetherTwoKernel else { return nil }
-			return makePlan(rows: width, tables: tables, single: true, tile: tile, together: two)
-		}
-
 		/// `a`: combined, the up bank's weight, scales and biases, the normed streams, act; as the present up kernels take them.
 		func callAsFunction(_ a: [MLXArray]) -> [MLXArray]? { run(a, main) }
 
@@ -250,9 +234,7 @@ enum Qwen4ExpAccelUp {
 		}
 	}
 
-	static func makePlan(
-		rows w: Int, tables: Tables, single: Bool = false, tile: Tile = .small, together: MLXFast.MLXFastKernel? = nil
-	) -> Plan? {
+	static func makePlan(rows w: Int, tables: Tables, single: Bool = false, tile: Tile = .small) -> Plan? {
 		guard enabled, widths.contains(w) else { return nil }
 		guard w >= tile.rows else { return nil }
 		// The allowance of a tile's product rests on the checks of that very shape (`checkedSixteen` and `nearest64` for the small one, which is
@@ -266,7 +248,7 @@ enum Qwen4ExpAccelUp {
 		guard let own else { return nil }
 		func main(probe: Int = 0, all: Int = 0) -> Launch {
 			if several {
-				return (together ?? togetherKernel).prepare(
+				return togetherKernel.prepare(
 					template: [("K", k), ("W", w), ("MT", tile.rows), ("NT", tile.columns), ("TOGETHER", tile.together), ("PROBE", probe), ("ALL", all)],
 					grid: (32 * ((w + tile.rows - 1) / tile.rows), n / tile.columns, 1), threadGroup: (32 * tile.together, 1, 1),
 					outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16])
@@ -303,18 +285,6 @@ enum Qwen4ExpAccelUp {
 		inputNames: ["rest", "grp", "lim", "codes", "pairs", "caps", "gate", "combined", "normed", "act"],
 		outputNames: ["mixed", "injection"], source: togetherSource,
 		header: "using namespace metal;\n" + Qwen4ExpLaneSums.header + own, ensureRowContiguous: true)
-
-	private static let togetherTwoKernel: MLXFast.MLXFastKernel? = Qwen4ExpWideWindows.edited(togetherSource, [
-		("for (uint k = 0; k < count; k += 4u) {", "for (uint k = 0; k < count; k += 2u) {"), ("float acc[4]; ushort to[4];", "float acc[2]; ushort to[2];"),
-		("for (uint i = 0; i < 4u; ++i) {", "for (uint i = 0; i < 2u; ++i) {"), ("qwen4_lane_sum<4>(acc, lane)", "qwen4_lane_sum<2>(acc, lane)"),
-		("if (lane < 4u && k + lane < count)", "if (lane < 2u && k + lane < count)"),
-	]).map { source in
-		MLXFast.metalKernel(
-			name: "qwen4_accel_up_together_two",
-			inputNames: ["rest", "grp", "lim", "codes", "pairs", "caps", "gate", "combined", "normed", "act"],
-			outputNames: ["mixed", "injection"], source: source,
-			header: "using namespace metal;\n" + Qwen4ExpLaneSums.header + own, ensureRowContiguous: true)
-	}
 
 	private static let own = """
 #include <metal_tensor>

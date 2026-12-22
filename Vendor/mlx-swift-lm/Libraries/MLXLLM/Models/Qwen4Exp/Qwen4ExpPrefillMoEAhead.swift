@@ -1538,9 +1538,6 @@ qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES>(
 	/// `DARKBLOOM_QWEN4_PFMOE_PANEL_PIN_DOWN=0` races them again.
 	private static let pinDownPanel = Qwen4ExpPrefillMoE.flag(
 		"DARKBLOOM_QWEN4_PFMOE_PANEL_PIN_DOWN")
-	/// The pinned down panel reads its codes as FP16 fractions, as gate/up does: no OR and no subtraction for a weight. Same products and order.
-	/// 0.104 ms a prompt (standard error 0.011). `DARKBLOOM_QWEN4_PFMOE_DOWN_FRACTION=0`: as before.
-	private static let downFraction = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_DOWN_FRACTION")
 	/// Gate/up serves `bn64-gx384-a1-b0-frac`, tiles first, without a race once its bit check
 	/// passes. Two races chose between it and the plain nibbles, and plain won in 17 of 131
 	/// loads. In eight of nine pairs of loads the prompt pass was then 0.3 to 0.6 ms longer.
@@ -1816,17 +1813,6 @@ qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES>(
 										   plain.label, winner.label, "\(gateUp)", match.ratio))
 								return match.won ? plain : winner
 							}
-							if pinDownPanel, downFraction, !gateUp, !tournamentSB20, candidate.label == "bn64-gx384-a1-b0",
-								try supportsFractions(bank)
-							{
-								var pinned = candidate
-								pinned.fractional = true
-								if try checkExact(pinned) {
-									log("panels \(pinned.label) gateUp=false bit-exact, pinned")
-									return try ordered(pinned)
-								}
-								log("panels \(pinned.label) gateUp=false mismatch")
-							}
 							if pinDownPanel, !gateUp, candidate.label == "bn64-gx384-a1-b0" {
 								let pinned = try sb20Race(candidate)
 								log("panels \(pinned.label) gateUp=false bit-exact, pinned")
@@ -2026,8 +2012,7 @@ qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES>(
 			}
 			log("panels \(winner.label) gateUp=\(gateUp) installed=\(installed)")
 		}
-		serveOneRow(layers, probes, gateUp: true)
-		if oneRowDown { serveOneRow(layers, probes, gateUp: false) }
+		serveOneRow(layers, probes)
 	}
 
 	/// Gate/up: an expert's last row, when it is alone in its 16-row step (29 of 359 steps a layer on real prompts), on the normal cores, which wait for the
@@ -2037,18 +2022,11 @@ qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES>(
 	private static let oneRowMode =
 		(Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PFMOE_ONE_ROW"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
-	/// The same in the down projection, under the same check of every layer's bank but without the race: with the codes as fractions the whole prompt is
-	/// 0.151 ms shorter (standard error 0.011), with the fractions alone 0.104. `DARKBLOOM_QWEN4_PFMOE_ONE_ROW_DOWN=0`: no.
-	private static let oneRowDown = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_ONE_ROW_DOWN")
-
-	private static func serveOneRow(_ layers: [Qwen4ExpDecoderLayer], _ probes: [RaceProbe], gateUp: Bool) {
-		let shape: [Int] = gateUp ? [512, 2048] : [4096, 512]
-		let columns: Int = shape[1]
+	private static func serveOneRow(_ layers: [Qwen4ExpDecoderLayer], _ probes: [RaceProbe]) {
 		guard !["0", "false", "off", "no"].contains(oneRowMode),
-			let prompt = probes.first(where: { $0.gateUp == gateUp && $0.promptLike }), prompt.x.shape == shape, prompt.sorted.tileRows == 32
+			let prompt = probes.first(where: { $0.gateUp && $0.promptLike }), prompt.x.shape == [512, 2048], prompt.sorted.tileRows == 32
 		else { return }
-		let start = DispatchTime.now().uptimeNanoseconds
-		let panels: [Panel] = layers.compactMap { gateUp ? $0.promptPanels.up : $0.promptPanels.down }
+		let start = DispatchTime.now().uptimeNanoseconds, panels = layers.compactMap { $0.promptPanels.up }
 		guard let first = panels.first, panels.allSatisfy({ $0.label == first.label && !$0.sb20 && !$0.merged && !$0.pairedK && !$0.bn256 }) else { return }
 		func alone(_ panel: Panel) -> Panel {
 			var p = panel
@@ -2060,8 +2038,8 @@ qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES>(
 		}
 		do {
 			let serves = try withError { fault -> Bool in
-				let spread = (prompt.x.asType(.float32) * MLXArray((0 ..< columns).map { Float(sign: .plus, exponent: $0 * 37 % 41 - 20, significand: 1) })).asType(.bfloat16)
-				let tiny = (spread.asType(.float32) * MLXArray((0 ..< columns).map { $0 % 7 == 3 ? Float(0x1p-110) : 1 })).asType(.bfloat16)
+				let spread = (prompt.x.asType(.float32) * MLXArray((0 ..< 2048).map { Float(sign: .plus, exponent: $0 * 37 % 41 - 20, significand: 1) })).asType(.bfloat16)
+				let tiny = (spread.asType(.float32) * MLXArray((0 ..< 2048).map { $0 % 7 == 3 ? Float(0x1p-110) : 1 })).asType(.bfloat16)
 				// Scales and biases 0 or 2^-40 ... 2^40, by their bits: a weight, scale * code + bias, is then 0 or 2^-48 ... 2^44.
 				let sizes = panels.flatMap { [$0.bank.scales, $0.bank.biases] }.map { part -> MLXArray in
 					let bits = part.view(dtype: .uint16).asType(.int32) & 0x7fff
@@ -2085,10 +2063,9 @@ qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES>(
 					guard let sorted = Qwen4ExpPrefillMoE.sort(
 						flat: ids, tileRows: 32, reference: { (ids[order], argSort(order), order.floorDivide(8).asType(.uint32)) })
 					else { return false }
-					let rowMap: MLXArray? = gateUp ? sorted.rowMap : nil
 					for x in [prompt.x, spread, tiny] {
 						for (n, panel) in panels.enumerated() {
-							let want = panel.project(x, sorted, rowMap), got = alone(panel).project(x, sorted, rowMap)
+							let want = panel.project(x, sorted, sorted.rowMap), got = alone(panel).project(x, sorted, sorted.rowMap)
 							try checkedEval(want, got)
 							try fault.check()
 							guard Qwen4ExpPrefillMoE.sameBits(want, got) else {
@@ -2098,10 +2075,6 @@ qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES>(
 						}
 					}
 				}
-				guard gateUp else {
-					say("down, same bits in \(panels.count) layers on 12 routes, serves")
-					return true
-				}
 				let r = try coldRace(pairs: 40, cutoff: 0.998) { alternate in
 					[(alternate ? alone(first) : first).project(prompt.x, prompt.sorted, prompt.rowMap)]
 				}
@@ -2110,10 +2083,7 @@ qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES>(
 				say(String(format: "same bits in %d layers on 12 routes, ratio %.4f, ", panels.count, r.ratio) + (on ? "serves" : "stays out"))
 				return on
 			}
-			guard serves else { return }
-			for layer in layers {
-				if gateUp { layer.promptPanels.up?.oneRow = true } else { layer.promptPanels.down?.oneRow = true }
-			}
+			if serves { for layer in layers { layer.promptPanels.up?.oneRow = true } }
 		} catch { say("failed, off") }
 	}
 }

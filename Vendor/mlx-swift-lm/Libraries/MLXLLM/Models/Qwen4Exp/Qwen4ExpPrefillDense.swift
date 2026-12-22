@@ -15,8 +15,7 @@ import MLXNN
 ///   order from this file's kernel (no bank has that many blocks), a control.
 /// - `DARKBLOOM_QWEN4_PREFILL_DENSE_BANKS`: which banks, a comma list of
 ///   `gdn_in`, `gdn_out`, `qsa_q`, `qsa_o`, `ple_key`, `ple_value`, `qsa_k`, `qsa_v` (default: all). `ple_key` and `ple_value` are
-///   the per-layer embedding's projections. Use the resident product for each bank that matches MLX
-///   on the full window and both halves. `DARKBLOOM_QWEN4_PREFILL_DENSE_PLE=0` keeps MLX's product. `qsa_k` and `qsa_v`
+///   the per-layer embedding's projections; they stay on MLX's product unless `DARKBLOOM_QWEN4_PREFILL_DENSE_PLE=1`. `qsa_k` and `qsa_v`
 ///   are the attention's keys and values: MLX takes two launches each there, the second behind a barrier, so the values' product ran
 ///   behind the query instead of beside it. `DARKBLOOM_QWEN4_PREFILL_DENSE_KV=0` leaves them on it.
 /// - `DARKBLOOM_QWEN4_PREFILL_DENSE_BCF`: `0|off` keeps the 18.4 KiB staged
@@ -214,7 +213,7 @@ enum Qwen4ExpPrefillDense {
 		jobs += gdn.map { (.gdnOut, $0.outProj) }
 		jobs += attention.map { (.qsaQ, $0.qProj) }
 		jobs += attention.map { (.qsaO, $0.oProj) }
-		if Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PREFILL_DENSE_PLE") {
+		if ["1", "on", "true"].contains(Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PREFILL_DENSE_PLE"] ?? "") {
 			jobs += ple.map { (.pleKey, $0.keyProj) }
 			jobs += ple.map { (.pleValue, $0.valueProj) }
 		}
@@ -502,21 +501,9 @@ if constexpr (BAND > 0) {
 	// the exact same interleaved layout and NAX K-order; disable with
 	// `DARKBLOOM_QWEN4_DENSE_PANEL_BAND=0`.
 	private static let panelBandEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_DENSE_PANEL_BAND")
-	/// The four large banks in this layout with the groups and bands their plain rows have, and 4 steps of K unrolled: with 16, as the
-	/// raced forms had them, the same launch takes 1.5 to 3 times as long. Pinned after the bit check, no race: whole prompts are
-	/// 0.128 ms (se 0.008) shorter. `DARKBLOOM_QWEN4_DENSE_PANEL_PINNED=0`: the raced forms, as before.
-	private static let panelPinned = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_DENSE_PANEL_PINNED")
 
 	private enum Panel: Int, CaseIterable {
 		case short, square, squareBand2, squareBand4, sg2Band2, wide64Band2, wide64Sg2Band2, tall64Band2
-		case rows128, rows64, rows64Band8
-
-		/// The served groups: 128 rows at K 2048, 64 at K 4096, attention's output in bands of 8 tiles.
-		static func pinned(_ kind: Kind) -> Panel {
-			if kind.k == 2048 { return .rows128 }
-			return kind == .qsaO ? .rows64Band8 : .rows64
-		}
-		var isPinnedForm: Bool { self == .rows128 || self == .rows64 || self == .rows64Band8 }
 
 		var sm: Int {
 			switch self {
@@ -532,16 +519,15 @@ if constexpr (BAND > 0) {
 		}
 		var sg: Int {
 			switch self {
-			case .sg2Band2, .wide64Sg2Band2, .rows64, .rows64Band8: 2
-			case .tall64Band2, .rows128: 4
+			case .sg2Band2, .wide64Sg2Band2: 2
+			case .tall64Band2: 4
 			default: 1
 			}
 		}
 		var band: Int {
 			switch self {
-			case .short, .square, .rows128, .rows64: 0
+			case .short, .square: 0
 			case .squareBand4: 4
-			case .rows64Band8: 8
 			default: 2
 			}
 		}
@@ -600,7 +586,7 @@ if constexpr (BAND > 0) {
 		var best: Panel?
 		var limit = 0.985
 		let candidates = Panel.allCases.filter {
-			!$0.isPinnedForm && (!($0.isExtended) || panelBandEnabled) && kind.n % $0.sn == 0 && 256 % $0.rows == 0
+			(!($0.isExtended) || panelBandEnabled) && kind.n % $0.sn == 0 && 256 % $0.rows == 0
 		}
 		// Check and time the read geometries on the current GPU.
 		// The full panel and both half panels share a single layout.
@@ -648,10 +634,9 @@ if constexpr (BAND > 0) {
 	private static func preparePanel(
 		_ kind: Kind, ids: [ObjectIdentifier], table: inout [ObjectIdentifier: Bank]
 	) {
-		func raced() -> Panel? { choosePanel(kind, ids.compactMap { table[$0] }.filter { $0.expanded != nil }) }
-		let choice: Panel? = panelPinned ? Panel.pinned(kind) : raced()
-		guard let picked = choice else { return }
-		var served = 0
+		guard let picked = choosePanel(
+			kind, ids.compactMap { table[$0] }.filter { $0.expanded != nil }
+		) else { return }
 		for (i, id) in ids.enumerated() {
 			guard let bank = table[id], bank.panel == nil, let w = bank.expanded else { continue }
 			let checked: MLXArray? = try? withError { fault -> MLXArray? in
@@ -662,19 +647,13 @@ if constexpr (BAND > 0) {
 				try fault.check()
 				return ok ? packed : nil
 			}
-			// A bank with other bits keeps its plain rows and their launch.
 			if let checked {
 				table[id] = (kind, bank.bank, bank.variant, checked, picked)
-				served += 1
 			}
 		}
-		let line: String = "[qwen4-prefill-dense] \(kind.name) in lane order (\(picked)): \(served) of \(ids.count) banks\n"
-		FileHandle.standardError.write(Data(line.utf8))
 	}
 
-	private static let directPanelSource: String =
-		panelPinned ? panelSource.replacingOccurrences(of: "unroll_count(16)", with: "unroll_count(4)") : panelSource
-	private static let panelSource = """
+	private static let directPanelSource = """
 using Frag=typename BaseNAXFrag::template dtype_frag_t<T>;
 constexpr int BM=SM*SG;
 uint gx=threadgroup_position_in_grid.x, gy=threadgroup_position_in_grid.y;
@@ -722,40 +701,93 @@ tile.store(y+m0*N+n0,N);
 		source: directPanelSource, header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n",
 		ensureRowContiguous: true)
 
-	// The input product of half a prompt in two launches: q k v with both gates, and z. The delayed z is from #818.
-	// The first one steps over z's 4096 rows of the resident bank, so no second copy of the weights is kept.
-	private static func withoutZ(_ source: String) -> String {
-		let columns: String = """
+	// A produces QKV and both small gates. The middle pass reads
+	// the second half for QKV and gates, the first half for Z.
+	// The final pass reads just the second half's Z columns.
+	// All tiles still use the complete original K loop and weight bank.
+	private static func phasedKernel(panel: Bool) -> MLXFast.MLXFastKernel {
+		let source = (panel ? directPanelSource : directSource)
+			.replacingOccurrences(of: "const uint n0 = gx * SN;", with: """
 static_assert(SN==32 || SN==64, "whole column groups");
 const uint col = gx * SN;
-const uint n0 = col < 8192u ? col : col + 4096u;
-"""
-		let skipped: String = source.replacingOccurrences(of: "const uint n0 = gx * SN;", with: columns)
-		return skipped.replacingOccurrences(of: "tile.store(y+m0*N+n0,N);", with: "tile.store(y+m0*N+col,N);")
+const uint n0 = PHASE == 0 ? (col < 8192u ? col : col+4096u)
+    : PHASE == 1 ? col : col+8192u;
+const bool z = n0 >= 8192u && n0 < 12288u;
+const uint offset = (PHASE == 0 || (PHASE == 1 && z)) ? 0u : 256u*K;
+""")
+			.replacingOccurrences(of: "(x+base)", with: "(x+offset+base)")
+			.replacingOccurrences(of: "tile.store(y+m0*N+n0,N);", with: """
+if (n0 < 8192u) tile.store(y+m0*8192u+n0,8192);
+else if (z) tile.store(y+(PHASE==2 ? 0u : 256u*8192u)+m0*4096u+(n0-8192u),4096);
+else tile.store(y+256u*(N-64u)+m0*64u+(n0-12288u),64);
+""")
+		return MLXFast.metalKernel(
+			name: panel ? "qwen4_prefill_gdn_phase_panel" : "qwen4_prefill_gdn_phase_direct",
+			inputNames: ["x", "w"], outputNames: ["y"], source: source,
+			header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n",
+			ensureRowContiguous: true)
 	}
-	private static let splitHeader: String =
-		MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n"
-	private static let directWithoutZ = MLXFast.metalKernel(
-		name: "qwen4_prompt_gdn_qkv_gates", inputNames: ["x", "w"], outputNames: ["y"],
-		source: withoutZ(directSource), header: splitHeader, ensureRowContiguous: true)
-	private static let panelWithoutZ = MLXFast.metalKernel(
-		name: "qwen4_prompt_gdn_qkv_gates_panel", inputNames: ["x", "w"], outputNames: ["y"],
-		source: withoutZ(directPanelSource), header: splitHeader, ensureRowContiguous: true)
 
-	struct SplitInput {
-		let bank: MLXArray
-		let zBank: MLXArray
-		let main: MLXFast.MLXFastKernel.Launch
-		let late: MLXFast.MLXFastKernel.Launch
+	private static let phasesPanel = phasedKernel(panel: true)
+	private static let phasesDirect = phasedKernel(panel: false)
 
-		/// `half` `[256, 2048]` -> `[1, 256, 8256]`: q k v, then b and a (32 columns each).
-		func qkvGates(_ half: MLXArray) -> MLXArray {
-			let y: [MLXArray] = main([half, bank])
-			return y[0].reshaped(1, 256, 8256)
+	struct Phases {
+		let w: MLXArray
+		let launches: [MLXFast.MLXFastKernel.Launch]
+
+		func project(_ x: MLXArray, _ phase: Int) -> MLXArray {
+			launches[phase]([x, w])[0]
 		}
-		func z(_ half: MLXArray) -> MLXArray {
-			let y: [MLXArray] = late([half, zBank])
-			return y[0].reshaped(1, 256, 32, 128)
+	}
+
+	private static func makePhases(_ panel: Panel?, _ w: MLXArray) -> Phases {
+		let sg = panel?.sg ?? 4, sm = panel?.sm ?? 32, sn = panel?.sn ?? 32
+		let kernel = panel == nil ? phasesDirect : phasesPanel
+		let launches = [8256, 12352, 4096].enumerated().map { phase, n in
+			kernel.prepare(
+				template: [
+					("T", DType.bfloat16), ("K", 2048), ("N", n), ("PHASE", phase),
+					("SM", sm), ("SN", sn), ("SG", sg), ("BAND", panel?.band ?? 0),
+				], grid: (32 * sg * (n / sn), 256 / (sm * sg), 1),
+				threadGroup: (32 * sg, 1, 1), outputShapes: [[256*n]], outputDTypes: [.bfloat16])
+		}
+		return Phases(w: w, launches: launches)
+	}
+
+	// The delayed-Z dependency order is from #818. Offer both its
+	// separate projections and the three launches sharing the same weights.
+	struct SplitInput {
+		let phases: Phases
+		let parts: [MLXArray]
+		let calls: [MLXFast.MLXFastKernel.Launch]
+
+		func first(_ x: MLXArray, compact: Bool) -> (qkv: MLXArray, ba: MLXArray) {
+			if compact {
+				let y = phases.project(x, 0)
+				return (y[..<(256*8192)].reshaped(1, 256, 8192), y[(256*8192)...].reshaped(1, 256, 64))
+			}
+			let q = calls[0]([x[..<256], parts[0]])[0]
+			let ba = calls[2]([x, parts[2]])[0]
+			return (q.reshaped(1, 256, 8192), ba.reshaped(1, 512, 64))
+		}
+
+		func middle(_ x: MLXArray, ba: MLXArray, compact: Bool)
+			-> (qkv: MLXArray, z: MLXArray, ba: MLXArray)
+		{
+			if compact {
+				let y = phases.project(x, 1)
+				let q = y[..<(256*8192)].reshaped(1, 256, 8192)
+				let z = y[(256*8192)..<(256*12288)].reshaped(1, 256, 32, 128)
+				return (q, z, y[(256*12288)...].reshaped(1, 256, 64))
+			}
+			let z = calls[1]([x[..<256], parts[1]])[0]
+			let q = calls[0]([depends(input: x[256...], dependencies: [z]), parts[0]])[0]
+			return (q.reshaped(1, 256, 8192), z.reshaped(1, 256, 32, 128), ba[0..., 256..., 0...])
+		}
+
+		func last(_ x: MLXArray, compact: Bool) -> MLXArray {
+			let y = compact ? phases.project(x, 2) : calls[1]([x[256...], parts[1]])[0]
+			return y.reshaped(1, 256, 32, 128)
 		}
 	}
 
@@ -767,8 +799,8 @@ const uint n0 = col < 8192u ? col : col + 4096u;
 	private static func preparePhases(_ inputs: [(Qwen35GatedDeltaNet, Linear)], banks: [ObjectIdentifier: Bank]) {
 		var verified = [ObjectIdentifier: (Qwen35GatedDeltaNet, SplitInput)]()
 		defer { lock.withLock { preparedPhases = verified } }
-		// `=0`: the whole product per half, as before.
-		guard Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_PHASES") else { return }
+		// Opt in (`=1`).
+		guard Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_PHASES"] == "1" else { return }
 		for (i, pair) in inputs.enumerated() {
 			let (layer, linear) = pair
 			guard layer.keyDim == 2048, layer.valueDim == 4096, layer.numVHeads == 32, layer.headVDim == 128,
@@ -778,36 +810,34 @@ const uint n0 = col < 8192u ? col : col + 4096u;
 			let checked = try? withError { fault -> SplitInput? in
 				let panel = bank.panel
 				let sg = panel?.sg ?? 4, sm = panel?.sm ?? 32, sn = panel?.sn ?? 32
-				func part(_ kernel: MLXFast.MLXFastKernel, _ n: Int) -> MLXFast.MLXFastKernel.Launch {
-					let band: Int = panel?.band ?? 0
-					let columns: Int = 32 * sg * (n / sn)
-					let rows: Int = 256 / (sm * sg)
+				func part(_ m: Int, _ n: Int) -> MLXFast.MLXFastKernel.Launch {
+					let kernel = panel == nil ? direct : directPanel
 					return kernel.prepare(
 						template: [
 							("T", DType.bfloat16), ("K", 2048), ("N", n),
-							("SM", sm), ("SN", sn), ("SG", sg), ("BAND", band),
-						], grid: (columns, rows, 1),
-						threadGroup: (32 * sg, 1, 1), outputShapes: [[256, n]], outputDTypes: [.bfloat16])
+							("SM", sm), ("SN", sn), ("SG", sg), ("BAND", panel?.band ?? 0),
+						], grid: (32 * sg * (n / sn), m / (sm * sg), 1),
+						threadGroup: (32 * sg, 1, 1), outputShapes: [[m, n]], outputDTypes: [.bfloat16])
 				}
-				let zBank: MLXArray = w[8192..<12288]
-				try checkedEval([zBank])
-				let main = part(panel == nil ? directWithoutZ : panelWithoutZ, 8256)
-				let late = part(panel == nil ? direct : directPanel, 4096)
-				let plan = SplitInput(bank: w, zBank: zBank, main: main, late: late)
+				let parts = [w[..<8192], w[8192..<12288], w[12288...]]
+				try checkedEval(parts)
+				let plan = SplitInput(phases: makePhases(panel, w), parts: parts,
+					calls: [part(256, 8192), part(256, 4096), part(512, 64)])
 				for scale: Float in [0.125, 1.5] {
 					let x = (MLXRandom.normal([512, 2048], key: MLXRandom.key(UInt64(7632 + i))) * scale)
 						.asType(.bfloat16)
 					let reference = layer.projectInputs(x.reshaped(1, 512, 2048), B: 1, S: 512)
-					let xA: MLXArray = x[..<256]
-					let xB: MLXArray = x[256...]
-					let main: MLXArray = concatenated([plan.qkvGates(xA), plan.qkvGates(xB)], axis: 1)
-					let z: MLXArray = concatenated([plan.z(xA), plan.z(xB)], axis: 1)
-					let qkv: MLXArray = main[0..., 0..., ..<8192]
-					let b: MLXArray = main[0..., 0..., 8192..<8224]
-					let a: MLXArray = main[0..., 0..., 8224...]
-					let want: [MLXArray] = [reference.qkv, reference.z, reference.b, reference.a]
-					guard try Qwen4ExpGDNPrefill.sameBits([qkv, z, b, a], want) else { return nil }
-					try fault.check()
+					for compact in [false, true] {
+						let a = plan.first(x, compact: compact)
+						let b = plan.middle(x, ba: a.ba, compact: compact)
+						let z = plan.last(x, compact: compact)
+						let ba = concatenated([a.ba[0..., ..<256, 0...], b.ba], axis: 1)
+						let got = [concatenated([a.qkv, b.qkv], axis: 1), concatenated([b.z, z], axis: 1),
+							ba[0..., 0..., ..<32], ba[0..., 0..., 32...]]
+						let want = [reference.qkv, reference.z, reference.b, reference.a]
+						guard try Qwen4ExpGDNPrefill.sameBits(got, want) else { return nil }
+						try fault.check()
+					}
 				}
 				return plan
 			}

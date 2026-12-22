@@ -1208,6 +1208,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
 		/// This round's first proposal's probability when it came from the
 		/// fold ahead (`draftWidthGate`).
 		var roundFirstConfidence: MLXArray?
+		/// This round's second head proposal's probability under its scored
+		/// rows (`secondConfidenceGate`); nil in copied rounds and when the
+		/// gate is disabled.
+		var roundSecondConfidence: MLXArray?
 		/// Scored columns of the listed rows without the repeats of the last
 		/// id that fill their last 64-row block (`draftWidthGate`).
 		var draftListDistinctColumns = 0
@@ -1347,6 +1351,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
 			roundStepCopied = false
 			roundLogTokens.removeAll(keepingCapacity: true)
 			roundFirstConfidence = nil
+			roundSecondConfidence = nil
 			cachedCopyProposal = nil
 		}
 
@@ -1397,6 +1402,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
 			draftListDistinctColumns = 0
 			draftListCaches.removeAll(keepingCapacity: false)
 			roundFirstConfidence = nil
+			roundSecondConfidence = nil
 			roundBaseOffset = 0
 			roundValidHistoryOffset = 0
 			roundDraftSteps = 0
@@ -3344,14 +3350,27 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
 				}
 				let lastResidual = output.residual[0..., (output.residual.dim(1) - 1)..., 0...]
 				let lastMixed = output.mixed[0..., (output.mixed.dim(1) - 1)..., 0...]
-				let draft =
-					isFirstStep && !state.roundCopy.isEmpty
-					? MLXArray([Int32(state.roundCopy[0])])
-					: draftToken(
+				// A head round's second proposal also reports its probability
+				// when the second-draft gate reads it (`narrowedDraftDepth`).
+				let capturesSecond =
+					!isFirstStep && state.roundCopy.isEmpty && state.roundDraftSteps == 1
+					&& shortlist == nil && Self.secondConfidenceGate != nil
+				let draft: MLXArray
+				if isFirstStep && !state.roundCopy.isEmpty {
+					draft = MLXArray([Int32(state.roundCopy[0])])
+				} else {
+					let proposal = draftToken(
 						hidden: lastMixed, shortlist: shortlist, chained: !isFirstStep,
 						maximumHostToken: state.maximumHostToken,
 						recentHighTokens: state.recentHighTokens, requestState: state,
-						depth: isFirstStep ? 1 : state.roundDraftSteps + 1).token
+						captureConfidence: capturesSecond,
+						depth: isFirstStep ? 1 : state.roundDraftSteps + 1)
+					draft = proposal.token
+					if capturesSecond, let confidence = proposal.confidence {
+						state.roundSecondConfidence = confidence
+						state.roundRoots.append(confidence)
+					}
+				}
 				state.roundRoots.append(contentsOf: [lastResidual, lastMixed, draft])
 				if Self.roundLog {
 					if isFirstStep { state.roundLogTokens.append(tokens.reshaped([-1])) }
@@ -4761,6 +4780,33 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
 		return (0.6, .infinity)
 	}()
 
+	/// `DARKBLOOM_QWEN4_MTP_SECOND_GATE=<drop>,<third>[,nowait]` (unset:
+	/// `0.5,inf`; `off`/`0`/`false`/`no` disables): a head round that kept two
+	/// drafts by the first proposal's probability `p1` also reads the second
+	/// proposal's probability `p2`. Below `drop` the second draft and its head
+	/// row are dropped (one draft); with `p1 * p2 >= third` and a planned
+	/// depth of three the round builds its third draft; otherwise two, as
+	/// before. `nowait` reads `p2` only if it is already available instead of
+	/// polling for it. Drafts only: the target verifies every one, so
+	/// committed tokens are unchanged. Read once.
+	static let secondConfidenceGate: (drop: Float, third: Float, waits: Bool)? = {
+		let standard: (drop: Float, third: Float, waits: Bool) = (0.5, .infinity, true)
+		guard
+			let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_SECOND_GATE"]?
+				.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty
+		else { return standard }
+		if ["off", "0", "false", "no"].contains(raw) { return nil }
+		let parts = raw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+		guard parts.count >= 2, let drop = Float(parts[0]), let third = Float(parts[1]),
+			drop >= 0, third >= 0
+		else { return standard }
+		return (drop, third, !(parts.count > 2 && parts[2] == "nowait"))
+	}()
+	nonisolated(unsafe) static var secondGateDropped = 0
+	nonisolated(unsafe) static var secondGateDeepened = 0
+	nonisolated(unsafe) static var secondGateKept = 0
+	nonisolated(unsafe) static var secondGateUnread = 0
+
 	/// The probability of the first draft from which a head round keeps a
 	/// second one: 0.45, or `lo` with `CBv2SecondDraftByProbability` off. The
 	/// copy-versus-head line stays at `lo`.
@@ -4807,7 +4853,29 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
 		CBv2ReadbackSpin.spinUntilAvailable([confidence])
 		let p = confidence.item(Float.self)
 		if p >= gate.hi, planned > 2 { return nil }
-		if p >= Self.secondDraftLine { return 2 }
+		if p >= Self.secondDraftLine {
+			guard let second = Self.secondConfidenceGate, let confidence2 = state.roundSecondConfidence
+			else { return 2 }
+			if second.waits {
+				CBv2ReadbackSpin.spinUntilAvailable([confidence2])
+			} else {
+				var ready = false
+				guard _mlx_array_is_available(&ready, confidence2.ctx) == 0, ready else {
+					Self.secondGateUnread += 1
+					return 2
+				}
+			}
+			let p2 = confidence2.item(Float.self)
+			if planned > 2, p * p2 >= second.third {
+				Self.secondGateDeepened += 1
+				return nil
+			}
+			guard p2 < second.drop else {
+				Self.secondGateKept += 1
+				return 2
+			}
+			Self.secondGateDropped += 1
+		}
 		// One draft: the second step added one head row past the round's
 		// valid history.
 		let offset = state.roundValidHistoryOffset

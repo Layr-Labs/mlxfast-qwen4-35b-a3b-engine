@@ -411,60 +411,10 @@ enum Qwen4ExpGDNWideSplit {
 				same = compare()
 			}
 			if same { passed.insert(w) }
-			if same { prepareHeads(layers, w) }
 			Qwen4ExpWideWindows.report("gdn input parts \(w)", same ? "bit-exact on \(layers.count) layers, used" : "MISMATCH, off\(note)")
 		}
 		Qwen4ExpAccelQ8.serveParts(passed)
 		chooseOut(layers)
-		for w in passed.sorted() { prepareNear(layers, w) }
-	}
-
-	/// Read the recurrence's rows first, then z and the weights in whole vectors. Only when z has a pass of its own,
-	/// with contiguous inputs to the kernel. `DARKBLOOM_QWEN4_GDN_NORM_NEAR=0` keeps the reads with strides.
-	private static func prepareNear(_ layers: [Qwen35GatedDeltaNet], _ w: Int) {
-		let widths = [104, 128]
-		guard widths.contains(w), Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_NORM_NEAR"),
-			let normalize = Qwen4ExpWideWindows.edited(normSource, [
-				("const V z = qwen4_gdn_read4(zg + norm_s * zg_strides[1] + hv * zg_strides[2]\n    + 4 * lane * zg_strides[3], zg_strides[3]);",
-					"const V z = *(const device V*)(zg + (norm_s * HV + hv) * D + 4 * lane);"),
-				("w_pre = qwen4_gdn_read4(nw + 4 * lane * nw_strides[0], nw_strides[0]);", "w_pre = *(const device V*)(nw + 4 * lane);"),
-				("    const V vals = *(const device V*)(yr + (norm_s * HV + hv) * D + 4 * lane);\n", ""),
-				("{ const uint norm_s = threadgroup_position_in_grid.z;\n",
-					"{ const uint norm_s = threadgroup_position_in_grid.z;\n  const V vals = *(const device V*)(yr + (norm_s * HV + hv) * D + 4 * lane);\n"),
-			])
-		else { return }
-		let (producer, update, current) = launch(w)
-		let template: [(String, any KernelTemplateArg)] = [("T", DType.bfloat16), ("S", w)]
-		let next = MLXFast.metalKernel(
-			name: "qwen4_gdn_wide_split_norm_near", inputNames: ["yr", "zg", "nw", "eps"], outputNames: ["y", "y_sums"], source: normalize, header: header,
-			ensureRowContiguous: true
-		).prepare(
-			template: template, grid: (32, 32, w), threadGroup: (32, 16, 1), outputShapes: [[1, w, 32, 128], [w * 512]], outputDTypes: [.bfloat16, .float32])
-		let same = (try? withError { error -> Bool in
-			let xs = Array(Qwen4ExpAccelQ8.probes(w: w, k: 2048).prefix(3))
-			let conv = (MLXRandom.normal([1, 3, 8192], key: MLXRandom.key(0x5752_5100)) * 0.1).asType(.bfloat16)
-			let state = (MLXRandom.normal([1, 32, 128, 128], key: MLXRandom.key(0x5752_6100)) * 0.05).asType(.float32)
-			try checkedEval(xs + [conv, state])
-			guard producer.apart != nil, xs.count == 3, !layers.isEmpty else { return false }
-			for gdn in layers {
-				let scale = Qwen35DecodeFusions.qkScales(headDim: gdn.headKDim, dtype: .bfloat16).k.reshaped([1])
-				for x in xs {
-					guard let p = Qwen4ExpWideWindow.$rows.withValue(w, operation: { gdn.projectInputsApart(x, checking: true) }) else { return false }
-					let rows = producer([p.channels.qk, p.whole.a, p.whole.b, conv, gdn.conv1d.weight, gdn.aLog, gdn.dtBias, scale], v: p.channels.v)
-					guard rows.count == 3 else { return false }
-					let result = update([state, rows[1], rows[2]])
-					guard result.count == 2, let z = p.channels.lateZ?([result[0]]) else { return false }
-					let args = [result[0], z, gdn.norm.weight, ResidualRMSNorm.Constants.shared.epsilon(gdn.norm.eps)]
-					let want = current(args), got = next(args)
-					try error.check()
-					guard want.count == 2, try Qwen4ExpWideWindows.bitEqual(want, got) else { return false }
-					try error.check()
-				}
-			}
-			return true
-		}) ?? false
-		if same { lock.withLock { launches[w]?.0.nearNorm = next } }
-		Qwen4ExpWideWindows.report("gdn near W=\(w)", same ? "bit-exact on \(layers.count) layers, used" : "MISMATCH, off")
 	}
 
 	/// Load only. The output projection, timed on the steps' own results with their sums given, four layers one after the other.
@@ -587,7 +537,6 @@ enum Qwen4ExpGDNWideSplit {
 		var finalOnly: Bool = false
 		/// `run` with q and k in the first input and v in one more, the last.
 		var apart: Launch? = nil
-		var nearNorm: Launch? = nil
 
 		func callAsFunction(_ inputs: [MLXArray], v: MLXArray? = nil) -> [MLXArray] {
 			let output: [MLXArray] = if let v, let apart { apart(inputs + [v]) } else { run(inputs) }
@@ -786,50 +735,6 @@ enum Qwen4ExpGDNWideSplit {
 		}
 	}
 
-	/// Give the second grid axis to heads and the last to pairs of groups, with four steps unrolled in the same order.
-	/// Compare both the rows and the final state with the chosen recurrence. `DARKBLOOM_QWEN4_GDN_HEADS_SECOND=0` keeps that choice.
-	private static func prepareHeads(_ layers: [Qwen35GatedDeltaNet], _ w: Int) {
-		let widths = [104]
-		guard widths.contains(w), Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_HEADS_SECOND"),
-			let update = Qwen4ExpWideWindows.edited(pairSource, [
-				("hv = threadgroup_position_in_grid.z;", "hv = threadgroup_position_in_grid.y;"),
-				("const uint row = (threadgroup_position_in_grid.y * 2u + simdgroup", "const uint row = (threadgroup_position_in_grid.z * 2u + simdgroup"),
-				("clang loop unroll_count(8)", "clang loop unroll_count(4)"),
-			])
-		else { return }
-		let (producer, current, norm) = launch(w)
-		let template: [(String, any KernelTemplateArg)] = [("T", DType.bfloat16), ("S", w)]
-		let next = MLXFast.metalKernel(
-			name: "qwen4_gdn_wide_heads_second_\(w)", inputNames: ["state_in", "tape", "tape_gb"], outputNames: ["y", "state_final"], source: update,
-			header: header + "\n#define QWEN4_GDN_PAIR_ROTATED 1\n" + (w == 128 ? "#define QWEN4_PAIR_STORE 1\n" : ""), ensureRowContiguous: true
-		).prepare(
-			template: template, grid: (64, 32, 16), threadGroup: (64, 1, 1),
-			outputShapes: [[1, w, 32, 128], [1, 32, 128, 128]], outputDTypes: [.bfloat16, .float32])
-		let same = (try? withError { error -> Bool in
-			let xs = Array(Qwen4ExpAccelQ8.probes(w: w, k: 2048).prefix(3))
-			let conv = (MLXRandom.normal([1, 3, 8192], key: MLXRandom.key(0x5752_5100)) * 0.1).asType(.bfloat16)
-			let state = (MLXRandom.normal([1, 32, 128, 128], key: MLXRandom.key(0x5752_6100)) * 0.05).asType(.float32)
-			try checkedEval(xs + [conv, state])
-			guard producer.apart != nil, xs.count == 3, !layers.isEmpty else { return false }
-			for gdn in layers {
-				let scale = Qwen35DecodeFusions.qkScales(headDim: gdn.headKDim, dtype: .bfloat16).k.reshaped([1])
-				for x in xs {
-					guard let p = Qwen4ExpWideWindow.$rows.withValue(w, operation: { gdn.projectInputsApart(x, checking: true) }) else { return false }
-					let rows = producer([p.channels.qk, p.whole.a, p.whole.b, conv, gdn.conv1d.weight, gdn.aLog, gdn.dtBias, scale], v: p.channels.v)
-					guard rows.count == 3 else { return false }
-					let args = [state, rows[1], rows[2]]
-					let want = current(args), got = next(args)
-					try error.check()
-					guard want.count == 2, try Qwen4ExpWideWindows.bitEqual(want, got) else { return false }
-					try error.check()
-				}
-			}
-			return true
-		}) ?? false
-		if same { lock.withLock { launches[w] = (producer, next, norm) } }
-		Qwen4ExpWideWindows.report("gdn heads W=\(w)", same ? "bit-exact on \(layers.count) layers, used" : "MISMATCH, off")
-	}
-
 	private static func launch(_ w: Int) -> (Produce, Launch, Launch) {
 		lock.withLock {
 			if let c = launches[w] { return c }
@@ -867,9 +772,8 @@ enum Qwen4ExpGDNWideSplit {
 		let state = r([ssm, tape, rows[2]])
 		if let apart, apart.place == 2 { own = apart.lateZ?([state[0]]) }
 		// z's recompute right behind the recurrence's launch and in its group: only the norm reads either.
-		let late = own == nil ? two?.lateZ?([state[0]]) : nil
-		let normalize = late == nil ? n : (p.nearNorm ?? n)
-		let out = normalize([state[0], own ?? late ?? z, gdn.norm.weight, ResidualRMSNorm.Constants.shared.epsilon(gdn.norm.eps)])
+		let gated = own ?? two?.lateZ?([state[0]]) ?? z
+		let out = n([state[0], gated, gdn.norm.weight, ResidualRMSNorm.Constants.shared.epsilon(gdn.norm.eps)])
 		let history = p.finalOnly
 			? Qwen4ExpGDNDeferred.ConvReplay(previous: convState, projected: two?.qk ?? qkv, rest: two?.v) : nil
 		return (.init(normed: out[0], storedConv: rows[0], stateFinal: state[1], tape: rows[1],

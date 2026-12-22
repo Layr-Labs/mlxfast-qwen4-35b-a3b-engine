@@ -857,54 +857,36 @@ const uint q = pl & 0xffffu, first = ((pl >> 16) & 255u) * 1024u + block * 32u;
 	/// which `Counted` tests against the sums themselves, counts it.
 	private static func countedRowsHold(_ count: Int) -> Bool {
 		let m = 16, x = Qwen4ExpAccelTail.Counted.hardRows(4 * m)
+		var picks = [UInt32](repeating: 0, count: 8 * m)
+		for row in 0 ..< m { picks[8 * row] = UInt32(row) | 0x8000_0000 }
+		let rows: MLXArray = x.reshaped([m, 2048]), picked = MLXArray(picks)
+		let shapes: [[Int]] = [[m, 2048], [m, 32, 2], [m, 96], [m]], types: [DType] = [.bfloat16, .float32, .bfloat16, .uint32]
 		return (try? withError { fault -> Bool in
-			// Typed in parts: as one expression some compilers give up on it.
-			var places = [UInt32](repeating: 0, count: 8 * m)
-			for i in 0 ..< m { places[8 * i] = UInt32(i) | UInt32(0x8000_0000) }
-			let inputs: [MLXArray] = [x.reshaped([m, 2048]), MLXArray(places)]
-			let shapes: [[Int]] = [[m, 2048], [m, 32, 2], [m, 96], [m]]
-			let types: [DType] = [.bfloat16, .float32, .bfloat16, .uint32]
-			let rowsKernel: MLXFast.MLXFastKernel = closingKernels[count].0
-			let out: [MLXArray] = rowsKernel(inputs, grid: (128 * m, 1, 1), threadGroup: (128, 1, 1), outputShapes: shapes, outputDTypes: types)
+			let out: [MLXArray] = closingKernels[count].0(
+				[rows, picked], grid: (128 * m, 1, 1), threadGroup: (128, 1, 1), outputShapes: shapes, outputDTypes: types)
 			let tail = Qwen4ExpAccelTail.Counted.rows(x, 4 * m, count)
 			guard out.count == 4, tail.count == 3 else { return false }
-			let floats: [MLXArray] = [x.asType(.float32), out[1], out[2].asType(.float32), tail[1]]
+			let floats = [x.asType(.float32), out[1], out[2].asType(.float32), tail[1]]
 			try checkedEval(floats)
 			try fault.check()
-			let v: [[Float]] = floats.map { $0.asArray(Float.self) }
+			let v = floats.map { $0.asArray(Float.self) }
 			for g in 0 ..< 32 * m {
-				let first: Int = g * 64
-				let a: [Double] = v[0][first ..< first + 64].map { Double($0) }
-				let total: Float = v[1][g * 2]
-				let at: Int = (g / 32) * 96 + g % 32
+				let a = v[0][g * 64 ..< g * 64 + 64].map(Double.init), total = v[1][g * 2], at = g / 32 * 96 + g % 32
 				func no(_ test: String, _ have: Float, _ want: Double) -> Bool { Qwen4ExpAccelTail.Counted.no("the front's \(test) \(count)", g, have, want) }
 				guard total.isNaN == v[3][g * 4 + 1].isNaN else { return no("range", total, 0) }
 				if total.isNaN { continue }
-				var squares: Double = 0, sum: Double = 0, size: Double = 0
-				for y in a { squares += y * y; sum += y; size += abs(y) }
-				let steps: Int = 8 - count - max((g % 32) / 8, 1)
-				let norm: Double = squares.squareRoot() * Double(steps)
+				let norm = a.reduce(0, { $0 + $1 * $1 }).squareRoot() * Double(8 - count - max(g % 32 / 8, 1)), sum = a.reduce(0, +), size = a.reduce(0, { $0 + abs($1) })
 				var bias = 0.0
 				for lane in 0 ..< 4 {
 					var s: Float = 0
-					for k in 0 ..< 4 {
-						let c: Int = first + lane * 16 + k * 4
-						let two: Float = v[0][c] + v[0][c + 1]
-						let three: Float = two + v[0][c + 2]
-						s += three + v[0][c + 3]
-					}
-					let part = Double(abs(s))
-					let own: Double = count == 1 ? part : 0
-					let step: Double = s.bitPattern & 255 != 0 ? part : 0
-					bias += own + step
+					for c in stride(from: g * 64 + lane * 16, to: g * 64 + lane * 16 + 16, by: 4) { s += ((v[0][c] + v[0][c + 1]) + v[0][c + 2]) + v[0][c + 3] }
+					let size = Double(abs(s))
+					bias += (count == 1 ? size : 0) + (s.bitPattern & 255 != 0 ? size : 0)
 				}
-				let least: Double = 0x1p-100
-				guard Double(v[2][at]) >= norm - least else { return no("norm", v[2][at], norm) }
-				let loss: Float = v[2][at + 32] * 16, wanted: Float = v[3][g * 4]
-				guard loss >= wanted * 0.996 else { return no("sums' loss", loss, Double(wanted)) }
-				guard Double(v[2][at + 64]) >= bias - least else { return no("bias", v[2][at + 64], bias) }
-				let apart: Double = abs(Double(total) - sum), room: Double = 0x1p-18 * size + least
-				guard apart <= room else { return no("sum", total, sum) }
+				guard Double(v[2][at]) >= norm - 0x1p-100 else { return no("norm", v[2][at], norm) }
+				guard v[2][at + 32] * 16 >= v[3][g * 4] * 0.996 else { return no("sums' loss", v[2][at + 32] * 16, Double(v[3][g * 4])) }
+				guard Double(v[2][at + 64]) >= bias - 0x1p-100 else { return no("bias", v[2][at + 64], bias) }
+				guard abs(Double(total) - sum) <= 0x1p-18 * size + 0x1p-100 else { return no("sum", total, sum) }
 			}
 			return true
 		}) ?? false
@@ -930,20 +912,13 @@ const uint q = pl & 0xffffu, first = ((pl >> 16) & 255u) * 1024u + block * 32u;
 		return next
 	}
 
-	private static let closingKernels: [(MLXFast.MLXFastKernel, MLXFast.MLXFastKernel)] = [closingPair(0), closingPair(1), closingPair(2)]
-	private static func closingPair(_ count: Int) -> (MLXFast.MLXFastKernel, MLXFast.MLXFastKernel) {
-		let tokens: String = """
+	private static let closingKernels = (0 ... 2).map { count in (MLXFast.metalKernel(
+		name: "qwen4_accel_front_rows_tokens" + Qwen4ExpAccelTail.names[count], inputNames: ["x", "place"], outputNames: ["rounded", "grp", "lim", "token"],
+		source: (count > 0 ? countedRowsSource : rowsSource) + "\n" + """
 // The token of each of its slots on a tile.
 if (step == 0u && lane < 8u) { const uint pl = place[m * 8u + lane]; if ((pl >> 31) != 0u) token[pl & 0xffffu] = m; }
-"""
-		let rows: String = count > 0 ? countedRowsSource : rowsSource
-		let text: String = rows + "\n" + tokens
-		let top: String = header + "\n#define SIDES \(sides)\n#define COUNTED \(count)\n"
-		let name: String = "qwen4_accel_front_rows_tokens" + Qwen4ExpAccelTail.names[count]
-		let rowsKernel: MLXFast.MLXFastKernel = MLXFast.metalKernel(
-			name: name, inputNames: ["x", "place"], outputNames: ["rounded", "grp", "lim", "token"], source: text, header: top, ensureRowContiguous: true)
-		return (rowsKernel, closingTile(count))
-	}
+""",
+		header: header + "\n#define SIDES \(sides)\n#define COUNTED \(count)\n", ensureRowContiguous: true), closingTile(count)) }
 
 	private static func closingTileHeader(_ count: Int) -> String { header + "\n#define COUNTED \(count)\n" + """
         // open: two words for each row, a bit a column; behind them the count of the rows taken.

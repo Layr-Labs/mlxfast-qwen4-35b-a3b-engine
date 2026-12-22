@@ -166,7 +166,7 @@ caps[(n >> 5u) * 256u + i * 32u + (n & 31u)] = as_type<bfloat>(ushort((as_type<u
 #define EACH ALL for (uint c = 0; c < 4u; ++c)
 const uint lane = thread_index_in_simdgroup, p = simdgroup_index_in_threadgroup, mt = threadgroup_position_in_grid.x, nt = threadgroup_position_in_grid.y;
 constexpr uint Runs = uint(K / 32 / PARTS);
-// The last tile ends with the last row: at 104 rows it shares eight with the tile before, which writes them.
+// The last tile ends with the last row: at 104 rows it shares eight with the tile before, and both write the same scores.
 const uint top = min(mt * 16u, uint(W) - 16u);
 constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
 matmul2d<desc, execution_simdgroup> op;
@@ -212,13 +212,14 @@ EACH if (c == p) {
   D = (D + 3.0f * fabs(v)) * (0x1p-24f * (1.0f + 0x1p-10f));
   const bool4 same = (as_type<ushort4>(bfloat4(v - D)) == as_type<ushort4>(bfloat4(v + D))) && D > 0x1p-100f && D < INFINITY;
   const uint row = top + mi[c], n0 = nt * 32u + ni[c];
-  if (row >= mt * 16u) {
+  if (row < uint(W)) {
     *(device bfloat4*)(y + row * uint(N) + n0) = bfloat4(v);
     const uint4 bit = select(uint4(1u, 2u, 4u, 8u), uint4(0u), same);
     left |= (bit.x | bit.y | bit.z | bit.w) << (4u * c);
   }
 }
-// The open ones in the engine's order, one after the other.
+// The open ones in the engine's order, one after the other. Another lane has written each of them already.
+simdgroup_barrier(mem_flags::mem_device);
 while (true) {
   const uint first = simd_min(left != 0u ? lane : 32u);
   if (first == 32u) break;
@@ -233,7 +234,7 @@ while (true) {
     s += l.x * r.x; s += l.y * r.y; s += l.z * r.z; s += l.w * r.w;
   }
   ALL for (ushort j = 16; j > 0; j >>= 1) s += simd_shuffle_xor(s, j);
-  if (lane == first) y[(which >> 16u) * uint(N) + (which & 0xffffu)] = bfloat(s);  // the lane that wrote it above: no barrier needed
+  if (lane == 0u) y[(which >> 16u) * uint(N) + (which & 0xffffu)] = bfloat(s);
 }
 """
 }
