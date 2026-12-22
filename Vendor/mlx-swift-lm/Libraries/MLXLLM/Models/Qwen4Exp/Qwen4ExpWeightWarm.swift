@@ -72,6 +72,13 @@ enum Qwen4ExpWeightWarm {
         return max(128, raw.flatMap { Int($0.trimmingCharacters(in: .whitespaces)) } ?? 4096) << 10
     }()
 
+    /// Bytes read ahead of an output projection. Default: `maximumBytes`.
+    static let outputBytes: Int = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WEIGHT_WARM_OUT_KB"]
+        guard let kb = raw.flatMap({ Int($0.trimmingCharacters(in: .whitespaces)) }) else { return maximumBytes }
+        return min(max(128, kb), 65_536) << 10
+    }()
+
     static let lineBytes = 128
     /// Threadgroups per window, shared by its banks (the size the Inkling2
     /// entries found best on an M5 Max).
@@ -420,7 +427,8 @@ enum Qwen4ExpWeightWarm {
             (1 ... 2).contains(weights.count), Device.defaultDevice().deviceType == .gpu
         else { return input }
         let threads = groups * threadsPerGroup
-        let budget = maximumBytes / weights.count
+        let output = window == .recurrentOut || window == .attentionOut
+        let budget = (output ? outputBytes : maximumBytes) / weights.count
         // The named QKV bank is a lazy leading view of the fused allocation.
         // Let MLX check its final strides when encoding the launch. This also
         // avoids forcing or copying a 16 MiB slice merely to inspect its flags.

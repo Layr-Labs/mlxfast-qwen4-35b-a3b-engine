@@ -36,6 +36,16 @@ enum Qwen4ExpSettledGateUp {
 	static let nearest = Qwen4ExpAccelQ8.nearest32 && Qwen4ExpAccelQ8.checkNearest(16, 16, 32)
 	static let nearest24 = nearest && Qwen4ExpAccelQ8.checkNearest(24, 16, 32)
 
+	/// `DARKBLOOM_QWEN4_SETTLED_EXACT_STEPS=1`: at 104 and 128 rows too the bound leaves out the engine's product of the octet sum and b where it is
+	/// exact, from `ed83fcf2` (ercumentyildirim); `all`: and counts the steps of an octet by spacings. Default `0`. Tiles of 24 rows have the first.
+	private static let exactSteps: Int = {
+		switch (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SETTLED_EXACT_STEPS"] ?? "0").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+		case "1", "on", "true", "yes": 2
+		case "all": 3
+		default: 0
+		}
+	}()
+
 	struct Plan {
 		let w: Int
 		fileprivate let rows: Launch, product: Launch
@@ -68,6 +78,7 @@ enum Qwen4ExpSettledGateUp {
 
 	/// `tile`: its rows.
 	static func makePlan(w: Int, tables: Table, tile: Int = 16, steps: Int = Qwen4ExpSettledQ8.roundingSteps()) -> Plan? {
+		let steps = max(exactSteps, steps)
 		guard w % 8 == 0, tile == 16 || tile == 24, let base = Qwen4ExpExpertFront.wideGroupedHeader() else { return nil }
 		let across = (w + tile - 1) / tile, padded = across * tile, packs = Qwen4ExpAffineQMV.packsPerThread(inputDim: k, outputDim: 1, bits: 8)
 		return Plan(
