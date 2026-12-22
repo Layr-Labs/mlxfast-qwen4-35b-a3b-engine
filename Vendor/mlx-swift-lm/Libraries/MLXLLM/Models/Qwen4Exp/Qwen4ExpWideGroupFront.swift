@@ -717,7 +717,8 @@ enum Qwen4ExpWideGroupFront {
                 return output[0]
             }
             guard let t = accel.tiles(
-                x, after: [scaled[0]] + ready.prefix(1) + outside, w: w_r, routed, table, first: place == .first ? product : nil)
+                x, after: [scaled[0]] + ready.prefix(1) + outside, w: w_r, routed, table, exact: [scaled[0], scaled[1], s_r, b_r],
+                first: place == .first ? product : nil)
             else { return nil }
             (tiles, own) = (t.done, t.left)
         } else if !ready.isEmpty, place != .router {
@@ -1319,6 +1320,35 @@ enum Qwen4ExpWideGroupFront {
         }
         if let made = made ?? nil { lock.withLock { selected[rows] = made } }
         Qwen4ExpSettledGateUp.say("W=\(rows): \(note)")
+    }
+
+    /// The routed experts' tiles close their own open values, after the rest of the front is chosen: it serves once every layer gives the bits of
+    /// the front before it, the four kinds of input `accelerate` compares.
+    static func closeOnTiles(_ blocks: [Qwen35SparseMoeBlock], rows: Int) {
+        guard let prior = served(rows: rows), let plan = prior.accel, let closing = Qwen4ExpAccelFront.closing(plan) else { return }
+        let all = blocks.compactMap { bankInputs($0) }
+        guard all.count == blocks.count else { return report(rows, "tiles that close: banks unavailable") }
+        var next = prior
+        next.accel = closing
+        let trial = next
+        let tall: MLXArray = which(
+            MLXRandom.uniform(0.0 ..< 1.0, [1, 1, 2048], key: MLXRandom.key(0x4746_8000)) .< Float(0.004), Float(64), Float(1))
+        let kinds: [(Route, Float)] = [(.uneven, 0.25), (.uneven, 1), (.same, 4), (.mixed, 0.05)]
+        var note = "a launch failed"
+        let same = (try? withError { fault -> Bool in
+            for (i, own) in all.enumerated() {
+                for (j, (route, scale)) in kinds.enumerated() {
+                    var a = frontInputs(own, rows: rows, route: route, seed: 0x4746_8100 + 8 * i + j, scale: scale)
+                    if j == 1 { a[0] = contiguous((a[0].asType(.float32) * tall).asType(.bfloat16)) }
+                    guard let want = run(prior, a), let got = run(trial, a) else { return false }
+                    guard try Qwen4ExpExpertFront.matches(want, got) else { note = "layer \(i) input \(j) differs"; return false }
+                }
+                try fault.check()
+            }
+            return true
+        }) ?? false
+        if same { lock.withLock { selected[rows] = trial } }
+        report(rows, "tiles that close: " + (same ? "bit-exact on \(all.count) layers, serves" : "\(note), not used"))
     }
 
     /// Back to the present pair. True if that changed anything.

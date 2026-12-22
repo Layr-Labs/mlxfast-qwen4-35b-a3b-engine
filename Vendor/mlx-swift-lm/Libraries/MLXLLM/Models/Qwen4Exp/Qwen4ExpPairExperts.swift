@@ -1252,6 +1252,7 @@ extension Qwen4ExpPairExperts {
                         if Qwen4ExpWideGroupTail.served(rows: rows)?.accel != nil { Qwen4ExpWideGroupFront.setTailRoute(own, rows: rows) }
                         Qwen4ExpWideGroupTail.settle(experts, rows: rows, cut: own ?? route)
                         Qwen4ExpWideGroupFront.settleShared(experts, rows: rows, tables: &settledGateUpTables)
+                        Qwen4ExpWideGroupFront.closeOnTiles(experts, rows: rows)
                     }
                     if Qwen4ExpWideGroupFront.served(rows: rows) != nil {
                         for l in model.layers { l.wideExperts.reset(windows: n) }
