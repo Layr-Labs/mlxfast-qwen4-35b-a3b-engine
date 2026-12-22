@@ -64,7 +64,7 @@ enum Qwen4ExpSettledQ8 {
     /// a list. `DARKBLOOM_QWEN4_SETTLED_LIST_TURNS=0`: the counter.
     private static let turns = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_LIST_TURNS")
     static let output = Shape(
-        name: "out", k: 4096, n: 2048, sets: 3, join: 2, tiles: [104: 2, 128: 2], column: "(o)", passes: [0 ..< 64], together: 8,
+        name: "out", k: 4096, n: 2048, sets: 3, join: 2, tiles: [104: registers ? 1 : 2, 128: 2], column: "(o)", passes: [0 ..< 64], together: 8,
         lists: [shared ? (turns ? 256 : 512) : 0], enabled: Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_GDN_OUT"))
     /// `DARKBLOOM_QWEN4_SETTLED_QSA_OUT=0` leaves the attention output to the present kernel, as the older name does.
     private static let attention =
@@ -76,15 +76,40 @@ enum Qwen4ExpSettledQ8 {
         enabled: Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_GDN_IN"))
     /// Outputs in the order query (4096), gate (4096); in the checkpoint each head's 512 are 256 of the one, then 256 of the other.
     static let query = Shape(
-        name: "query", k: 2048, n: 8192, label: "_query", sets: 4, join: 4, tiles: [104: 7, 128: 2],
+        name: "query", k: 2048, n: 8192, label: "_query", sets: 4, join: 4, tiles: [104: 7, 128: registers ? 4 : 2],
         column: "(((o) & 4095u) * 2u - ((o) & 255u) + ((o) >> 12u) * 256u)", passes: [0 ..< 256], together: 1, lists: [shared ? (turns ? 256 : 1024) : 0],
         enabled: Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_QUERY"))
 
     // MARK: Launches of one width
 
+    /// From `177f1a97`/`98c91901` (Mahmoud514 / dadon): threadgroup tile grid (TM row-tiles x TN col-tiles of 16x32), one SIMD group per tile.
+    struct TileGrid: Hashable {
+        let tm: Int, tn: Int
+        var total: Int { tm * tn }
+        var label: String { "\(16 * tm)x\(32 * tn)s\(total)" }
+    }
+    /// `DARKBLOOM_QWEN4_SETTLED_EXTRA_TILES=0`: the base grid alone.
+    private static let extraTilesEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_EXTRA_TILES")
+
+    static func candidateGrids(_ shape: Shape, w: Int) -> [TileGrid] {
+        let blocks = (w + 15) / 16, colTiles = shape.n / 32
+        let base = TileGrid(tm: shape.tiles[w] ?? 2, tn: 1)
+        guard extraTilesEnabled else { return [base] }
+        var list = [base]
+        for g in [TileGrid(tm: 2, tn: 1), TileGrid(tm: 4, tn: 1), TileGrid(tm: 2, tn: 2)] {
+            if colTiles % g.tn == 0 && !list.contains(g) { list.append(g) }
+        }
+        if blocks % 2 != 0 && blocks <= 7 {
+            let odd = TileGrid(tm: blocks, tn: 1)
+            if !list.contains(odd) { list.append(odd) }
+        }
+        return list
+    }
+
     /// Rows, product with its bound, open outputs again. `again` empty: the product's launch does that too.
     struct Plan {
         let shape: Shape, w: Int
+        let grid: TileGrid
         fileprivate let rows: Launch, product: Launch, again: [Launch]
         var inParts: Bool { again.count == 2 }
 
@@ -143,13 +168,15 @@ enum Qwen4ExpSettledQ8 {
         }
     }
 
-    static func makePlan(_ shape: Shape, w: Int) -> Plan {
-        let (k, n, groups) = (shape.k, shape.n, shape.groups), bound = [("SETS", shape.sets), ("JOIN", shape.join)], tiles = shape.tiles[w] ?? 2
+    static func makePlan(_ shape: Shape, w: Int, grid: TileGrid? = nil) -> Plan {
+        let (k, n, groups) = (shape.k, shape.n, shape.groups), bound = [("SETS", shape.sets), ("JOIN", shape.join)]
+        let tileGrid = grid ?? TileGrid(tm: shape.tiles[w] ?? 2, tn: 1)
         let one = w == small, block = one ? w : 16, blocks = (w + block - 1) / block, rows = blocks * block
         let plain = "using namespace metal;\n", columns = "#define COLUMN(o) \(shape.column)\n"
         let template = [("K", k), ("N", n), ("W", w)]
+        let gridX = (blocks + tileGrid.tm - 1) / tileGrid.tm
         return Plan(
-            shape: shape, w: w,
+            shape: shape, w: w, grid: tileGrid,
             rows: MLXFast.metalKernel(
                 name: "qwen4_settled_rows", inputNames: ["x"], outputNames: ["xp", "gx", "lim", "sp", "wild"], source: rowsSource,
                 header: plain, ensureRowContiguous: true
@@ -164,9 +191,10 @@ enum Qwen4ExpSettledQ8 {
                 template: template + bound, grid: (128, n / 16, 1), threadGroup: (128, 1, 1),
                 outputShapes: [[1, w, n]], outputDTypes: [.bfloat16]) : MLXFast.metalKernel(
                 name: "qwen4_settled_product", inputNames: ["xp", "gx", "lim", "cs", "co", "caps"], outputNames: ["y", "opened"],
-                source: productSource, header: matrixHeader, ensureRowContiguous: true
+                source: productSource(registers && ((n == 2048 && w == 104) || (n == 8192 && w == 128))), header: matrixHeader, ensureRowContiguous: true
             ).prepare(
-                template: template + bound + [("TILES", tiles)], grid: (32 * blocks, n / 32, 1), threadGroup: (32 * tiles, 1, 1),
+                template: template + bound + [("TILES", tileGrid.tm), ("TILES_N", tileGrid.tn), ("BLOCKS", blocks)],
+                grid: (32 * tileGrid.total * gridX, (n / 32) / tileGrid.tn, 1), threadGroup: (32 * tileGrid.total, 1, 1),
                 outputShapes: [[1, w, n], [w, n / 32]], outputDTypes: [.bfloat16, .uint32]),
             again: (one ? [] : Array(zip(shape.passes, shape.lists))).map { words, span in
                 let part = template + [("FIRST", words.lowerBound), ("WORDS", words.count)], listed = span > 0
@@ -348,13 +376,35 @@ enum Qwen4ExpSettledQ8 {
                     return value
                 }
             }
-            let plan = makePlan(shape, w: w)
+            let grids = candidateGrids(shape, w: w)
+            var plan = makePlan(shape, w: w, grid: grids[0]), faster: Bool?
             // What differs, "" if nothing; nil: a launch failed.
             let differs = attempt { try difference(plan, layers) ?? "" }
-            let faster = differs == "" ? attempt { try race(plan, layers) } : nil
+            if differs == "" {
+                if w != small, grids.count > 1 {
+                    let quick = Array(layers.prefix(2))
+                    for g in grids.dropFirst() {
+                        let cand = makePlan(shape, w: w, grid: g)
+                        let quickDiff = attempt { try difference(cand, quick) ?? "" }
+                        guard quickDiff == "" else {
+                            say("W=\(w), \(g.label): " + (quickDiff ?? "a launch failed"))
+                            continue
+                        }
+                        if attempt({ try race(cand, against: plan, layers) }) == true {
+                            let restDiff = layers.count > 2 ? attempt { try difference(cand, Array(layers.dropFirst(2))) ?? "" } : ""
+                            if restDiff == "" {
+                                plan = cand
+                            } else {
+                                say("W=\(w), \(g.label): " + (restDiff ?? "a launch failed"))
+                            }
+                        }
+                    }
+                }
+                faster = attempt { try race(plan, against: nil, layers) }
+            }
             if faster == true { plans[w] = plan }
             say("W=\(w): " + (differs == "" ? "bit-exact on \(layers.count) layers" : differs ?? "a launch failed")
-                + (faster == true ? ", serves" : ", present kernel stays"))
+                + (faster == true ? ", serves" + (w == small ? "" : " with \(plan.grid.label)") : ", present kernel stays"))
         }
         guard !plans.isEmpty else { return }
         if before != nil {
@@ -401,7 +451,7 @@ enum Qwen4ExpSettledQ8 {
 
     /// Whether `plan` is faster than what serves now. Each projection reads the output of the one before, as in a
     /// round, where it is alone between barriers. Plain normal values leave 8 % of an output's values open, real inputs somewhat more (above).
-    private static func race(_ plan: Plan, _ layers: [Layer]) throws -> Bool {
+    private static func race(_ plan: Plan, against other: Plan?, _ layers: [Layer]) throws -> Bool {
         let shape = plan.shape, apart = plan.inParts || layers[0].beside[plan.w] != nil
         let xs = (0 ..< 2).map { i -> MLXArray in
             let v: MLXArray = MLXRandom.normal([1, plan.w, shape.k], key: MLXRandom.key(UInt64(0x5351_0000 + plan.w * 4 + i))) * Float(0.25)
@@ -410,12 +460,13 @@ enum Qwen4ExpSettledQ8 {
         let sums = xs.map(octetSums), zero = MLXArray(Float(0)).asType(.bfloat16)
         try checkedEval(xs + sums + [zero])
         return try Qwen4ExpKernelChoice.preferAlternative(
-            "settled \(shape.name) \(plan.w)", outputs: 5 * (apart ? 2 : 1), trials: 12, cutoff: 0.97
+            "settled \(shape.name) \(plan.w)" + (other.map { " \(plan.grid.label) vs \($0.grid.label)" } ?? ""),
+            outputs: 5 * (apart ? 2 : 1), trials: 12, cutoff: other == nil ? 0.97 : 0.985
         ) { settled, t in
             var out = [MLXArray](), last: MLXArray?
             for j in 0 ..< 5 {
                 let layer = layers[(5 * t + j) % layers.count], x = last.map { xs[j % 2] + $0[0, 0, 0] * zero } ?? xs[j % 2]
-                let y = settled ? outputs(plan, x, layer) : present(plan, layer, x, sums[j % 2])
+                let y = settled ? outputs(plan, x, layer) : other.map { outputs($0, x, layer) } ?? present(plan, layer, x, sums[j % 2])
                 guard let end = y.last else { return [] }
                 last = y.count == 1 ? end : depends(input: end, dependencies: Array(y.dropLast()))
                 // [q, k, gates] and v are one array here and two in the present form: one of each part's kind, so that both arms count alike.
@@ -617,109 +668,114 @@ enum Qwen4ExpSettledQ8 {
     /// Group g of 64 columns goes into its node's sum in three fused steps: s d1, s d2, (b + 128 s) sum x, with d1 and d2 the matrix
     /// units' dots of 32 columns.
     /// The last factor of D covers the FP32 roundings of the bound itself and the terms of second order, together below 2^-15 of it.
-    private static let productSource = """
-        const uint lane = thread_index_in_simdgroup, own = simdgroup_index_in_threadgroup;
-        const uint mt = threadgroup_position_in_grid.x * uint(TILES) + own, nt = threadgroup_position_in_grid.y;
-        constexpr uint C = 4u, G = uint(K / 64);      // a lane holds C vectors of four outputs
-        constexpr int Factors = SETS * K / 64 / JOIN;
-        constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
-        matmul2d<desc, execution_simdgroup> op;
-        using AT = tensor<device bfloat, extents<int32_t, 32, 16>, tensor_inline>;
-        using YT = tensor<device int8_t, extents<int32_t, 32, 32>, tensor_inline>;
-        auto d = op.template get_destination_cooperative_tensor<AT, YT, float>();
-        #define FOUR(from) float4(from[uint16_t(4 * c)], from[uint16_t(4 * c + 1)], from[uint16_t(4 * c + 2)], from[uint16_t(4 * c + 3)])
-        #define EACH _Pragma("clang loop unroll(full)") for (uint c = 0; c < C; ++c)
-        #define LARGEST(v) max(max(fabs(v.x), fabs(v.y)), max(fabs(v.z), fabs(v.w)))
-        ushort ni[C], mi[C];
-        float size[C];      // sizes of the running sums, added up: the largest of a vector's four each time
-        threadgroup float4 hold_[2 * C * 32 * TILES];
-        threadgroup float4* hold = hold_ + own * (2u * C * 32u) + lane;      // finished nodes wait here, not in registers
-        EACH {
-          const auto at = d.get_multidimensional_index(uint16_t(4 * c));
-          ni[c] = ushort(at[0]);
-          mi[c] = ushort(at[1]);
-          size[c] = 0.0f;
-        }
-        _Pragma("clang loop unroll(disable)")
-        for (uint p = 0; p < 4u; ++p) {
-          float4 tot[C];
-          EACH tot[c] = 0.0f;
-          _Pragma("clang loop unroll(disable)")
-          for (uint i = 0; i < G / 4u; ++i) {
-            const uint g = 4u * i + p, xb = mt * G + g, wb = nt * G + g;
-            #define RUN(h) { \\
-              AT as(const_cast<device bfloat*>(xp) + xb * 1024u + (h) * 512u, extents<int32_t, 32, 16>()); \\
-              YT ys(const_cast<device int8_t*>(cs) + wb * 2048u + (h) * 1024u, extents<int32_t, 32, 32>()); \\
-              op.run(as, ys, d); }
-            RUN(0u)
-            // Vector c of a lane: outputs c / 2, row c % 2 (checked below).
-            float4 s[2], bp[2];
-            float gm[2];
-            _Pragma("clang loop unroll(full)")
-            for (uint h = 0; h < 2u; ++h) {
-              const device bfloat* cf = co + wb * 64u + ni[2u * h];
-              s[h] = float4(*(const device bfloat4*)cf);
-              bp[h] = fma(s[h], 128.0f, float4(*(const device bfloat4*)(cf + 32)));
-              gm[h] = gx[xb * 16u + mi[h]];
-            }
-            EACH tot[c] = fma(FOUR(d), s[c >> 1u], tot[c]);
-            RUN(1u)
-            EACH {
-              tot[c] = fma(gm[c & 1u], bp[c >> 1u], fma(FOUR(d), s[c >> 1u], tot[c]));
-              size[c] = fma(LARGEST(tot[c]), 3.0f, size[c]);
-            }
-          }
-          EACH size[c] += LARGEST(tot[c]);
-          // Levels 4 and 5 of the tree: nodes 0 + 1, nodes 2 + 3, then both.
-          if ((p & 1u) == 0u) {
-            EACH hold[(p / 2u * C + c) * 32u] = tot[c];
-          } else {
-            EACH {
-              const float4 l = hold[(p / 2u * C + c) * 32u] + tot[c];
-              size[c] += 2.0f * LARGEST(l);      // this level of the tree, in both orders
-              if (p == 1u) hold[c * 32u] = l; else hold[c * 32u] += l;
-            }
-          }
-        }
-        // row factors x column factors
-        using LT = tensor<device bfloat, extents<int32_t, Factors, 16>, tensor_inline>;
-        using ZT = tensor<device bfloat, extents<int32_t, Factors, 32>, tensor_inline>;
-        LT l0(const_cast<device bfloat*>(lim) + mt * uint(16 * Factors), extents<int32_t, Factors, 16>());
-        ZT z0(const_cast<device bfloat*>(caps) + nt * uint(32 * Factors), extents<int32_t, Factors, 32>());
-        constexpr auto small = matmul2d_descriptor(16, 32, Factors, false, true, false, matmul2d_descriptor::mode::multiply);
-        matmul2d<small, execution_simdgroup> bop;
-        auto e = bop.template get_destination_cooperative_tensor<LT, ZT, float>();
-        bop.run(l0, z0, e);
-        // Both products must place their results alike, and as assumed above and below: four outputs of a row together, the next or the last four
-        // of the same eight in the neighbouring lane. If not, everything is open.
-        const uint4 place = uint4(mi[0], mi[1], mi[2], mi[3]) * 32u + uint4(ni[0], ni[1], ni[2], ni[3]);
-        bool alike = all((place & 3u) == 0u) && all((place & 4u) == (place.x & 4u)) && all(simd_shuffle_xor(place, ushort(1)) == (place ^ 4u));
-        uint bits = 0u;      // a byte for each vector's eight outputs
-        EACH {
-          alike = alike && ni[c] == ni[c & 2u] && mi[c] == mi[c & 1u];
-          _Pragma("clang loop unroll(full)")
-          for (uint16_t j = 0; j < 4; ++j) {
-            const auto to = e.get_multidimensional_index(uint16_t(4 * c + j)), at = d.get_multidimensional_index(uint16_t(4 * c + j));
-            alike = alike && uint(to[0]) == ni[c] + j && uint(to[1]) == mi[c] && uint(at[0]) == ni[c] + j && uint(at[1]) == mi[c];
-          }
-          const float4 v = hold[c * 32u];
-          const uint row = mt * 16u + mi[c], n0 = nt * 32u + ni[c];
-          if (row < uint(W)) *(device bfloat4*)(y + row * uint(N) + n0) = bfloat4(v);
-          const float4 D = (size[c] + FOUR(e) + 3.0f * fabs(v)) * (0x1p-24f * (1.0f + 0x1p-10f));
-          const bool4 same = (as_type<ushort4>(bfloat4(v - D)) == as_type<ushort4>(bfloat4(v + D))) && D > 0x1p-100f && D < INFINITY;
-          const uint4 bit = select(uint4(1u, 2u, 4u, 8u), uint4(0u), same);
-          bits |= (bit.x | bit.y | bit.z | bit.w) << (8u * c + (ni[c] & 4u));
-        }
-        bits |= simd_shuffle_xor(bits, ushort(1));
-        if (!simd_all(alike)) {
-          if (lane < 16u && mt * 16u + lane < uint(W)) opened[(mt * 16u + lane) * uint(N / 32) + nt] = ~0u;
-        } else if ((ni[0] & 4u) == 0u) {
-          EACH {
-            const uint row = mt * 16u + mi[c];
-            if (row < uint(W)) ((device uchar*)opened)[(row * uint(N / 32) + nt) * 4u + (ni[c] >> 3u)] = uchar(bits >> (8u * c));
-          }
-        }
-        """
+    // From `15b2940f` (akki-rock05): the even sum and the left subtree in registers, at 104 rows of an output with one SIMD group a tile group and
+    // at 128 rows of the query with four. `DARKBLOOM_QWEN4_SETTLED_REGISTER_SUMS=0`: threadgroup memory and two, as in the record.
+    private static let registers = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_REGISTER_SUMS")
+    private static func productSource(_ local: Bool) -> String { """
+const uint lane = thread_index_in_simdgroup, own = simdgroup_index_in_threadgroup;
+const uint sm = own % uint(TILES), sn = own / uint(TILES);
+const uint mt = threadgroup_position_in_grid.x * uint(TILES) + sm, nt = threadgroup_position_in_grid.y * uint(TILES_N) + sn;
+if (mt >= uint(BLOCKS)) return;
+constexpr uint C = 4u, G = uint(K / 64);      // a lane holds C vectors of four outputs
+constexpr int Factors = SETS * K / 64 / JOIN;
+constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
+matmul2d<desc, execution_simdgroup> op;
+using AT = tensor<device bfloat, extents<int32_t, 32, 16>, tensor_inline>;
+using YT = tensor<device int8_t, extents<int32_t, 32, 32>, tensor_inline>;
+auto d = op.template get_destination_cooperative_tensor<AT, YT, float>();
+#define FOUR(from) float4(from[uint16_t(4 * c)], from[uint16_t(4 * c + 1)], from[uint16_t(4 * c + 2)], from[uint16_t(4 * c + 3)])
+#define EACH _Pragma("clang loop unroll(full)") for (uint c = 0; c < C; ++c)
+#define LARGEST(v) max(max(fabs(v.x), fabs(v.y)), max(fabs(v.z), fabs(v.w)))
+ushort ni[C], mi[C];
+float size[C];      // sizes of the running sums, added up: the largest of a vector's four each time
+\(local ? "float4 ev[C], first[C];" : "threadgroup float4 hold_[2 * C * 32 * TILES * TILES_N]; threadgroup float4* hold = hold_ + own * (2u * C * 32u) + lane;")
+EACH {
+  const auto at = d.get_multidimensional_index(uint16_t(4 * c));
+  ni[c] = ushort(at[0]);
+  mi[c] = ushort(at[1]);
+  size[c] = 0.0f;
+}
+_Pragma("clang loop unroll(disable)")
+for (uint p = 0; p < 4u; ++p) {
+  float4 tot[C];
+  EACH tot[c] = 0.0f;
+  _Pragma("clang loop unroll(disable)")
+  for (uint i = 0; i < G / 4u; ++i) {
+    const uint g = 4u * i + p, xb = mt * G + g, wb = nt * G + g;
+    #define RUN(h) { \\
+      AT as(const_cast<device bfloat*>(xp) + xb * 1024u + (h) * 512u, extents<int32_t, 32, 16>()); \\
+      YT ys(const_cast<device int8_t*>(cs) + wb * 2048u + (h) * 1024u, extents<int32_t, 32, 32>()); \\
+      op.run(as, ys, d); }
+    RUN(0u)
+    // Vector c of a lane: outputs c / 2, row c % 2 (checked below).
+    float4 s[2], bp[2];
+    float gm[2];
+    _Pragma("clang loop unroll(full)")
+    for (uint h = 0; h < 2u; ++h) {
+      const device bfloat* cf = co + wb * 64u + ni[2u * h];
+      s[h] = float4(*(const device bfloat4*)cf);
+      bp[h] = fma(s[h], 128.0f, float4(*(const device bfloat4*)(cf + 32)));
+      gm[h] = gx[xb * 16u + mi[h]];
+    }
+    EACH tot[c] = fma(FOUR(d), s[c >> 1u], tot[c]);
+    RUN(1u)
+    EACH {
+      tot[c] = fma(gm[c & 1u], bp[c >> 1u], fma(FOUR(d), s[c >> 1u], tot[c]));
+      size[c] = fma(LARGEST(tot[c]), 3.0f, size[c]);
+    }
+  }
+  EACH size[c] += LARGEST(tot[c]);
+  // Levels 4 and 5 of the tree: nodes 0 + 1, nodes 2 + 3, then both.
+  if ((p & 1u) == 0u) {
+\(local ? "EACH ev[c] = tot[c];" : "EACH hold[(p / 2u * C + c) * 32u] = tot[c];")
+  } else {
+    EACH {
+\(local ? "const float4 l = ev[c] + tot[c];" : "const float4 l = hold[(p / 2u * C + c) * 32u] + tot[c];")
+      size[c] += 2.0f * LARGEST(l);      // this level of the tree, in both orders
+\(local ? "if (p == 1u) first[c] = l; else first[c] += l;" : "if (p == 1u) hold[c * 32u] = l; else hold[c * 32u] += l;")
+    }
+  }
+}
+// row factors x column factors
+using LT = tensor<device bfloat, extents<int32_t, Factors, 16>, tensor_inline>;
+using ZT = tensor<device bfloat, extents<int32_t, Factors, 32>, tensor_inline>;
+LT l0(const_cast<device bfloat*>(lim) + mt * uint(16 * Factors), extents<int32_t, Factors, 16>());
+ZT z0(const_cast<device bfloat*>(caps) + nt * uint(32 * Factors), extents<int32_t, Factors, 32>());
+constexpr auto small = matmul2d_descriptor(16, 32, Factors, false, true, false, matmul2d_descriptor::mode::multiply);
+matmul2d<small, execution_simdgroup> bop;
+auto e = bop.template get_destination_cooperative_tensor<LT, ZT, float>();
+bop.run(l0, z0, e);
+// Both products must place their results alike, and as assumed above and below: four outputs of a row together, the next or the last four
+// of the same eight in the neighbouring lane. If not, everything is open.
+const uint4 place = uint4(mi[0], mi[1], mi[2], mi[3]) * 32u + uint4(ni[0], ni[1], ni[2], ni[3]);
+bool alike = all((place & 3u) == 0u) && all((place & 4u) == (place.x & 4u)) && all(simd_shuffle_xor(place, ushort(1)) == (place ^ 4u));
+uint bits = 0u;      // a byte for each vector's eight outputs
+EACH {
+  alike = alike && ni[c] == ni[c & 2u] && mi[c] == mi[c & 1u];
+  _Pragma("clang loop unroll(full)")
+  for (uint16_t j = 0; j < 4; ++j) {
+    const auto to = e.get_multidimensional_index(uint16_t(4 * c + j)), at = d.get_multidimensional_index(uint16_t(4 * c + j));
+    alike = alike && uint(to[0]) == ni[c] + j && uint(to[1]) == mi[c] && uint(at[0]) == ni[c] + j && uint(at[1]) == mi[c];
+  }
+\(local ? "const float4 v = first[c];" : "const float4 v = hold[c * 32u];")
+  const uint row = mt * 16u + mi[c], n0 = nt * 32u + ni[c];
+  if (row < uint(W)) *(device bfloat4*)(y + row * uint(N) + n0) = bfloat4(v);
+  const float4 D = (size[c] + FOUR(e) + 3.0f * fabs(v)) * (0x1p-24f * (1.0f + 0x1p-10f));
+  const bool4 same = (as_type<ushort4>(bfloat4(v - D)) == as_type<ushort4>(bfloat4(v + D))) && D > 0x1p-100f && D < INFINITY;
+  const uint4 bit = select(uint4(1u, 2u, 4u, 8u), uint4(0u), same);
+  bits |= (bit.x | bit.y | bit.z | bit.w) << (8u * c + (ni[c] & 4u));
+}
+bits |= simd_shuffle_xor(bits, ushort(1));
+if (!simd_all(alike)) {
+  if (lane < 16u && mt * 16u + lane < uint(W)) opened[(mt * 16u + lane) * uint(N / 32) + nt] = ~0u;
+} else if ((ni[0] & 4u) == 0u) {
+  EACH {
+    const uint row = mt * 16u + mi[c];
+    if (row < uint(W)) ((device uchar*)opened)[(row * uint(N / 32) + nt) * 4u + (ni[c] >> 3u)] = uchar(bits >> (8u * c));
+  }
+}
+"""
+    }
 
     /// An octet of the engine: eight fused steps from the first column on, then the scale, and the bias times the octet sum.
     private static let octetSteps = """
