@@ -148,10 +148,14 @@ enum Qwen4ExpHCFront {
                 outputShapes: [[1, w, k], [1, w, k], [w, groups, 4], [w, factors], [w, k / 8 + groups]],
                 outputDTypes: [.bfloat16, .bfloat16, .float32, .bfloat16, .float32])
         }
+        // Pair two group loads on the incomplete final panel's shape.
+        let paired = w == 104
+        let strips = w == 128 ? 4 : 8
         func product(probe: Bool) -> Launch {
             MLXFast.metalKernel(
-                name: "qwen4_hc_front_product" + (probe ? "_probe" : ""), inputNames: ["x", "grp", "lim", "w", "co", "cl"], outputNames: ["parts"],
-                source: productSource, header: matrixHeader + "#define PROBE \(probe ? 1 : 0)\n" + layout, ensureRowContiguous: true
+                name: "qwen4_hc_front_product" + (paired ? "_pair" : "") + (probe ? "_probe" : ""), inputNames: ["x", "grp", "lim", "w", "co", "cl"], outputNames: ["parts"],
+                source: paired ? productSource.replacingOccurrences(of: "unroll(disable)", with: "unroll_count(2)") : productSource,
+                header: matrixHeader + "#define PROBE \(probe ? 1 : 0)\n" + layout, ensureRowContiguous: true
             ).prepare(
                 template: [("K", k), ("N", n), ("W", w), ("MT", tile.rows), ("NT", tile.columns), ("LIM", factors)],
                 grid: (32 * pieces, (w + tile.rows - 1) / tile.rows, n / tile.columns), threadGroup: (32, 1, 1),
@@ -167,7 +171,8 @@ enum Qwen4ExpHCFront {
             name: "qwen4_hc_front_close", inputNames: ["x", "w", "sc", "bi", "parts", "octets"], outputNames: ["rest", "up_grp", "up_lim", "up_oct"],
             source: closeSource, header: "using namespace metal;\n" + layout + qwen4HCActHeader, ensureRowContiguous: true
         ).prepare(
-            template: [("K", k), ("N", n), ("W", w)], grid: (256 * w, 1, 1), threadGroup: (256, 1, 1),
+            template: [("K", k), ("N", n), ("W", w), ("STRIPS", strips)],
+            grid: (32 * strips * w, 1, 1), threadGroup: (32 * strips, 1, 1),
             outputShapes: [[1, w, n], [w, 4, 2], [w, 16], [w, 36]], outputDTypes: [.bfloat16, .float32, .bfloat16, .float32])
         return Plan(
             width: w, norm: norm(true), plain: norm(false), product: product(probe: false), probe: product(probe: true), inject: inject, close: close,
@@ -369,10 +374,10 @@ enum Qwen4ExpHCFront {
         """
 
     /// x bf16 [1, W, K], codes int8 [N, K], sc bi bf16 [N, G], parts, octets f32 [W, K / 8 + G] -> the activations, and what
-    /// `Qwen4ExpAccelQ8.singleRowsLaunch` makes of them for K = 256. A row a threadgroup, eight SIMD groups, two open outputs at once each.
+    /// `Qwen4ExpAccelQ8.singleRowsLaunch` makes of them for K = 256. A row a threadgroup, four or eight SIMD groups, two open outputs at once each.
     private static let closeSource = """
         const uint lane = thread_index_in_simdgroup, sid = simdgroup_index_in_threadgroup, me = sid * 32u + lane, m = threadgroup_position_in_grid.x;
-        constexpr uint P = uint(K / 256), SGS = 8u, FOURS = uint(N) / 4u, G = uint(K / 64), TAKE = 2u;
+        constexpr uint P = uint(K / 256), SGS = uint(STRIPS), FOURS = uint(N) / 4u, G = uint(K / 64), TAKE = 2u;
         static_assert(FOURS <= SGS * 32u && KP % 4u == 0u, "layout");
         threadgroup bfloat4 acts[N / 4]; threadgroup ushort list[N]; threadgroup uint counts[SGS];
         const device uint4* xr = (const device uint4*)(x + m * uint(K));

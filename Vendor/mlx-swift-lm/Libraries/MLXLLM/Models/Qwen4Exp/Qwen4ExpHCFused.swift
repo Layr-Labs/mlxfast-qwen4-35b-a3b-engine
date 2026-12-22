@@ -4262,6 +4262,13 @@ extension Qwen4ExpHCFused {
             return pass == true
         }
 
+        static let injectKernel = MLXFast.metalKernel(
+            name: "qwen4_hc_down_fragments_single",
+            inputNames: ["x", "w", "params", "inject_w", "inject_s", "inject_b", "sums"],
+            outputNames: ["combined", "act", "act_sums"], source: Bank.dotSource,
+            header: "#include <metal_simdgroup_matrix>\n#define HC_DOWN_FRAGMENTS 1\n#define HC_SPLIT_INJECTION 1\n"
+                + sumsDefine + wideLaneHeader, ensureRowContiguous: true)
+
         static let kernel = MLXFast.metalKernel(
             name: "qwen4_hc_down_fragments",
             inputNames: ["x", "w", "params", "inject_w", "inject_s", "inject_b", "sums"],
@@ -4321,19 +4328,18 @@ extension Qwen4ExpHCFused {
         /// `small_fragments` candidate; otherwise the original tiles.
         /// `tile`: another shape, for the race in `prepareWideHC`.
         /// `tuned`: one of the rescheduled kernels above (iwantaname21), else the base kernel
-        /// (`unrolled`: the injection loop unrolled by four). `split` (24 rows' small tiles only, on the base kernel):
-        /// 1x2 tiles, and one injection projection of one token a SIMD group (`SPLIT_INJECT`).
+        /// (`unrolled`: the injection loop unrolled by four).
         static func make(
             _ w: Int, bank: Bank, small: Bool = false, tile: (p: Int, q: Int)? = nil, unrolled: Bool = false,
             tuned: MLXFast.MLXFastKernel? = nil, split: Bool = false
         ) -> WideDown? {
             guard bank.k == 8192, bank.n == 256, w >= 24, w <= 128, w % 8 == 0,
-                !small || smallFragmentWidths.contains(w), !split || (small && w == 24 && tile == nil) else { return nil }
+                !small || smallFragmentWidths.contains(w), !split || (w == 24 && small && tile == nil) else { return nil }
             let p = tile?.p ?? (small ? 1 : (w == 24 ? 3 : (w % 16 == 0 ? 2 : 1)))
-            let q = tile?.q ?? (split ? 2 : (small ? (w == 24 ? 4 : 1) : (p == 3 ? 1 : (p == 2 ? 2 : 4))))
+            let q = tile?.q ?? (small ? (w == 24 ? (split ? 2 : 4) : 1) : (p == 3 ? 1 : (p == 2 ? 2 : 4)))
             let blocks = (split ? w / 2 : (w + 31) / 32) + (w / (8 * p)) * (256 / (8 * q))
-            let launch = (split ? kernel : tuned ?? (unrolled ? unrolledKernel : kernel)).prepare(
-                template: [("T", DType.bfloat16), ("W", w), ("K", 8192), ("N", 256), ("P", p), ("Q", q), ("SPLIT_INJECT", split ? 1 : 0)],
+            let launch = (split ? injectKernel : (tuned ?? (unrolled ? unrolledKernel : kernel))).prepare(
+                template: [("T", DType.bfloat16), ("W", w), ("K", 8192), ("N", 256), ("P", p), ("Q", q)],
                 grid: (32, blocks * 8, 1), threadGroup: (32, 8, 1),
                 outputShapes: [[1, w, 260], [1, w, 256], [w, 32]],
                 outputDTypes: [.bfloat16, .bfloat16, .float32])
@@ -4475,7 +4481,7 @@ extension Qwen4ExpHCFused {
             else { return nil }
             let blocks = (w + 31) / 32 + (w / (8 * p)) * (256 / (8 * q))
             let launch = unrolledKernel.prepare(
-                template: [("T", DType.bfloat16), ("W", w), ("K", 8192), ("N", 256), ("P", p), ("Q", q), ("SPLIT_INJECT", 0)],
+                template: [("T", DType.bfloat16), ("W", w), ("K", 8192), ("N", 256), ("P", p), ("Q", q)],
                 grid: (32, blocks * 8, 1), threadGroup: (32, 8, 1),
                 outputShapes: [[1, w, 260], [1, w, 256], [w, 32]],
                 outputDTypes: [.bfloat16, .bfloat16, .float32])
