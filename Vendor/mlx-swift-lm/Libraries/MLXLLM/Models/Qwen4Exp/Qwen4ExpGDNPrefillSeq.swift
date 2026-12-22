@@ -93,11 +93,9 @@ enum Qwen4ExpGDNPrefillSeq {
 		}
 	}
 
-	/// `p8next` serves after its bit check: the race of eleven kept `p8i8` in one load of eight, 0.16 ms a prompt slower (standard error 0.08).
-	/// `DARKBLOOM_QWEN4_GDN_PREFILL_FAST=race`: the race.
 	private static let fastMode: String = {
 		let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_PREFILL_FAST"]?
-			.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "p8next"
+			.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "race"
 		if ["0", "false", "off", "no"].contains(r) { return "off" }
 		return FastKind(rawValue: r)?.rawValue ?? "race"
 	}()
@@ -672,186 +670,186 @@ private func gdnPrefillFastSource(_ kind: Qwen4ExpGDNPrefillSeq.FastKind) -> Str
 		// to bits 1..3 so the additions keep exactly the same order.
 		// Load the next step during the independent output reduction.
 		return """
-constexpr int T = STEPS;
-const uint n = threadgroup_position_in_grid.z;
-const uint hv = n % Hv, hk = hv / (Hv / Hk), b = n / Hv;
-const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
-const uint lr = (lane >> 1u) & 7u, rg = (lane & 1u) + ((lane >> 4u) << 1u);
-const uint dv = (threadgroup_position_in_grid.y * 4u + sg) * 4u + rg;
-const uint qk = (b * T * Hk + hk) * Dk + lr * 16u;
-const uint vy = (b * T * Hv + hv) * Dv + dv;
-const uint gb = b * T * Hv + hv;
-const uint sb = (n * Dv + dv) * Dk + lr * 16u;
-float4 st[4];
-#pragma clang loop unroll(full)
-for (int c = 0; c < 4; ++c) st[c] = *(const device float4*)(state_in + sb + c * 4);
-if (T > 0) {
-  uint4 nk0 = *(const device uint4*)(k + qk);
-  uint4 nk1 = *(const device uint4*)(k + qk + 8);
-  uint4 nq0 = *(const device uint4*)(q + qk);
-  uint4 nq1 = *(const device uint4*)(q + qk + 8);
-  float ng = g[gb], nb = beta[gb], nv = float(v[vy]);
-  #pragma clang loop unroll_count(2)
-  for (int t = 0; t < T; ++t) {
-    const uint4 kr0 = nk0, kr1 = nk1, qr0 = nq0, qr1 = nq1;
-    const float gt = ng, bt = nb, vt = nv;
-    float kv;
-    {
-      #pragma clang fp reassociate(off)
-      #pragma clang fp contract(off)
-      float kc[4];
-      #pragma clang loop unroll(full)
-      for (int c = 0; c < 4; ++c) {
-        const uint2 kw = (c == 0) ? kr0.xy : (c == 1) ? kr0.zw : (c == 2) ? kr1.xy : kr1.zw;
-        const float4 kf = float4(as_type<vec<InT,4>>(kw));
-        st[c][0] *= gt;
-        float cs = 0.0f + st[c][0] * kf[0], cp = 0.0f;
-        #pragma clang loop unroll(full)
-        for (int i = 1; i < 4; ++i) {
-          st[c][i] *= gt;
-          float pr = st[c][i] * kf[i], cr = pr - cp, ns = cs + cr;
-          cp = (ns - cs) - cr; cs = ns;
-        }
-        kc[c] = cs;
-      }
-      kv = (kc[0] + kc[1]) + (kc[2] + kc[3]);
-    }
-    kv += simd_shuffle_xor(kv, 2); kv += simd_shuffle_xor(kv, 4); kv += simd_shuffle_xor(kv, 8);
-    const float delta = (vt - kv) * bt;
-    // The last iteration preloads row zero and discards it.
-    const uint step = uint(t + 1 == T ? 0 : t + 1);
-    const uint next = qk + step * (Hk * Dk);
-    nk0 = *(const device uint4*)(k + next);
-    nk1 = *(const device uint4*)(k + next + 8);
-    nq0 = *(const device uint4*)(q + next);
-    nq1 = *(const device uint4*)(q + next + 8);
-    ng = g[gb + step * Hv];
-    nb = beta[gb + step * Hv];
-    nv = float(v[vy + step * (Hv * Dv)]);
-    float oc[4];
-    #pragma clang loop unroll(full)
-    for (int c = 0; c < 4; ++c) {
-      const uint2 kw = (c == 0) ? kr0.xy : (c == 1) ? kr0.zw : (c == 2) ? kr1.xy : kr1.zw;
-      const uint2 qw = (c == 0) ? qr0.xy : (c == 1) ? qr0.zw : (c == 2) ? qr1.xy : qr1.zw;
-      const float4 kf = float4(as_type<vec<InT,4>>(kw));
-      const float4 qf = float4(as_type<vec<InT,4>>(qw));
-      float co = 0.0f;
-      #pragma clang loop unroll(full)
-      for (int i = 0; i < 4; ++i) { st[c][i] += kf[i] * delta; co += st[c][i] * qf[i]; }
-      oc[c] = co;
-    }
-    float out;
-    {
-      #pragma clang fp reassociate(off)
-      out = (oc[0] + oc[1]) + (oc[2] + oc[3]);
-    }
-    out += simd_shuffle_xor(out, 2); out += simd_shuffle_xor(out, 4); out += simd_shuffle_xor(out, 8);
-    if (lr == 0) y[vy + uint(t) * (Hv * Dv)] = InT(out);
-  }
-}
-#pragma clang loop unroll(full)
-for (int c = 0; c < 4; ++c) *(device float4*)(state_out + sb + c * 4) = st[c];
-"""
+            constexpr int T = STEPS;
+            const uint n = threadgroup_position_in_grid.z;
+            const uint hv = n % Hv, hk = hv / (Hv / Hk), b = n / Hv;
+            const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+            const uint lr = (lane >> 1u) & 7u, rg = (lane & 1u) + ((lane >> 4u) << 1u);
+            const uint dv = (threadgroup_position_in_grid.y * 4u + sg) * 4u + rg;
+            const uint qk = (b * T * Hk + hk) * Dk + lr * 16u;
+            const uint vy = (b * T * Hv + hv) * Dv + dv;
+            const uint gb = b * T * Hv + hv;
+            const uint sb = (n * Dv + dv) * Dk + lr * 16u;
+            float4 st[4];
+            #pragma clang loop unroll(full)
+            for (int c = 0; c < 4; ++c) st[c] = *(const device float4*)(state_in + sb + c * 4);
+            if (T > 0) {
+              uint4 nk0 = *(const device uint4*)(k + qk);
+              uint4 nk1 = *(const device uint4*)(k + qk + 8);
+              uint4 nq0 = *(const device uint4*)(q + qk);
+              uint4 nq1 = *(const device uint4*)(q + qk + 8);
+              float ng = g[gb], nb = beta[gb], nv = float(v[vy]);
+              #pragma clang loop unroll_count(2)
+              for (int t = 0; t < T; ++t) {
+                const uint4 kr0 = nk0, kr1 = nk1, qr0 = nq0, qr1 = nq1;
+                const float gt = ng, bt = nb, vt = nv;
+                float kv;
+                {
+                  #pragma clang fp reassociate(off)
+                  #pragma clang fp contract(off)
+                  float kc[4];
+                  #pragma clang loop unroll(full)
+                  for (int c = 0; c < 4; ++c) {
+                    const uint2 kw = (c == 0) ? kr0.xy : (c == 1) ? kr0.zw : (c == 2) ? kr1.xy : kr1.zw;
+                    const float4 kf = float4(as_type<vec<InT,4>>(kw));
+                    st[c][0] *= gt;
+                    float cs = 0.0f + st[c][0] * kf[0], cp = 0.0f;
+                    #pragma clang loop unroll(full)
+                    for (int i = 1; i < 4; ++i) {
+                      st[c][i] *= gt;
+                      float pr = st[c][i] * kf[i], cr = pr - cp, ns = cs + cr;
+                      cp = (ns - cs) - cr; cs = ns;
+                    }
+                    kc[c] = cs;
+                  }
+                  kv = (kc[0] + kc[1]) + (kc[2] + kc[3]);
+                }
+                kv += simd_shuffle_xor(kv, 2); kv += simd_shuffle_xor(kv, 4); kv += simd_shuffle_xor(kv, 8);
+                const float delta = (vt - kv) * bt;
+                // The last iteration preloads row zero and discards it.
+                const uint step = uint(t + 1 == T ? 0 : t + 1);
+                const uint next = qk + step * (Hk * Dk);
+                nk0 = *(const device uint4*)(k + next);
+                nk1 = *(const device uint4*)(k + next + 8);
+                nq0 = *(const device uint4*)(q + next);
+                nq1 = *(const device uint4*)(q + next + 8);
+                ng = g[gb + step * Hv];
+                nb = beta[gb + step * Hv];
+                nv = float(v[vy + step * (Hv * Dv)]);
+                float oc[4];
+                #pragma clang loop unroll(full)
+                for (int c = 0; c < 4; ++c) {
+                  const uint2 kw = (c == 0) ? kr0.xy : (c == 1) ? kr0.zw : (c == 2) ? kr1.xy : kr1.zw;
+                  const uint2 qw = (c == 0) ? qr0.xy : (c == 1) ? qr0.zw : (c == 2) ? qr1.xy : qr1.zw;
+                  const float4 kf = float4(as_type<vec<InT,4>>(kw));
+                  const float4 qf = float4(as_type<vec<InT,4>>(qw));
+                  float co = 0.0f;
+                  #pragma clang loop unroll(full)
+                  for (int i = 0; i < 4; ++i) { st[c][i] += kf[i] * delta; co += st[c][i] * qf[i]; }
+                  oc[c] = co;
+                }
+                float out;
+                {
+                  #pragma clang fp reassociate(off)
+                  out = (oc[0] + oc[1]) + (oc[2] + oc[3]);
+                }
+                out += simd_shuffle_xor(out, 2); out += simd_shuffle_xor(out, 4); out += simd_shuffle_xor(out, 8);
+                if (lr == 0) y[vy + uint(t) * (Hv * Dv)] = InT(out);
+              }
+            }
+            #pragma clang loop unroll(full)
+            for (int c = 0; c < 4; ++c) *(device float4*)(state_out + sb + c * 4) = st[c];
+            """
 	}
 	if kind == .p4v {
 		return """
-const int T = q_shape[1];
-const uint n = threadgroup_position_in_grid.z, hv = n % Hv, hk = hv / (Hv / Hk), b_idx = n / Hv;
-const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
-const uint lr = lane & 3u, rg = lane >> 2u;
-const uint dv = (threadgroup_position_in_grid.y * 4u + sg) * 8u + rg;
-const uint dk0 = lr * 32u;
-const device InT* q_ = q + (size_t(b_idx) * T * Hk + hk) * Dk + dk0;
-const device InT* k_ = k + (size_t(b_idx) * T * Hk + hk) * Dk + dk0;
-const device InT* v_ = v + (size_t(b_idx) * T * Hv + hv) * Dv + dv;
-device InT* y_ = y + (size_t(b_idx) * T * Hv + hv) * Dv + dv;
-const device float* g_ = g + size_t(b_idx) * T * Hv + hv;
-const device float* b_ = beta + size_t(b_idx) * T * Hv + hv;
-const size_t sb = (size_t(n) * Dv + dv) * Dk + dk0;
-float4 st[8];
-#pragma clang loop unroll(full)
-for (int c = 0; c < 8; ++c) st[c] = *(const device float4*)(state_in + sb + c * 4);
-for (int t = 0; t < T; ++t) {
-  const float gt = *g_, bt = *b_, vt = float(*v_);
-  float kv_mem;
-  {
-    #pragma clang fp reassociate(off)
-    #pragma clang fp contract(off)
-    float kc[8];
-    #pragma clang loop unroll(full)
-    for (int c = 0; c < 8; ++c) {
-      const float4 kf = float4(*(const device vec<InT,4>*)(k_ + c * 4));
-      float cs = 0.0f, cp = 0.0f;
-      #pragma clang loop unroll(full)
-      for (int i = 0; i < 4; ++i) { st[c][i]*=gt; float pr=st[c][i]*kf[i],cr=pr-cp,ns=cs+cr; cp=(ns-cs)-cr; cs=ns; }
-      kc[c] = cs;
-    }
-    kv_mem = ((kc[0]+kc[1])+(kc[2]+kc[3])) + ((kc[4]+kc[5])+(kc[6]+kc[7]));
-  }
-  kv_mem += simd_shuffle_xor(kv_mem, 1); kv_mem += simd_shuffle_xor(kv_mem, 2);
-  const float delta = (vt - kv_mem) * bt;
-  float oc[8];
-  #pragma clang loop unroll(full)
-  for (int c = 0; c < 8; ++c) {
-    const float4 kf = float4(*(const device vec<InT,4>*)(k_ + c * 4));
-    const float4 qf = float4(*(const device vec<InT,4>*)(q_ + c * 4));
-    float co = 0.0f;
-    #pragma clang loop unroll(full)
-    for (int i = 0; i < 4; ++i) { st[c][i]+=kf[i]*delta; co+=st[c][i]*qf[i]; }
-    oc[c] = co;
-  }
-  float out; {
-    #pragma clang fp reassociate(off)
-    out = ((oc[0]+oc[1])+(oc[2]+oc[3])) + ((oc[4]+oc[5])+(oc[6]+oc[7]));
-  }
-  out += simd_shuffle_xor(out, 1); out += simd_shuffle_xor(out, 2);
-  if (lr == 0) *y_ = InT(out);
-  q_ += Hk * Dk; k_ += Hk * Dk; v_ += Hv * Dv; y_ += Hv * Dv; g_ += Hv; b_ += Hv;
-}
-#pragma clang loop unroll(full)
-for (int c = 0; c < 8; ++c) *(device float4*)(state_out + sb + c * 4) = st[c];
-"""
+            const int T = q_shape[1];
+            const uint n = threadgroup_position_in_grid.z, hv = n % Hv, hk = hv / (Hv / Hk), b_idx = n / Hv;
+            const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+            const uint lr = lane & 3u, rg = lane >> 2u;
+            const uint dv = (threadgroup_position_in_grid.y * 4u + sg) * 8u + rg;
+            const uint dk0 = lr * 32u;
+            const device InT* q_ = q + (size_t(b_idx) * T * Hk + hk) * Dk + dk0;
+            const device InT* k_ = k + (size_t(b_idx) * T * Hk + hk) * Dk + dk0;
+            const device InT* v_ = v + (size_t(b_idx) * T * Hv + hv) * Dv + dv;
+            device InT* y_ = y + (size_t(b_idx) * T * Hv + hv) * Dv + dv;
+            const device float* g_ = g + size_t(b_idx) * T * Hv + hv;
+            const device float* b_ = beta + size_t(b_idx) * T * Hv + hv;
+            const size_t sb = (size_t(n) * Dv + dv) * Dk + dk0;
+            float4 st[8];
+            #pragma clang loop unroll(full)
+            for (int c = 0; c < 8; ++c) st[c] = *(const device float4*)(state_in + sb + c * 4);
+            for (int t = 0; t < T; ++t) {
+              const float gt = *g_, bt = *b_, vt = float(*v_);
+              float kv_mem;
+              {
+                #pragma clang fp reassociate(off)
+                #pragma clang fp contract(off)
+                float kc[8];
+                #pragma clang loop unroll(full)
+                for (int c = 0; c < 8; ++c) {
+                  const float4 kf = float4(*(const device vec<InT,4>*)(k_ + c * 4));
+                  float cs = 0.0f, cp = 0.0f;
+                  #pragma clang loop unroll(full)
+                  for (int i = 0; i < 4; ++i) { st[c][i]*=gt; float pr=st[c][i]*kf[i],cr=pr-cp,ns=cs+cr; cp=(ns-cs)-cr; cs=ns; }
+                  kc[c] = cs;
+                }
+                kv_mem = ((kc[0]+kc[1])+(kc[2]+kc[3])) + ((kc[4]+kc[5])+(kc[6]+kc[7]));
+              }
+              kv_mem += simd_shuffle_xor(kv_mem, 1); kv_mem += simd_shuffle_xor(kv_mem, 2);
+              const float delta = (vt - kv_mem) * bt;
+              float oc[8];
+              #pragma clang loop unroll(full)
+              for (int c = 0; c < 8; ++c) {
+                const float4 kf = float4(*(const device vec<InT,4>*)(k_ + c * 4));
+                const float4 qf = float4(*(const device vec<InT,4>*)(q_ + c * 4));
+                float co = 0.0f;
+                #pragma clang loop unroll(full)
+                for (int i = 0; i < 4; ++i) { st[c][i]+=kf[i]*delta; co+=st[c][i]*qf[i]; }
+                oc[c] = co;
+              }
+              float out; {
+                #pragma clang fp reassociate(off)
+                out = ((oc[0]+oc[1])+(oc[2]+oc[3])) + ((oc[4]+oc[5])+(oc[6]+oc[7]));
+              }
+              out += simd_shuffle_xor(out, 1); out += simd_shuffle_xor(out, 2);
+              if (lr == 0) *y_ = InT(out);
+              q_ += Hk * Dk; k_ += Hk * Dk; v_ += Hv * Dv; y_ += Hv * Dv; g_ += Hv; b_ += Hv;
+            }
+            #pragma clang loop unroll(full)
+            for (int c = 0; c < 8; ++c) *(device float4*)(state_out + sb + c * 4) = st[c];
+            """
 	}
 	let plainStep = """
-      const size_t tk = size_t(ts) * (Hk * Dk);
-      const size_t tv = size_t(ts) * (Hv * Dv);
-      const size_t tg = size_t(ts) * Hv;
-      const uint4 kr0 = *(const device uint4*)(k + qk_off + tk);
-      const uint4 kr1 = *(const device uint4*)(k + qk_off + tk + 8);
-      const float gt = g[gb_off + tg], bt = beta[gb_off + tg], vt = float(v[vy_off + tv]);
-      float kv_mem = 0.0f;
-      {
-        #pragma clang fp reassociate(off)
-        #pragma clang fp contract(off)
-        float kc[4];
-        #pragma clang loop unroll(full)
-        for (int c = 0; c < 4; ++c) {
-          const uint2 kw = (c==0)?kr0.xy:(c==1)?kr0.zw:(c==2)?kr1.xy:kr1.zw;
-          const float4 kf = float4(as_type<vec<InT,4>>(kw));
-          float cs = 0.0f, cp = 0.0f;
-          #pragma clang loop unroll(full)
-          for (int i = 0; i < 4; ++i) { st[c][i]*=gt; float pr=st[c][i]*kf[i],cr=pr-cp,ns=cs+cr; cp=(ns-cs)-cr; cs=ns; }
-          kc[c] = cs;
-        }
-        kv_mem = (kc[0]+kc[1])+(kc[2]+kc[3]);
-      }
-      kv_mem += simd_shuffle_xor(kv_mem, 1); kv_mem += simd_shuffle_xor(kv_mem, 2); kv_mem += simd_shuffle_xor(kv_mem, 4);
-      const float delta = (vt - kv_mem) * bt;
-      const uint4 qr0 = *(const device uint4*)(q + qk_off + tk);
-      const uint4 qr1 = *(const device uint4*)(q + qk_off + tk + 8);
-      float oc[4];
-      #pragma clang loop unroll(full)
-      for (int c = 0; c < 4; ++c) {
-        const uint2 kw = (c==0)?kr0.xy:(c==1)?kr0.zw:(c==2)?kr1.xy:kr1.zw;
-        const uint2 qw = (c==0)?qr0.xy:(c==1)?qr0.zw:(c==2)?qr1.xy:qr1.zw;
-        const float4 kf = float4(as_type<vec<InT,4>>(kw));
-        const float4 qf = float4(as_type<vec<InT,4>>(qw));
-        float co = 0.0f;
-        #pragma clang loop unroll(full)
-        for (int i = 0; i < 4; ++i) { st[c][i]+=kf[i]*delta; co+=st[c][i]*qf[i]; }
-        oc[c] = co;
-      }
-"""
+              const size_t tk = size_t(ts) * (Hk * Dk);
+              const size_t tv = size_t(ts) * (Hv * Dv);
+              const size_t tg = size_t(ts) * Hv;
+              const uint4 kr0 = *(const device uint4*)(k + qk_off + tk);
+              const uint4 kr1 = *(const device uint4*)(k + qk_off + tk + 8);
+              const float gt = g[gb_off + tg], bt = beta[gb_off + tg], vt = float(v[vy_off + tv]);
+              float kv_mem = 0.0f;
+              {
+                #pragma clang fp reassociate(off)
+                #pragma clang fp contract(off)
+                float kc[4];
+                #pragma clang loop unroll(full)
+                for (int c = 0; c < 4; ++c) {
+                  const uint2 kw = (c==0)?kr0.xy:(c==1)?kr0.zw:(c==2)?kr1.xy:kr1.zw;
+                  const float4 kf = float4(as_type<vec<InT,4>>(kw));
+                  float cs = 0.0f, cp = 0.0f;
+                  #pragma clang loop unroll(full)
+                  for (int i = 0; i < 4; ++i) { st[c][i]*=gt; float pr=st[c][i]*kf[i],cr=pr-cp,ns=cs+cr; cp=(ns-cs)-cr; cs=ns; }
+                  kc[c] = cs;
+                }
+                kv_mem = (kc[0]+kc[1])+(kc[2]+kc[3]);
+              }
+              kv_mem += simd_shuffle_xor(kv_mem, 1); kv_mem += simd_shuffle_xor(kv_mem, 2); kv_mem += simd_shuffle_xor(kv_mem, 4);
+              const float delta = (vt - kv_mem) * bt;
+              const uint4 qr0 = *(const device uint4*)(q + qk_off + tk);
+              const uint4 qr1 = *(const device uint4*)(q + qk_off + tk + 8);
+              float oc[4];
+              #pragma clang loop unroll(full)
+              for (int c = 0; c < 4; ++c) {
+                const uint2 kw = (c==0)?kr0.xy:(c==1)?kr0.zw:(c==2)?kr1.xy:kr1.zw;
+                const uint2 qw = (c==0)?qr0.xy:(c==1)?qr0.zw:(c==2)?qr1.xy:qr1.zw;
+                const float4 kf = float4(as_type<vec<InT,4>>(kw));
+                const float4 qf = float4(as_type<vec<InT,4>>(qw));
+                float co = 0.0f;
+                #pragma clang loop unroll(full)
+                for (int i = 0; i < 4; ++i) { st[c][i]+=kf[i]*delta; co+=st[c][i]*qf[i]; }
+                oc[c] = co;
+              }
+        """
 	// A four-term compensated sum starts with a product added to zero.
 	// This addition has zero correction for finite products. Preserve the
 	// positive-zero add (including its effect on the sign of a zero) and
@@ -870,68 +868,68 @@ for (int c = 0; c < 8; ++c) *(device float4*)(state_out + sb + c * 4) = st[c];
 	let loopSrc: String
 	if delay == 1 {
 		loopSrc = """
-for (int t0 = 0; t0 < T; ++t0) {
-  const int ts = t0;
-  \(stepBody)
-  float out; {
-    #pragma clang fp reassociate(off)
-    out = (oc[0]+oc[1])+(oc[2]+oc[3]);
-  }
-  out += simd_shuffle_xor(out, 1); out += simd_shuffle_xor(out, 2); out += simd_shuffle_xor(out, 4);
-  if (lr == 0) y[vy_off + tv] = InT(out);
-}
-"""
+            for (int t0 = 0; t0 < T; ++t0) {
+              const int ts = t0;
+              \(stepBody)
+              float out; {
+                #pragma clang fp reassociate(off)
+                out = (oc[0]+oc[1])+(oc[2]+oc[3]);
+              }
+              out += simd_shuffle_xor(out, 1); out += simd_shuffle_xor(out, 2); out += simd_shuffle_xor(out, 4);
+              if (lr == 0) y[vy_off + tv] = InT(out);
+            }
+            """
 	} else {
 		loopSrc = """
-int t0 = 0;
-for (; t0 + \(delay - 1) < T; t0 += \(delay)) {
-  float pend[\(delay)];
-  #pragma clang loop unroll(full)
-  for (int r = 0; r < \(delay); ++r) {
-    const int ts = t0 + r;
-    \(stepBody)
-    {
-      #pragma clang fp reassociate(off)
-      pend[r] = (oc[0]+oc[1])+(oc[2]+oc[3]);
-    }
-  }
-  #pragma clang loop unroll(full)
-  for (int r = 0; r < \(delay); ++r) {
-    float out = pend[r];
-    out += simd_shuffle_xor(out, 1); out += simd_shuffle_xor(out, 2); out += simd_shuffle_xor(out, 4);
-    if (lr == 0) y[vy_off + size_t(t0 + r) * (Hv * Dv)] = InT(out);
-  }
-}
-for (; t0 < T; ++t0) {
-  const int ts = t0;
-  \(stepBody)
-  float out; {
-    #pragma clang fp reassociate(off)
-    out = (oc[0]+oc[1])+(oc[2]+oc[3]);
-  }
-  out += simd_shuffle_xor(out, 1); out += simd_shuffle_xor(out, 2); out += simd_shuffle_xor(out, 4);
-  if (lr == 0) y[vy_off + tv] = InT(out);
-}
-"""
+            int t0 = 0;
+            for (; t0 + \(delay - 1) < T; t0 += \(delay)) {
+              float pend[\(delay)];
+              #pragma clang loop unroll(full)
+              for (int r = 0; r < \(delay); ++r) {
+                const int ts = t0 + r;
+                \(stepBody)
+                {
+                  #pragma clang fp reassociate(off)
+                  pend[r] = (oc[0]+oc[1])+(oc[2]+oc[3]);
+                }
+              }
+              #pragma clang loop unroll(full)
+              for (int r = 0; r < \(delay); ++r) {
+                float out = pend[r];
+                out += simd_shuffle_xor(out, 1); out += simd_shuffle_xor(out, 2); out += simd_shuffle_xor(out, 4);
+                if (lr == 0) y[vy_off + size_t(t0 + r) * (Hv * Dv)] = InT(out);
+              }
+            }
+            for (; t0 < T; ++t0) {
+              const int ts = t0;
+              \(stepBody)
+              float out; {
+                #pragma clang fp reassociate(off)
+                out = (oc[0]+oc[1])+(oc[2]+oc[3]);
+              }
+              out += simd_shuffle_xor(out, 1); out += simd_shuffle_xor(out, 2); out += simd_shuffle_xor(out, 4);
+              if (lr == 0) y[vy_off + tv] = InT(out);
+            }
+            """
 	}
 	let source = """
-const int T = q_shape[1];
-const uint n = threadgroup_position_in_grid.z, hv = n % Hv, hk = hv / (Hv / Hk), b_idx = n / Hv;
-const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
-const uint lr = lane & 7u, rg = lane >> 3u;
-const uint dv = \(dvExpr);
-const uint dk0 = lr * 16u;
-const size_t qk_off = (size_t(b_idx) * T * Hk + hk) * Dk + dk0;
-const size_t vy_off = (size_t(b_idx) * T * Hv + hv) * Dv + dv;
-const size_t gb_off = size_t(b_idx) * T * Hv + hv;
-const size_t sb = (size_t(n) * Dv + dv) * Dk + dk0;
-float4 st[4];
-#pragma clang loop unroll(full)
-for (int c = 0; c < 4; ++c) st[c] = *(const device float4*)(state_in + sb + c * 4);
-\(loopSrc)
-#pragma clang loop unroll(full)
-for (int c = 0; c < 4; ++c) *(device float4*)(state_out + sb + c * 4) = st[c];
-"""
+        const int T = q_shape[1];
+        const uint n = threadgroup_position_in_grid.z, hv = n % Hv, hk = hv / (Hv / Hk), b_idx = n / Hv;
+        const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+        const uint lr = lane & 7u, rg = lane >> 3u;
+        const uint dv = \(dvExpr);
+        const uint dk0 = lr * 16u;
+        const size_t qk_off = (size_t(b_idx) * T * Hk + hk) * Dk + dk0;
+        const size_t vy_off = (size_t(b_idx) * T * Hv + hv) * Dv + dv;
+        const size_t gb_off = size_t(b_idx) * T * Hv + hv;
+        const size_t sb = (size_t(n) * Dv + dv) * Dk + dk0;
+        float4 st[4];
+        #pragma clang loop unroll(full)
+        for (int c = 0; c < 4; ++c) st[c] = *(const device float4*)(state_in + sb + c * 4);
+        \(loopSrc)
+        #pragma clang loop unroll(full)
+        for (int c = 0; c < 4; ++c) *(device float4*)(state_out + sb + c * 4) = st[c];
+        """
 	return kind.compact ? source.replacingOccurrences(of: "size_t", with: "uint") : source
 }
 
@@ -951,313 +949,313 @@ extension Qwen4ExpTextModel {
 }
 
 private let gdnPrefillSeqHeader = """
-#include <metal_stdlib>
-using namespace metal;
-"""
+    #include <metal_stdlib>
+    using namespace metal;
+    """
 
 private func gdnPrefillSeqSource(blockT: Int, valueBlock: Int) -> String {
 	"""
-    constexpr int TB = \(blockT);
-    constexpr int DB = \(valueBlock);
-    const int tid = thread_position_in_threadgroup.x;
-    const int blk = threadgroup_position_in_grid.x;
-    const int hv  = threadgroup_position_in_grid.y;
-    const int b   = threadgroup_position_in_grid.z;
-    const int hk  = hv / (Hv / Hk);
-    const int dv0 = blk * DB;
+        constexpr int TB = \(blockT);
+        constexpr int DB = \(valueBlock);
+        const int tid = thread_position_in_threadgroup.x;
+        const int blk = threadgroup_position_in_grid.x;
+        const int hv  = threadgroup_position_in_grid.y;
+        const int b   = threadgroup_position_in_grid.z;
+        const int hk  = hv / (Hv / Hk);
+        const int dv0 = blk * DB;
 
-    // Preserve the canonical gated_delta_step reduction exactly: one
-    // 32-lane SIMD group per value row, with each lane owning four
-    // contiguous Dk values. Eight SIMD groups cover DB / 8 value rows
-    // each.
-    constexpr int SIMD_GROUPS = 8;
-    constexpr int DV_PER_SIMD = DB / SIMD_GROUPS;
-    const int simd = tid / 32;
-    const int lane = tid % 32;
-    const int d0 = lane * 4;
+        // Preserve the canonical gated_delta_step reduction exactly: one
+        // 32-lane SIMD group per value row, with each lane owning four
+        // contiguous Dk values. Eight SIMD groups cover DB / 8 value rows
+        // each.
+        constexpr int SIMD_GROUPS = 8;
+        constexpr int DV_PER_SIMD = DB / SIMD_GROUPS;
+        const int simd = tid / 32;
+        const int lane = tid % 32;
+        const int d0 = lane * 4;
 
-    threadgroup InT k_s[TB][Dk + 8];
-    threadgroup InT q_s[TB][Dk + 8];
-    threadgroup InT v_s[TB][DB + 8];
-    threadgroup float g_s[TB];
-    threadgroup float b_s[TB];
+        threadgroup InT k_s[TB][Dk + 8];
+        threadgroup InT q_s[TB][Dk + 8];
+        threadgroup InT v_s[TB][DB + 8];
+        threadgroup float g_s[TB];
+        threadgroup float b_s[TB];
 
-    const device InT* k_base = k + ((size_t)b * T * Hk + hk) * Dk;
-    const device InT* q_base = q + ((size_t)b * T * Hk + hk) * Dk;
-    const device InT* v_base = v + ((size_t)b * T * Hv + hv) * Dv + dv0;
-    const size_t krow = (size_t)Hk * Dk;
+        const device InT* k_base = k + ((size_t)b * T * Hk + hk) * Dk;
+        const device InT* q_base = q + ((size_t)b * T * Hk + hk) * Dk;
+        const device InT* v_base = v + ((size_t)b * T * Hv + hv) * Dv + dv0;
+        const size_t krow = (size_t)Hk * Dk;
 
-    float st[DV_PER_SIMD][4];
-    for (int j = 0; j < DV_PER_SIMD; ++j) {
-        const int dv = simd * DV_PER_SIMD + j;
-        const device float* S_in =
-            state_in + (((size_t)b * Hv + hv) * Dv + dv0 + dv) * Dk + d0;
-        for (int i = 0; i < 4; ++i) st[j][i] = S_in[i];
-    }
-
-    device InT* y_base = y + ((size_t)b * T * Hv + hv) * Dv + dv0;
-
-    for (int t0 = 0; t0 < T; t0 += TB) {
-        const int tt = min(TB, T - t0);
-        for (int p = tid; p < tt * Dk; p += 256) {
-            const int r = p / Dk, d = p % Dk;
-            k_s[r][d] = k_base[(size_t)(t0 + r) * krow + d];
-            q_s[r][d] = q_base[(size_t)(t0 + r) * krow + d];
+        float st[DV_PER_SIMD][4];
+        for (int j = 0; j < DV_PER_SIMD; ++j) {
+            const int dv = simd * DV_PER_SIMD + j;
+            const device float* S_in =
+                state_in + (((size_t)b * Hv + hv) * Dv + dv0 + dv) * Dk + d0;
+            for (int i = 0; i < 4; ++i) st[j][i] = S_in[i];
         }
-        for (int p = tid; p < tt * DB; p += 256) {
-            const int r = p / DB, d = p % DB;
-            v_s[r][d] = v_base[(size_t)(t0 + r) * Hv * Dv + d];
-        }
-        for (int p = tid; p < tt; p += 256) {
-            g_s[p] = g[((size_t)b * T + t0 + p) * Hv + hv];
-            b_s[p] = beta[((size_t)b * T + t0 + p) * Hv + hv];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        for (int t = 0; t < tt; ++t) {
-            const float gt = g_s[t];
-            const float bt = b_s[t];
-            for (int j = 0; j < DV_PER_SIMD; ++j) {
-                const int dv = simd * DV_PER_SIMD + j;
-                float kv_mem = 0.0f;
-                {
-                    #pragma clang fp reassociate(off)
-                    #pragma clang fp contract(off)
-                    float kv_compensation = 0.0f;
+        device InT* y_base = y + ((size_t)b * T * Hv + hv) * Dv + dv0;
+
+        for (int t0 = 0; t0 < T; t0 += TB) {
+            const int tt = min(TB, T - t0);
+            for (int p = tid; p < tt * Dk; p += 256) {
+                const int r = p / Dk, d = p % Dk;
+                k_s[r][d] = k_base[(size_t)(t0 + r) * krow + d];
+                q_s[r][d] = q_base[(size_t)(t0 + r) * krow + d];
+            }
+            for (int p = tid; p < tt * DB; p += 256) {
+                const int r = p / DB, d = p % DB;
+                v_s[r][d] = v_base[(size_t)(t0 + r) * Hv * Dv + d];
+            }
+            for (int p = tid; p < tt; p += 256) {
+                g_s[p] = g[((size_t)b * T + t0 + p) * Hv + hv];
+                b_s[p] = beta[((size_t)b * T + t0 + p) * Hv + hv];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (int t = 0; t < tt; ++t) {
+                const float gt = g_s[t];
+                const float bt = b_s[t];
+                for (int j = 0; j < DV_PER_SIMD; ++j) {
+                    const int dv = simd * DV_PER_SIMD + j;
+                    float kv_mem = 0.0f;
+                    {
+                        #pragma clang fp reassociate(off)
+                        #pragma clang fp contract(off)
+                        float kv_compensation = 0.0f;
+                        for (int i = 0; i < 4; ++i) {
+                            st[j][i] = st[j][i] * gt;
+                            const float product =
+                                st[j][i] * (float)k_s[t][d0 + i];
+                            const float corrected = product - kv_compensation;
+                            const float next_sum = kv_mem + corrected;
+                            kv_compensation = (next_sum - kv_mem) - corrected;
+                            kv_mem = next_sum;
+                        }
+                    }
+                    kv_mem = simd_sum(kv_mem);
+                    const float delta =
+                        ((float)v_s[t][dv] - kv_mem) * bt;
+
+                    float out = 0.0f;
                     for (int i = 0; i < 4; ++i) {
-                        st[j][i] = st[j][i] * gt;
-                        const float product =
-                            st[j][i] * (float)k_s[t][d0 + i];
-                        const float corrected = product - kv_compensation;
-                        const float next_sum = kv_mem + corrected;
-                        kv_compensation = (next_sum - kv_mem) - corrected;
-                        kv_mem = next_sum;
+                        st[j][i] =
+                            st[j][i] + (float)k_s[t][d0 + i] * delta;
+                        out += st[j][i] * (float)q_s[t][d0 + i];
+                    }
+                    out = simd_sum(out);
+                    if (lane == 0) {
+                        y_base[(size_t)(t0 + t) * Hv * Dv + dv] =
+                            (InT)out;
                     }
                 }
-                kv_mem = simd_sum(kv_mem);
-                const float delta =
-                    ((float)v_s[t][dv] - kv_mem) * bt;
-
-                float out = 0.0f;
-                for (int i = 0; i < 4; ++i) {
-                    st[j][i] =
-                        st[j][i] + (float)k_s[t][d0 + i] * delta;
-                    out += st[j][i] * (float)q_s[t][d0 + i];
-                }
-                out = simd_sum(out);
-                if (lane == 0) {
-                    y_base[(size_t)(t0 + t) * Hv * Dv + dv] =
-                        (InT)out;
-                }
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
 
-    for (int j = 0; j < DV_PER_SIMD; ++j) {
-        const int dv = simd * DV_PER_SIMD + j;
-        device float* S_out =
-            state_out + (((size_t)b * Hv + hv) * Dv + dv0 + dv) * Dk + d0;
-        for (int i = 0; i < 4; ++i) S_out[i] = st[j][i];
-    }
-"""
+        for (int j = 0; j < DV_PER_SIMD; ++j) {
+            const int dv = simd * DV_PER_SIMD + j;
+            device float* S_out =
+                state_out + (((size_t)b * Hv + hv) * Dv + dv0 + dv) * Dk + d0;
+            for (int i = 0; i < 4; ++i) S_out[i] = st[j][i];
+        }
+    """
 }
 
 private func gdnPrefillSeqDeferredSource(blockT: Int, valueBlock: Int) -> String {
 	"""
-    constexpr int TB = \(blockT);
-    constexpr int DB = \(valueBlock);
-    const int tid = thread_position_in_threadgroup.x;
-    const int blk = threadgroup_position_in_grid.x;
-    const int hv  = threadgroup_position_in_grid.y;
-    const int b   = threadgroup_position_in_grid.z;
-    const int hk  = hv / (Hv / Hk);
-    const int dv0 = blk * DB;
+        constexpr int TB = \(blockT);
+        constexpr int DB = \(valueBlock);
+        const int tid = thread_position_in_threadgroup.x;
+        const int blk = threadgroup_position_in_grid.x;
+        const int hv  = threadgroup_position_in_grid.y;
+        const int b   = threadgroup_position_in_grid.z;
+        const int hk  = hv / (Hv / Hk);
+        const int dv0 = blk * DB;
 
-    constexpr int SIMD_GROUPS = 8;
-    constexpr int DV_PER_SIMD = DB / SIMD_GROUPS;
-    const int simd = tid / 32;
-    const int lane = tid % 32;
-    const int d0 = lane * 4;
+        constexpr int SIMD_GROUPS = 8;
+        constexpr int DV_PER_SIMD = DB / SIMD_GROUPS;
+        const int simd = tid / 32;
+        const int lane = tid % 32;
+        const int d0 = lane * 4;
 
-    threadgroup InT k_s[TB][Dk + 8];
-    threadgroup InT q_s[TB][Dk + 8];
-    threadgroup InT v_s[TB][DB + 8];
-    threadgroup float g_s[TB];
-    threadgroup float b_s[TB];
-    threadgroup InT y_s[TB][DB];
+        threadgroup InT k_s[TB][Dk + 8];
+        threadgroup InT q_s[TB][Dk + 8];
+        threadgroup InT v_s[TB][DB + 8];
+        threadgroup float g_s[TB];
+        threadgroup float b_s[TB];
+        threadgroup InT y_s[TB][DB];
 
-    const device InT* k_base = k + ((size_t)b * T * Hk + hk) * Dk;
-    const device InT* q_base = q + ((size_t)b * T * Hk + hk) * Dk;
-    const device InT* v_base = v + ((size_t)b * T * Hv + hv) * Dv + dv0;
-    const size_t krow = (size_t)Hk * Dk;
+        const device InT* k_base = k + ((size_t)b * T * Hk + hk) * Dk;
+        const device InT* q_base = q + ((size_t)b * T * Hk + hk) * Dk;
+        const device InT* v_base = v + ((size_t)b * T * Hv + hv) * Dv + dv0;
+        const size_t krow = (size_t)Hk * Dk;
 
-    float st[DV_PER_SIMD][4];
-    for (int j = 0; j < DV_PER_SIMD; ++j) {
-        const int dv = simd * DV_PER_SIMD + j;
-        const device float* S_in =
-            state_in + (((size_t)b * Hv + hv) * Dv + dv0 + dv) * Dk + d0;
-        for (int i = 0; i < 4; ++i) st[j][i] = S_in[i];
-    }
-
-    device InT* y_base = y + ((size_t)b * T * Hv + hv) * Dv + dv0;
-
-    for (int t0 = 0; t0 < T; t0 += TB) {
-        const int tt = min(TB, T - t0);
-        for (int p = tid; p < tt * Dk; p += 256) {
-            const int r = p / Dk, d = p % Dk;
-            k_s[r][d] = k_base[(size_t)(t0 + r) * krow + d];
-            q_s[r][d] = q_base[(size_t)(t0 + r) * krow + d];
-        }
-        for (int p = tid; p < tt * DB; p += 256) {
-            const int r = p / DB, d = p % DB;
-            v_s[r][d] = v_base[(size_t)(t0 + r) * Hv * Dv + d];
-        }
-        for (int p = tid; p < tt; p += 256) {
-            g_s[p] = g[((size_t)b * T + t0 + p) * Hv + hv];
-            b_s[p] = beta[((size_t)b * T + t0 + p) * Hv + hv];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        float pend[DV_PER_SIMD];
-        for (int t = 0; t < tt; ++t) {
-            const float gt = g_s[t];
-            const float bt = b_s[t];
-            for (int j = 0; j < DV_PER_SIMD; ++j) {
-                const int dv = simd * DV_PER_SIMD + j;
-                float kv_mem = 0.0f;
-                {
-                    #pragma clang fp reassociate(off)
-                    #pragma clang fp contract(off)
-                    float kv_compensation = 0.0f;
-                    for (int i = 0; i < 4; ++i) {
-                        st[j][i] = st[j][i] * gt;
-                        const float product =
-                            st[j][i] * (float)k_s[t][d0 + i];
-                        const float corrected = product - kv_compensation;
-                        const float next_sum = kv_mem + corrected;
-                        kv_compensation = (next_sum - kv_mem) - corrected;
-                        kv_mem = next_sum;
-                    }
-                }
-                // The previous step's y reduction, off the recurrence's
-                // critical path (the same lane values, so the same sum).
-                if (t > 0) {
-                    const float yprev = simd_sum(pend[j]);
-                    if (lane == 0) {
-                        y_s[t - 1][dv] = (InT)yprev;
-                    }
-                }
-                kv_mem = simd_sum(kv_mem);
-                const float delta =
-                    ((float)v_s[t][dv] - kv_mem) * bt;
-
-                float out = 0.0f;
-                for (int i = 0; i < 4; ++i) {
-                    st[j][i] =
-                        st[j][i] + (float)k_s[t][d0 + i] * delta;
-                    out += st[j][i] * (float)q_s[t][d0 + i];
-                }
-                pend[j] = out;
-            }
-        }
+        float st[DV_PER_SIMD][4];
         for (int j = 0; j < DV_PER_SIMD; ++j) {
-            const float ylast = simd_sum(pend[j]);
-            if (lane == 0) {
-                y_s[tt - 1][simd * DV_PER_SIMD + j] = (InT)ylast;
-            }
+            const int dv = simd * DV_PER_SIMD + j;
+            const device float* S_in =
+                state_in + (((size_t)b * Hv + hv) * Dv + dv0 + dv) * Dk + d0;
+            for (int i = 0; i < 4; ++i) st[j][i] = S_in[i];
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (int p = tid; p < tt * DB; p += 256) {
-            const int r = p / DB, c = p % DB;
-            y_base[(size_t)(t0 + r) * Hv * Dv + c] = y_s[r][c];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
 
-    for (int j = 0; j < DV_PER_SIMD; ++j) {
-        const int dv = simd * DV_PER_SIMD + j;
-        device float* S_out =
-            state_out + (((size_t)b * Hv + hv) * Dv + dv0 + dv) * Dk + d0;
-        for (int i = 0; i < 4; ++i) S_out[i] = st[j][i];
-    }
-"""
+        device InT* y_base = y + ((size_t)b * T * Hv + hv) * Dv + dv0;
+
+        for (int t0 = 0; t0 < T; t0 += TB) {
+            const int tt = min(TB, T - t0);
+            for (int p = tid; p < tt * Dk; p += 256) {
+                const int r = p / Dk, d = p % Dk;
+                k_s[r][d] = k_base[(size_t)(t0 + r) * krow + d];
+                q_s[r][d] = q_base[(size_t)(t0 + r) * krow + d];
+            }
+            for (int p = tid; p < tt * DB; p += 256) {
+                const int r = p / DB, d = p % DB;
+                v_s[r][d] = v_base[(size_t)(t0 + r) * Hv * Dv + d];
+            }
+            for (int p = tid; p < tt; p += 256) {
+                g_s[p] = g[((size_t)b * T + t0 + p) * Hv + hv];
+                b_s[p] = beta[((size_t)b * T + t0 + p) * Hv + hv];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            float pend[DV_PER_SIMD];
+            for (int t = 0; t < tt; ++t) {
+                const float gt = g_s[t];
+                const float bt = b_s[t];
+                for (int j = 0; j < DV_PER_SIMD; ++j) {
+                    const int dv = simd * DV_PER_SIMD + j;
+                    float kv_mem = 0.0f;
+                    {
+                        #pragma clang fp reassociate(off)
+                        #pragma clang fp contract(off)
+                        float kv_compensation = 0.0f;
+                        for (int i = 0; i < 4; ++i) {
+                            st[j][i] = st[j][i] * gt;
+                            const float product =
+                                st[j][i] * (float)k_s[t][d0 + i];
+                            const float corrected = product - kv_compensation;
+                            const float next_sum = kv_mem + corrected;
+                            kv_compensation = (next_sum - kv_mem) - corrected;
+                            kv_mem = next_sum;
+                        }
+                    }
+                    // The previous step's y reduction, off the recurrence's
+                    // critical path (the same lane values, so the same sum).
+                    if (t > 0) {
+                        const float yprev = simd_sum(pend[j]);
+                        if (lane == 0) {
+                            y_s[t - 1][dv] = (InT)yprev;
+                        }
+                    }
+                    kv_mem = simd_sum(kv_mem);
+                    const float delta =
+                        ((float)v_s[t][dv] - kv_mem) * bt;
+
+                    float out = 0.0f;
+                    for (int i = 0; i < 4; ++i) {
+                        st[j][i] =
+                            st[j][i] + (float)k_s[t][d0 + i] * delta;
+                        out += st[j][i] * (float)q_s[t][d0 + i];
+                    }
+                    pend[j] = out;
+                }
+            }
+            for (int j = 0; j < DV_PER_SIMD; ++j) {
+                const float ylast = simd_sum(pend[j]);
+                if (lane == 0) {
+                    y_s[tt - 1][simd * DV_PER_SIMD + j] = (InT)ylast;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int p = tid; p < tt * DB; p += 256) {
+                const int r = p / DB, c = p % DB;
+                y_base[(size_t)(t0 + r) * Hv * Dv + c] = y_s[r][c];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        for (int j = 0; j < DV_PER_SIMD; ++j) {
+            const int dv = simd * DV_PER_SIMD + j;
+            device float* S_out =
+                state_out + (((size_t)b * Hv + hv) * Dv + dv0 + dv) * Dk + d0;
+            for (int i = 0; i < 4; ++i) S_out[i] = st[j][i];
+        }
+    """
 }
 
 /// Each SIMD group owns two adjacent value rows. A four-step tile delays
 /// only the independent y reductions. There is no threadgroup exchange.
 private let gdnPrefillPairSource = """
-using Four = metal::vec<InT, 4>;
-using Two = metal::vec<InT, 2>;
-const int lane = thread_index_in_simdgroup;
-const int dv = 2 * thread_position_in_grid.y;
-const int hv = thread_position_in_grid.z;
-const int hk = hv / (Hv / Hk);
-const int T = q_shape[1];
-const int d0 = lane * 4;
-const size_t base = (hv * Dv + dv) * Dk + d0;
-const bool wide = ((reinterpret_cast<ulong>(q) | reinterpret_cast<ulong>(k)) & 7ul) == 0;
-float st[2][4];
-for (int j = 0; j < 2; ++j) {
-    for (int i = 0; i < 4; ++i) st[j][i] = state_in[base + j * Dk + i];
-}
-for (int t0 = 0; t0 < T; t0 += 4) {
-    float pending[4][2];
-    #pragma clang loop unroll(full)
-    for (int r = 0; r < 4; ++r) {
-        const size_t t = size_t(t0 + r);
-        const size_t off = (t * Hk + hk) * Dk + d0;
-        const size_t h = t * Hv + hv;
-        const float gt = g[h], bt = beta[h];
-        Four kt, qt;
-        if (wide) {
-            kt = *(const device Four*)(k + off);
-            qt = *(const device Four*)(q + off);
-        } else {
-            for (int i = 0; i < 4; ++i) {
-                kt[i] = k[off + i];
-                qt[i] = q[off + i];
+    using Four = metal::vec<InT, 4>;
+    using Two = metal::vec<InT, 2>;
+    const int lane = thread_index_in_simdgroup;
+    const int dv = 2 * thread_position_in_grid.y;
+    const int hv = thread_position_in_grid.z;
+    const int hk = hv / (Hv / Hk);
+    const int T = q_shape[1];
+    const int d0 = lane * 4;
+    const size_t base = (hv * Dv + dv) * Dk + d0;
+    const bool wide = ((reinterpret_cast<ulong>(q) | reinterpret_cast<ulong>(k)) & 7ul) == 0;
+    float st[2][4];
+    for (int j = 0; j < 2; ++j) {
+        for (int i = 0; i < 4; ++i) st[j][i] = state_in[base + j * Dk + i];
+    }
+    for (int t0 = 0; t0 < T; t0 += 4) {
+        float pending[4][2];
+        #pragma clang loop unroll(full)
+        for (int r = 0; r < 4; ++r) {
+            const size_t t = size_t(t0 + r);
+            const size_t off = (t * Hk + hk) * Dk + d0;
+            const size_t h = t * Hv + hv;
+            const float gt = g[h], bt = beta[h];
+            Four kt, qt;
+            if (wide) {
+                kt = *(const device Four*)(k + off);
+                qt = *(const device Four*)(q + off);
+            } else {
+                for (int i = 0; i < 4; ++i) {
+                    kt[i] = k[off + i];
+                    qt[i] = q[off + i];
+                }
             }
-        }
 
-        float kv[2];
-        for (int j = 0; j < 2; ++j) {
-            #pragma clang fp reassociate(off)
-            #pragma clang fp contract(off)
-            float sum = 0.0f;
-            float compensation = 0.0f;
-            for (int i = 0; i < 4; ++i) {
-                st[j][i] = st[j][i] * gt;
-                const float product = st[j][i] * (float)kt[i];
-                const float corrected = product - compensation;
-                const float next = sum + corrected;
-                compensation = (next - sum) - corrected;
-                sum = next;
+            float kv[2];
+            for (int j = 0; j < 2; ++j) {
+                #pragma clang fp reassociate(off)
+                #pragma clang fp contract(off)
+                float sum = 0.0f;
+                float compensation = 0.0f;
+                for (int i = 0; i < 4; ++i) {
+                    st[j][i] = st[j][i] * gt;
+                    const float product = st[j][i] * (float)kt[i];
+                    const float corrected = product - compensation;
+                    const float next = sum + corrected;
+                    compensation = (next - sum) - corrected;
+                    sum = next;
+                }
+                kv[j] = sum;
             }
-            kv[j] = sum;
+            for (int j = 0; j < 2; ++j) {
+                const float mem = simd_sum(kv[j]);
+                const float delta = ((float)v[h * Dv + dv + j] - mem) * bt;
+                float out = 0.0f;
+                for (int i = 0; i < 4; ++i) {
+                    st[j][i] = st[j][i] + (float)kt[i] * delta;
+                    out += st[j][i] * (float)qt[i];
+                }
+                pending[r][j] = out;
+            }
         }
-        for (int j = 0; j < 2; ++j) {
-            const float mem = simd_sum(kv[j]);
-            const float delta = ((float)v[h * Dv + dv + j] - mem) * bt;
-            float out = 0.0f;
-            for (int i = 0; i < 4; ++i) {
-                st[j][i] = st[j][i] + (float)kt[i] * delta;
-                out += st[j][i] * (float)qt[i];
+        #pragma clang loop unroll(full)
+        for (int r = 0; r < 4; ++r) {
+            Two pair;
+            for (int j = 0; j < 2; ++j) pair[j] = (InT)simd_sum(pending[r][j]);
+            if (lane == 0) {
+                const size_t off = (size_t(t0 + r) * Hv + hv) * Dv + dv;
+                *(device Two*)(y + off) = pair;
             }
-            pending[r][j] = out;
         }
     }
-    #pragma clang loop unroll(full)
-    for (int r = 0; r < 4; ++r) {
-        Two pair;
-        for (int j = 0; j < 2; ++j) pair[j] = (InT)simd_sum(pending[r][j]);
-        if (lane == 0) {
-            const size_t off = (size_t(t0 + r) * Hv + hv) * Dv + dv;
-            *(device Two*)(y + off) = pair;
-        }
+    for (int j = 0; j < 2; ++j) {
+        for (int i = 0; i < 4; ++i) state_out[base + j * Dk + i] = st[j][i];
     }
-}
-for (int j = 0; j < 2; ++j) {
-    for (int i = 0; i < 4; ++i) state_out[base + j * Dk + i] = st[j][i];
-}
-"""
+    """

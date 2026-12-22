@@ -741,43 +741,43 @@ enum Qwen4ExpGDNPrefillPrework {
 		inputNames: ["st", "xin", "w", "qs"],
 		outputNames: ["qn", "kn", "vn", "cs"],
 		source: """
-constexpr int D = 128;
-constexpr int KEPT = 3;
-const uint lane = thread_index_in_simdgroup;
-const uint t = threadgroup_position_in_grid.y;
-const uint head = threadgroup_position_in_grid.z;
-const uint S = uint(xin_shape[1]);
-const uint C = uint(2 * HK + HV) * D;
-if (t >= S || head >= uint(2 * HK + HV)) { return; }
-const uint c0 = head * D + lane * 4;
-const bool write_cs = (t + KEPT >= S);
-const size_t cs_row = write_cs ? size_t(t + KEPT - S) : 0;
-T x[4];
-for (int i = 0; i < 4; i++) {
-    const uint c = c0 + uint(i);
-    float acc = 0.0;
-    for (int j = 0; j < KEPT + 1; ++j) {
-        const int r = int(t) + j;
-        const T value = r < KEPT
-            ? st[r * st_strides[1] + c * st_strides[2]]
-            : xin[(r - KEPT) * xin_strides[1] + c * xin_strides[2]];
-        if (write_cs && j == KEPT) {
-            cs[cs_row * C + c] = value;
-        }
-        acc += static_cast<float>(value) * w[c * w_strides[0] + j * w_strides[1]];
-    }
-    const T conv = static_cast<T>(acc);
-    const T sig = Qwen4PreworkSigmoid()(conv);
-    x[i] = conv * sig;
-}
-const size_t row = size_t(t);
-if (head >= uint(2 * HK)) {
-    device T* dst = vn + (row * HV + (head - 2 * HK)) * D + lane * 4;
-    for (int i = 0; i < 4; i++) { dst[i] = x[i]; }
-    return;
-}
-\(qkStore)
-""",
+            constexpr int D = 128;
+            constexpr int KEPT = 3;
+            const uint lane = thread_index_in_simdgroup;
+            const uint t = threadgroup_position_in_grid.y;
+            const uint head = threadgroup_position_in_grid.z;
+            const uint S = uint(xin_shape[1]);
+            const uint C = uint(2 * HK + HV) * D;
+            if (t >= S || head >= uint(2 * HK + HV)) { return; }
+            const uint c0 = head * D + lane * 4;
+            const bool write_cs = (t + KEPT >= S);
+            const size_t cs_row = write_cs ? size_t(t + KEPT - S) : 0;
+            T x[4];
+            for (int i = 0; i < 4; i++) {
+                const uint c = c0 + uint(i);
+                float acc = 0.0;
+                for (int j = 0; j < KEPT + 1; ++j) {
+                    const int r = int(t) + j;
+                    const T value = r < KEPT
+                        ? st[r * st_strides[1] + c * st_strides[2]]
+                        : xin[(r - KEPT) * xin_strides[1] + c * xin_strides[2]];
+                    if (write_cs && j == KEPT) {
+                        cs[cs_row * C + c] = value;
+                    }
+                    acc += static_cast<float>(value) * w[c * w_strides[0] + j * w_strides[1]];
+                }
+                const T conv = static_cast<T>(acc);
+                const T sig = Qwen4PreworkSigmoid()(conv);
+                x[i] = conv * sig;
+            }
+            const size_t row = size_t(t);
+            if (head >= uint(2 * HK)) {
+                device T* dst = vn + (row * HV + (head - 2 * HK)) * D + lane * 4;
+                for (int i = 0; i < 4; i++) { dst[i] = x[i]; }
+                return;
+            }
+            \(qkStore)
+            """,
 		header: csHeader, ensureRowContiguous: false)
 
 	// Four consecutive outputs share seven input rows and four weights.
@@ -794,52 +794,52 @@ if (head >= uint(2 * HK)) {
 		header: csHeader, ensureRowContiguous: false)
 
 	private static let slidingSource = """
-constexpr int D = 128;
-const uint lane = thread_index_in_simdgroup;
-const uint t0 = 4 * threadgroup_position_in_grid.y;
-const uint head = threadgroup_position_in_grid.z;
-const uint S = uint(xin_shape[1]);
-const uint C = uint(2 * HK + HV) * D;
-const uint c0 = head * D + lane * 4;
-T tile[4][4];
-#pragma clang loop unroll(full)
-for (int i = 0; i < 4; ++i) {
-    const uint c = c0 + uint(i);
-    T rows[7], taps[4];
-    for (int j = 0; j < 4; ++j) {
-        taps[j] = w[c * w_strides[0] + j * w_strides[1]];
-    }
-    for (int j = 0; j < 7; ++j) {
-        const uint r = t0 + uint(j);
-        rows[j] = r < 3
-            ? st[r * st_strides[1] + c * st_strides[2]]
-            : xin[(r - 3) * xin_strides[1] + c * xin_strides[2]];
-    }
-    if (t0 + 4 == S) {
-        for (int j = 0; j < 3; ++j) cs[j * C + c] = rows[4 + j];
-    }
-    for (int u = 0; u < 4; ++u) {
-        float acc = 0.0;
-        for (int j = 0; j < 4; ++j) {
-            acc += static_cast<float>(rows[u + j]) * taps[j];
-        }
-        const T conv = static_cast<T>(acc);
-        const T sig = Qwen4PreworkSigmoid()(conv);
-        tile[u][i] = conv * sig;
-    }
-}
-#pragma clang loop unroll(full)
-for (int u = 0; u < 4; ++u) {
-    const size_t row = size_t(t0 + uint(u));
-    const thread T* x = tile[u];
-    if (head >= uint(2 * HK)) {
-        device T* dst = vn + (row * HV + (head - 2 * HK)) * D + lane * 4;
-        for (int i = 0; i < 4; i++) { dst[i] = x[i]; }
-        continue;
-    }
-    \(qkStore)
-}
-"""
+            constexpr int D = 128;
+            const uint lane = thread_index_in_simdgroup;
+            const uint t0 = 4 * threadgroup_position_in_grid.y;
+            const uint head = threadgroup_position_in_grid.z;
+            const uint S = uint(xin_shape[1]);
+            const uint C = uint(2 * HK + HV) * D;
+            const uint c0 = head * D + lane * 4;
+            T tile[4][4];
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i) {
+                const uint c = c0 + uint(i);
+                T rows[7], taps[4];
+                for (int j = 0; j < 4; ++j) {
+                    taps[j] = w[c * w_strides[0] + j * w_strides[1]];
+                }
+                for (int j = 0; j < 7; ++j) {
+                    const uint r = t0 + uint(j);
+                    rows[j] = r < 3
+                        ? st[r * st_strides[1] + c * st_strides[2]]
+                        : xin[(r - 3) * xin_strides[1] + c * xin_strides[2]];
+                }
+                if (t0 + 4 == S) {
+                    for (int j = 0; j < 3; ++j) cs[j * C + c] = rows[4 + j];
+                }
+                for (int u = 0; u < 4; ++u) {
+                    float acc = 0.0;
+                    for (int j = 0; j < 4; ++j) {
+                        acc += static_cast<float>(rows[u + j]) * taps[j];
+                    }
+                    const T conv = static_cast<T>(acc);
+                    const T sig = Qwen4PreworkSigmoid()(conv);
+                    tile[u][i] = conv * sig;
+                }
+            }
+            #pragma clang loop unroll(full)
+            for (int u = 0; u < 4; ++u) {
+                const size_t row = size_t(t0 + uint(u));
+                const thread T* x = tile[u];
+                if (head >= uint(2 * HK)) {
+                    device T* dst = vn + (row * HV + (head - 2 * HK)) * D + lane * 4;
+                    for (int i = 0; i < 4; i++) { dst[i] = x[i]; }
+                    continue;
+                }
+                \(qkStore)
+            }
+            """
 
 	/// VEC: tiles past the first (the only one that reads the conv state)
 	/// load each window row's four channels and each channel's four taps as
@@ -857,61 +857,61 @@ for (int u = 0; u < 4; ++u) {
 
 	private static let slidingVecKernel: MLXFast.MLXFastKernel? = {
 		let loads = """
-T tile[4][4];
-#pragma clang loop unroll(full)
-for (int i = 0; i < 4; ++i) {
-    const uint c = c0 + uint(i);
-    T rows[7], taps[4];
-    for (int j = 0; j < 4; ++j) {
-        taps[j] = w[c * w_strides[0] + j * w_strides[1]];
-    }
-    for (int j = 0; j < 7; ++j) {
-        const uint r = t0 + uint(j);
-        rows[j] = r < 3
-            ? st[r * st_strides[1] + c * st_strides[2]]
-            : xin[(r - 3) * xin_strides[1] + c * xin_strides[2]];
-    }
-"""
+            T tile[4][4];
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i) {
+                const uint c = c0 + uint(i);
+                T rows[7], taps[4];
+                for (int j = 0; j < 4; ++j) {
+                    taps[j] = w[c * w_strides[0] + j * w_strides[1]];
+                }
+                for (int j = 0; j < 7; ++j) {
+                    const uint r = t0 + uint(j);
+                    rows[j] = r < 3
+                        ? st[r * st_strides[1] + c * st_strides[2]]
+                        : xin[(r - 3) * xin_strides[1] + c * xin_strides[2]];
+                }
+            """
 		let vecLoads = """
-T tile[4][4];
-T rows4[4][7], taps4[4][4];
-if (t0 != 0 && xin_strides[2] == 1 && w_strides[1] == 1
-    && (xin_strides[1] & 3) == 0 && (w_strides[0] & 3) == 0) {
-    #pragma clang loop unroll(full)
-    for (int j = 0; j < 7; ++j) {
-        const vec<T, 4> v = *(const device vec<T, 4>*)(
-            xin + (t0 + uint(j) - 3) * xin_strides[1] + c0);
-        #pragma clang loop unroll(full)
-        for (int i = 0; i < 4; ++i) rows4[i][j] = v[i];
-    }
-    #pragma clang loop unroll(full)
-    for (int i = 0; i < 4; ++i) {
-        const vec<T, 4> v =
-            *(const device vec<T, 4>*)(w + (c0 + uint(i)) * w_strides[0]);
-        #pragma clang loop unroll(full)
-        for (int j = 0; j < 4; ++j) taps4[i][j] = v[j];
-    }
-} else {
-    #pragma clang loop unroll(full)
-    for (int i = 0; i < 4; ++i) {
-        const uint c = c0 + uint(i);
-        for (int j = 0; j < 4; ++j) {
-            taps4[i][j] = w[c * w_strides[0] + j * w_strides[1]];
-        }
-        for (int j = 0; j < 7; ++j) {
-            const uint r = t0 + uint(j);
-            rows4[i][j] = r < 3
-                ? st[r * st_strides[1] + c * st_strides[2]]
-                : xin[(r - 3) * xin_strides[1] + c * xin_strides[2]];
-        }
-    }
-}
-#pragma clang loop unroll(full)
-for (int i = 0; i < 4; ++i) {
-    const uint c = c0 + uint(i);
-    thread const T* rows = rows4[i];
-    thread const T* taps = taps4[i];
-"""
+            T tile[4][4];
+            T rows4[4][7], taps4[4][4];
+            if (t0 != 0 && xin_strides[2] == 1 && w_strides[1] == 1
+                && (xin_strides[1] & 3) == 0 && (w_strides[0] & 3) == 0) {
+                #pragma clang loop unroll(full)
+                for (int j = 0; j < 7; ++j) {
+                    const vec<T, 4> v = *(const device vec<T, 4>*)(
+                        xin + (t0 + uint(j) - 3) * xin_strides[1] + c0);
+                    #pragma clang loop unroll(full)
+                    for (int i = 0; i < 4; ++i) rows4[i][j] = v[i];
+                }
+                #pragma clang loop unroll(full)
+                for (int i = 0; i < 4; ++i) {
+                    const vec<T, 4> v =
+                        *(const device vec<T, 4>*)(w + (c0 + uint(i)) * w_strides[0]);
+                    #pragma clang loop unroll(full)
+                    for (int j = 0; j < 4; ++j) taps4[i][j] = v[j];
+                }
+            } else {
+                #pragma clang loop unroll(full)
+                for (int i = 0; i < 4; ++i) {
+                    const uint c = c0 + uint(i);
+                    for (int j = 0; j < 4; ++j) {
+                        taps4[i][j] = w[c * w_strides[0] + j * w_strides[1]];
+                    }
+                    for (int j = 0; j < 7; ++j) {
+                        const uint r = t0 + uint(j);
+                        rows4[i][j] = r < 3
+                            ? st[r * st_strides[1] + c * st_strides[2]]
+                            : xin[(r - 3) * xin_strides[1] + c * xin_strides[2]];
+                    }
+                }
+            }
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i) {
+                const uint c = c0 + uint(i);
+                thread const T* rows = rows4[i];
+                thread const T* taps = taps4[i];
+            """
 		guard slidingSource.components(separatedBy: loads).count == 2 else { return nil }
 		return MLXFast.metalKernel(
 			name: "darkbloom_qwen4_gdn_prefill_slide4_vec",
@@ -926,113 +926,113 @@ for (int i = 0; i < 4; ++i) {
 		inputNames: ["st", "xin", "w", "qs"],
 		outputNames: ["qn", "kn", "vn", "cs"],
 		source: """
-constexpr int D = 128;
-const uint lane = thread_index_in_simdgroup;
-const uint t0 = 4 * threadgroup_position_in_grid.y;
-const uint head = threadgroup_position_in_grid.z;
-const uint S = uint(xin_shape[1]);
-const uint C = uint(2 * HK + HV) * D;
-const uint c0 = head * D + lane * 4;
-const int64_t ss1 = int64_t(st_strides[1]), ss2 = int64_t(st_strides[2]);
-const int64_t xs1 = int64_t(xin_strides[1]), xs2 = int64_t(xin_strides[2]);
-const int64_t ws0 = int64_t(w_strides[0]), ws1 = int64_t(w_strides[1]);
-const bool fast = (t0 != 0 && xs2 == 1 && ws1 == 1 && (xs1 & 3) == 0 && (ws0 & 3) == 0
-    && (reinterpret_cast<ulong>(xin) & 7ul) == 0 && (reinterpret_cast<ulong>(w) & 7ul) == 0);
-vec<T, 4> r0 = q4_load_row<T>(fast, t0 + 0, c0, st, ss1, ss2, xin, xs1, xs2);
-vec<T, 4> r1 = q4_load_row<T>(fast, t0 + 1, c0, st, ss1, ss2, xin, xs1, xs2);
-vec<T, 4> r2 = q4_load_row<T>(fast, t0 + 2, c0, st, ss1, ss2, xin, xs1, xs2);
-vec<T, 4> tv[4];
-#pragma clang loop unroll(full)
-for (int i = 0; i < 4; ++i) {
-  const uint c = c0 + uint(i);
-  tv[i] = fast ? *(const device vec<T, 4>*)(w + c * ws0)
-      : vec<T, 4>(w[c * ws0], w[c * ws0 + ws1], w[c * ws0 + 2 * ws1], w[c * ws0 + 3 * ws1]);
-}
-#pragma clang loop unroll(disable)
-for (int u = 0; u < 4; ++u) {
-  const vec<T, 4> r3 = q4_load_row<T>(fast, t0 + uint(u) + 3, c0, st, ss1, ss2, xin, xs1, xs2);
-  T x[4];
-  #pragma clang loop unroll(full)
-  for (int i = 0; i < 4; ++i) {
-    const vec<T, 4> tvi = tv[i];
-    float acc = 0.0f;
-    acc += static_cast<float>(r0[i]) * static_cast<float>(tvi[0]);
-    acc += static_cast<float>(r1[i]) * static_cast<float>(tvi[1]);
-    acc += static_cast<float>(r2[i]) * static_cast<float>(tvi[2]);
-    acc += static_cast<float>(r3[i]) * static_cast<float>(tvi[3]);
-    const T conv = static_cast<T>(acc);
-    x[i] = conv * Qwen4PreworkSigmoid()(conv);
-  }
-  r0 = r1; r1 = r2; r2 = r3;
-  const size_t row = size_t(t0 + uint(u));
-  if (head >= uint(2 * HK)) {
-    device T* dst = vn + (row * HV + (head - 2 * HK)) * D + lane * 4;
-    if (fast) *(device vec<T, 4>*)dst = vec<T, 4>(x[0], x[1], x[2], x[3]);
-    else { for (int i = 0; i < 4; ++i) dst[i] = x[i]; }
-    continue;
-  }
-  \(qkStore)
-}
-if (t0 + 4 == S) {
-  if (fast) {
-    *(device vec<T, 4>*)(cs + 0 * C + c0) = r0;
-    *(device vec<T, 4>*)(cs + 1 * C + c0) = r1;
-    *(device vec<T, 4>*)(cs + 2 * C + c0) = r2;
-  } else {
-    for (int i = 0; i < 4; ++i) {
-      const uint c = c0 + uint(i);
-      cs[0 * C + c] = r0[i]; cs[1 * C + c] = r1[i]; cs[2 * C + c] = r2[i];
-    }
-  }
-}
-""",
+            constexpr int D = 128;
+            const uint lane = thread_index_in_simdgroup;
+            const uint t0 = 4 * threadgroup_position_in_grid.y;
+            const uint head = threadgroup_position_in_grid.z;
+            const uint S = uint(xin_shape[1]);
+            const uint C = uint(2 * HK + HV) * D;
+            const uint c0 = head * D + lane * 4;
+            const int64_t ss1 = int64_t(st_strides[1]), ss2 = int64_t(st_strides[2]);
+            const int64_t xs1 = int64_t(xin_strides[1]), xs2 = int64_t(xin_strides[2]);
+            const int64_t ws0 = int64_t(w_strides[0]), ws1 = int64_t(w_strides[1]);
+            const bool fast = (t0 != 0 && xs2 == 1 && ws1 == 1 && (xs1 & 3) == 0 && (ws0 & 3) == 0
+                && (reinterpret_cast<ulong>(xin) & 7ul) == 0 && (reinterpret_cast<ulong>(w) & 7ul) == 0);
+            vec<T, 4> r0 = q4_load_row<T>(fast, t0 + 0, c0, st, ss1, ss2, xin, xs1, xs2);
+            vec<T, 4> r1 = q4_load_row<T>(fast, t0 + 1, c0, st, ss1, ss2, xin, xs1, xs2);
+            vec<T, 4> r2 = q4_load_row<T>(fast, t0 + 2, c0, st, ss1, ss2, xin, xs1, xs2);
+            vec<T, 4> tv[4];
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i) {
+              const uint c = c0 + uint(i);
+              tv[i] = fast ? *(const device vec<T, 4>*)(w + c * ws0)
+                  : vec<T, 4>(w[c * ws0], w[c * ws0 + ws1], w[c * ws0 + 2 * ws1], w[c * ws0 + 3 * ws1]);
+            }
+            #pragma clang loop unroll(disable)
+            for (int u = 0; u < 4; ++u) {
+              const vec<T, 4> r3 = q4_load_row<T>(fast, t0 + uint(u) + 3, c0, st, ss1, ss2, xin, xs1, xs2);
+              T x[4];
+              #pragma clang loop unroll(full)
+              for (int i = 0; i < 4; ++i) {
+                const vec<T, 4> tvi = tv[i];
+                float acc = 0.0f;
+                acc += static_cast<float>(r0[i]) * static_cast<float>(tvi[0]);
+                acc += static_cast<float>(r1[i]) * static_cast<float>(tvi[1]);
+                acc += static_cast<float>(r2[i]) * static_cast<float>(tvi[2]);
+                acc += static_cast<float>(r3[i]) * static_cast<float>(tvi[3]);
+                const T conv = static_cast<T>(acc);
+                x[i] = conv * Qwen4PreworkSigmoid()(conv);
+              }
+              r0 = r1; r1 = r2; r2 = r3;
+              const size_t row = size_t(t0 + uint(u));
+              if (head >= uint(2 * HK)) {
+                device T* dst = vn + (row * HV + (head - 2 * HK)) * D + lane * 4;
+                if (fast) *(device vec<T, 4>*)dst = vec<T, 4>(x[0], x[1], x[2], x[3]);
+                else { for (int i = 0; i < 4; ++i) dst[i] = x[i]; }
+                continue;
+              }
+              \(qkStore)
+            }
+            if (t0 + 4 == S) {
+              if (fast) {
+                *(device vec<T, 4>*)(cs + 0 * C + c0) = r0;
+                *(device vec<T, 4>*)(cs + 1 * C + c0) = r1;
+                *(device vec<T, 4>*)(cs + 2 * C + c0) = r2;
+              } else {
+                for (int i = 0; i < 4; ++i) {
+                  const uint c = c0 + uint(i);
+                  cs[0 * C + c] = r0[i]; cs[1 * C + c] = r1[i]; cs[2 * C + c] = r2[i];
+                }
+              }
+            }
+            """,
 		header: csHeader + """
-template <typename U>
-METAL_FUNC vec<U, 4> q4_load_row(
-    bool fast, uint r, uint c0,
-    const device U* st, int64_t ss1, int64_t ss2,
-    const device U* xin, int64_t xs1, int64_t xs2) {
-  if (fast) return *(const device vec<U, 4>*)(xin + (r - 3) * xs1 + c0);
-  vec<U, 4> v;
-  #pragma clang loop unroll(full)
-  for (int i = 0; i < 4; ++i) {
-    const uint c = c0 + uint(i);
-    v[i] = r < 3 ? st[r * ss1 + c * ss2] : xin[(r - 3) * xs1 + c * xs2];
-  }
-  return v;
-}
-""",
+            template <typename U>
+            METAL_FUNC vec<U, 4> q4_load_row(
+                bool fast, uint r, uint c0,
+                const device U* st, int64_t ss1, int64_t ss2,
+                const device U* xin, int64_t xs1, int64_t xs2) {
+              if (fast) return *(const device vec<U, 4>*)(xin + (r - 3) * xs1 + c0);
+              vec<U, 4> v;
+              #pragma clang loop unroll(full)
+              for (int i = 0; i < 4; ++i) {
+                const uint c = c0 + uint(i);
+                v[i] = r < 3 ? st[r * ss1 + c * ss2] : xin[(r - 3) * xs1 + c * xs2];
+              }
+              return v;
+            }
+            """,
 		ensureRowContiguous: false, mathMode: .safe)
 
 	private static let csHeader = """
-struct Qwen4PreworkSigmoid {
-  template <typename U>
-  U operator()(U x) thread {
-    auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
-    return (x < 0) ? y : 1 - y;
-  }
-};
-"""
+        struct Qwen4PreworkSigmoid {
+          template <typename U>
+          U operator()(U x) thread {
+            auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
+            return (x < 0) ? y : 1 - y;
+          }
+        };
+        """
 
 	private static let qkStore = """
-T total = static_cast<T>(0);
-for (int i = 0; i < 4; i++) {
-    const T squared = x[i] * x[i];
-    total = squared + total;
-}
-total = static_cast<T>(simd_sum(static_cast<float>(total)));
-total = static_cast<T>(0) + total;
-const T shifted = total + static_cast<T>(1e-6f);
-const T inv = static_cast<T>(metal::precise::rsqrt(static_cast<float>(shifted)));
-const bool is_q = head < uint(HK);
-const T scale = qs[0];
-device T* dst = (is_q ? qn : kn) + (row * HK + (is_q ? head : head - HK)) * D + lane * 4;
-for (int i = 0; i < 4; i++) {
-    T y = x[i] * inv;
-    if (is_q) { y = y * scale; }
-    dst[i] = y;
-}
-"""
+        T total = static_cast<T>(0);
+        for (int i = 0; i < 4; i++) {
+            const T squared = x[i] * x[i];
+            total = squared + total;
+        }
+        total = static_cast<T>(simd_sum(static_cast<float>(total)));
+        total = static_cast<T>(0) + total;
+        const T shifted = total + static_cast<T>(1e-6f);
+        const T inv = static_cast<T>(metal::precise::rsqrt(static_cast<float>(shifted)));
+        const bool is_q = head < uint(HK);
+        const T scale = qs[0];
+        device T* dst = (is_q ? qn : kn) + (row * HK + (is_q ? head : head - HK)) * D + lane * 4;
+        for (int i = 0; i < 4; i++) {
+            T y = x[i] * inv;
+            if (is_q) { y = y * scale; }
+            dst[i] = y;
+        }
+        """
 
 	/// `(q, k, v)` `[1, S, H, 128]` from `qkv` `[1, S, 2·Hk·128 + Hv·128]`
 	/// and the conv state `[1, K-1, C]`; nil where not covered.
@@ -1070,67 +1070,67 @@ for (int i = 0; i < 4; i++) {
 		inputNames: ["st", "xin", "w", "qs"],
 		outputNames: ["qn", "kn", "vn"],
 		source: """
-constexpr int D = 128;
-constexpr int KEPT = 3;
-const uint lane = thread_index_in_simdgroup;
-const uint t = threadgroup_position_in_grid.y;
-const uint head = threadgroup_position_in_grid.z;
-const uint S = uint(xin_shape[1]);
-if (t >= S || head >= uint(2 * HK + HV)) { return; }
-// Channels of this head: q heads, then k heads, then v heads.
-const uint c0 = head * D + lane * 4;
-T x[4];
-for (int i = 0; i < 4; i++) {
-    const uint c = c0 + uint(i);
-    // `GatedDeltaConvolution`: rows t ..< t + 4 of [state; window].
-    float acc = 0.0;
-    for (int j = 0; j < KEPT + 1; ++j) {
-        const int r = int(t) + j;
-        const T value = r < KEPT
-            ? st[r * st_strides[1] + c * st_strides[2]]
-            : xin[(r - KEPT) * xin_strides[1] + c * xin_strides[2]];
-        acc += static_cast<float>(value) * w[c * w_strides[0] + j * w_strides[1]];
-    }
-    const T conv = static_cast<T>(acc);
-    const T sig = Qwen4PreworkSigmoid()(conv);
-    x[i] = conv * sig;
-}
-const size_t row = size_t(t);
-if (head >= uint(2 * HK)) {
-    device T* dst = vn + (row * HV + (head - 2 * HK)) * D + lane * 4;
-    for (int i = 0; i < 4; i++) { dst[i] = x[i]; }
-    return;
-}
-// `Qwen4ExpGDNL2QK`: `Square` at T, the lane total in order, then
-// `Sum::simd_reduce` over bfloat16_t and the compiled tail.
-T total = static_cast<T>(0);
-for (int i = 0; i < 4; i++) {
-    const T squared = x[i] * x[i];
-    total = squared + total;
-}
-total = static_cast<T>(simd_sum(static_cast<float>(total)));
-total = static_cast<T>(0) + total;
-const T shifted = total + static_cast<T>(1e-6f);
-const T inv = static_cast<T>(metal::precise::rsqrt(static_cast<float>(shifted)));
-const bool is_q = head < uint(HK);
-const T scale = qs[0];
-device T* dst = (is_q ? qn : kn) + (row * HK + (is_q ? head : head - HK)) * D + lane * 4;
-for (int i = 0; i < 4; i++) {
-    T y = x[i] * inv;
-    if (is_q) { y = y * scale; }
-    dst[i] = y;
-}
-""",
+            constexpr int D = 128;
+            constexpr int KEPT = 3;
+            const uint lane = thread_index_in_simdgroup;
+            const uint t = threadgroup_position_in_grid.y;
+            const uint head = threadgroup_position_in_grid.z;
+            const uint S = uint(xin_shape[1]);
+            if (t >= S || head >= uint(2 * HK + HV)) { return; }
+            // Channels of this head: q heads, then k heads, then v heads.
+            const uint c0 = head * D + lane * 4;
+            T x[4];
+            for (int i = 0; i < 4; i++) {
+                const uint c = c0 + uint(i);
+                // `GatedDeltaConvolution`: rows t ..< t + 4 of [state; window].
+                float acc = 0.0;
+                for (int j = 0; j < KEPT + 1; ++j) {
+                    const int r = int(t) + j;
+                    const T value = r < KEPT
+                        ? st[r * st_strides[1] + c * st_strides[2]]
+                        : xin[(r - KEPT) * xin_strides[1] + c * xin_strides[2]];
+                    acc += static_cast<float>(value) * w[c * w_strides[0] + j * w_strides[1]];
+                }
+                const T conv = static_cast<T>(acc);
+                const T sig = Qwen4PreworkSigmoid()(conv);
+                x[i] = conv * sig;
+            }
+            const size_t row = size_t(t);
+            if (head >= uint(2 * HK)) {
+                device T* dst = vn + (row * HV + (head - 2 * HK)) * D + lane * 4;
+                for (int i = 0; i < 4; i++) { dst[i] = x[i]; }
+                return;
+            }
+            // `Qwen4ExpGDNL2QK`: `Square` at T, the lane total in order, then
+            // `Sum::simd_reduce` over bfloat16_t and the compiled tail.
+            T total = static_cast<T>(0);
+            for (int i = 0; i < 4; i++) {
+                const T squared = x[i] * x[i];
+                total = squared + total;
+            }
+            total = static_cast<T>(simd_sum(static_cast<float>(total)));
+            total = static_cast<T>(0) + total;
+            const T shifted = total + static_cast<T>(1e-6f);
+            const T inv = static_cast<T>(metal::precise::rsqrt(static_cast<float>(shifted)));
+            const bool is_q = head < uint(HK);
+            const T scale = qs[0];
+            device T* dst = (is_q ? qn : kn) + (row * HK + (is_q ? head : head - HK)) * D + lane * 4;
+            for (int i = 0; i < 4; i++) {
+                T y = x[i] * inv;
+                if (is_q) { y = y * scale; }
+                dst[i] = y;
+            }
+            """,
 		header: """
-// MLX's `Sigmoid` functor exactly (`metal::precise::exp`).
-struct Qwen4PreworkSigmoid {
-  template <typename U>
-  U operator()(U x) thread {
-    auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
-    return (x < 0) ? y : 1 - y;
-  }
-};
-""",
+            // MLX's `Sigmoid` functor exactly (`metal::precise::exp`).
+            struct Qwen4PreworkSigmoid {
+              template <typename U>
+              U operator()(U x) thread {
+                auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
+                return (x < 0) ? y : 1 - y;
+              }
+            };
+            """,
 		ensureRowContiguous: false)
 }
 
@@ -1454,11 +1454,14 @@ private struct PromptDelta {
 		header: ilpHeader,
 		ensureRowContiguous: true, mathMode: .safe)
 
+	/// From `133958f7` (akki-rock05): see COLUMNS in `mrSource`. Off here, with the short launches and the later fill of the prompt pass: without
+	/// the three a pass of 512 tokens takes 0.6 to 1.0 ms less (27 prompts a load). `DARKBLOOM_QWEN4_GDN_PROMPT_COLUMNS=1`: on.
+	private static let columnsOn = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_PROMPT_COLUMNS"] == "1"
 	private static let mrKernel = MLXFast.metalKernel(
 		name: "qwen4_gdn_prompt_xor_mr",
 		inputNames: ["q", "k", "v", "g", "beta", "state_in"],
 		outputNames: ["y", "state_out"], source: mrSource,
-		header: ilpHeader,
+		header: "#define COLUMNS \(columnsOn ? 1 : 0)\n" + ilpHeader,
 		ensureRowContiguous: true, mathMode: .safe)
 
 	// `ilpSource` with R value rows per lane: lane (lr, rg) of SIMD group y
@@ -1466,270 +1469,283 @@ private struct PromptDelta {
 	// slice (lr * 16). Each row's state, operations, order and butterflies
 	// are ilpSource's; only the k/q loads and their widening are shared.
 	private static let mrSource = """
-static_assert(STEPS == 256 || STEPS == 512, "prompt geometry");
-static_assert(R == 2 || R == 4, "rows per lane");
-const uint lane = thread_index_in_simdgroup;
-// ALTERNATE: the threadgroups of two SIMD groups at one z take different heads; for a fixed y this is a permutation of the 32 heads.
-const uint hv = thread_position_in_grid.z ^ (ALTERNATE ? thread_position_in_grid.y >> 1u : 0u);
-const uint lr = lane & 7u;
-const uint d = lr * 16u;
-const uint row0 = hv * 128u + (thread_position_in_grid.y * 4u + (lane >> 3)) * R;
-const uint qk = (hv >> 1) * 128u + d;
-float4 s[R][4];
-float pending[R];
-#pragma clang loop unroll(full)
-for (int r = 0; r < R; ++r) {
-    const uint base = (row0 + r) * 128u + d;
-    #pragma clang loop unroll(full)
-    for (int c = 0; c < 4; ++c) s[r][c] = *(const device float4*)(state_in + base + 4 * c);
-    pending[r] = 0.0f;
-}
-#pragma clang loop unroll_count(4)
-for (uint t = 0; t < STEPS; ++t) {
-    const uint off = t * 2048u + qk;
-    const float gt = g[t * 32u + hv];
-    const float bt = beta[t * 32u + hv];
-    float vt[R];
-    #pragma clang loop unroll(full)
-    for (int r = 0; r < R; ++r) vt[r] = float(v[t * 4096u + row0 + r]);
-    const uint4 kr0 = *(const device uint4*)(k + off);
-    const uint4 kr1 = *(const device uint4*)(k + off + 8);
-    const uint4 qr0 = *(const device uint4*)(q + off);
-    const uint4 qr1 = *(const device uint4*)(q + off + 8);
-    const float4 kf0 = float4(as_type<vec<T, 4>>(kr0.xy));
-    const float4 kf1 = float4(as_type<vec<T, 4>>(kr0.zw));
-    const float4 kf2 = float4(as_type<vec<T, 4>>(kr1.xy));
-    const float4 kf3 = float4(as_type<vec<T, 4>>(kr1.zw));
-    const float4 qf0 = float4(as_type<vec<T, 4>>(qr0.xy));
-    const float4 qf1 = float4(as_type<vec<T, 4>>(qr0.zw));
-    const float4 qf2 = float4(as_type<vec<T, 4>>(qr1.xy));
-    const float4 qf3 = float4(as_type<vec<T, 4>>(qr1.zw));
-    float mem[R];
-    #pragma clang loop unroll(full)
-    for (int r = 0; r < R; ++r) {
-        mem[r] = qwen4_kahan4x4_ilp<KEEP_ZERO>(
-            s[r][0], s[r][1], s[r][2], s[r][3], gt, kf0, kf1, kf2, kf3);
-    }
-    #pragma clang loop unroll(full)
-    for (ushort m = 1; m < 8; m *= 2) {
+        static_assert(STEPS == 256 || STEPS == 512, "prompt geometry");
+        static_assert(R == 2 || R == 4, "rows per lane");
+        const uint lane = thread_index_in_simdgroup;
+        // ALTERNATE: the threadgroups of two SIMD groups at one z take different heads; for a fixed y this is a permutation of the 32 heads.
+        const uint hv = thread_position_in_grid.z ^ (ALTERNATE ? thread_position_in_grid.y >> 1u : 0u);
+        // COLUMNS (akki-rock05, 133958f7): the four independent row groups of a SIMD group take every fourth lane. The three XOR
+        // distances scale by four, so each pair of the reduction is the same.
+        constexpr bool columns = COLUMNS && STEPS == 256 && R == 2;
+        constexpr ushort step = columns ? 4 : 1;
+        const uint lr = columns ? (lane >> 2u) : (lane & 7u);
+        const uint d = lr * 16u;
+        const uint row0 = hv * 128u + (thread_position_in_grid.y * 4u + (columns ? (lane & 3u) : (lane >> 3u))) * R;
+        const uint qk = (hv >> 1) * 128u + d;
+        float4 s[R][4];
+        float pending[R];
         #pragma clang loop unroll(full)
         for (int r = 0; r < R; ++r) {
-            mem[r] += simd_shuffle_xor(mem[r], m);
-            pending[r] += simd_shuffle_xor(pending[r], m);
+            const uint base = (row0 + r) * 128u + d;
+            #pragma clang loop unroll(full)
+            for (int c = 0; c < 4; ++c) s[r][c] = *(const device float4*)(state_in + base + 4 * c);
+            pending[r] = 0.0f;
         }
-    }
-    #pragma clang loop unroll(full)
-    for (int r = 0; r < R; ++r) {
-        const float delta = (vt[r] - mem[r]) * bt;
-        if (t != 0 && lr == 0) y[(t - 1) * 4096u + row0 + r] = T(pending[r]);
-        pending[r] = qwen4_update_dot4x4_ilp(
-            s[r][0], s[r][1], s[r][2], s[r][3], kf0, kf1, kf2, kf3,
-            qf0, qf1, qf2, qf3, delta);
-    }
-}
-#pragma clang loop unroll(full)
-for (int r = 0; r < R; ++r) {
-    float p = pending[r];
-    p += simd_shuffle_xor(p, 1);
-    p += simd_shuffle_xor(p, 2);
-    p += simd_shuffle_xor(p, 4);
-    if (lr == 0) y[(STEPS - 1) * 4096u + row0 + r] = T(p);
-    const uint base = (row0 + r) * 128u + d;
-    #pragma clang loop unroll(full)
-    for (int c = 0; c < 4; ++c) *(device float4*)(state_out + base + 4 * c) = s[r][c];
-}
-"""
+        #pragma clang loop unroll_count(4)
+        for (uint t = 0; t < STEPS; ++t) {
+            const uint off = t * 2048u + qk;
+            const float gt = g[t * 32u + hv];
+            const float bt = beta[t * 32u + hv];
+            float vt[R];
+            if constexpr (columns) {
+                const float2 val = float2(*(const device vec<T,2>*)(v + t * 4096u + row0));
+                vt[0] = val.x; vt[1] = val.y;
+            } else {
+                #pragma clang loop unroll(full)
+                for (int r = 0; r < R; ++r) vt[r] = float(v[t * 4096u + row0 + r]);
+            }
+            const uint4 kr0 = *(const device uint4*)(k + off);
+            const uint4 kr1 = *(const device uint4*)(k + off + 8);
+            const uint4 qr0 = *(const device uint4*)(q + off);
+            const uint4 qr1 = *(const device uint4*)(q + off + 8);
+            const float4 kf0 = float4(as_type<vec<T, 4>>(kr0.xy));
+            const float4 kf1 = float4(as_type<vec<T, 4>>(kr0.zw));
+            const float4 kf2 = float4(as_type<vec<T, 4>>(kr1.xy));
+            const float4 kf3 = float4(as_type<vec<T, 4>>(kr1.zw));
+            const float4 qf0 = float4(as_type<vec<T, 4>>(qr0.xy));
+            const float4 qf1 = float4(as_type<vec<T, 4>>(qr0.zw));
+            const float4 qf2 = float4(as_type<vec<T, 4>>(qr1.xy));
+            const float4 qf3 = float4(as_type<vec<T, 4>>(qr1.zw));
+            float mem[R];
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < R; ++r) {
+                mem[r] = qwen4_kahan4x4_ilp<KEEP_ZERO>(
+                    s[r][0], s[r][1], s[r][2], s[r][3], gt, kf0, kf1, kf2, kf3);
+            }
+            #pragma clang loop unroll(full)
+            for (ushort m = 1; m < 8; m *= 2) {
+                #pragma clang loop unroll(full)
+                for (int r = 0; r < R; ++r) {
+                    mem[r] += simd_shuffle_xor(mem[r], ushort(m * step));
+                    pending[r] += simd_shuffle_xor(pending[r], ushort(m * step));
+                }
+            }
+            if constexpr (columns) {
+                if (t != 0 && lr == 0)
+                    *(device vec<T,2>*)(y + (t-1)*4096u + row0) = vec<T,2>(T(pending[0]),T(pending[1]));
+            }
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < R; ++r) {
+                const float delta = (vt[r] - mem[r]) * bt;
+                if (!columns && t != 0 && lr == 0) y[(t - 1) * 4096u + row0 + r] = T(pending[r]);
+                pending[r] = qwen4_update_dot4x4_ilp(
+                    s[r][0], s[r][1], s[r][2], s[r][3], kf0, kf1, kf2, kf3,
+                    qf0, qf1, qf2, qf3, delta);
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (int r = 0; r < R; ++r) {
+            float p = pending[r];
+            p += simd_shuffle_xor(p, ushort(1 * step));
+            p += simd_shuffle_xor(p, ushort(2 * step));
+            p += simd_shuffle_xor(p, ushort(4 * step));
+            if (lr == 0) y[(STEPS - 1) * 4096u + row0 + r] = T(p);
+            const uint base = (row0 + r) * 128u + d;
+            #pragma clang loop unroll(full)
+            for (int c = 0; c < 4; ++c) *(device float4*)(state_out + base + 4 * c) = s[r][c];
+        }
+        """
 
 	private static let ilpHeader = """
-#include <metal_stdlib>
-using namespace metal;
+        #include <metal_stdlib>
+        using namespace metal;
 
-// 4-way interleaved algebraically simplified exact Kahan over 4 contiguous
-// 4-element chains: eliminates dead j=0/j=1 zero compensations and final j=3
-// compensation update while exposing 4x ILP across independent chains.
-template <bool KEEP_ZERO_ADD>
-METAL_FUNC float qwen4_kahan4x4_ilp(
-    thread float4& s0, thread float4& s1, thread float4& s2, thread float4& s3,
-    float gt, float4 kf0, float4 kf1, float4 kf2, float4 kf3) {
-    #pragma clang fp reassociate(off)
-    #pragma clang fp contract(off)
-    s0 *= gt; s1 *= gt; s2 *= gt; s3 *= gt;
-    float cs0 = KEEP_ZERO_ADD ? (0.0f + (s0.x * kf0.x)) : (s0.x * kf0.x);
-    float cs1 = KEEP_ZERO_ADD ? (0.0f + (s1.x * kf1.x)) : (s1.x * kf1.x);
-    float cs2 = KEEP_ZERO_ADD ? (0.0f + (s2.x * kf2.x)) : (s2.x * kf2.x);
-    float cs3 = KEEP_ZERO_ADD ? (0.0f + (s3.x * kf3.x)) : (s3.x * kf3.x);
+        // 4-way interleaved algebraically simplified exact Kahan over 4 contiguous
+        // 4-element chains: eliminates dead j=0/j=1 zero compensations and final j=3
+        // compensation update while exposing 4x ILP across independent chains.
+        template <bool KEEP_ZERO_ADD>
+        METAL_FUNC float qwen4_kahan4x4_ilp(
+            thread float4& s0, thread float4& s1, thread float4& s2, thread float4& s3,
+            float gt, float4 kf0, float4 kf1, float4 kf2, float4 kf3) {
+            #pragma clang fp reassociate(off)
+            #pragma clang fp contract(off)
+            s0 *= gt; s1 *= gt; s2 *= gt; s3 *= gt;
+            float cs0 = KEEP_ZERO_ADD ? (0.0f + (s0.x * kf0.x)) : (s0.x * kf0.x);
+            float cs1 = KEEP_ZERO_ADD ? (0.0f + (s1.x * kf1.x)) : (s1.x * kf1.x);
+            float cs2 = KEEP_ZERO_ADD ? (0.0f + (s2.x * kf2.x)) : (s2.x * kf2.x);
+            float cs3 = KEEP_ZERO_ADD ? (0.0f + (s3.x * kf3.x)) : (s3.x * kf3.x);
 
-    float p0 = s0.y * kf0.y, p1 = s1.y * kf1.y, p2 = s2.y * kf2.y, p3 = s3.y * kf3.y;
-    float n0 = cs0 + p0, n1 = cs1 + p1, n2 = cs2 + p2, n3 = cs3 + p3;
-    float cp0 = (n0 - cs0) - p0, cp1 = (n1 - cs1) - p1, cp2 = (n2 - cs2) - p2, cp3 = (n3 - cs3) - p3;
-    cs0 = n0; cs1 = n1; cs2 = n2; cs3 = n3;
+            float p0 = s0.y * kf0.y, p1 = s1.y * kf1.y, p2 = s2.y * kf2.y, p3 = s3.y * kf3.y;
+            float n0 = cs0 + p0, n1 = cs1 + p1, n2 = cs2 + p2, n3 = cs3 + p3;
+            float cp0 = (n0 - cs0) - p0, cp1 = (n1 - cs1) - p1, cp2 = (n2 - cs2) - p2, cp3 = (n3 - cs3) - p3;
+            cs0 = n0; cs1 = n1; cs2 = n2; cs3 = n3;
 
-    p0 = s0.z * kf0.z; p1 = s1.z * kf1.z; p2 = s2.z * kf2.z; p3 = s3.z * kf3.z;
-    float cr0 = p0 - cp0, cr1 = p1 - cp1, cr2 = p2 - cp2, cr3 = p3 - cp3;
-    n0 = cs0 + cr0; n1 = cs1 + cr1; n2 = cs2 + cr2; n3 = cs3 + cr3;
-    cp0 = (n0 - cs0) - cr0; cp1 = (n1 - cs1) - cr1; cp2 = (n2 - cs2) - cr2; cp3 = (n3 - cs3) - cr3;
-    cs0 = n0; cs1 = n1; cs2 = n2; cs3 = n3;
+            p0 = s0.z * kf0.z; p1 = s1.z * kf1.z; p2 = s2.z * kf2.z; p3 = s3.z * kf3.z;
+            float cr0 = p0 - cp0, cr1 = p1 - cp1, cr2 = p2 - cp2, cr3 = p3 - cp3;
+            n0 = cs0 + cr0; n1 = cs1 + cr1; n2 = cs2 + cr2; n3 = cs3 + cr3;
+            cp0 = (n0 - cs0) - cr0; cp1 = (n1 - cs1) - cr1; cp2 = (n2 - cs2) - cr2; cp3 = (n3 - cs3) - cr3;
+            cs0 = n0; cs1 = n1; cs2 = n2; cs3 = n3;
 
-    p0 = s0.w * kf0.w; p1 = s1.w * kf1.w; p2 = s2.w * kf2.w; p3 = s3.w * kf3.w;
-    cs0 = cs0 + (p0 - cp0);
-    cs1 = cs1 + (p1 - cp1);
-    cs2 = cs2 + (p2 - cp2);
-    cs3 = cs3 + (p3 - cp3);
+            p0 = s0.w * kf0.w; p1 = s1.w * kf1.w; p2 = s2.w * kf2.w; p3 = s3.w * kf3.w;
+            cs0 = cs0 + (p0 - cp0);
+            cs1 = cs1 + (p1 - cp1);
+            cs2 = cs2 + (p2 - cp2);
+            cs3 = cs3 + (p3 - cp3);
 
-    return (cs0 + cs1) + (cs2 + cs3);
-}
+            return (cs0 + cs1) + (cs2 + cs3);
+        }
 
-METAL_FUNC float qwen4_update_dot4x4_ilp(
-    thread float4& s0, thread float4& s1, thread float4& s2, thread float4& s3,
-    float4 kf0, float4 kf1, float4 kf2, float4 kf3,
-    float4 qf0, float4 qf1, float4 qf2, float4 qf3,
-    float delta) {
-    s0 += kf0 * delta; s1 += kf1 * delta; s2 += kf2 * delta; s3 += kf3 * delta;
-    float o0 = s0.x * qf0.x; float o1 = s1.x * qf1.x; float o2 = s2.x * qf2.x; float o3 = s3.x * qf3.x;
-    o0 += s0.y * qf0.y; o1 += s1.y * qf1.y; o2 += s2.y * qf2.y; o3 += s3.y * qf3.y;
-    o0 += s0.z * qf0.z; o1 += s1.z * qf1.z; o2 += s2.z * qf2.z; o3 += s3.z * qf3.z;
-    o0 += s0.w * qf0.w; o1 += s1.w * qf1.w; o2 += s2.w * qf2.w; o3 += s3.w * qf3.w;
-    float ret;
-    {
-        #pragma clang fp reassociate(off)
-        ret = (o0 + o1) + (o2 + o3);
-    }
-    return ret;
-}
-"""
+        METAL_FUNC float qwen4_update_dot4x4_ilp(
+            thread float4& s0, thread float4& s1, thread float4& s2, thread float4& s3,
+            float4 kf0, float4 kf1, float4 kf2, float4 kf3,
+            float4 qf0, float4 qf1, float4 qf2, float4 qf3,
+            float delta) {
+            s0 += kf0 * delta; s1 += kf1 * delta; s2 += kf2 * delta; s3 += kf3 * delta;
+            float o0 = s0.x * qf0.x; float o1 = s1.x * qf1.x; float o2 = s2.x * qf2.x; float o3 = s3.x * qf3.x;
+            o0 += s0.y * qf0.y; o1 += s1.y * qf1.y; o2 += s2.y * qf2.y; o3 += s3.y * qf3.y;
+            o0 += s0.z * qf0.z; o1 += s1.z * qf1.z; o2 += s2.z * qf2.z; o3 += s3.z * qf3.z;
+            o0 += s0.w * qf0.w; o1 += s1.w * qf1.w; o2 += s2.w * qf2.w; o3 += s3.w * qf3.w;
+            float ret;
+            {
+                #pragma clang fp reassociate(off)
+                ret = (o0 + o1) + (o2 + o3);
+            }
+            return ret;
+        }
+        """
 
 	private static let ilpSource = """
-static_assert(STEPS == 256 || STEPS == 512, "prompt geometry");
-const uint lane = thread_index_in_simdgroup;
-const uint hv = thread_position_in_grid.z;
-const uint dv = thread_position_in_grid.y * 4u + (lane >> 3);
-const uint lr = lane & 7u;
-const uint d = lr * 16u;
-const uint row = hv * 128u + dv;
-const uint base = row * 128u + d;
-const uint qk = (hv >> 1) * 128u + d;
-float4 s0 = *(const device float4*)(state_in + base + 0);
-float4 s1 = *(const device float4*)(state_in + base + 4);
-float4 s2 = *(const device float4*)(state_in + base + 8);
-float4 s3 = *(const device float4*)(state_in + base + 12);
-float pending = 0.0f;
-#pragma clang loop unroll_count(8)
-for (uint t = 0; t < STEPS; ++t) {
-    const uint off = t * 2048u + qk;
-    const float gt = g[t * 32u + hv];
-    const float bt = beta[t * 32u + hv];
-    const float vt = float(v[t * 4096u + row]);
-    const uint4 kr0 = *(const device uint4*)(k + off);
-    const uint4 kr1 = *(const device uint4*)(k + off + 8);
-    const uint4 qr0 = *(const device uint4*)(q + off);
-    const uint4 qr1 = *(const device uint4*)(q + off + 8);
-    const float4 kf0 = float4(as_type<vec<T, 4>>(kr0.xy));
-    const float4 kf1 = float4(as_type<vec<T, 4>>(kr0.zw));
-    const float4 kf2 = float4(as_type<vec<T, 4>>(kr1.xy));
-    const float4 kf3 = float4(as_type<vec<T, 4>>(kr1.zw));
-    float mem = qwen4_kahan4x4_ilp<KEEP_ZERO>(s0, s1, s2, s3, gt, kf0, kf1, kf2, kf3);
-    mem += simd_shuffle_xor(mem, 1); pending += simd_shuffle_xor(pending, 1);
-    mem += simd_shuffle_xor(mem, 2); pending += simd_shuffle_xor(pending, 2);
-    mem += simd_shuffle_xor(mem, 4); pending += simd_shuffle_xor(pending, 4);
-    const float delta = (vt - mem) * bt;
-    if (t != 0 && lr == 0) y[(t - 1) * 4096u + row] = T(pending);
-    pending = qwen4_update_dot4x4_ilp(
-        s0, s1, s2, s3, kf0, kf1, kf2, kf3,
-        float4(as_type<vec<T, 4>>(qr0.xy)), float4(as_type<vec<T, 4>>(qr0.zw)),
-        float4(as_type<vec<T, 4>>(qr1.xy)), float4(as_type<vec<T, 4>>(qr1.zw)), delta);
-}
-pending += simd_shuffle_xor(pending, 1);
-pending += simd_shuffle_xor(pending, 2);
-pending += simd_shuffle_xor(pending, 4);
-if (lr == 0) y[(STEPS - 1) * 4096u + row] = T(pending);
-*(device float4*)(state_out + base + 0) = s0;
-*(device float4*)(state_out + base + 4) = s1;
-*(device float4*)(state_out + base + 8) = s2;
-*(device float4*)(state_out + base + 12) = s3;
-"""
+        static_assert(STEPS == 256 || STEPS == 512, "prompt geometry");
+        const uint lane = thread_index_in_simdgroup;
+        const uint hv = thread_position_in_grid.z;
+        const uint dv = thread_position_in_grid.y * 4u + (lane >> 3);
+        const uint lr = lane & 7u;
+        const uint d = lr * 16u;
+        const uint row = hv * 128u + dv;
+        const uint base = row * 128u + d;
+        const uint qk = (hv >> 1) * 128u + d;
+        float4 s0 = *(const device float4*)(state_in + base + 0);
+        float4 s1 = *(const device float4*)(state_in + base + 4);
+        float4 s2 = *(const device float4*)(state_in + base + 8);
+        float4 s3 = *(const device float4*)(state_in + base + 12);
+        float pending = 0.0f;
+        #pragma clang loop unroll_count(8)
+        for (uint t = 0; t < STEPS; ++t) {
+            const uint off = t * 2048u + qk;
+            const float gt = g[t * 32u + hv];
+            const float bt = beta[t * 32u + hv];
+            const float vt = float(v[t * 4096u + row]);
+            const uint4 kr0 = *(const device uint4*)(k + off);
+            const uint4 kr1 = *(const device uint4*)(k + off + 8);
+            const uint4 qr0 = *(const device uint4*)(q + off);
+            const uint4 qr1 = *(const device uint4*)(q + off + 8);
+            const float4 kf0 = float4(as_type<vec<T, 4>>(kr0.xy));
+            const float4 kf1 = float4(as_type<vec<T, 4>>(kr0.zw));
+            const float4 kf2 = float4(as_type<vec<T, 4>>(kr1.xy));
+            const float4 kf3 = float4(as_type<vec<T, 4>>(kr1.zw));
+            float mem = qwen4_kahan4x4_ilp<KEEP_ZERO>(s0, s1, s2, s3, gt, kf0, kf1, kf2, kf3);
+            mem += simd_shuffle_xor(mem, 1); pending += simd_shuffle_xor(pending, 1);
+            mem += simd_shuffle_xor(mem, 2); pending += simd_shuffle_xor(pending, 2);
+            mem += simd_shuffle_xor(mem, 4); pending += simd_shuffle_xor(pending, 4);
+            const float delta = (vt - mem) * bt;
+            if (t != 0 && lr == 0) y[(t - 1) * 4096u + row] = T(pending);
+            pending = qwen4_update_dot4x4_ilp(
+                s0, s1, s2, s3, kf0, kf1, kf2, kf3,
+                float4(as_type<vec<T, 4>>(qr0.xy)), float4(as_type<vec<T, 4>>(qr0.zw)),
+                float4(as_type<vec<T, 4>>(qr1.xy)), float4(as_type<vec<T, 4>>(qr1.zw)), delta);
+        }
+        pending += simd_shuffle_xor(pending, 1);
+        pending += simd_shuffle_xor(pending, 2);
+        pending += simd_shuffle_xor(pending, 4);
+        if (lr == 0) y[(STEPS - 1) * 4096u + row] = T(pending);
+        *(device float4*)(state_out + base + 0) = s0;
+        *(device float4*)(state_out + base + 4) = s1;
+        *(device float4*)(state_out + base + 8) = s2;
+        *(device float4*)(state_out + base + 12) = s3;
+        """
 
 	// Two or four contiguous four-element Kahan chains per lane.
 	// Carry only the prior local output dot. Its shuffle levels can issue
 	// beside the current memory dot, outside the state feedback chain.
 	private static let source = """
-static_assert(STEPS == 256 || STEPS == 512, "prompt geometry");
-static_assert(alignof(packed_ushort4) == 2, "unaligned BF16 views");
-static_assert(LANES == 8 || LANES == 16, "row geometry");
-constexpr uint chains = 32 / LANES;
-const uint lane = thread_index_in_simdgroup;
-const uint hv = thread_position_in_grid.z;
-const uint dv = thread_position_in_grid.y * chains + lane / LANES;
-const uint d = (lane % LANES) * (4 * chains);
-const uint row = hv * 128 + dv;
-const uint base = row * 128 + d;
-const uint qk = (hv / 2) * 128 + d;
-float4 s[chains];
-#pragma clang loop unroll(full)
-for (int c = 0; c < chains; ++c) {
-    for (int j = 0; j < 4; ++j) s[c][j] = state_in[base + c * 4 + j];
-}
-float pending = 0.0f;
-#pragma clang loop unroll_count(2)
-for (uint t = 0; t < STEPS; ++t) {
-    const uint off = t * 2048 + qk;
-    const float gt = g[t * 32 + hv];
-    const float bt = beta[t * 32 + hv];
-    const float vt = float(v[t * 4096 + row]);
-    const device packed_ushort4* kp = (const device packed_ushort4*)(k + off);
-    const device packed_ushort4* qp = (const device packed_ushort4*)(q + off);
-    vec<T, 4> key[chains], query[chains];
-    #pragma clang loop unroll(full)
-    for (int c = 0; c < chains; ++c) {
-        key[c] = as_type<vec<T, 4>>(ushort4(kp[c]));
-        query[c] = as_type<vec<T, 4>>(ushort4(qp[c]));
-    }
-    float sums[4];
-    #pragma clang loop unroll(full)
-    for (int c = 0; c < chains; ++c) {
-        #pragma clang fp reassociate(off)
-        #pragma clang fp contract(off)
-        float sum = 0.0f;
-        float correction = 0.0f;
-        for (int j = 0; j < 4; ++j) {
-            s[c][j] = s[c][j] * gt;
-            const float product = s[c][j] * float(key[c][j]);
-            const float corrected = product - correction;
-            const float next = sum + corrected;
-            correction = (next - sum) - corrected;
-            sum = next;
+        static_assert(STEPS == 256 || STEPS == 512, "prompt geometry");
+        static_assert(alignof(packed_ushort4) == 2, "unaligned BF16 views");
+        static_assert(LANES == 8 || LANES == 16, "row geometry");
+        constexpr uint chains = 32 / LANES;
+        const uint lane = thread_index_in_simdgroup;
+        const uint hv = thread_position_in_grid.z;
+        const uint dv = thread_position_in_grid.y * chains + lane / LANES;
+        const uint d = (lane % LANES) * (4 * chains);
+        const uint row = hv * 128 + dv;
+        const uint base = row * 128 + d;
+        const uint qk = (hv / 2) * 128 + d;
+        float4 s[chains];
+        #pragma clang loop unroll(full)
+        for (int c = 0; c < chains; ++c) {
+            for (int j = 0; j < 4; ++j) s[c][j] = state_in[base + c * 4 + j];
         }
-        sums[c] = sum;
-    }
-    float mem = sums[0] + sums[1];
-    if constexpr (LANES == 8) mem += sums[2] + sums[3];
-    #pragma clang loop unroll(full)
-    for (ushort mask = 1; mask < LANES; mask *= 2) {
-        mem += simd_shuffle_xor(mem, mask);
-        pending += simd_shuffle_xor(pending, mask);
-    }
-    const float delta = (vt - mem) * bt;
-    if (t != 0 && lane % LANES == 0) y[(t - 1) * 4096 + row] = T(pending);
-    float out[4];
-    #pragma clang loop unroll(full)
-    for (int c = 0; c < chains; ++c) {
-        float sum = 0.0f;
-        for (int j = 0; j < 4; ++j) {
-            s[c][j] = s[c][j] + float(key[c][j]) * delta;
-            sum += s[c][j] * float(query[c][j]);
+        float pending = 0.0f;
+        #pragma clang loop unroll_count(2)
+        for (uint t = 0; t < STEPS; ++t) {
+            const uint off = t * 2048 + qk;
+            const float gt = g[t * 32 + hv];
+            const float bt = beta[t * 32 + hv];
+            const float vt = float(v[t * 4096 + row]);
+            const device packed_ushort4* kp = (const device packed_ushort4*)(k + off);
+            const device packed_ushort4* qp = (const device packed_ushort4*)(q + off);
+            vec<T, 4> key[chains], query[chains];
+            #pragma clang loop unroll(full)
+            for (int c = 0; c < chains; ++c) {
+                key[c] = as_type<vec<T, 4>>(ushort4(kp[c]));
+                query[c] = as_type<vec<T, 4>>(ushort4(qp[c]));
+            }
+            float sums[4];
+            #pragma clang loop unroll(full)
+            for (int c = 0; c < chains; ++c) {
+                #pragma clang fp reassociate(off)
+                #pragma clang fp contract(off)
+                float sum = 0.0f;
+                float correction = 0.0f;
+                for (int j = 0; j < 4; ++j) {
+                    s[c][j] = s[c][j] * gt;
+                    const float product = s[c][j] * float(key[c][j]);
+                    const float corrected = product - correction;
+                    const float next = sum + corrected;
+                    correction = (next - sum) - corrected;
+                    sum = next;
+                }
+                sums[c] = sum;
+            }
+            float mem = sums[0] + sums[1];
+            if constexpr (LANES == 8) mem += sums[2] + sums[3];
+            #pragma clang loop unroll(full)
+            for (ushort mask = 1; mask < LANES; mask *= 2) {
+                mem += simd_shuffle_xor(mem, mask);
+                pending += simd_shuffle_xor(pending, mask);
+            }
+            const float delta = (vt - mem) * bt;
+            if (t != 0 && lane % LANES == 0) y[(t - 1) * 4096 + row] = T(pending);
+            float out[4];
+            #pragma clang loop unroll(full)
+            for (int c = 0; c < chains; ++c) {
+                float sum = 0.0f;
+                for (int j = 0; j < 4; ++j) {
+                    s[c][j] = s[c][j] + float(key[c][j]) * delta;
+                    sum += s[c][j] * float(query[c][j]);
+                }
+                out[c] = sum;
+            }
+            pending = out[0] + out[1];
+            if constexpr (LANES == 8) pending += out[2] + out[3];
         }
-        out[c] = sum;
-    }
-    pending = out[0] + out[1];
-    if constexpr (LANES == 8) pending += out[2] + out[3];
-}
-pending += simd_shuffle_xor(pending, 1);
-pending += simd_shuffle_xor(pending, 2);
-pending += simd_shuffle_xor(pending, 4);
-if constexpr (LANES == 16) pending += simd_shuffle_xor(pending, 8);
-if (lane % LANES == 0) y[(STEPS - 1) * 4096 + row] = T(pending);
-#pragma clang loop unroll(full)
-for (int c = 0; c < chains; ++c) {
-    for (int j = 0; j < 4; ++j) state_out[base + c * 4 + j] = s[c][j];
-}
-"""
+        pending += simd_shuffle_xor(pending, 1);
+        pending += simd_shuffle_xor(pending, 2);
+        pending += simd_shuffle_xor(pending, 4);
+        if constexpr (LANES == 16) pending += simd_shuffle_xor(pending, 8);
+        if (lane % LANES == 0) y[(STEPS - 1) * 4096 + row] = T(pending);
+        #pragma clang loop unroll(full)
+        for (int c = 0; c < chains; ++c) {
+            for (int j = 0; j < 4; ++j) state_out[base + c * 4 + j] = s[c][j];
+        }
+        """
 }

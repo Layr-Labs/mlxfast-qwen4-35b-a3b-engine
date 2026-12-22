@@ -1319,7 +1319,14 @@ if (TILES_FIRST) {
     const uint tile = pair - band * count;
     tg = uint3(0u, tile * blocks + (band << 1u) + (tg.y & 1u), 0u);
   } else {
-    tg = uint3(0u, (tg.y % count) * blocks + tg.y / count, 0u);
+    // Group 288 gate/up tiles or 256 down tiles. Reverse alternate strips
+    // of the down projection, including the last partial strip.
+    constexpr uint span = EPI ? 288u : 256u;
+    const uint base = tg.y / (span * blocks) * span;
+    const uint h = min(span, count - base), rem = tg.y - base * blocks;
+    const uint col = rem / h, off = rem - col * h;
+    const uint tile = base + ((!EPI && (col & 1u)) ? h - 1u - off : off);
+    tg = uint3(0u, tile * blocks + col, 0u);
   }
 }
 """
@@ -1527,10 +1534,8 @@ qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES>(
 	/// `DARKBLOOM_QWEN4_PFMOE_PANEL_PIN_DOWN=0` races them again.
 	private static let pinDownPanel = Qwen4ExpPrefillMoE.flag(
 		"DARKBLOOM_QWEN4_PFMOE_PANEL_PIN_DOWN")
-	/// Gate/up serves `bn64-gx384-a1-b0-frac`, tiles first, without a race once its bit check
-	/// passes. Two races chose between it and the plain nibbles, and plain won in 17 of 131
-	/// loads. In eight of nine pairs of loads the prompt pass was then 0.3 to 0.6 ms longer.
-	/// `DARKBLOOM_QWEN4_PFMOE_PANEL_PIN_UP=0` races them again.
+	/// Gate and up, as in 28eeea71: `bn64-gx384-a1-b0-frac`, tiles first, without a race once its bits match.
+	/// `DARKBLOOM_QWEN4_PFMOE_PANEL_PIN_UP=0`, or no routed front replay: raced as before.
 	private static let pinUpPanel = Qwen4ExpPrefillMoE.flag(
 		"DARKBLOOM_QWEN4_PFMOE_PANEL_PIN_UP")
 	/// The gate/up launch's strip width, reach and nibble form race on the route shaped
@@ -1807,8 +1812,10 @@ qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES>(
 								log("panels \(pinned.label) gateUp=false bit-exact, pinned")
 								return try finalist(pinned)
 							}
-							if pinUpPanel, gateUp, !tournamentSB20, candidate.label == "bn64-gx384-a1-b0",
-								try supportsFractions(bank)
+							// The routed front replay reads these panels in the plain layout. Byte pairs
+							// won this race in some loads, and the replay then stayed off.
+							if pinUpPanel, Qwen4ExpReplayFront.enabled, gateUp, !tournamentSB20,
+								candidate.label == "bn64-gx384-a1-b0", try supportsFractions(bank)
 							{
 								var pinned = candidate
 								pinned.fractional = true

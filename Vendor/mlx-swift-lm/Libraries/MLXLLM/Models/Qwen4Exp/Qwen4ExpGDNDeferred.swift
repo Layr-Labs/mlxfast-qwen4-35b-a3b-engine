@@ -262,6 +262,8 @@ enum Qwen4ExpGDNDeferred {
 		var pairBase: (base: MLXArray, tape8: MLXArray, tapeGB8: MLXArray)? = nil
 
 		var replayConv: ConvReplay? = nil
+		/// What the output projection reads of `normed`, from the same launch (`Qwen4ExpGDNWideSplit.prepareOutRows`), or empty.
+		var outRows = [MLXArray]()
 		var outputs: [MLXArray] { [normed, convStack, stateFinal, tape, tapeGB] }
 	}
 
@@ -282,25 +284,25 @@ enum Qwen4ExpGDNDeferred {
 		let anchor = "const uint dk_idx = lane;"
 		guard out.components(separatedBy: anchor).count == 2 else { return nil }
 		let tape = """
-{
-  // Deferred state: the per-position recurrence inputs, for the fold.
-  const uint tid = sg * 32u + lane;
-  for (uint e = tid; e < uint(S * D); e += 32u * NSG) {
-    const uint s_ = e / uint(D);
-    const uint d_ = e % uint(D);
-    const size_t o = (size_t(bb) * S + s_) * 3 * HV * D + size_t(hv) * D + d_;
-    tape[o] = tq[e];
-    tape[o + size_t(HV) * D] = tk[e];
-    tape[o + 2 * size_t(HV) * D] = tv[e];
-  }
-  if (tid < uint(S)) {
-    const size_t o = ((size_t(bb) * S + tid) * HV + hv) * 2;
-    tape_gb[o] = tg_g[tid];
-    tape_gb[o + 1] = tg_beta[tid];
-  }
-}
+            {
+              // Deferred state: the per-position recurrence inputs, for the fold.
+              const uint tid = sg * 32u + lane;
+              for (uint e = tid; e < uint(S * D); e += 32u * NSG) {
+                const uint s_ = e / uint(D);
+                const uint d_ = e % uint(D);
+                const size_t o = (size_t(bb) * S + s_) * 3 * HV * D + size_t(hv) * D + d_;
+                tape[o] = tq[e];
+                tape[o + size_t(HV) * D] = tk[e];
+                tape[o + 2 * size_t(HV) * D] = tv[e];
+              }
+              if (tid < uint(S)) {
+                const size_t o = ((size_t(bb) * S + tid) * HV + hv) * 2;
+                tape_gb[o] = tg_g[tid];
+                tape_gb[o + 1] = tg_beta[tid];
+              }
+            }
 
-"""
+            """
 		out = out.replacingOccurrences(of: anchor, with: tape + anchor)
 		return out
 	}
@@ -407,50 +409,50 @@ enum Qwen4ExpGDNDeferred {
 		guard source.components(separatedBy: anchor).count == 2 else { return nil }
 		let row = packed ? "sg * RPS + uint(r)" : "sg + NSG * uint(r)"
 		let replayLoop = """
-// Fused previous-round prefix replay in registers (eliminates
-// standalone fold DRAM write + reload on partial-acceptance rounds).
-for (int ps = 0; ps < PREV_KEEP; ++ps) {
-  const float g_v = prev_gb[(size_t(ps) * HV + hv) * 2];
-  const float beta_v = prev_gb[(size_t(ps) * HV + hv) * 2 + 1];
-  const device T* k_ = prev_tape + ((size_t(ps) * 3 + 1) * HV + hv) * D;
-  const device T* v_ = prev_tape + ((size_t(ps) * 3 + 2) * HV + hv) * D;
-  const device T* keys = k_ + 4 * dk_idx;
-  T k_reg[4];
-  if ((reinterpret_cast<ulong>(keys) & 7ul) == 0) {
-    const metal::vec<T, 4> kv = *(const device metal::vec<T, 4>*)keys;
-    for (int i = 0; i < 4; ++i) k_reg[i] = kv[i];
-  } else {
-    for (int i = 0; i < 4; ++i) k_reg[i] = keys[i];
-  }
-  float kv_mem[RPS];
-  for (int r = 0; r < RPS; ++r) {
-    kv_mem[r] = 0.0f;
-    {
-      #pragma clang fp reassociate(off)
-      #pragma clang fp contract(off)
-      float kv_compensation = 0.0f;
-      for (int i = 0; i < n_per_t; ++i) {
-        state[r][i] = state[r][i] * g_v;
-        auto product = state[r][i] * k_reg[i];
-        auto corrected = product - kv_compensation;
-        auto next_sum = kv_mem[r] + corrected;
-        kv_compensation = (next_sum - kv_mem[r]) - corrected;
-        kv_mem[r] = next_sum;
-      }
-    }
-  }
-  for (int r = 0; r < RPS; ++r) {
-    kv_mem[r] = simd_sum(kv_mem[r]);
-  }
-  for (int r = 0; r < RPS; ++r) {
-    const uint dv_idx = \(row);
-    auto delta = (v_[dv_idx] - kv_mem[r]) * beta_v;
-    for (int i = 0; i < n_per_t; ++i) {
-      state[r][i] = state[r][i] + k_reg[i] * delta;
-    }
-  }
-}
-"""
+            // Fused previous-round prefix replay in registers (eliminates
+            // standalone fold DRAM write + reload on partial-acceptance rounds).
+            for (int ps = 0; ps < PREV_KEEP; ++ps) {
+              const float g_v = prev_gb[(size_t(ps) * HV + hv) * 2];
+              const float beta_v = prev_gb[(size_t(ps) * HV + hv) * 2 + 1];
+              const device T* k_ = prev_tape + ((size_t(ps) * 3 + 1) * HV + hv) * D;
+              const device T* v_ = prev_tape + ((size_t(ps) * 3 + 2) * HV + hv) * D;
+              const device T* keys = k_ + 4 * dk_idx;
+              T k_reg[4];
+              if ((reinterpret_cast<ulong>(keys) & 7ul) == 0) {
+                const metal::vec<T, 4> kv = *(const device metal::vec<T, 4>*)keys;
+                for (int i = 0; i < 4; ++i) k_reg[i] = kv[i];
+              } else {
+                for (int i = 0; i < 4; ++i) k_reg[i] = keys[i];
+              }
+              float kv_mem[RPS];
+              for (int r = 0; r < RPS; ++r) {
+                kv_mem[r] = 0.0f;
+                {
+                  #pragma clang fp reassociate(off)
+                  #pragma clang fp contract(off)
+                  float kv_compensation = 0.0f;
+                  for (int i = 0; i < n_per_t; ++i) {
+                    state[r][i] = state[r][i] * g_v;
+                    auto product = state[r][i] * k_reg[i];
+                    auto corrected = product - kv_compensation;
+                    auto next_sum = kv_mem[r] + corrected;
+                    kv_compensation = (next_sum - kv_mem[r]) - corrected;
+                    kv_mem[r] = next_sum;
+                  }
+                }
+              }
+              for (int r = 0; r < RPS; ++r) {
+                kv_mem[r] = simd_sum(kv_mem[r]);
+              }
+              for (int r = 0; r < RPS; ++r) {
+                const uint dv_idx = \(row);
+                auto delta = (v_[dv_idx] - kv_mem[r]) * beta_v;
+                for (int i = 0; i < n_per_t; ++i) {
+                  state[r][i] = state[r][i] + k_reg[i] * delta;
+                }
+              }
+            }
+            """
 		return source.replacingOccurrences(of: anchor, with: replayLoop + "\n" + anchor)
 	}
 
@@ -614,62 +616,62 @@ for (int ps = 0; ps < PREV_KEEP; ++ps) {
 		inputNames: ["base", "tape", "gb"],
 		outputNames: ["o"],
 		source: """
-constexpr int D = 128;
-constexpr int n_per_t = D / 32;
-constexpr uint NSG = uint(D / RPS);
-const uint lane = thread_index_in_simdgroup;
-const uint sg = simdgroup_index_in_threadgroup;
-const uint hv = threadgroup_position_in_grid.z;
-const uint dk_idx = lane;
-float state[RPS][n_per_t];
-for (int r = 0; r < RPS; ++r) {
-  const uint dv_row = sg + NSG * uint(r);
-  for (int i = 0; i < n_per_t; ++i) {
-    state[r][i] = base[(size_t(hv) * D + dv_row) * D + n_per_t * dk_idx + i];
-  }
-}
-for (int s = 0; s < KEEP; ++s) {
-  const float g_v = gb[(size_t(s) * HV + hv) * 2];
-  const float beta_v = gb[(size_t(s) * HV + hv) * 2 + 1];
-  const device T* k_ = tape + ((size_t(s) * 3 + 1) * HV + hv) * D;
-  const device T* v_ = tape + ((size_t(s) * 3 + 2) * HV + hv) * D;
-  float kv_mem[RPS];
-  for (int r = 0; r < RPS; ++r) {
-    kv_mem[r] = 0.0f;
-    {
-      #pragma clang fp reassociate(off)
-      #pragma clang fp contract(off)
-      float kv_compensation = 0.0f;
-      for (int i = 0; i < n_per_t; ++i) {
-        auto s_idx = n_per_t * dk_idx + i;
-        state[r][i] = state[r][i] * g_v;
-        auto product = state[r][i] * k_[s_idx];
-        auto corrected = product - kv_compensation;
-        auto next_sum = kv_mem[r] + corrected;
-        kv_compensation = (next_sum - kv_mem[r]) - corrected;
-        kv_mem[r] = next_sum;
-      }
-    }
-  }
-  for (int r = 0; r < RPS; ++r) {
-    kv_mem[r] = simd_sum(kv_mem[r]);
-  }
-  for (int r = 0; r < RPS; ++r) {
-    const uint dv_idx = sg + NSG * uint(r);
-    auto delta = (v_[dv_idx] - kv_mem[r]) * beta_v;
-    for (int i = 0; i < n_per_t; ++i) {
-      auto s_idx = n_per_t * dk_idx + i;
-      state[r][i] = state[r][i] + k_[s_idx] * delta;
-    }
-  }
-}
-for (int r = 0; r < RPS; ++r) {
-  const uint dv_row = sg + NSG * uint(r);
-  for (int i = 0; i < n_per_t; ++i) {
-    o[(size_t(hv) * D + dv_row) * D + n_per_t * dk_idx + i] = state[r][i];
-  }
-}
-""",
+            constexpr int D = 128;
+            constexpr int n_per_t = D / 32;
+            constexpr uint NSG = uint(D / RPS);
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint hv = threadgroup_position_in_grid.z;
+            const uint dk_idx = lane;
+            float state[RPS][n_per_t];
+            for (int r = 0; r < RPS; ++r) {
+              const uint dv_row = sg + NSG * uint(r);
+              for (int i = 0; i < n_per_t; ++i) {
+                state[r][i] = base[(size_t(hv) * D + dv_row) * D + n_per_t * dk_idx + i];
+              }
+            }
+            for (int s = 0; s < KEEP; ++s) {
+              const float g_v = gb[(size_t(s) * HV + hv) * 2];
+              const float beta_v = gb[(size_t(s) * HV + hv) * 2 + 1];
+              const device T* k_ = tape + ((size_t(s) * 3 + 1) * HV + hv) * D;
+              const device T* v_ = tape + ((size_t(s) * 3 + 2) * HV + hv) * D;
+              float kv_mem[RPS];
+              for (int r = 0; r < RPS; ++r) {
+                kv_mem[r] = 0.0f;
+                {
+                  #pragma clang fp reassociate(off)
+                  #pragma clang fp contract(off)
+                  float kv_compensation = 0.0f;
+                  for (int i = 0; i < n_per_t; ++i) {
+                    auto s_idx = n_per_t * dk_idx + i;
+                    state[r][i] = state[r][i] * g_v;
+                    auto product = state[r][i] * k_[s_idx];
+                    auto corrected = product - kv_compensation;
+                    auto next_sum = kv_mem[r] + corrected;
+                    kv_compensation = (next_sum - kv_mem[r]) - corrected;
+                    kv_mem[r] = next_sum;
+                  }
+                }
+              }
+              for (int r = 0; r < RPS; ++r) {
+                kv_mem[r] = simd_sum(kv_mem[r]);
+              }
+              for (int r = 0; r < RPS; ++r) {
+                const uint dv_idx = sg + NSG * uint(r);
+                auto delta = (v_[dv_idx] - kv_mem[r]) * beta_v;
+                for (int i = 0; i < n_per_t; ++i) {
+                  auto s_idx = n_per_t * dk_idx + i;
+                  state[r][i] = state[r][i] + k_[s_idx] * delta;
+                }
+              }
+            }
+            for (int r = 0; r < RPS; ++r) {
+              const uint dv_row = sg + NSG * uint(r);
+              for (int i = 0; i < n_per_t; ++i) {
+                o[(size_t(hv) * D + dv_row) * D + n_per_t * dk_idx + i] = state[r][i];
+              }
+            }
+            """,
 		ensureRowContiguous: true)
 
 	/// Kill: `DARKBLOOM_QWEN4_GDN_FOLD_VEC=0`.
@@ -695,75 +697,75 @@ for (int r = 0; r < RPS; ++r) {
 		inputNames: ["base", "tape", "gb"],
 		outputNames: ["o"],
 		source: """
-constexpr int D = 128;
-constexpr int n_per_t = D / 32;
-constexpr uint NSG = uint(D / RPS);
-const uint lane = thread_index_in_simdgroup;
-const uint sg = simdgroup_index_in_threadgroup;
-const uint hv = threadgroup_position_in_grid.z;
-const uint dk_idx = lane;
-float state[RPS][n_per_t];
-for (int r = 0; r < RPS; ++r) {
-  const uint dv_row = sg + NSG * uint(r);
-  const device float* row = base + (size_t(hv) * D + dv_row) * D + 4 * dk_idx;
-  if ((reinterpret_cast<ulong>(row) & 15ul) == 0) {
-    const float4 sv = *(const device float4*)row;
-    for (int i = 0; i < 4; ++i) state[r][i] = sv[i];
-  } else {
-    for (int i = 0; i < 4; ++i) state[r][i] = row[i];
-  }
-}
-for (int s = 0; s < KEEP; ++s) {
-  const float g_v = gb[(size_t(s) * HV + hv) * 2];
-  const float beta_v = gb[(size_t(s) * HV + hv) * 2 + 1];
-  const device T* k_ = tape + ((size_t(s) * 3 + 1) * HV + hv) * D;
-  const device T* v_ = tape + ((size_t(s) * 3 + 2) * HV + hv) * D;
-  const device T* keys = k_ + 4 * dk_idx;
-  T k_reg[4];
-  if ((reinterpret_cast<ulong>(keys) & 7ul) == 0) {
-    const metal::vec<T, 4> kv = *(const device metal::vec<T, 4>*)keys;
-    for (int i = 0; i < 4; ++i) k_reg[i] = kv[i];
-  } else {
-    for (int i = 0; i < 4; ++i) k_reg[i] = keys[i];
-  }
-  float kv_mem[RPS];
-  for (int r = 0; r < RPS; ++r) {
-    kv_mem[r] = 0.0f;
-    {
-      #pragma clang fp reassociate(off)
-      #pragma clang fp contract(off)
-      float kv_compensation = 0.0f;
-      for (int i = 0; i < n_per_t; ++i) {
-        state[r][i] = state[r][i] * g_v;
-        auto product = state[r][i] * k_reg[i];
-        auto corrected = product - kv_compensation;
-        auto next_sum = kv_mem[r] + corrected;
-        kv_compensation = (next_sum - kv_mem[r]) - corrected;
-        kv_mem[r] = next_sum;
-      }
-    }
-  }
-  for (int r = 0; r < RPS; ++r) {
-    kv_mem[r] = simd_sum(kv_mem[r]);
-  }
-  for (int r = 0; r < RPS; ++r) {
-    const uint dv_idx = sg + NSG * uint(r);
-    auto delta = (v_[dv_idx] - kv_mem[r]) * beta_v;
-    for (int i = 0; i < n_per_t; ++i) {
-      state[r][i] = state[r][i] + k_reg[i] * delta;
-    }
-  }
-}
-for (int r = 0; r < RPS; ++r) {
-  const uint dv_row = sg + NSG * uint(r);
-  device float* dst = o + (size_t(hv) * D + dv_row) * D + 4 * dk_idx;
-  if ((reinterpret_cast<ulong>(dst) & 15ul) == 0) {
-    *(device float4*)dst = float4(state[r][0], state[r][1], state[r][2], state[r][3]);
-  } else {
-    for (int i = 0; i < 4; ++i) dst[i] = state[r][i];
-  }
-}
-""",
+            constexpr int D = 128;
+            constexpr int n_per_t = D / 32;
+            constexpr uint NSG = uint(D / RPS);
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint hv = threadgroup_position_in_grid.z;
+            const uint dk_idx = lane;
+            float state[RPS][n_per_t];
+            for (int r = 0; r < RPS; ++r) {
+              const uint dv_row = sg + NSG * uint(r);
+              const device float* row = base + (size_t(hv) * D + dv_row) * D + 4 * dk_idx;
+              if ((reinterpret_cast<ulong>(row) & 15ul) == 0) {
+                const float4 sv = *(const device float4*)row;
+                for (int i = 0; i < 4; ++i) state[r][i] = sv[i];
+              } else {
+                for (int i = 0; i < 4; ++i) state[r][i] = row[i];
+              }
+            }
+            for (int s = 0; s < KEEP; ++s) {
+              const float g_v = gb[(size_t(s) * HV + hv) * 2];
+              const float beta_v = gb[(size_t(s) * HV + hv) * 2 + 1];
+              const device T* k_ = tape + ((size_t(s) * 3 + 1) * HV + hv) * D;
+              const device T* v_ = tape + ((size_t(s) * 3 + 2) * HV + hv) * D;
+              const device T* keys = k_ + 4 * dk_idx;
+              T k_reg[4];
+              if ((reinterpret_cast<ulong>(keys) & 7ul) == 0) {
+                const metal::vec<T, 4> kv = *(const device metal::vec<T, 4>*)keys;
+                for (int i = 0; i < 4; ++i) k_reg[i] = kv[i];
+              } else {
+                for (int i = 0; i < 4; ++i) k_reg[i] = keys[i];
+              }
+              float kv_mem[RPS];
+              for (int r = 0; r < RPS; ++r) {
+                kv_mem[r] = 0.0f;
+                {
+                  #pragma clang fp reassociate(off)
+                  #pragma clang fp contract(off)
+                  float kv_compensation = 0.0f;
+                  for (int i = 0; i < n_per_t; ++i) {
+                    state[r][i] = state[r][i] * g_v;
+                    auto product = state[r][i] * k_reg[i];
+                    auto corrected = product - kv_compensation;
+                    auto next_sum = kv_mem[r] + corrected;
+                    kv_compensation = (next_sum - kv_mem[r]) - corrected;
+                    kv_mem[r] = next_sum;
+                  }
+                }
+              }
+              for (int r = 0; r < RPS; ++r) {
+                kv_mem[r] = simd_sum(kv_mem[r]);
+              }
+              for (int r = 0; r < RPS; ++r) {
+                const uint dv_idx = sg + NSG * uint(r);
+                auto delta = (v_[dv_idx] - kv_mem[r]) * beta_v;
+                for (int i = 0; i < n_per_t; ++i) {
+                  state[r][i] = state[r][i] + k_reg[i] * delta;
+                }
+              }
+            }
+            for (int r = 0; r < RPS; ++r) {
+              const uint dv_row = sg + NSG * uint(r);
+              device float* dst = o + (size_t(hv) * D + dv_row) * D + 4 * dk_idx;
+              if ((reinterpret_cast<ulong>(dst) & 15ul) == 0) {
+                *(device float4*)dst = float4(state[r][0], state[r][1], state[r][2], state[r][3]);
+              } else {
+                for (int i = 0; i < 4; ++i) dst[i] = state[r][i];
+              }
+            }
+            """,
 		ensureRowContiguous: true)
 
 	// MARK: split fold (all cores)
@@ -798,76 +800,76 @@ for (int r = 0; r < RPS; ++r) {
 		inputNames: ["base", "tape", "gb"],
 		outputNames: ["o"],
 		source: """
-constexpr int D = 128;
-constexpr int n_per_t = D / 32;
-constexpr uint NSG = 16u;
-const uint lane = thread_index_in_simdgroup;
-const uint sg = simdgroup_index_in_threadgroup;
-const uint hv = threadgroup_position_in_grid.z / uint(SPLIT);
-const uint part = threadgroup_position_in_grid.z % uint(SPLIT);
-const uint dk_idx = lane;
-float state[RPS][n_per_t];
-for (int r = 0; r < RPS; ++r) {
-  const uint dv_row = part * uint(128 / SPLIT) + sg + NSG * uint(r);
-  const device float* row = base + (size_t(hv) * D + dv_row) * D + 4 * dk_idx;
-  if ((reinterpret_cast<ulong>(row) & 15ul) == 0) {
-    const float4 sv = *(const device float4*)row;
-    for (int i = 0; i < 4; ++i) state[r][i] = sv[i];
-  } else {
-    for (int i = 0; i < 4; ++i) state[r][i] = row[i];
-  }
-}
-for (int s = 0; s < KEEP; ++s) {
-  const float g_v = gb[(size_t(s) * HV + hv) * 2];
-  const float beta_v = gb[(size_t(s) * HV + hv) * 2 + 1];
-  const device T* k_ = tape + ((size_t(s) * 3 + 1) * HV + hv) * D;
-  const device T* v_ = tape + ((size_t(s) * 3 + 2) * HV + hv) * D;
-  const device T* keys = k_ + 4 * dk_idx;
-  T k_reg[4];
-  if ((reinterpret_cast<ulong>(keys) & 7ul) == 0) {
-    const metal::vec<T, 4> kv = *(const device metal::vec<T, 4>*)keys;
-    for (int i = 0; i < 4; ++i) k_reg[i] = kv[i];
-  } else {
-    for (int i = 0; i < 4; ++i) k_reg[i] = keys[i];
-  }
-  float kv_mem[RPS];
-  for (int r = 0; r < RPS; ++r) {
-    kv_mem[r] = 0.0f;
-    {
-      #pragma clang fp reassociate(off)
-      #pragma clang fp contract(off)
-      float kv_compensation = 0.0f;
-      for (int i = 0; i < n_per_t; ++i) {
-        state[r][i] = state[r][i] * g_v;
-        auto product = state[r][i] * k_reg[i];
-        auto corrected = product - kv_compensation;
-        auto next_sum = kv_mem[r] + corrected;
-        kv_compensation = (next_sum - kv_mem[r]) - corrected;
-        kv_mem[r] = next_sum;
-      }
-    }
-  }
-  for (int r = 0; r < RPS; ++r) {
-    kv_mem[r] = simd_sum(kv_mem[r]);
-  }
-  for (int r = 0; r < RPS; ++r) {
-    const uint dv_idx = part * uint(128 / SPLIT) + sg + NSG * uint(r);
-    auto delta = (v_[dv_idx] - kv_mem[r]) * beta_v;
-    for (int i = 0; i < n_per_t; ++i) {
-      state[r][i] = state[r][i] + k_reg[i] * delta;
-    }
-  }
-}
-for (int r = 0; r < RPS; ++r) {
-  const uint dv_row = part * uint(128 / SPLIT) + sg + NSG * uint(r);
-  device float* dst = o + (size_t(hv) * D + dv_row) * D + 4 * dk_idx;
-  if ((reinterpret_cast<ulong>(dst) & 15ul) == 0) {
-    *(device float4*)dst = float4(state[r][0], state[r][1], state[r][2], state[r][3]);
-  } else {
-    for (int i = 0; i < 4; ++i) dst[i] = state[r][i];
-  }
-}
-""",
+            constexpr int D = 128;
+            constexpr int n_per_t = D / 32;
+            constexpr uint NSG = 16u;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint hv = threadgroup_position_in_grid.z / uint(SPLIT);
+            const uint part = threadgroup_position_in_grid.z % uint(SPLIT);
+            const uint dk_idx = lane;
+            float state[RPS][n_per_t];
+            for (int r = 0; r < RPS; ++r) {
+              const uint dv_row = part * uint(128 / SPLIT) + sg + NSG * uint(r);
+              const device float* row = base + (size_t(hv) * D + dv_row) * D + 4 * dk_idx;
+              if ((reinterpret_cast<ulong>(row) & 15ul) == 0) {
+                const float4 sv = *(const device float4*)row;
+                for (int i = 0; i < 4; ++i) state[r][i] = sv[i];
+              } else {
+                for (int i = 0; i < 4; ++i) state[r][i] = row[i];
+              }
+            }
+            for (int s = 0; s < KEEP; ++s) {
+              const float g_v = gb[(size_t(s) * HV + hv) * 2];
+              const float beta_v = gb[(size_t(s) * HV + hv) * 2 + 1];
+              const device T* k_ = tape + ((size_t(s) * 3 + 1) * HV + hv) * D;
+              const device T* v_ = tape + ((size_t(s) * 3 + 2) * HV + hv) * D;
+              const device T* keys = k_ + 4 * dk_idx;
+              T k_reg[4];
+              if ((reinterpret_cast<ulong>(keys) & 7ul) == 0) {
+                const metal::vec<T, 4> kv = *(const device metal::vec<T, 4>*)keys;
+                for (int i = 0; i < 4; ++i) k_reg[i] = kv[i];
+              } else {
+                for (int i = 0; i < 4; ++i) k_reg[i] = keys[i];
+              }
+              float kv_mem[RPS];
+              for (int r = 0; r < RPS; ++r) {
+                kv_mem[r] = 0.0f;
+                {
+                  #pragma clang fp reassociate(off)
+                  #pragma clang fp contract(off)
+                  float kv_compensation = 0.0f;
+                  for (int i = 0; i < n_per_t; ++i) {
+                    state[r][i] = state[r][i] * g_v;
+                    auto product = state[r][i] * k_reg[i];
+                    auto corrected = product - kv_compensation;
+                    auto next_sum = kv_mem[r] + corrected;
+                    kv_compensation = (next_sum - kv_mem[r]) - corrected;
+                    kv_mem[r] = next_sum;
+                  }
+                }
+              }
+              for (int r = 0; r < RPS; ++r) {
+                kv_mem[r] = simd_sum(kv_mem[r]);
+              }
+              for (int r = 0; r < RPS; ++r) {
+                const uint dv_idx = part * uint(128 / SPLIT) + sg + NSG * uint(r);
+                auto delta = (v_[dv_idx] - kv_mem[r]) * beta_v;
+                for (int i = 0; i < n_per_t; ++i) {
+                  state[r][i] = state[r][i] + k_reg[i] * delta;
+                }
+              }
+            }
+            for (int r = 0; r < RPS; ++r) {
+              const uint dv_row = part * uint(128 / SPLIT) + sg + NSG * uint(r);
+              device float* dst = o + (size_t(hv) * D + dv_row) * D + 4 * dk_idx;
+              if ((reinterpret_cast<ulong>(dst) & 15ul) == 0) {
+                *(device float4*)dst = float4(state[r][0], state[r][1], state[r][2], state[r][3]);
+              } else {
+                for (int i = 0; i < 4; ++i) dst[i] = state[r][i];
+              }
+            }
+            """,
 		ensureRowContiguous: true)
 
 	private static func splitFold(
@@ -899,55 +901,55 @@ for (int r = 0; r < RPS; ++r) {
 		name: "qwen4_gdn_replay_quad",
 		inputNames: ["base", "tape", "gb"], outputNames: ["o"],
 		source: """
-constexpr int D = 128;
-using V = vec<T, 4>;
-const uint lane = thread_index_in_simdgroup;
-const uint hv = threadgroup_position_in_grid.z;
-const uint row = (threadgroup_position_in_grid.y * uint(G) + simdgroup_index_in_threadgroup) * 4u;
-const uint at = (hv * D + row) * D + 4u * lane;
-float4 st[4];
-_Pragma("clang loop unroll(full)")
-for (uint r = 0; r < 4; ++r) {
-  const device float* p = base + at + r * D;
-  if ((reinterpret_cast<ulong>(p) & 15ul) == 0) st[r] = *(const device float4*)p;
-  else st[r] = float4(p[0], p[1], p[2], p[3]);
-}
-const device T* key = tape + (HV + hv) * D + 4u * lane;
-const device T* val = tape + (2 * HV + hv) * D + row + (lane & 3u);
+            constexpr int D = 128;
+            using V = vec<T, 4>;
+            const uint lane = thread_index_in_simdgroup;
+            const uint hv = threadgroup_position_in_grid.z;
+            const uint row = (threadgroup_position_in_grid.y * uint(G) + simdgroup_index_in_threadgroup) * 4u;
+            const uint at = (hv * D + row) * D + 4u * lane;
+            float4 st[4];
+            _Pragma("clang loop unroll(full)")
+            for (uint r = 0; r < 4; ++r) {
+              const device float* p = base + at + r * D;
+              if ((reinterpret_cast<ulong>(p) & 15ul) == 0) st[r] = *(const device float4*)p;
+              else st[r] = float4(p[0], p[1], p[2], p[3]);
+            }
+            const device T* key = tape + (HV + hv) * D + 4u * lane;
+            const device T* val = tape + (2 * HV + hv) * D + row + (lane & 3u);
 
-_Pragma("clang loop unroll_count(8)")
-for (uint i = 0; i < uint(KEEP); ++i) {
-  const uint b = (i * HV + hv) * 2u;
-  const float2 gate = float2(gb[b], gb[b + 1u]);
-  const uint off = i * (3 * HV * D);
-  const float4 k = float4(key[off], key[off + 1u], key[off + 2u], key[off + 3u]);
-  const T v = val[off];
+            _Pragma("clang loop unroll_count(8)")
+            for (uint i = 0; i < uint(KEEP); ++i) {
+              const uint b = (i * HV + hv) * 2u;
+              const float2 gate = float2(gb[b], gb[b + 1u]);
+              const uint off = i * (3 * HV * D);
+              const float4 k = float4(key[off], key[off + 1u], key[off + 2u], key[off + 3u]);
+              const T v = val[off];
 
-  float parts[4];
-  _Pragma("clang loop unroll(full)")
-  for (uint r = 0; r < 4; ++r) {
-    #pragma clang fp reassociate(off)
-    #pragma clang fp contract(off)
-    st[r] *= gate.x;
-    const float a = st[r][0] * k.x;
-    const float b1 = st[r][1] * k.y;
-    const float ab = a + b1;
-    const float e1 = (ab - a) - b1;
-    const float c = st[r][2] * k.z - e1;
-    const float abc = ab + c;
-    const float e2 = (abc - ab) - c;
-    parts[r] = abc + (st[r][3] * k.w - e2);
-  }
-  const float total = qwen4_lane_sum<4>(parts, lane);
-  const float correction = (float(v) - total) * gate.y;
-  _Pragma("clang loop unroll(full)")
-  for (uint r = 0; r < 4; ++r)
-    st[r] += k * quad_broadcast(correction, ushort(r));
-}
-_Pragma("clang loop unroll(full)")
-for (uint r = 0; r < 4; ++r)
-  *(device float4*)(o + at + r * D) = st[r];
-""",
+              float parts[4];
+              _Pragma("clang loop unroll(full)")
+              for (uint r = 0; r < 4; ++r) {
+                #pragma clang fp reassociate(off)
+                #pragma clang fp contract(off)
+                st[r] *= gate.x;
+                const float a = st[r][0] * k.x;
+                const float b1 = st[r][1] * k.y;
+                const float ab = a + b1;
+                const float e1 = (ab - a) - b1;
+                const float c = st[r][2] * k.z - e1;
+                const float abc = ab + c;
+                const float e2 = (abc - ab) - c;
+                parts[r] = abc + (st[r][3] * k.w - e2);
+              }
+              const float total = qwen4_lane_sum<4>(parts, lane);
+              const float correction = (float(v) - total) * gate.y;
+              _Pragma("clang loop unroll(full)")
+              for (uint r = 0; r < 4; ++r)
+                st[r] += k * quad_broadcast(correction, ushort(r));
+            }
+            _Pragma("clang loop unroll(full)")
+            for (uint r = 0; r < 4; ++r)
+              *(device float4*)(o + at + r * D) = st[r];
+            """,
 		header: "using namespace metal;\n" + Qwen4ExpLaneSums.header,
 		ensureRowContiguous: true)
 
@@ -1953,7 +1955,7 @@ extension Qwen35GatedDeltaNet {
 		// wideStep has already checked these groups of eight values against
 		// referenceLaneSums when qualifying this width.
 		if let wideSums, S >= 24, B == 1, Qwen4ExpWideWindow.rows >= 16,
-			let y = Qwen4ExpWideWindow.applyWideQ8(outProj, projectionOutInput, plain: true, sums: wideSums)
+			let y = Qwen4ExpWideWindow.applyWideQ8(outProj, projectionOutInput, plain: true, sums: wideSums, made: fused.outRows)
 		{ return y }
 		return Qwen4ExpAffineQMM.apply(outProj, projectionOutInput, tile: qwen4Tile ? true : nil)
 	}
