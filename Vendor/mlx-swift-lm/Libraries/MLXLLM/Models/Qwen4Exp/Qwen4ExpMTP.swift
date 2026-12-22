@@ -2445,6 +2445,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// Shorter prompt histories stay with the first round.
     static let primeAheadMinimumTokens = 16
     static let longOpening = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_LONG_OPENING")
+    /// From `15b2940f` (akki-rock05): the opening of 128 rows also where the committed copy has left out the same short run twice and comes to
+    /// its third place, which the proposal leaves out as well (`Qwen4ExpMTPContextCopy.repeatedOmission`). Off with 0.
+    static let repeatEdit = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_REPEAT_EDIT")
     static let omitCopyToken = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_OMISSION")
     /// Avoid computing unused head rows on a fresh long copy. Set to 0 for
     /// the eager prime and eager verification folds.
@@ -2617,6 +2620,11 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                     longOpeningReady = true
                 }
             }
+            if !longOpeningReady, Self.repeatEdit, Self.longOpening, Self.wideSeam,
+                width == 128, copy.repeatedOmission(depth: width, margin: Self.wideSeamMargin) != nil
+            {
+                longOpeningReady = true
+            }
             if longOpeningReady || Self.holdAfterPrime, Self.delayWideHead, Self.wideSeam, Self.prefoldSkipsHeadOnCopy,
                 !Self.roundLog, compactsHistory, Self.shortlistSize == nil,
                 Self.resolvedPrefold(
@@ -2743,6 +2751,20 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     nonisolated(unsafe) static var copyTinyOpened = 0
     nonisolated(unsafe) static var copyShortClosed = 0
 
+    /// The first round's drafts when they leave out the run that the copy so far has left out twice. As the long opening: only while no round
+    /// has held or broken a copy, and with a source as `seamSource` takes it.
+    private static func repeatedOpening(
+        _ state: RequestState, _ copy: Qwen4ExpMTPContextCopy, width: Int, prospective: Bool = false
+    ) -> [Int]? {
+        guard width == 128, repeatEdit, longOpening, wideSeam,
+            state.copyWindowsHeld == 0, state.copiedTokensHeld == 0,
+            state.copyWindowsBroken == 0, state.copySpansBroken == 0, state.nonCopyRounds == 0,
+            state.copyPrefixMissCooldown == 0, copy.count == state.committedHostEnd,
+            copy.seamSource(depth: max(width - 1, wideSeamReach), margin: wideSeamMargin) != nil
+        else { return nil }
+        return copy.repeatedOmission(depth: prospective ? width : width - 1, margin: wideSeamMargin)
+    }
+
     /// The round's copy proposal with the head gates
     /// (`Qwen4ExpMTPContextCopy.proposeRound(limit:head:)`); the head is read
     /// at most once per round and the depth policy and the first draft step
@@ -2757,7 +2779,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             return hit.proposal
         }
         let result: (drafts: [Int], short: Bool, tiny: Bool)
-        if Self.omitCopyToken, state.delayedPrime, state.delayedWindows.count == 1,
+        if let edit = Self.repeatedOpening(state, copy, width: limit + 1) {
+            result = (edit, false, false)
+        } else if Self.omitCopyToken, state.delayedPrime, state.delayedWindows.count == 1,
             state.copySpansBroken == 1, state.copyWindowsBroken == 1,
             state.copyBreakCounted, state.copyPrefixMissCooldown == 0,
             state.committedHostEnd == copy.count,
@@ -3063,6 +3087,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 depth: max(width - 1, Self.wideSeamReach), margin: Self.wideSeamMargin),
             seam.prefix(width - 1).elementsEqual(raw)
         { return true }
+        if Self.repeatedOpening(state, copy, width: width, prospective: prospective) != nil { return true }
         if Self.wideWidthPays(state: requestState, width: width) { return false }
         // The short opening replaces the 32-row one wherever the target serves it.
         if width == 32, let opening = CBv2CopiedWide.opening, state.copyWindowsHeld == 0,
@@ -3084,6 +3109,12 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         else { return nil }
         let proposal = gatedCopyProposal(state, copy: copy, limit: depth)
         guard !proposal.short, !proposal.tiny, proposal.drafts.count == depth else { return nil }
+        // Recheck the committed history and the entire proposed continuation.
+        // The driver still checks every token against the stop set, and the
+        // target still verifies the drafts, including the join across the edit.
+        if seamOnly, let edit = Self.repeatedOpening(state, copy, width: depth + 1) {
+            return edit == proposal.drafts ? edit : nil
+        }
         // Admitted by the seam rule alone: the proposal must be that very source.
         if seamOnly {
             guard copy.count == state.committedHostEnd,
@@ -4718,8 +4749,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// In a round that starts from the fold ahead, after the second draft
     /// step was submitted, the first proposal's probability under its scored
     /// rows (computed behind the previous verification) picks the window:
-    /// below 0.6 one draft (the second proposal and its head row are
-    /// dropped), else two: a head round never builds a third draft (`hi` is
+    /// below `secondDraftLine` one draft (the second proposal and its head row
+    /// are dropped), else two: a head round never builds a third draft (`hi` is
     /// infinite). Copied rounds (no gate) keep their planned depth.
     /// `DARKBLOOM_QWEN4_MTP_WIDTH_GATE=0/off/false/no`: every round at its
     /// planned depth. Read once.
@@ -4729,6 +4760,13 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         if let raw, ["0", "off", "false", "no"].contains(raw) { return nil }
         return (0.6, .infinity)
     }()
+
+    /// The probability of the first draft from which a head round keeps a
+    /// second one: 0.45, or `lo` with `CBv2SecondDraftByProbability` off. The
+    /// copy-versus-head line stays at `lo`.
+    static let secondDraftLine: Float =
+        CBv2SecondDraftByProbability.enabled
+        ? CBv2SecondDraftByProbability.line : draftWidthGate?.lo ?? 0.6
 
     /// `DARKBLOOM_QWEN4_MTP_BLIND_ROUND_CAP=0/off/false/no` disables. A head
     /// round whose first proposal has no probability to read (the request's
@@ -4760,16 +4798,16 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         if drafted == 1 {
             guard Self.earlyWidthGateEnabled else { return nil }
             // Nonblocking probe: if the prefolded confidence is already ready
-            // and below `gate.lo`, stop at 1 draft without building/discarding step 2.
+            // and below `secondDraftLine`, stop at 1 draft without building/discarding step 2.
             var ready = false
             guard _mlx_array_is_available(&ready, confidence.ctx) == 0, ready else { return nil }
-            return confidence.item(Float.self) < gate.lo ? 1 : nil
+            return confidence.item(Float.self) < Self.secondDraftLine ? 1 : nil
         }
         // Already submitted: poll, so the GPU does not wait on a thread wake-up.
         CBv2ReadbackSpin.spinUntilAvailable([confidence])
         let p = confidence.item(Float.self)
         if p >= gate.hi, planned > 2 { return nil }
-        if p >= gate.lo { return 2 }
+        if p >= Self.secondDraftLine { return 2 }
         // One draft: the second step added one head row past the round's
         // valid history.
         let offset = state.roundValidHistoryOffset

@@ -1247,7 +1247,7 @@ private struct PromptDelta {
             if mrEnabled {
                 for (tag, keepZero, tgY) in [
                     ("mr2-k0-tg4", true, 4),
-                    ("mr2-n0-tg4", false, 4),
+                    (t == 256 ? "mr2-n0-tg2" : "mr2-n0-tg4", false, t == 256 ? 2 : 4),
                     ("mr2-n0-tg8", false, 8),
                 ] {
                     candidates.append((tag, {
@@ -1264,7 +1264,7 @@ private struct PromptDelta {
             }
             // Share four iterations of the loop body, with a single row
             // per lane. Test after the alternatives that share K and Q.
-            if ilpEnabled, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_PROMPT_ILP4") {
+            if ilpEnabled {
                 candidates.append(("ilp4-n0-tg4", {
                     stripKernel.prepare(
                         template: [("T", DType.bfloat16), ("STEPS", t), ("KEEP_ZERO", false)],
@@ -1273,7 +1273,7 @@ private struct PromptDelta {
                         outputDTypes: [.bfloat16, .float32])
                 }))
             }
-            if preferTwoRows, t == 256, let i = candidates.firstIndex(where: { $0.0 == "mr2-n0-tg4" }) {
+            if preferTwoRows, t == 256, let i = candidates.firstIndex(where: { $0.0 == "mr2-n0-tg2" }) {
                 let last = candidates.remove(at: i)
                 candidates.append(last)
             }
@@ -1296,7 +1296,7 @@ private struct PromptDelta {
                             }
                         }
                         let pinned = (lanes == "ilp-n0-tg32" && tg32Mode == "1")
-                            || (preferTwoRows && t == 256 && lanes == "mr2-n0-tg4" && tg32Mode != "1")
+                            || (preferTwoRows && t == 256 && lanes == "mr2-n0-tg2" && tg32Mode != "1")
                         if pinned {
                             let msg = "T=\(t) lanes=\(lanes) bit-exact, pinned over \(prior)"
                             FileHandle.standardError.write(Data("[qwen4-gdn-prompt-xor] \(msg)\n".utf8))
@@ -1411,10 +1411,17 @@ private struct PromptDelta {
         static_assert(STEPS == 256 || STEPS == 512, "prompt geometry");
         static_assert(R == 2 || R == 4, "rows per lane");
         const uint lane = thread_index_in_simdgroup;
-        const uint hv = thread_position_in_grid.z;
-        const uint lr = lane & 7u;
+        // Within each pair of height groups the same two SIMD groups
+        // still share a head. XOR is self-inverse at each fixed y.
+        const uint hv = thread_position_in_grid.z ^
+            (STEPS == 256 ? (thread_position_in_grid.y >> 1u) : 0u);
+        // Transpose the four independent row groups in the SIMD group.
+        // The three XOR distances scale by four, preserving each pair.
+        constexpr bool columns = STEPS == 256 && R == 2;
+        constexpr ushort step = columns ? 4 : 1;
+        const uint lr = columns ? (lane >> 2u) : (lane & 7u);
         const uint d = lr * 16u;
-        const uint row0 = hv * 128u + (thread_position_in_grid.y * 4u + (lane >> 3)) * R;
+        const uint row0 = hv * 128u + (thread_position_in_grid.y * 4u + (columns ? (lane & 3u) : (lane >> 3u))) * R;
         const uint qk = (hv >> 1) * 128u + d;
         float4 s[R][4];
         float pending[R];
@@ -1431,8 +1438,13 @@ private struct PromptDelta {
             const float gt = g[t * 32u + hv];
             const float bt = beta[t * 32u + hv];
             float vt[R];
-            #pragma clang loop unroll(full)
-            for (int r = 0; r < R; ++r) vt[r] = float(v[t * 4096u + row0 + r]);
+            if constexpr (columns) {
+                const float2 val = float2(*(const device vec<T,2>*)(v + t * 4096u + row0));
+                vt[0] = val.x; vt[1] = val.y;
+            } else {
+                #pragma clang loop unroll(full)
+                for (int r = 0; r < R; ++r) vt[r] = float(v[t * 4096u + row0 + r]);
+            }
             const uint4 kr0 = *(const device uint4*)(k + off);
             const uint4 kr1 = *(const device uint4*)(k + off + 8);
             const uint4 qr0 = *(const device uint4*)(q + off);
@@ -1455,14 +1467,18 @@ private struct PromptDelta {
             for (ushort m = 1; m < 8; m *= 2) {
                 #pragma clang loop unroll(full)
                 for (int r = 0; r < R; ++r) {
-                    mem[r] += simd_shuffle_xor(mem[r], m);
-                    pending[r] += simd_shuffle_xor(pending[r], m);
+                    mem[r] += simd_shuffle_xor(mem[r], ushort(m * step));
+                    pending[r] += simd_shuffle_xor(pending[r], ushort(m * step));
                 }
+            }
+            if constexpr (columns) {
+                if (t != 0 && lr == 0)
+                    *(device vec<T,2>*)(y + (t-1)*4096u + row0) = vec<T,2>(T(pending[0]),T(pending[1]));
             }
             #pragma clang loop unroll(full)
             for (int r = 0; r < R; ++r) {
                 const float delta = (vt[r] - mem[r]) * bt;
-                if (t != 0 && lr == 0) y[(t - 1) * 4096u + row0 + r] = T(pending[r]);
+                if (!columns && t != 0 && lr == 0) y[(t - 1) * 4096u + row0 + r] = T(pending[r]);
                 pending[r] = qwen4_update_dot4x4_ilp(
                     s[r][0], s[r][1], s[r][2], s[r][3], kf0, kf1, kf2, kf3,
                     qf0, qf1, qf2, qf3, delta);
@@ -1471,9 +1487,9 @@ private struct PromptDelta {
         #pragma clang loop unroll(full)
         for (int r = 0; r < R; ++r) {
             float p = pending[r];
-            p += simd_shuffle_xor(p, 1);
-            p += simd_shuffle_xor(p, 2);
-            p += simd_shuffle_xor(p, 4);
+            p += simd_shuffle_xor(p, ushort(1 * step));
+            p += simd_shuffle_xor(p, ushort(2 * step));
+            p += simd_shuffle_xor(p, ushort(4 * step));
             if (lr == 0) y[(STEPS - 1) * 4096u + row0 + r] = T(p);
             const uint base = (row0 + r) * 128u + d;
             #pragma clang loop unroll(full)
