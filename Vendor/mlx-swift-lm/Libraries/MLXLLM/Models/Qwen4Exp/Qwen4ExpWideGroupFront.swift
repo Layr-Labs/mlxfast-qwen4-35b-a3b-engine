@@ -440,7 +440,10 @@ enum Qwen4ExpWideGroupFront {
         guard enabled, rows % 4 == 0, (16 ... 128).contains(rows),
             let routerKernel, let base = Qwen4ExpExpertFront.wideGroupedHeader()
         else { return nil }
-        let header = base + "\n" + Qwen4ExpLaneSums.header + "\n" + packetHeader
+        let pairedWide = vectorPairs && !tiledRows && !fraction && (rows == 24 || rows == 32 || rows == 104 || rows == 128)
+        let vectors = pairedWide ? "#define GF_WORDS 1\n" : ""
+        let prefetch = pairedWide && rows == 104 ? "#define GF_BOTH_WORDS 1\n" : ""
+        let header = vectors + prefetch + base + "\n" + Qwen4ExpLaneSums.header + "\n" + packetHeader
         let tall = rows > 32
         // Assign adjacent gate/up row pairs to independent SIMD groups.
         // Keep the job loop for long windows: there are no empty tail packets
@@ -539,11 +542,19 @@ enum Qwen4ExpWideGroupFront {
             } else {
                 packedHeader = header.replacingOccurrences(of: scalar, with: pair)
             }
+            // Neighbouring packets of the same expert can share the
+            // same weight lines. Transpose two packets and two half-tiles.
+            var pairText = projText
+            if rows == 128, vectorPairs, vectorShape?.sg == 32, vectorShape?.jobs == 128 {
+                pairText = pairText.replacingOccurrences(
+                    of: "p * 256u + v * uint(SG) + simdgroup_index_in_threadgroup",
+                    with: "((p & ~1u) + simdgroup_index_in_threadgroup / 16u) * 256u + v * 32u + (p & 1u) * 16u + simdgroup_index_in_threadgroup % 16u")
+            }
             let grouped = MLXFast.metalKernel(
                 name: "qwen4_wide_group_front_pair_coeff_" + (fraction ? "fraction_" : "") + (tiledRows ? "four_rows" : (vectorPairs ? "vector" : (compact ? "compact" : "tiled"))),
                 inputNames: ["xs", "sums", "w_r", "s_r", "b_r", "jobs", "slots", "job_count"]
                     + (fraction ? ["raw", "outside"] : []),
-                outputNames: ["yr"], source: projText,
+                outputNames: ["yr"], source: pairText,
                 header: (fraction ? "#define GF_FRAC 1\n" : "")
                     + (tiledRows ? "#define GF_FOUR_ROWS 1\n" : "") + packedHeader,
                 ensureRowContiguous: true)
@@ -978,7 +989,7 @@ enum Qwen4ExpWideGroupFront {
         }
         // A layout alone can miss its cutoff even when the combination
         // wins. Compare the full projection with whichever path is active.
-        if wins, (rows == 24 || rows == 104 || rows == 128), let pair = l.paired, rowTilesFraction,
+        if wins, rows == 104 || rows == 128, let pair = l.paired, rowTilesFraction,
             Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_FOUR_ROWS"),
             Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_FRACTION"),
             let alt = launches(rows: rows, shared: shared, packetBand: l.packetBand,
@@ -1170,9 +1181,11 @@ enum Qwen4ExpWideGroupFront {
                 }
             }
             var tags = ["cut \(bestCut.least)/\(bestCut.split)"]
-            // Race unified tile32+tile16 at NT=64, then 32, + 4-SG finishKernel against separate tile32/tile16 NT=32
+            // Shape and tile count matter together. Each width runs its own
+            // comparison of the complete front including routing and repair.
             for nt in [64, 32] {
-                guard let uniPlan = Qwen4ExpAccelFront.makePlan(rows: rows, tables: tables, cut: bestCut, unified64: true, columns: nt)
+                guard let uniPlan = Qwen4ExpAccelFront.makePlan(
+                    rows: rows, tables: tables, cut: bestCut, unified64: true, panelWidth: nt)
                 else { continue }
                 var trial = best
                 trial.accel = uniPlan
@@ -1191,7 +1204,7 @@ enum Qwen4ExpWideGroupFront {
                     var lastU: MLXArray?, callsU = 0
                     let uniWon = (try? Qwen4ExpKernelChoice.preferAlternative(
                         "routed front unified nt\(nt) \(rows)", outputs: 5,
-                        timeGraphConstruction: false, trials: 16, cutoff: nt == 64 ? 1.0 : 0.99  // 64: the faster form in 16 races of 16, by 0.1 to 2.2 %
+                        timeGraphConstruction: false, trials: 16, cutoff: 0.99
                     ) { alt, i in
                         var a = cases[(callsU / 6 * 3 + i) % cases.count]
                         callsU += 1
@@ -1605,24 +1618,58 @@ enum Qwen4ExpWideGroupFront {
             _Pragma("clang loop unroll(full)")
             for (uint a = 0; a < 4u; ++a) {
               const uint row = base + (a & 1u) + (a >> 1) * N;
+              #if defined(GF_WORDS)
+              pw[a] = uint2(*(const device uint2*)(
+              #else
               pw[a] = uint2(*(const device packed_uint2*)(
+              #endif
                   w_r + uint(row) * 256u + (k >> 3) + lane * 2u));
             }
             #endif
             _Pragma("clang loop unroll(full)")
             for (uint j = 0; j < uint(C); ++j)
               sum[j] = sums[(sl[j] >> 3u) * 128u + (k >> 4) + lane];
+            // Two words from each aligned activation. Keep both in
+            // registers on the shorter grid, maintaining dot-product order.
+            #if defined(GF_BOTH_WORDS)
+            float4 xv0[2][C], xv1[2][C];
+            _Pragma("clang loop unroll(full)")
+            for (uint widx = 0u; widx < 2u; ++widx) {
+              _Pragma("clang loop unroll(full)")
+              for (uint j = 0; j < uint(C); ++j) {
+                const uint bx = uint(sl[j] >> 3u) * K + k + lane * 16u + widx * 8u;
+                const uint4 codeX = *(const device uint4*)(xs + bx);
+                xv0[widx][j] = float4(as_type<vec<T, 4>>(codeX.xy));
+                xv1[widx][j] = float4(as_type<vec<T, 4>>(codeX.zw));
+              }
+            }
+            _Pragma("clang loop unroll(full)")
+            for (uint a = 0; a < 4u; ++a) {
+              _Pragma("clang loop unroll(full)")
+              for (uint widx = 0u; widx < 2u; ++widx) {
+                thread const float4* x0 = xv0[widx];
+                thread const float4* x1 = xv1[widx];
+            #else
             _Pragma("clang loop unroll(full)")
             for (uint widx = 0u; widx < 2u; ++widx) {
               float4 xv0[C], xv1[C];
               _Pragma("clang loop unroll(full)")
               for (uint j = 0; j < uint(C); ++j) {
                 const uint bx = uint(sl[j] >> 3u) * K + k + lane * 16u + widx * 8u;
+                #if defined(GF_WORDS)
+                const uint4 codeX = *(const device uint4*)(xs + bx);
+                xv0[j] = float4(as_type<vec<T, 4>>(codeX.xy));
+                xv1[j] = float4(as_type<vec<T, 4>>(codeX.zw));
+                #else
                 xv0[j] = float4(as_type<vec<T, 4>>(ushort4(*(const device packed_ushort4*)(xs + bx))));
                 xv1[j] = float4(as_type<vec<T, 4>>(ushort4(*(const device packed_ushort4*)(xs + bx + 4u))));
+                #endif
               }
               _Pragma("clang loop unroll(full)")
               for (uint a = 0; a < 4u; ++a) {
+                thread const float4* x0 = xv0;
+                thread const float4* x1 = xv1;
+            #endif
                 const uint w = pw[a][widx];
                 float4 wd0, wd1;
                 if constexpr (FRACTION) {
@@ -1640,8 +1687,8 @@ enum Qwen4ExpWideGroupFront {
                 }
                 _Pragma("clang loop unroll(full)")
                 for (uint j = 0; j < uint(C); ++j) {
-                  q[4u * j + a] += (xv0[j].x * wd0.x + xv0[j].y * wd0.y + xv0[j].z * wd0.z + xv0[j].w * wd0.w);
-                  q[4u * j + a] += (xv1[j].x * wd1.x + xv1[j].y * wd1.y + xv1[j].z * wd1.z + xv1[j].w * wd1.w);
+                  q[4u * j + a] += (x0[j].x * wd0.x + x0[j].y * wd0.y + x0[j].z * wd0.z + x0[j].w * wd0.w);
+                  q[4u * j + a] += (x1[j].x * wd1.x + x1[j].y * wd1.y + x1[j].z * wd1.z + x1[j].w * wd1.w);
                 }
               }
             }

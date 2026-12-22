@@ -1483,8 +1483,6 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
     /// The panel launch that serves, once more with its threadgroups in one line, tiles first, when that wins on the route shaped like a prompt's.
     /// `DARKBLOOM_QWEN4_PFMOE_TILES_FIRST=0`: the strips stay.
     private static let tilesFirstEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_TILES_FIRST")
-    /// The same line with two neighbouring output blocks of each tile in turn, when that wins a race. `DARKBLOOM_QWEN4_PFMOE_TILE_PAIRS=0`: no.
-    private static let tilePairsEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_TILE_PAIRS")
     // As in 89f2fb2b, keep the unit-stride gate/up grid once verified.
     // The second (two-column) traversal must still win on its own.
     private static let holdRow = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_TILES_FIRST_EVEN")
@@ -1618,7 +1616,6 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
             var row = winner
             row.tilesFirst = true
             let current = try compete(winner, row)
-            guard tilePairsEnabled else { return current }
             var paired = row
             paired.tilePairs = true
             return (try? withError { try compete(current, paired) }) ?? current
