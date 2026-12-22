@@ -19,6 +19,10 @@ enum Qwen4ExpAccelTail {
     typealias Launch = MLXFast.MLXFastKernel.Launch
 
     static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_TAIL_ACCEL")
+    static let tilesFirst = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_TAIL_TILES_FIRST")
+    /// From `fe3935ed` (akki-rock05): the rows pass tests a packet slot's exponents once, instead of each of the packets' 32 strips by itself.
+    /// `DARKBLOOM_QWEN4_WIDE_TAIL_SLOT_TEST=0`: the strips do.
+    private static let slotTest = "#define SLOT_TEST \(Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_TAIL_SLOT_TEST") ? 1 : 0)\n"
 
     /// The rounding of the activations is held against centered codes (at most 8 instead of 15): 8 times its signed sum goes into the
     /// result. Fewer values have to be computed again. `DARKBLOOM_QWEN4_WIDE_TAIL_CENTER=0`: the codes as stored.
@@ -134,13 +138,13 @@ enum Qwen4ExpAccelTail {
         func callAsFunction(_ xr: MLXArray, _ w: MLXArray, _ sb: MLXArray, scores: MLXArray, _ r: Qwen4ExpAccelFront.Routed) -> MLXArray? {
             guard let code = tables.lookup(w, sb) else { return nil }
             let v = prep([xr, r.place])
-            guard v.count == 2 else { return nil }
+            guard v.count == 3 else { return nil }
             Qwen4ExpServedLog.note(.tail, "matrix units and packets", (512, 2048, rows))
             return main(v + [w, sb, code, scores, xr, r.all[1]] + r.left + [r.tiles32, r.tiles16, r.count]).first
         }
     }
 
-    static func makePlan(rows w: Int, tables: Tables) -> Plan? {
+    static func makePlan(rows w: Int, tables: Tables, tilesFirst: Bool = false) -> Plan? {
         guard enabled, Qwen4ExpAccelFront.widths.contains(w), let mainKernel else { return nil }
         let s = 8 * w
         let threads = interleave ? 128 : 64
@@ -148,11 +152,12 @@ enum Qwen4ExpAccelTail {
             rows: w,
             prep: rowsKernel.prepare(
                 grid: (32 * s, 1, 1), threadGroup: (128, 1, 1),
-                outputShapes: [[s + 32, 512], [s + 32, 8, 4]], outputDTypes: [.bfloat16, .float32]),
+                outputShapes: [[s + 32, 512], [s + 32, 8, 4], [s]], outputDTypes: [.bfloat16, .float32, .uint32]),
             // One threadgroup for each piece of work: at most (S + 3 * 256) / 4 packets of 16 pieces, and a tile has no more
             // than the packets of its rows would.
             main: mainKernel.prepare(
-                template: [("VEC", tables.columnsPerLane)], grid: (threads * 4 * (s + 768), 1, 1), threadGroup: (threads, 1, 1),
+                template: [("VEC", tables.columnsPerLane), ("TILES_FIRST", tilesFirst ? 1 : 0)],
+                grid: (threads * 4 * (s + 768), 1, 1), threadGroup: (threads, 1, 1),
                 outputShapes: [[s, 2048]], outputDTypes: [.bfloat16]),
             tables: tables)
     }
@@ -161,7 +166,7 @@ enum Qwen4ExpAccelTail {
 
     /// The packets' own header first: the redo and the packets use its functions.
     private static let header: String? = Qwen4ExpExpertTail.wideGroupedHeader(sb20i: false).map {
-        $0 + "\n#define GT_FORM 1\n" + Qwen4ExpWideGroupTail.groupHeader + "\n#define GT_ROTATE 1\n"
+        $0 + "\n" + slotTest + "#define GT_FORM 1\n" + Qwen4ExpWideGroupTail.groupHeader + "\n#define GT_ROTATE 1\n"
             + Qwen4ExpWideGroupTail.splitPacketHeader + "\n" + (interleave ? "#define QWEN4_TAIL_INTERLEAVE 1\n" : "") + own + "\n"
     }
     static let own = """
@@ -336,6 +341,19 @@ enum Qwen4ExpAccelTail {
         // One slot per SIMD group, 16 columns a lane (one lane of the packets), four lanes to a 64-column group. Slots on a tile are written at their place.
         const uint slot = threadgroup_position_in_grid.x * 4u + simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
         const uint pl = place[slot];
+        #if SLOT_TEST
+        // The packets' test over all 512 entries of a slot; this SIMD group has the whole slot.
+        if ((pl >> 31) == 0u) {
+          const device ushort4* p = (const device ushort4*)(xr + slot * 512u + lane * 16u);
+          ushort4 largest = ushort4(0);
+          _Pragma("clang loop unroll(full)")
+          for (uint k = 0; k < 4u; ++k) largest = max(largest, ushort4((p[k] & ushort4(0x7fff)) - ushort4(34u << 7)));
+          const bool bad = simd_any(any(largest >= ushort4(202u << 7)));
+          if (lane == 0u) unsafeSlot[slot] = bad ? 1u : 0u;
+          return;
+        }
+        #endif
+        if (lane == 0u) unsafeSlot[slot] = 0u;
         if ((pl >> 31) == 0u) return;
         const uint q = pl & 0xffffu;
         const device bfloat4* src = (const device bfloat4*)(xr + slot * 512u + lane * 16u);
@@ -402,8 +420,8 @@ enum Qwen4ExpAccelTail {
         }
         """
     private static let rowsKernel = MLXFast.metalKernel(
-        name: "qwen4_accel_tail_rows", inputNames: ["xr", "place"], outputNames: ["rounded", "grp"],
-        source: rowsSource, header: "using namespace metal;\n" + rowsHeader + "\n", ensureRowContiguous: true)
+        name: "qwen4_accel_tail_rows", inputNames: ["xr", "place"], outputNames: ["rounded", "grp", "unsafeSlot"],
+        source: rowsSource, header: "using namespace metal;\n" + slotTest + rowsHeader + "\n", ensureRowContiguous: true)
     private static let rowsHeader = """
         #define TAIL_UP16(v) ushort((as_type<uint>(v) + 0xffffu) >> 16)
         """ + "\n#define SIDES \(Qwen4ExpAccelFront.sides)\n#define CENTER \(center)\n"
@@ -424,16 +442,32 @@ enum Qwen4ExpAccelTail {
         // idx is in dispatch order. at indexes the original packet-then-tile list.
         const uint blocks = min(P / 32u, items / 32u);
         const uint i = idx / 64u, j = idx % 64u;
-        const uint at = i < blocks ? (j < 32u ? i * 32u + j : P + i * 32u + j - 32u)
-          : (idx < P + blocks * 32u ? idx - blocks * 32u : idx);
+        uint at;
+        if (TILES_FIRST != 0) {
+          // Tile blocks first, then packet blocks, alternating; remaining tiles, then remaining packets.
+          if (i < blocks) {
+            at = j < 32u ? P + i * 32u + j : i * 32u + (j - 32u);
+          } else {
+            const uint rest = idx - 64u * blocks, remTiles = items - 32u * blocks;
+            at = rest < remTiles ? P + 32u * blocks + rest : 32u * blocks + (rest - remTiles);
+          }
+        } else {
+          at = i < blocks ? (j < 32u ? i * 32u + j : P + i * 32u + j - 32u)
+            : (idx < P + blocks * 32u ? idx - blocks * 32u : idx);
+        }
+        const bool is_pkt = at < P;
+        const uint tat = at - P;
         #else
-        const uint P = count2[0] * 16u, wide = 2u * tile_count[0], ALL = P + (wide + tile_count[1]) * 32u;
+        const uint P = count2[0] * 16u, wide = 2u * tile_count[0], TILES = (wide + tile_count[1]) * 32u, ALL = P + TILES;
         // One threadgroup an item. 4 (8 W + 768) threadgroups cover every route: 256 experts of up to R - 1 <= 15 slots beside the tiles make at most
         // (8 W + 3 * 256) / 4 packets, and a tile has no more items than the packets of its rows.
-        const uint at = threadgroup_position_in_grid.x;
-        if (at >= ALL) return;
+        const uint raw_at = threadgroup_position_in_grid.x;
+        if (raw_at >= ALL) return;
+        const bool is_pkt = (TILES_FIRST != 0) ? (raw_at >= TILES) : (raw_at < P);
+        const uint at = (TILES_FIRST != 0) ? (raw_at >= TILES ? raw_at - TILES : raw_at) : raw_at;
+        const uint tat = (TILES_FIRST != 0) ? raw_at : (raw_at - P);
         #endif
-        if (at < P) {
+        if (is_pkt) {
           // one strip of outputs over up to 64 packets, then the next strip
         #ifdef QWEN4_TAIL_INTERLEAVE
           const uint band = at / 512u, in = at % 512u, size = min(64u, count2[0] - 64u * band), job = 64u * band + in % size, part = in / size;
@@ -445,6 +479,11 @@ enum Qwen4ExpAccelTail {
           const uint2 ps(slots2[2u * job], slots2[2u * job + 1u]);
           const uint sl[4] = {ps.x & 65535u, ps.x >> 16u, ps.y & 65535u, ps.y >> 16u};
           // Codes as FP16 fractions (code * 2^-24, the scale takes 2^24) where the exponents of all activations of the SIMD group allow it, see `splitRoutedSource`.
+          bool odd = false;
+          #if SLOT_TEST
+          _Pragma("clang loop unroll(full)")
+          for (uint j = 0; j < 4u; ++j) if (j < cnt) odd = odd || unsafeSlot[sl[j]] != 0u;
+          #else
           ushort4 largest = ushort4(0);
           _Pragma("clang loop unroll(full)")
           for (uint j = 0; j < 4u; ++j) {
@@ -454,7 +493,9 @@ enum Qwen4ExpAccelTail {
               for (uint k = 0; k < 4u; ++k) largest = max(largest, ushort4((p[k] & ushort4(0x7fff)) - ushort4(34u << 7)));
             }
           }
-          if (!simd_any(any(largest >= ushort4(202u << 7)))) {
+          odd = simd_any(any(largest >= ushort4(202u << 7)));
+          #endif
+          if (!odd) {
         #ifdef QWEN4_TAIL_INTERLEAVE
             if (cnt == 4u) gt_routed_packet<bfloat, 4, 2, 32, true>(xr, w_r, sb_r, scores, sl, cnt, ebase, nb, lane, yp);
             else if (cnt == 3u) gt_routed_packet<bfloat, 3, 2, 32, true>(xr, w_r, sb_r, scores, sl, cnt, ebase, nb, lane, yp);
@@ -481,7 +522,7 @@ enum Qwen4ExpAccelTail {
           }
           return;
         }
-        const uint tile = (at - P) >> 5u, part = (at - P) & 31u, skip = tile < wide ? 16u * (tile & 1u) : 0u;
+        const uint tile = tat >> 5u, part = tat & 31u, skip = tile < wide ? 16u * (tile & 1u) : 0u;
         threadgroup ushort open[1024]; threadgroup atomic_uint tally;
         const device uint2* list = (const device uint2*)(tile < wide ? tiles32 : tiles16);
         const uint2 d = list[tile < wide ? tile >> 1u : tile - wide];           // expert | its first packet << 8, first place | rows << 16
@@ -492,7 +533,7 @@ enum Qwen4ExpAccelTail {
         MLXFast.metalKernel(
             name: interleave ? "qwen4_accel_tail_interleave" : "qwen4_accel_tail_main",
             inputNames: [
-                "rounded", "grp", "w_r", "sb_r", "code", "scores", "xr", "slots", "jobs2", "slots2", "count2",
+                "rounded", "grp", "unsafeSlot", "w_r", "sb_r", "code", "scores", "xr", "slots", "jobs2", "slots2", "count2",
                 "tiles32", "tiles16", "tile_count",
             ],
             outputNames: ["yp"], source: mainSource, header: $0, ensureRowContiguous: true)

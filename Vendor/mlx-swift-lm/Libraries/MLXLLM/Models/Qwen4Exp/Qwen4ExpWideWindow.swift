@@ -774,6 +774,11 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
                 #if defined(HC_DOWN_FRAGMENTS)
                     // Keep the four injection rows on their original four-column path.
                     // The remaining groups consume normalized input without transposing it.
+                    #if defined(HC_SPLIT_INJECTION)
+                    constexpr bool SPLIT_INJECT = true;
+                    #else
+                    constexpr bool SPLIT_INJECT = false;
+                    #endif
                     constexpr uint injectGroups = SPLIT_INJECT ? W/2 : (W+31)/32;
                     const uint group = threadgroup_position_in_grid.y;
                     if (group < injectGroups) {

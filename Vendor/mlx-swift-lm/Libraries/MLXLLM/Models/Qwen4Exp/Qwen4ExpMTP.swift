@@ -3021,7 +3021,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     // For an exact start-of-document repeat with at least two blocks
     // remaining, allow three quarters of a block of evidence. This changes
     // draft length only. The target still verifies every proposed token.
-    private static let prefixOpening = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_PREFIX_OPENING")
+    // Off here: `DARKBLOOM_QWEN4_MTP_PREFIX_OPENING=1` turns it on.
+    private static let prefixOpening = ["1", "on", "true", "yes"].contains(
+        (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PREFIX_OPENING"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
     private static func prefixRun(_ width: Int, usable: Int, beforeCarry: Bool) -> Int? {
         guard prefixOpening, usable >= 2 * width else { return nil }
         return max(Qwen4ExpMTPContextCopy.maximumMatch, width - width / 4) - (beforeCarry ? 1 : 0)

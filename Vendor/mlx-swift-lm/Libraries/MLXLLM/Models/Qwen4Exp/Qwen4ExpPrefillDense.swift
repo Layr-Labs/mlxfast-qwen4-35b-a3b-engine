@@ -133,11 +133,11 @@ enum Qwen4ExpPrefillDense {
             let small = smallInputGroups && kind == .gdnIn && rows <= 8 * sm
             let sg = kind.k == 2048 && !small ? 4 : 2
             if rows % (sm * sg) == 0 {
-                if qsaBandsEnabled, kind == .qsaQ || kind == .qsaO {
+                if qsaBandsEnabled, kind == .qsaO || (kind == .qsaQ && !qsaWideBand) {
                     return directBanded(
                         [x, expanded], template: [
                             ("T", x.dtype), ("K", kind.k), ("N", kind.n),
-                            ("SM", sm), ("SN", 32), ("SG", sg), ("BAND", kind == .qsaQ ? 2 : 4),
+                            ("SM", sm), ("SN", 32), ("SG", sg), ("BAND", kind == .qsaQ ? 2 : (qsaWideBand ? 8 : 4)),
                         ], grid: (32 * sg * (kind.n / 32), rows / (sm * sg), 1),
                         threadGroup: (32 * sg, 1, 1), outputShapes: [[rows, kind.n]],
                         outputDTypes: [x.dtype])[0]
@@ -407,6 +407,8 @@ enum Qwen4ExpPrefillDense {
     // `DARKBLOOM_QWEN4_PREFILL_QSA_BANDS=0` turns it off. Off as well when the tile-index
     // line is not in `directSource`.
     private static let bandAnchor = "const uint gy=threadgroup_position_in_grid.y, gx=threadgroup_position_in_grid.x;"
+    /// The output in bands of 8 tiles, the query in no bands. `DARKBLOOM_QWEN4_PREFILL_QSA_BAND8=0`: bands of 4 and of 2, as before.
+    private static let qsaWideBand = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PREFILL_QSA_BAND8")
     private static let qsaBandsEnabled: Bool = {
         let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PREFILL_QSA_BANDS"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
