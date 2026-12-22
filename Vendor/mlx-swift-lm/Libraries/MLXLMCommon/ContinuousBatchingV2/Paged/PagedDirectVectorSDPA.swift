@@ -102,6 +102,21 @@ enum PagedDirectVectorSDPA {
         sdpa16KMode != "off" && cacheLock.withLock { prework16KVerdicts[dtype] == true }
     }
 
+    /// `DARKBLOOM_QWEN4_SDPA_W3_H1_U1=1` (default off): the fast verify launch at width 3 only
+    /// runs one query head per threadgroup, one key batch per load (H1 U1, twice the groups)
+    /// and finishes its eight output sums with one lane-sum butterfly. Each form (separate
+    /// and fused q/k) serves after its own bit-exact check against the verify launch and a
+    /// held load race against the selected fast launch (16K or not). Other widths, and every
+    /// width when this is unset, keep the stock shape. No new buffers.
+    static let w3H1U1Requested: Bool =
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_SDPA_W3_H1_U1"] == "1"
+        && fastKernelSourceW3 != nil
+    nonisolated(unsafe) private static var w3Verdicts: [String: Bool] = [:]
+
+    static func w3Active(_ dtype: DType, prework: Bool) -> Bool {
+        w3H1U1Requested && cacheLock.withLock { w3Verdicts["\(dtype)/\(prework)"] == true }
+    }
+
     /// The self-check's verdict per dtype (nil: not checked in this process,
     /// and serving never checks on first use).
     nonisolated(unsafe) private static var fastVerdicts: [DType: Bool] = [:]
@@ -567,16 +582,21 @@ enum PagedDirectVectorSDPA {
 
     private static func launch(
         dtype: DType, kvH: Int, qH: Int, qL: Int, verifyPlan: Bool, fast: Bool,
-        rotaryDim: Int = 0, use16K: Bool? = nil
+        rotaryDim: Int = 0, use16K: Bool? = nil, useW3: Bool? = nil
     ) -> MLXFast.MLXFastKernel.Launch {
-        let want16K = fast && (use16K ?? (rotaryDim > 0 ? prework16KActive(dtype) : fast16KActive(dtype)))
+        let wantW3 = fast && qL == 3 && w3H1U1Requested
+            && (useW3 ?? w3Active(dtype, prework: rotaryDim > 0))
+        let want16K = !wantW3 && fast
+            && (use16K ?? (rotaryDim > 0 ? prework16KActive(dtype) : fast16KActive(dtype)))
         return cachedLaunch(
             for: LaunchKey(
                 dtype: dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: verifyPlan, fast: fast,
-                rotaryDim: rotaryDim, variant: want16K ? 1 : 0)
+                rotaryDim: rotaryDim, variant: wantW3 ? 2 : want16K ? 1 : 0)
         ) {
             let gqa = qH / kvH
-            let shape = fast ? fastShape(width: qL) : (hpt: (qL >= 3 && gqa % 2 == 0) ? 2 : 1, unr: 1)
+            let shape = wantW3
+                ? (hpt: 1, unr: 1)
+                : fast ? fastShape(width: qL) : (hpt: (qL >= 3 && gqa % 2 == 0) ? 2 : 1, unr: 1)
             let outputShape = [1, qL, qH * headDim]
             var template: [(String, any KernelTemplateArg)] = [
                 ("T", dtype),
@@ -590,7 +610,9 @@ enum PagedDirectVectorSDPA {
             if fast && rotaryDim > 0 { template.append(("ROT", rotaryDim)) }
             let verifying =
                 (tailVerified ? tailKernel : nil) ?? (lanesVerified ? lanesKernel : nil) ?? verifyKernel
-            let fastKernel = rotaryDim > 0
+            let fastKernel = wantW3
+                ? (rotaryDim > 0 ? preworkKernelW3 : fastVerifyKernelW3)
+                : rotaryDim > 0
                 ? (want16K ? preworkKernel16K : preworkKernel)
                 : (want16K ? fastVerifyKernel16K : fastVerifyKernel)
             return (fast ? fastKernel : verifyPlan ? verifying : kernel).prepare(
@@ -1081,6 +1103,79 @@ enum PagedDirectVectorSDPA {
         source: fastKernelSource16K,
         header: fastHeader + "\n#define CBV2_QK_PREWORK 1\n")
 
+    /// `fastKernelSource` with the final per-dimension `simd_sum` loop as one butterfly:
+    /// `cbv2_w3_lane_sum8` leaves lane l with simd_sum(v[l % 8]), the same additions
+    /// (strides 1, 2, 4, 8, 16) with the first three steps shared. nil when the stock loop
+    /// is not found exactly once.
+    private static let fastKernelSourceW3: String? = {
+        let stock = """
+              float acc = 0.0f;
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 8; ++j) {
+                const float total = simd_sum(x[h][j]);
+                acc = int(simd_lid & 7u) == j ? total : acc;
+              }
+
+            """
+        guard fastKernelSource.components(separatedBy: stock).count == 2 else { return nil }
+        return fastKernelSource.replacingOccurrences(
+            of: stock, with: "  float acc = cbv2_w3_lane_sum8(x[h], simd_lid);\n")
+    }()
+
+    private static let w3LaneHeader = """
+
+        template <int M, int STRIDE>
+        struct Cbv2W3LaneHalve {
+          __attribute__((always_inline)) static inline float run(const thread float* v, uint lane) {
+            const bool upper = (lane & uint(STRIDE)) != 0u;
+            float next[M / 2];
+            _Pragma("clang loop unroll(full)")
+            for (int i = 0; i < M / 2; ++i) {
+              const float va = v[2 * i], vb = v[2 * i + 1];
+              const float keep = select(va, vb, upper);
+              const float send = select(vb, va, upper);
+              next[i] = keep + simd_shuffle_xor(send, ushort(STRIDE));
+            }
+            return Cbv2W3LaneHalve<M / 2, 2 * STRIDE>::run(next, lane);
+          }
+        };
+        template <int STRIDE>
+        struct Cbv2W3LaneHalve<1, STRIDE> {
+          __attribute__((always_inline)) static inline float run(const thread float* v, uint) {
+            float x = v[0];
+            _Pragma("clang loop unroll(full)")
+            for (int s = STRIDE; s < 32; s *= 2) x = x + simd_shuffle_xor(x, ushort(s));
+            return x;
+          }
+        };
+        __attribute__((always_inline)) inline float cbv2_w3_lane_sum8(const thread float* v, uint lane) {
+          return Cbv2W3LaneHalve<8, 1>::run(v, lane);
+        }
+
+        """
+
+    private static let fastVerifyKernelW3 = pageKernel(
+        name: "cbv2_paged_verify_sdpa_vector_gated_fast_w3",
+        inputNames: [
+            "q", "k", "v", "gate", "segment",
+            "table", "offsets", "meta", "vbase",
+            "previous", "scale",
+        ],
+        outputNames: ["out", "fence", "next_offsets"],
+        source: fastKernelSourceW3 ?? fastKernelSource,
+        header: fastHeader + w3LaneHeader)
+
+    private static let preworkKernelW3 = pageKernel(
+        name: "cbv2_paged_verify_sdpa_vector_gated_qk_w3",
+        inputNames: [
+            "xq", "xk", "v", "gate", "segment",
+            "table", "offsets", "meta", "vbase",
+            "previous", "scale", "wq", "wk", "eps", "log_base",
+        ],
+        outputNames: ["out", "fence", "next_offsets"],
+        source: fastKernelSourceW3 ?? fastKernelSource,
+        header: fastHeader + w3LaneHeader + "\n#define CBV2_QK_PREWORK 1\n")
+
     private static let pair8VerifyKernel = pageKernel(
         name: "cbv2_paged_verify_sdpa_pair8_pipe",
         inputNames: [
@@ -1570,13 +1665,43 @@ enum PagedDirectVectorSDPA {
             template: [("T", DType.bfloat16), ("W", width)],
             grid: (4096, width, 2), threadGroup: (128, 1, 1),
             outputShapes: [[width * 16 * 1024]], outputDTypes: [.float32])
-        let finish = fragmentPV.prepare(
+        // With the token on grid X and the head pair on Y, a token's groups launch together.
+        let flat = pvTokenFirst ? fragmentPVTokenFirst : nil
+        let finish = (flat ?? fragmentPV).prepare(
             template: [("T", DType.bfloat16), ("W", width), ("KVH", 2), ("HQ", 16), ("GQA", 8)],
-            grid: (512 * 8, width, 1), threadGroup: (512, 1, 1),
+            grid: flat != nil ? (512 * width, 8, 1) : (512 * 8, width, 1), threadGroup: (512, 1, 1),
             outputShapes: [[1, width, 16 * headDim], [1], [1]],
             outputDTypes: [.bfloat16, .int32, .int32])
         return WidePlan(finish, pack: pack, dot: dot)
     }
+
+    /// `DARKBLOOM_QWEN4_SDPA_PV_TOKEN_FIRST=0`: the fragment plan's value pass keeps the head
+    /// pair on grid X. Otherwise the same threadgroups with the axes swapped; every thread does the
+    /// same work in the same order. The plan still passes `verifyAll` and its race.
+    private static let pvTokenFirst =
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_SDPA_PV_TOKEN_FIRST"] != "0"
+
+    /// The fragment value pass's header. `DARKBLOOM_QWEN4_SDPA_PV_ABS_DELTA=0` (Mahmoud514's
+    /// e0bd71da exponent off): the select-then-subtract exponent of the other forms again.
+    private static let fragmentHeader = fastHeader + "\n#define CBV2_QK_FRAGMENTS 1\n"
+        + (ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_SDPA_PV_ABS_DELTA"] == "0"
+            ? "#define CBV2_PV_SELECT_DELTA 1\n" : "")
+
+    private static let fragmentPVTokenFirst: MLXFast.MLXFastKernel? = {
+        let hx = "const int hg_idx = int(threadgroup_position_in_grid.x);"
+        let ty = "const int tok = int(threadgroup_position_in_grid.y);"
+        guard wideTwinSource.components(separatedBy: hx).count == 2,
+            wideTwinSource.components(separatedBy: ty).count == 2
+        else { return nil }
+        let source = wideTwinSource
+            .replacingOccurrences(of: hx, with: "const int hg_idx = int(threadgroup_position_in_grid.y);")
+            .replacingOccurrences(of: ty, with: "const int tok = int(threadgroup_position_in_grid.x);")
+        return pageKernel(
+            name: "cbv2_paged_verify_sdpa_fragment_pv_token_first",
+            inputNames: wideInputNames + ["scores"],
+            outputNames: ["out", "fence", "next_offsets"],
+            source: source, header: fragmentHeader)
+    }()
 
     // Two adjacent 8-element lanes per thread, two independent keys per
     // SIMD group. Keep the original online order and the 32-key reduction.
@@ -1590,7 +1715,7 @@ enum PagedDirectVectorSDPA {
         name: "cbv2_paged_verify_sdpa_fragment_pv",
         inputNames: wideInputNames + ["scores"],
         outputNames: ["out", "fence", "next_offsets"],
-        source: wideTwinSource, header: fastHeader + "\n#define CBV2_QK_FRAGMENTS 1\n")
+        source: wideTwinSource, header: fragmentHeader)
 
     private static let wideTwinSource = """
         constexpr int BN = 32, BD = 16, D = 256, S = 16, NQ = 2, RB = 4;
@@ -1701,7 +1826,14 @@ enum PagedDirectVectorSDPA {
             float nm = max(max_score[qi], sc[qi]);
             // The maximum has weight exp(0) = 1. Only scale the smaller term.
             const bool higher = sc[qi] > max_score[qi];
+        #if defined(CBV2_QK_FRAGMENTS) && !defined(CBV2_PV_SELECT_DELTA)
+            // For finite scores the smaller minus the larger is the
+            // negative magnitude of their difference. This lets exp
+            // start independently of the update of the running maximum.
+            const float delta = -metal::abs(max_score[qi] - sc[qi]);
+        #else
             const float delta = (higher ? max_score[qi] : sc[qi]) - nm;
+        #endif
             const float f = metal::fast::exp(delta);
             max_score[qi] = nm;
             if (higher) {
@@ -3063,7 +3195,7 @@ enum PagedDirectVectorSDPA {
     /// bit: output, fence, next offsets and the written segment.
     private static func checkFast(
         dtype: DType, width qL: Int, keys n: Int, seed: UInt64, magnitude: Float,
-        use16K: Bool = false
+        use16K: Bool = false, useW3: Bool = false
     ) -> Bool {
         let kvH = 2
         let qH = 16
@@ -3102,7 +3234,9 @@ enum PagedDirectVectorSDPA {
         let scale = MLXArray([Float(1.0 / 16.0)])
         eval(segmentA, segmentB, table, queries, keys, values, gate)
         func run(_ fast: Bool, _ storage: MLXArray) -> [MLXArray] {
-            launch(dtype: dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: true, fast: fast, use16K: fast ? use16K : false)([
+            launch(
+                dtype: dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: true, fast: fast,
+                use16K: fast ? use16K : false, useW3: fast && useW3)([
                 queries, keys, values, gate, storage, table, offsets, meta, vbase,
                 previous, scale,
             ])
@@ -3125,7 +3259,7 @@ enum PagedDirectVectorSDPA {
         dtype: DType, width qL: Int, keys n: Int, seed: UInt64, magnitude: Float,
         queryNorm: MLXArray, keyNorm: MLXArray, eps: Float, logBase: Float, rotaryDim: Int,
         prepare: (MLXArray, MLXArray, MLXArray) -> (queries: MLXArray, keys: MLXArray)?,
-        use16K: Bool = false
+        use16K: Bool = false, useW3: Bool = false
     ) -> Bool {
         let kvH = 2
         let qH = 16
@@ -3170,7 +3304,7 @@ enum PagedDirectVectorSDPA {
             ])
         let candidate = launch(
             dtype: dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: true, fast: true,
-            rotaryDim: rotaryDim, use16K: use16K)([
+            rotaryDim: rotaryDim, use16K: use16K, useW3: useW3)([
                 rawQueries, rawKeys, values, gate, segmentB, table, offsets, meta, vbase,
                 previous, scale, queryNorm, keyNorm, cachedScale(eps), cachedScale(logBase),
             ])
@@ -3226,6 +3360,87 @@ enum PagedDirectVectorSDPA {
             cacheLock.withLock { prework16KVerdicts[dtype] = use16 }
         }
         return same
+    }
+
+    /// Width-3 rows of the fast checks plus a long row and a two-key row.
+    private static let w3Cases: [Int] = [515, 649, 34, maximumKeys, 5]
+
+    /// The width-3 H1 U1 form of one launch kind against the verify launch, bit for bit
+    /// (output, fence, next offsets, written segment), two magnitudes per row. `prework`
+    /// checks the fused q/k form. Records nothing; nil when it does not apply.
+    static func checkW3(
+        dtype: DType, prework: Qwen4PagedVerifySDPA.W3Norms?,
+        prepare: ((MLXArray, MLXArray, MLXArray) -> (queries: MLXArray, keys: MLXArray)?)?
+    ) -> Bool? {
+        guard w3H1U1Requested, fastActive(dtype) else { return nil }
+        if prework != nil { guard preworkActive(dtype), prepare != nil else { return nil } }
+        var same = true
+        for (index, keys) in w3Cases.enumerated() where same {
+            for (seed, magnitude) in [(UInt64(91), Float(1)), (UInt64(93), Float(6))] where same {
+                if let p = prework, let prepare {
+                    same = checkPrework(
+                        dtype: dtype, width: 3, keys: keys, seed: seed + UInt64(16 * index),
+                        magnitude: magnitude, queryNorm: p.queryNorm, keyNorm: p.keyNorm,
+                        eps: p.eps, logBase: p.logBase, rotaryDim: p.rotaryDim, prepare: prepare,
+                        use16K: prework16KActive(dtype), useW3: true)
+                } else {
+                    same = checkFast(
+                        dtype: dtype, width: 3, keys: keys, seed: seed + UInt64(16 * index),
+                        magnitude: magnitude, use16K: fast16KActive(dtype), useW3: true)
+                }
+            }
+        }
+        return same
+    }
+
+    /// Race inputs at width 3 (rows 560, 613, 642): `run(alternative, i)` runs the selected
+    /// fast launch when `alternative`, the H1 U1 form otherwise; one output each.
+    static func w3RaceRun(
+        dtype: DType, prework: Qwen4PagedVerifySDPA.W3Norms?
+    ) -> (Bool, Int) -> [MLXArray] {
+        let kvH = 2, qH = 16, qL = 3
+        var cases = [[MLXArray]]()
+        for (i, n) in [560, 613, 642].enumerated() {
+            let frontier = n - qL
+            let rowPages = (n + pageSize - 1) / pageSize, segPages = rowPages + 3, bound0 = 5
+            let vo = segPages * kvH * pageSize * headDim
+            let s = UInt64(0x5333_7000 + 8 * i)
+            let tab = MLXArray((1 ... rowPages).map { Int32($0 + bound0) })
+            let meta = MLXArray([Int32(n), Int32(frontier), Int32(qL), Int32(bound0)])
+            let off = MLXArray([Int32(frontier)]), prev = MLXArray([Int32(3)])
+            let v = MLXRandom.normal([1, kvH, qL, headDim], key: MLXRandom.key(s + 2)).asType(dtype)
+            let g = MLXRandom.normal([1, qL, qH, headDim], key: MLXRandom.key(s + 3)).asType(dtype)
+            let seg = MLXRandom.normal([2 * vo], key: MLXRandom.key(s + 4)).asType(dtype)
+            if let p = prework {
+                let xq = (MLXRandom.normal([1, qL, qH, 2 * headDim], key: MLXRandom.key(s)))
+                    .asType(dtype)[0..., 0..., 0..., ..<headDim]
+                let xk = MLXRandom.normal([1, qL, kvH, headDim], key: MLXRandom.key(s + 1)).asType(dtype)
+                cases.append([
+                    xq, xk, v, g, seg, tab, off, meta, cachedVBase(vo), prev, cachedScale(1.0 / 16.0),
+                    p.queryNorm, p.keyNorm, cachedScale(p.eps), cachedScale(p.logBase),
+                ])
+            } else {
+                let q = MLXRandom.normal([1, qH, qL, headDim], key: MLXRandom.key(s)).asType(dtype)
+                let k = MLXRandom.normal([1, kvH, qL, headDim], key: MLXRandom.key(s + 1)).asType(dtype)
+                cases.append([q, k, v, g, seg, tab, off, meta, cachedVBase(vo), prev, cachedScale(1.0 / 16.0)])
+            }
+        }
+        eval(cases.flatMap { $0 })
+        let rot = prework?.rotaryDim ?? 0
+        let selected = launch(
+            dtype: dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: true, fast: true,
+            rotaryDim: rot, useW3: false)
+        let w3 = launch(
+            dtype: dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: true, fast: true,
+            rotaryDim: rot, useW3: true)
+        return { alternative, i in
+            let out = (alternative ? selected : w3)(cases[i % cases.count])
+            return out.isEmpty ? [] : [out[0]]
+        }
+    }
+
+    static func setW3(_ dtype: DType, prework: Bool, on: Bool) {
+        cacheLock.withLock { w3Verdicts["\(dtype)/\(prework)"] = on }
     }
 
     private static func raceFast16K(dtype: DType) -> (won: Bool, ratio: Double) {
@@ -3872,6 +4087,29 @@ public enum Qwen4PagedVerifySDPA {
         PagedDirectVectorSDPA.preCheckPair8QK(
             dtype: dtype, queryNorm: queryNorm, keyNorm: keyNorm, eps: eps, logBase: logBase,
             rotaryDim: rotaryDim, prepare: prepare)
+    }
+
+    /// Width-3 H1 U1 fast verify (`DARKBLOOM_QWEN4_SDPA_W3_H1_U1=1`): whether it was asked for,
+    /// its bit-exact check for one form (`prework` nil: separate q/k), its race inputs, and
+    /// the verdict that lets it serve.
+    public typealias W3Norms = (
+        queryNorm: MLXArray, keyNorm: MLXArray, eps: Float, logBase: Float, rotaryDim: Int)
+
+    public static var w3Requested: Bool { PagedDirectVectorSDPA.w3H1U1Requested }
+
+    public static func checkW3(
+        dtype: DType, prework: Qwen4PagedVerifySDPA.W3Norms?,
+        prepare: ((MLXArray, MLXArray, MLXArray) -> (queries: MLXArray, keys: MLXArray)?)?
+    ) -> Bool? {
+        PagedDirectVectorSDPA.checkW3(dtype: dtype, prework: prework, prepare: prepare)
+    }
+
+    public static func w3RaceRun(dtype: DType, prework: Qwen4PagedVerifySDPA.W3Norms?) -> (Bool, Int) -> [MLXArray] {
+        PagedDirectVectorSDPA.w3RaceRun(dtype: dtype, prework: prework)
+    }
+
+    public static func setW3(_ dtype: DType, prework: Bool, on: Bool) {
+        PagedDirectVectorSDPA.setW3(dtype, prework: prework, on: on)
     }
 }
 
