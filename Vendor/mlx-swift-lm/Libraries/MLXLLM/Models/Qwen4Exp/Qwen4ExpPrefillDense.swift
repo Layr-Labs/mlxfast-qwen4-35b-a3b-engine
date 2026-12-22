@@ -501,9 +501,21 @@ if constexpr (BAND > 0) {
 	// the exact same interleaved layout and NAX K-order; disable with
 	// `DARKBLOOM_QWEN4_DENSE_PANEL_BAND=0`.
 	private static let panelBandEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_DENSE_PANEL_BAND")
+	/// The four large banks in this layout with the groups and bands their plain rows have, and 4 steps of K unrolled: with 16, as the
+	/// raced forms had them, the same launch takes 1.5 to 3 times as long. Pinned after the bit check, no race: whole prompts are
+	/// 0.128 ms (se 0.008) shorter. `DARKBLOOM_QWEN4_DENSE_PANEL_PINNED=0`: the raced forms, as before.
+	private static let panelPinned = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_DENSE_PANEL_PINNED")
 
 	private enum Panel: Int, CaseIterable {
 		case short, square, squareBand2, squareBand4, sg2Band2, wide64Band2, wide64Sg2Band2, tall64Band2
+		case rows128, rows64, rows64Band8
+
+		/// The served groups: 128 rows at K 2048, 64 at K 4096, attention's output in bands of 8 tiles.
+		static func pinned(_ kind: Kind) -> Panel {
+			if kind.k == 2048 { return .rows128 }
+			return kind == .qsaO ? .rows64Band8 : .rows64
+		}
+		var isPinnedForm: Bool { self == .rows128 || self == .rows64 || self == .rows64Band8 }
 
 		var sm: Int {
 			switch self {
@@ -519,15 +531,16 @@ if constexpr (BAND > 0) {
 		}
 		var sg: Int {
 			switch self {
-			case .sg2Band2, .wide64Sg2Band2: 2
-			case .tall64Band2: 4
+			case .sg2Band2, .wide64Sg2Band2, .rows64, .rows64Band8: 2
+			case .tall64Band2, .rows128: 4
 			default: 1
 			}
 		}
 		var band: Int {
 			switch self {
-			case .short, .square: 0
+			case .short, .square, .rows128, .rows64: 0
 			case .squareBand4: 4
+			case .rows64Band8: 8
 			default: 2
 			}
 		}
@@ -586,7 +599,7 @@ if constexpr (BAND > 0) {
 		var best: Panel?
 		var limit = 0.985
 		let candidates = Panel.allCases.filter {
-			(!($0.isExtended) || panelBandEnabled) && kind.n % $0.sn == 0 && 256 % $0.rows == 0
+			!$0.isPinnedForm && (!($0.isExtended) || panelBandEnabled) && kind.n % $0.sn == 0 && 256 % $0.rows == 0
 		}
 		// Check and time the read geometries on the current GPU.
 		// The full panel and both half panels share a single layout.
@@ -634,9 +647,10 @@ if constexpr (BAND > 0) {
 	private static func preparePanel(
 		_ kind: Kind, ids: [ObjectIdentifier], table: inout [ObjectIdentifier: Bank]
 	) {
-		guard let picked = choosePanel(
-			kind, ids.compactMap { table[$0] }.filter { $0.expanded != nil }
-		) else { return }
+		func raced() -> Panel? { choosePanel(kind, ids.compactMap { table[$0] }.filter { $0.expanded != nil }) }
+		let choice: Panel? = panelPinned ? Panel.pinned(kind) : raced()
+		guard let picked = choice else { return }
+		var served = 0
 		for (i, id) in ids.enumerated() {
 			guard let bank = table[id], bank.panel == nil, let w = bank.expanded else { continue }
 			let checked: MLXArray? = try? withError { fault -> MLXArray? in
@@ -647,13 +661,19 @@ if constexpr (BAND > 0) {
 				try fault.check()
 				return ok ? packed : nil
 			}
+			// A bank with other bits keeps its plain rows and their launch.
 			if let checked {
 				table[id] = (kind, bank.bank, bank.variant, checked, picked)
+				served += 1
 			}
 		}
+		let line: String = "[qwen4-prefill-dense] \(kind.name) in lane order (\(picked)): \(served) of \(ids.count) banks\n"
+		FileHandle.standardError.write(Data(line.utf8))
 	}
 
-	private static let directPanelSource = """
+	private static let directPanelSource: String =
+		panelPinned ? panelSource.replacingOccurrences(of: "unroll_count(16)", with: "unroll_count(4)") : panelSource
+	private static let panelSource = """
 using Frag=typename BaseNAXFrag::template dtype_frag_t<T>;
 constexpr int BM=SM*SG;
 uint gx=threadgroup_position_in_grid.x, gy=threadgroup_position_in_grid.y;

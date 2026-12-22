@@ -55,6 +55,8 @@ enum Qwen4ExpWideGroupFront {
 	static func sharedPlace(rows: Int) -> SharedPlace { sharedPlaceSet ?? (sharedFirstRows.contains(rows) ? .first : .tiles) }
 	/// The replay's front: the settled product behind the routed experts, its rows still beside the route. `DARKBLOOM_QWEN4_REPLAY_SHARED_LAST=0`: before them.
 	private static let replaySharedLast = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_SHARED_LAST")
+	/// `DARKBLOOM_QWEN4_FRONT_ROWS_BESIDE_ROUTER=0`: the replay's `prep` and the shared expert's rows run beside the route, with the tail's cut.
+	private static let rowsBesideRouter = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FRONT_ROWS_BESIDE_ROUTER")
 	/// `DARKBLOOM_QWEN4_WIDE_SHARED_PLACE_ALL=1`: the same in the fronts without tiles.
 	static let sharedPlaceAll = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_SHARED_PLACE_ALL"] == "1"
 
@@ -795,6 +797,22 @@ const float sc = coeff.x, bi = coeff.y;
 		func after(_ ready: [MLXArray]) -> MLXArray {  // as in `runWithPackets`
 			depends(input: x.reshaped([l.rows, 2048]).reshaped([1, l.rows, 2048]), dependencies: ready)
 		}
+		if rowsBesideRouter, replaySharedLast, let settled = matrix.settled {
+			// Three barriers as below. `prep` and the packing run beside the router's product, the route behind the ids alone, and the tail's cut beside
+			// `tiles`, which does not read it: only the tail's rows do.
+			let scaled = replay.prep([after([a[13]])])
+			guard scaled.count == 3, let ready = settled.prep(after([scaled[0]])), !ready.isEmpty else { return nil }
+			let rs = l.router([depends(input: a[13], dependencies: [ready[0]])])
+			guard rs.count == 2 else { return nil }
+			let route = replay.route([rs[0]])
+			guard route.count == 3,
+				let y = replay.tiles([scaled[0], scaled[1], scaled[2], bank.panel, bank.coef, route[0], route[1], route[2]]).first,
+				let tail = Qwen4ExpAccelFront.routed(l.tailRoute ?? replay.tail, depends(input: rs[0], dependencies: [y])),
+				let output = settled.apply(ready: depends(inputs: ready, dependencies: [tail.place]), a, bound: matrix.settledBound), output.count == 2
+			else { return nil }
+			Qwen4ExpServedLog.note(.front, "replay, one launch", (2048, 1024, l.rows))
+			return ([output[0], output[1], depends(input: y, dependencies: [output[0]]), rs[0], rs[1]], tail.all, tail)
+		}
 		// `Qwen4ExpLaunchOrder.router`: what needs `x` alone, `prep` and the shared expert's rows. 0: beside the route; 1: beside the router's choice, behind it;
 		// 2: beside the router's product, behind it; 3: beside the product, no order given.
 		let order = Qwen4ExpLaunchOrder.router
@@ -1508,8 +1526,9 @@ const float sc = coeff.x, bi = coeff.y;
 	/// The launch behind the closing tiles takes in the routed tail's rows pass. It serves once every layer gives the front's values as before, and
 	/// for the tail what its own pass makes of them, bit for bit.
 	static func joinTailRows(_ blocks: [Qwen35SparseMoeBlock], rows: Int) {
-		guard let prior = served(rows: rows), prior.accel?.closing != nil, let tail = Qwen4ExpWideGroupTail.served(rows: rows)?.accel,
-			let launch = Qwen4ExpAccelTail.joinedRows(rows: rows, count: tail.count) else { return }
+		guard let prior = served(rows: rows), prior.accel?.closing != nil, let tail = Qwen4ExpWideGroupTail.served(rows: rows)?.accel else { return }
+		if tail.tables.brief { return report(rows, "the tail's rows with the front's last launch: not joined, they need the norms by expert; the tail's own pass serves") }
+		guard let launch = Qwen4ExpAccelTail.joinedRows(rows: rows, count: tail.count) else { return }
 		let all = blocks.compactMap { bankInputs($0) }
 		guard all.count == blocks.count else { return report(rows, "the tail's rows with the front: banks unavailable") }
 		var next = prior
@@ -1640,7 +1659,7 @@ const float sc = coeff.x, bi = coeff.y;
 			func timed(_ l: Launches, _ a: [MLXArray]) -> [MLXArray] {
 				guard let out = runWithPackets(l, a), let tail else { return run(l, a) ?? [] }
 				guard let cut = out.routed else { return [] }
-				return out.outputs + (cut.prepared.isEmpty ? tail.prep([out.outputs[2], cut.place]) : cut.prepared)
+				return out.outputs + (cut.prepared.isEmpty ? tail.rowsAlone(out.outputs[2], cut.place) : cut.prepared)
 			}
 			let won = try Qwen4ExpKernelChoice.preferAlternative(
 				"routed front replay \(rows)", outputs: tail == nil ? 5 : 8, timeGraphConstruction: false, trials: 24, cutoff: 0.985

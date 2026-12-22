@@ -893,17 +893,18 @@ enum Qwen4ExpWideGroupTail {
 
 	/// The routed projection with the busy experts on the matrix units, over the front's own cut. Every layer is compared
 	/// with the tail chosen so far, bit for bit; then the two are raced on routes as uneven as a real window's.
-	static func accelerate(_ blocks: [Qwen35SparseMoeBlock], rows: Int, cut: Launch, tables: inout Qwen4ExpAccelTail.Tables?, atMost: Int = 2) {
+	static func accelerate(_ blocks: [Qwen35SparseMoeBlock], rows: Int, cut: Launch, tables: inout Qwen4ExpAccelTail.Tables?, atMost: Int = 2, brief wanted: Bool = Qwen4ExpAccelTail.brief) {
 		guard Qwen4ExpAccelTail.enabled, let prior = served(rows: rows), prior.sharedProj != nil, prior.form == 1 else { return }
 		let all = blocks.compactMap { bankInputs($0, form: 1) }
 		guard all.count == blocks.count else { return report(rows, "matrix units: banks unavailable") }
 		var count = min(atMost, Qwen4ExpAccelTail.count)
 		if count == 2, !stepIsFused(prior, all[0], rows: rows, cut: cut) { count = 1 }
+		let brief = wanted && count > 0 && tables?.brief != false  // the widths share the tables: once a width has gone back to the words, all do
 		var note = "error"
 		var made: Launches?
 		do {
 			made = try withError { fault -> Launches? in
-				if tables == nil { tables = try Qwen4ExpAccelTail.Tables.make(all.map { [$0[3], $0[4]] }) }
+				if tables?.brief != brief { tables = try Qwen4ExpAccelTail.Tables.make(all.map { [$0[3], $0[4]] }, brief: brief) }
 				try fault.check()
 				guard let tables, let plan = Qwen4ExpAccelTail.makePlan(rows: rows, tables: tables, count: count) else { note = "no table"; return nil }
 				var candidate = prior
@@ -980,15 +981,20 @@ enum Qwen4ExpWideGroupTail {
 						}
 					}
 				}
-				note = "\(["grid", "counted", "counted, fused step"][count]), cut \(shape.least)/\(shape.split), bit-exact on \(all.count) layers, \(won ? "selected" : "slower")\(orderNote)"
+				note = "\(["grid", "counted", "counted, fused step"][count])\(brief ? ", norms by expert" : ""), cut \(shape.least)/\(shape.split), bit-exact on \(all.count) layers, \(won ? "selected" : "slower")\(orderNote)"
 				return won ? chosen : nil
 			}
 		} catch {
 			note = "error: \(String(describing: error).prefix(300))"
 		}
+		if made == nil, brief, !note.hasSuffix("slower") {
+			tables = nil
+			report(rows, "matrix units, norms by expert: \(note); the table's words instead")
+			return accelerate(blocks, rows: rows, cut: cut, tables: &tables, atMost: atMost, brief: false)
+		}
 		if made == nil, note.hasSuffix("differs"), count > 0 {
 			report(rows, "matrix units, count \(count): \(note); the one below instead")
-			return accelerate(blocks, rows: rows, cut: cut, tables: &tables, atMost: count - 1)
+			return accelerate(blocks, rows: rows, cut: cut, tables: &tables, atMost: count - 1, brief: false)
 		}
 		if let made { lock.withLock { selected[rows] = made } }
 		report(rows, "matrix units: \(note)")
