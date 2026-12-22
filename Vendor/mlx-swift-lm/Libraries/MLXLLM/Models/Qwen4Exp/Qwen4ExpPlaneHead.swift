@@ -3676,25 +3676,30 @@ inline uint v4_key_up(float v) { const uint u = as_type<uint>(v); return plane_k
 inline float v4_value(uint key) { return float(as_type<bfloat>(ushort((key & 0x8000u) ? key ^ 0x8000u : ~key))); }
 
 """
-private static let i8ScanKernel = MLXFast.metalKernel(
-name: "qwen4_plane_head_scan_wide_i8",
+    // From `15b2940f` (akki-rock05): at 128 rows four SIMD groups cover one part and all positions, with the eight products unrolled. The tile
+    // that the paired rescue sees stays the same. `DARKBLOOM_QWEN4_HEAD_SCAN_FOUR=0`: eight, as in the record.
+    private static func i8ScanKernel(_ groups: Int) -> MLXFast.MLXFastKernel {
+        let unroll = groups == 4 ? "_Pragma(\"clang loop unroll_count(8)\")" : ""
+        return MLXFast.metalKernel(
+name: "qwen4_plane_head_scan_wide_i8_\(groups)",
 inputNames: ["scan_x", "meta", "w_i8", "alpha", "caps", "sx", "eps"],
 outputNames: ["raw", "part_best", "plim"], source: """
 const uint tg = threadgroup_position_in_grid.z, row0 = tg * 64u;
 constexpr auto desc = matmul2d_descriptor(WD, 64, 256, false, true, false,
     matmul2d_descriptor::mode::multiply);
-matmul2d<desc, execution_simdgroups<8>> op;
+matmul2d<desc, execution_simdgroups<\(groups)>> op;
 typedef extents<int32_t, 2048, dynamic_extent> wext;
 tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> X(const_cast<device int8_t*>(scan_x), dextents<int32_t, 2>(2048, WD));
 tensor<device int8_t, wext, tensor_inline> W(const_cast<device int8_t*>(w_i8), wext(N_ROWS));
 auto mW0 = W.slice(0, int(row0));
 auto acc = op.template get_destination_cooperative_tensor<decltype(X), decltype(mW0), int>();
-constexpr uint CAP = ((uint(WD) + 31u) & ~31u) / 4u;  // 8 SGs x 32 lanes over a padded WD x 64 tile
+constexpr uint CAP = ((uint(WD) + 31u) & ~31u) / \(groups / 2)u;  // the groups' lanes over a padded WD x 64 tile
 constexpr uint C = CAP / 4u;
 // Four neighbouring rows of one tile for one window position sit together in a lane. Checked here: if not, the part opens every tile.
 float4 accf[C];
 _Pragma("clang loop unroll(full)")
 for (uint16_t c = 0; c < uint16_t(C); ++c) accf[c] = 0.0f;
+\(unroll)
 for (int b = 0; b < 8; ++b) {
   auto xb = X.slice(b * 256, 0);
   auto wb = W.slice(b * 256, int(row0));
@@ -3754,6 +3759,7 @@ if (tid < uint(WD)) {
 }
 """,
 header: headerPair8NAX + i8Keys, ensureRowContiguous: true)
+    }
 /// The paired rescue behind the INT8 scan, one group per eight positions and 32 parts. nil when the shipped text has changed.
 private static let i8RescueKernel: MLXFast.MLXFastKernel? = Qwen4ExpWideWindows.edited(widePairRescueBody, [
 ("""
@@ -3847,14 +3853,15 @@ return
 i8Lock.withLock { i8Tables = tables }
 let pc = (limit + 63) / 64, limTiles = max(Self.tiles, pc * 16)
 let own = wideSeedsRescueLaunches(rows: rows, limit: limit, pc: pc, limTiles: limTiles, grouped: true)
+let scanGroups = rows == 128 && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HEAD_SCAN_FOUR") ? 4 : 8
 let i8 = WideI8(
 tables: tables,
 terms: i8TermsKernel.prepare(template: [("T", DType.bfloat16)], grid: (256, rows, 1), threadGroup: (256, 1, 1),
     outputShapes: [[rows, 8, 288], [rows, 2048], [rows, 16], [rows, 8], [rows, 8]],
     outputDTypes: [.float32, .int8, .float32, .float32, .float32]),
-scan: i8ScanKernel.prepare(
+scan: i8ScanKernel(scanGroups).prepare(
     template: [("LIMIT", limit), ("N_ROWS", Self.n), ("WD", rows), ("LT", limTiles), ("PC", pc)],
-    grid: (256, 1, pc), threadGroup: (256, 1, 1),
+    grid: (32 * scanGroups, 1, pc), threadGroup: (32 * scanGroups, 1, 1),
     outputShapes: [[rows / 8, limTiles, 8], [rows / 8, pc, 8], [rows / 8, pc, 8]], outputDTypes: [.float16, .uint32, .uint16]),
 tail: Wide(
     pair8: wide.pair8, terms: wide.terms, scan: wide.scan, runScan: wide.runScan,
