@@ -466,6 +466,32 @@ enum Qwen4ExpGDNWideSplit {
         inputNames: ["state_in", "tape", "tape_gb"],
         outputNames: ["y", "state_final"], source: pairSource, header: header,
         ensureRowContiguous: true)
+    /// `DARKBLOOM_QWEN4_GDN_WIDE_SG8` (on by default; `0` off; `u8` unrolls by 8): the rotated pair on eight SIMD
+    /// groups per threadgroup at 24, 104 and 128 rows (four rows each; four threadgroups per head cover the 128 rows),
+    /// its step loop unrolled by 4. Its source is `pairSource` with exactly those two lines replaced: every FP
+    /// operation and its order are the rotated pair's. Nil when either line is not there exactly once.
+    static let wideSG8Unroll: Int? = {
+        let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_WIDE_SG8"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if ["0", "off", "false", "no"].contains(r) { return nil }
+        return r == "u8" ? 8 : 4
+    }()
+    private static let rotatedPairSG8: MLXFast.MLXFastKernel? = {
+        guard let unroll = wideSG8Unroll else { return nil }
+        let row = "const uint row = (threadgroup_position_in_grid.y * 2u + simdgroup_index_in_threadgroup) * 4u + part * R;"
+        let loop = "_Pragma(\"clang loop unroll_count(8)\")"
+        guard pairSource.components(separatedBy: row).count == 2, pairSource.components(separatedBy: loop).count == 2
+        else { return nil }
+        let source = pairSource
+            .replacingOccurrences(of: row, with: row.replacingOccurrences(of: "* 2u +", with: "* 8u +"))
+            .replacingOccurrences(of: loop, with: "_Pragma(\"clang loop unroll_count(\(unroll))\")")
+        return MLXFast.metalKernel(
+            name: "qwen4_gdn_wide_rotated_pair_sg8_u\(unroll)",
+            inputNames: ["state_in", "tape", "tape_gb"],
+            outputNames: ["y", "state_final"], source: source,
+            header: header + "\n#define QWEN4_GDN_PAIR_ROTATED 1\n",
+            ensureRowContiguous: true)
+    }()
     private static let rotatedPair = MLXFast.metalKernel(
         name: "qwen4_gdn_wide_rotated_pair",
         inputNames: ["state_in", "tape", "tape_gb"],
@@ -597,10 +623,45 @@ enum Qwen4ExpGDNWideSplit {
                 return wins ? pair : nil
             }
             if let faster { lock.withLock { launches[w] = (makeTape, faster, normalize) } }
+            // The SG8 rotated pair (`rotatedPairSG8`) races last, against whatever this stage serves at each exit:
+            // bit for bit (y and the FP32 state), then the same 22-trial race. Off or lost: nothing changes.
+            func raceSG8(_ incumbent: Launch) throws {
+                guard w == 24 || w == 104 || w == 128, let sg8 = rotatedPairSG8 else { return }
+                let won = try withError { error -> Launch? in
+                    let rows = makeTape(inputs)
+                    guard rows.count == 3 else { return nil }
+                    let args = [state, rows[1], rows[2]]
+                    let trial = sg8.prepare(
+                        template: [("T", DType.bfloat16), ("S", w)],
+                        grid: (32, 32, 32), threadGroup: (32, 8, 1),
+                        outputShapes: [[1, w, 32, 128], [1, 32, 128, 128]],
+                        outputDTypes: [.bfloat16, .float32])
+                    let reference = incumbent(args), got = trial(args)
+                    try error.check()
+                    let same = reference.count == 2 && got.count == 2
+                        ? try Qwen4ExpWideWindows.bitEqual(reference, got) : false
+                    var wins = false
+                    if same {
+                        wins = try Qwen4ExpKernelChoice.preferAlternative(
+                            "gdn rotated sg8 pair rows=\(w)", outputs: 8,
+                            timeGraphConstruction: false, trials: 22, cutoff: 0.985
+                        ) { alt, _ in
+                            let run = alt ? trial : incumbent
+                            return run(args) + run(args) + run(args) + run(args)
+                        }
+                        try error.check()
+                    }
+                    Qwen4ExpWideWindows.report(
+                        "gdn rotated sg8 rows=\(w)",
+                        same ? (wins ? "served (u\(wideSG8Unroll ?? 0))" : "kept incumbent") : "MISMATCH, kept incumbent")
+                    return wins ? trial : nil
+                }
+                if let won { lock.withLock { launches[w] = (makeTape, won, normalize) } }
+            }
             let opening = w <= 24
             guard (opening && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_OPENING_PAIR"))
                 || (w >= 64 && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_ROTATE_PAIR"))
-            else { return }
+            else { try raceSG8(faster ?? original); return }
             let prior = faster ?? original
             // Keep the first decision if this specialization cannot compile
             // or fails against the actual winner. No changes to the tape.
@@ -629,7 +690,7 @@ enum Qwen4ExpGDNWideSplit {
             if let pick { lock.withLock { launches[w] = (makeTape, pick, normalize) } }
             guard w == 24 || w == 104 || w == 128,
                 Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_PAIR_STORE")
-            else { return }
+            else { try raceSG8(pick ?? prior); return }
             let active = pick ?? prior
             let stored = try withError { error -> Launch? in
                 let rows = makeTape(inputs)
@@ -654,6 +715,7 @@ enum Qwen4ExpGDNWideSplit {
                 return wins ? trial : nil
             }
             if let stored { lock.withLock { launches[w] = (makeTape, stored, normalize) } }
+            try raceSG8(stored ?? active)
         } catch {
             Qwen4ExpWideWindows.report("gdn paired rows=\(w)", "kept original")
         }

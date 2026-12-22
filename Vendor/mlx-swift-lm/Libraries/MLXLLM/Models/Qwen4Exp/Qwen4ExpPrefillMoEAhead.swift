@@ -1258,7 +1258,14 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
         if (TILES_FIRST) {
           const uint count = tile_count[0], blocks = uint(N_C) / 64u;
           if (tg.y >= count * blocks) return;
-          tg = uint3(0u, (tg.y % count) * blocks + tg.y / count, 0u);
+          if (TILE_PAIRS && (blocks & 1u) == 0u) {
+            const uint pair = tg.y >> 1u;
+            const uint band = pair / count;
+            const uint tile = pair - band * count;
+            tg = uint3(0u, tile * blocks + (band << 1u) + (tg.y & 1u), 0u);
+          } else {
+            tg = uint3(0u, (tg.y % count) * blocks + tg.y / count, 0u);
+          }
         }
         """
 
@@ -1267,7 +1274,20 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
         inputNames: ["x", "panels", "meta", "tiles", "tile_count", "row_map"], outputNames: ["y"],
         source: """
             \(panelOrder)
-            qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTES, true>(
+            qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTES, true, false, FRACTION>(
+                x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y,
+                tg, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, meta);
+            """,
+        header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header,
+        ensureRowContiguous: true, mathMode: .safe)
+
+    /// `panelMergedKernel` with `SB20` lossless 20-bit scale/bias compression (-4.17% = -755 MB DRAM across 40L) + `FRACTION` + `TILES_FIRST`.
+    private static let panelMergedSB20Kernel = MLXFast.metalKernel(
+        name: "qwen4_pfmoe_panels_merged_sb20_nax",
+        inputNames: ["x", "panels", "meta", "tiles", "tile_count", "row_map"], outputNames: ["y"],
+        source: """
+            \(panelOrder)
+            qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTES, true, true, FRACTION>(
                 x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y,
                 tg, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, meta);
             """,
@@ -1366,13 +1386,14 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
         var merged = false
         var fractional = false
         var tilesFirst = false  // one line instead of strips of `gx` tiles
+        var tilePairs = false
 
         var sb20: Bool { meta != nil }
         var label: String {
             let s = sb20 ? "-s20" : (pairedK ? "-k2" : "")
             return bn256
                 ? "bn256-gx\(gx)-b\(bytePairs ? 1 : 0)\(s)"
-                : "bn64-gx\(gx)-a\(ahead)-b\(bytePairs ? 1 : 0)\(s)\(merged ? "-m64" : "")\(fractional ? "-frac" : "")\(tilesFirst ? "-tf" : "")"
+                : "bn64-gx\(gx)-a\(ahead)-b\(bytePairs ? 1 : 0)\(s)\(merged ? "-m64" : "")\(fractional ? "-frac" : "")\(tilePairs ? "-tf2" : (tilesFirst ? "-tf" : ""))"
         }
 
         func project(_ x: MLXArray, _ sorted: Qwen4ExpPrefillMoE.Sorted, _ rowMap: MLXArray?)
@@ -1396,13 +1417,13 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
             }
             let gx = tilesFirst ? 1 : self.gx
             let groups = (sorted.maxTiles + gx - 1) / gx * (n / 64)
-            let kernel = sb20 ? panelSB20Kernel : (merged ? panelMergedKernel : (pairedK ? pairedKKernel : panelKernel))
+            let kernel = sb20 ? (merged ? panelMergedSB20Kernel : panelSB20Kernel) : (merged ? panelMergedKernel : (pairedK ? pairedKKernel : panelKernel))
             return kernel(
                 inputs,
                 template: [
                     ("T", DType.bfloat16), ("ROW_MAP", rowMap != nil), ("EPI", gateUp),
                     ("N_C", n), ("K_C", k), ("AHEAD", ahead), ("GX", gx), ("BYTES", bytePairs),
-                    ("FRACTION", fractional), ("TILES_FIRST", tilesFirst),
+                    ("FRACTION", fractional), ("TILES_FIRST", tilesFirst), ("TILE_PAIRS", tilePairs),
                 ],
                 grid: (gx * 32, groups * 2, 1), threadGroup: (32, 2, 1),
                 outputShapes: outShape, outputDTypes: [.bfloat16])[0]
@@ -1459,9 +1480,18 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
     /// The panel launch that serves, once more with its threadgroups in one line, tiles first, when that wins on the route shaped like a prompt's.
     /// `DARKBLOOM_QWEN4_PFMOE_TILES_FIRST=0`: the strips stay.
     private static let tilesFirstEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_TILES_FIRST")
+    /// Gate/up panels take the tiles-first line deterministically once bit-exact (avoids 0.94..1.05 noisy single-launch race drops, cf. 89f2fb2).
+    /// `DARKBLOOM_QWEN4_PFMOE_TILES_FIRST_EVEN=0`: both launches race against 0.99.
+    private static let tilesFirstEven = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_TILES_FIRST_EVEN")
     /// Two 32-row tiles of one expert in one launch when that wins its load race.
     private static let mergeTiles = Qwen4ExpPrefillMoE.flag(
         "DARKBLOOM_QWEN4_PFMOE_PANEL_MERGE")
+    /// Cold-race `SB20` (-755 MB across 40L) with `MERGE` (`m64`) and `FRACTION` inside `panelTournament`.
+    /// Off unless `DARKBLOOM_QWEN4_PFMOE_PANEL_SB20=1`: this race runs on the even and the skewed
+    /// route, where SB20 wins gate/up in some loads, and the winner then gains nothing from
+    /// `TILES_FIRST`. On M5 Max the loads that served it had the slower prompt pass.
+    private static let tournamentSB20 =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PFMOE_PANEL_SB20"] == "1"
 
     private static func buildSB20Lut(_ scales: MLXArray, _ biases: MLXArray) throws -> MLXArray {
         let st = max(1, scales.size / 65536)
@@ -1561,21 +1591,31 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
         // After every other choice, so it runs against whatever strip and form won.
         func ordered(_ winner: Panel) throws -> Panel {
             guard tilesFirstEnabled, !winner.bn256 else { return winner }
-            var trial = winner
-            trial.tilesFirst = true
-            for (p, want) in zip(probes, reference) {
-                let got = trial.project(p.x, p.sorted, p.rowMap)
-                try checkedEval(got)
-                guard Qwen4ExpPrefillMoE.sameBits(want, got) else {
-                    log("panels \(trial.label) gateUp=\(gateUp) mismatch")
-                    return winner
+            func compete(_ current: Panel, _ trial: Panel, alwaysTake: Bool = false) throws -> Panel {
+                for (p, want) in zip(probes, reference) {
+                    let got = trial.project(p.x, p.sorted, p.rowMap)
+                    try checkedEval(got)
+                    guard Qwen4ExpPrefillMoE.sameBits(want, got) else {
+                        log("panels \(trial.label) gateUp=\(gateUp) mismatch")
+                        return current
+                    }
                 }
+                if alwaysTake {
+                    log("panels \(trial.label) gateUp=\(gateUp) bit-exact, taken without a race")
+                    return trial
+                }
+                let r = try coldRace(pairs: 24, cutoff: 0.99) { useAlt in
+                    promptLike.map { (useAlt ? trial : current).project($0.x, $0.sorted, $0.rowMap) }
+                }
+                log(String(format: "panels %@ vs %@ gateUp=%@ ratio=%.4f", trial.label, current.label, "\(gateUp)", r.ratio))
+                return r.won ? trial : current
             }
-            let r = try coldRace(pairs: 24, cutoff: 0.99) { useAlt in
-                promptLike.map { (useAlt ? trial : winner).project($0.x, $0.sorted, $0.rowMap) }
-            }
-            log(String(format: "panels %@ vs %@ gateUp=%@ ratio=%.4f", trial.label, winner.label, "\(gateUp)", r.ratio))
-            return r.won ? trial : winner
+            var row = winner
+            row.tilesFirst = true
+            let current = try compete(winner, row, alwaysTake: gateUp && tilesFirstEven)
+            var paired = row
+            paired.tilePairs = true
+            return (try? withError { try compete(current, paired) }) ?? current
         }
         let formats: [Bool] = panelsMode == "sb20" ? [true] : (panelsMode == "race" ? [false, true] : [false])
         var best: Panel?
@@ -1614,14 +1654,6 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                         if panelsMode == "force", panelTournament, !candidate.bn256 {
                             // Bit-exact on every probe just above. If it was not, a later
                             // candidate is here and the races below decide as before.
-                            if pinDownPanel, !gateUp, candidate.label == "bn64-gx384-a1-b0" {
-                                log("panels \(candidate.label) gateUp=false bit-exact, pinned")
-                                return try ordered(candidate)
-                            }
-                            var winner = candidate
-                            let onPrompt = gateUp && racePanelOnPrompt
-                            let raced = onPrompt ? promptLike : timed
-                            let racePairs = onPrompt ? 24 : 12
                             func checkExact(_ p: Panel) throws -> Bool {
                                 for (pr, want) in zip(probes, reference) {
                                     let got = p.project(pr.x, pr.sorted, pr.rowMap)
@@ -1630,6 +1662,82 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                                 }
                                 return true
                             }
+                            // Lossless 20-bit panel compression (-755 MB across 40L): race
+                            // SB20 forms of the winner (and of the pinned down panel).
+                            func sb20Race(_ start: Panel) throws -> Panel {
+                                guard tournamentSB20,
+                                    let (sbData, sbMeta) = try packSB20(
+                                        bank, gateUp: gateUp, bytePairs: start.bytePairs)
+                                else { return start }
+                                var w = start
+                                let canFrac = !w.bytePairs && ((try? supportsFractions(bank)) == true)
+                                var sbCands: [Panel] = []
+                                if mergeTiles {
+                                    for a in [1, 2] {
+                                        var p = Panel(
+                                            bank: bank, data: sbData, meta: sbMeta, gateUp: gateUp,
+                                            ahead: a, bytePairs: w.bytePairs, bn256: false,
+                                            gx: w.gx, merged: true)
+                                        p.fractional = canFrac && w.fractional
+                                        sbCands.append(p)
+                                    }
+                                }
+                                var pUnmerged = Panel(
+                                    bank: bank, data: sbData, meta: sbMeta, gateUp: gateUp,
+                                    ahead: w.ahead, bytePairs: w.bytePairs, bn256: false,
+                                    gx: w.gx, merged: false)
+                                pUnmerged.fractional = canFrac && w.fractional
+                                sbCands.append(pUnmerged)
+                                sbCands.append(Panel(
+                                    bank: bank, data: sbData, meta: sbMeta, gateUp: gateUp,
+                                    ahead: 1, bytePairs: w.bytePairs, bn256: true, gx: 32))
+                                for alt in sbCands {
+                                    guard try checkExact(alt) else {
+                                        log("panels \(alt.label) gateUp=\(gateUp) mismatch")
+                                        continue
+                                    }
+                                    let raceProbes = (alt.merged != w.merged)
+                                        ? promptLike
+                                        : (w.merged ? (timed + promptLike) : timed)
+                                    let r = try coldRace(pairs: 16, cutoff: 0.99) { useAlt in
+                                        let p = useAlt ? alt : w
+                                        return raceProbes.map { p.project($0.x, $0.sorted, $0.rowMap) }
+                                    }
+                                    log(String(
+                                        format: "panels %@ vs %@ gateUp=%@ ratio=%.4f",
+                                        alt.label, w.label, "\(gateUp)", r.ratio))
+                                    if r.won { w = alt }
+                                }
+                                return w
+                            }
+                            // Changing the weight format changes which grid wins. Compare
+                            // the finalists after choosing their grids. Otherwise the plain
+                            // panel can lose before its contiguous grid has ever run.
+                            func finalist(_ selected: Panel) throws -> Panel {
+                                let winner = try ordered(selected)
+                                guard tilesFirstEnabled, !candidate.bytePairs, !candidate.bn256,
+                                    !candidate.sb20, winner.sb20 || winner.fractional || !winner.tilesFirst
+                                else { return winner }
+                                var plain = candidate
+                                plain.tilesFirst = true
+                                guard try checkExact(plain) else { return winner }
+                                let match = try coldRace(pairs: 16, cutoff: 1.0) { alternate in
+                                    let p = alternate ? plain : winner
+                                    return promptLike.map { p.project($0.x, $0.sorted, $0.rowMap) }
+                                }
+                                log(String(format: "final panels %@ vs %@ gateUp=%@ ratio=%.4f",
+                                           plain.label, winner.label, "\(gateUp)", match.ratio))
+                                return match.won ? plain : winner
+                            }
+                            if pinDownPanel, !gateUp, candidate.label == "bn64-gx384-a1-b0" {
+                                let pinned = try sb20Race(candidate)
+                                log("panels \(pinned.label) gateUp=false bit-exact, pinned")
+                                return try finalist(pinned)
+                            }
+                            var winner = candidate
+                            let onPrompt = gateUp && racePanelOnPrompt
+                            let raced = onPrompt ? promptLike : timed
+                            let racePairs = onPrompt ? 24 : 12
                             for gx in [1, 2, 4, 8, 16] where gx != winner.gx {
                                 let alt = Panel(
                                     bank: bank, data: data, meta: meta, gateUp: gateUp,
@@ -1729,7 +1837,8 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                                     if r.won { winner = trial }
                                 }
                             }
-                            winner = try ordered(winner)
+                            winner = try sb20Race(winner)
+                            winner = try finalist(winner)
                             log("panels \(winner.label) gx=\(winner.gx) gateUp=\(gateUp) forced")
                             return winner
                         }
@@ -1787,9 +1896,13 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                 var panel: Panel
                 if winner.matches(bank) {
                     panel = winner
-                } else if winner.sb20 {
-                    guard let (data, meta) = try? withError({ try packSB20(bank, gateUp: gateUp, bytePairs: winner.bytePairs) }) else { break }
-                    panel = Panel(bank: bank, data: data, meta: meta, gateUp: gateUp, ahead: winner.ahead, bytePairs: winner.bytePairs, bn256: winner.bn256, gx: winner.gx)
+                } else if winner.sb20,
+                    let (data, meta) = try? withError({ try packSB20(bank, gateUp: gateUp, bytePairs: winner.bytePairs) })
+                {
+                    panel = Panel(bank: bank, data: data, meta: meta, gateUp: gateUp, ahead: winner.ahead, bytePairs: winner.bytePairs, bn256: winner.bn256, gx: winner.gx, merged: winner.merged)
+                    if winner.fractional {
+                        panel.fractional = (try? withError { try supportsFractions(bank) }) == true
+                    }
                 } else {
                     guard let data = try? withError({ try pack(bank, gateUp: gateUp, bytePairs: winner.bytePairs) }) else { break }
                     panel = Panel(bank: bank, data: data, meta: nil, gateUp: gateUp, ahead: winner.ahead, bytePairs: winner.bytePairs, bn256: winner.bn256, gx: winner.gx, pairedK: winner.pairedK, merged: winner.merged)
@@ -1798,6 +1911,7 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                     }
                 }
                 panel.tilesFirst = winner.tilesFirst
+                panel.tilePairs = winner.tilePairs
                 if gateUp { layer.promptPanels.up = panel } else { layer.promptPanels.down = panel }
                 installed += 1
             }

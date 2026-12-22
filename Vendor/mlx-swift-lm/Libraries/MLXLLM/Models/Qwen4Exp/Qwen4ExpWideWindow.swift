@@ -774,6 +774,11 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
                 #if defined(HC_DOWN_FRAGMENTS)
                     // Keep the four injection rows on their original four-column path.
                     // The remaining groups consume normalized input without transposing it.
+                    #if defined(HC_SPLIT_INJECTION)
+                    constexpr bool SPLIT_INJECT = true;
+                    #else
+                    constexpr bool SPLIT_INJECT = false;
+                    #endif
                     constexpr uint injectGroups = SPLIT_INJECT ? W/2 : (W+31)/32;
                     const uint group = threadgroup_position_in_grid.y;
                     if (group < injectGroups) {
@@ -2018,6 +2023,13 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
     nonisolated(unsafe) private static var splitQSA = [Int: SplitQSA]()
     /// The widths of `splitQSA` that serve the query and the gate apart.
     nonisolated(unsafe) private static var splitParts = Set<Int>()
+    /// Whether `SplitQSA` serves width `w` (and `applyParts` with key fragments when `apart` is true).
+    static func hasSplitQSA(_ w: Int, apart: Bool) -> Bool {
+        stateLock.withLock {
+            guard let split = splitQSA[w] else { return false }
+            return !apart || (splitParts.contains(w) && besideProduct && split.fragment != nil)
+        }
+    }
     /// The key fragments' place among the query's launches is fixed: beside its product.
     /// `DARKBLOOM_QWEN4_WIDE_QSA_ORDER=0` leaves it to the graph.
     private static let besideProduct = flagOn("DARKBLOOM_QWEN4_WIDE_QSA_ORDER")
