@@ -33,10 +33,6 @@ enum Qwen4ExpWideGroupTail {
 	/// front's last launch, which is short where the front's tiles close themselves.
 	private static let besideTailRows = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SHARED_ROWS_BESIDE_TAIL"] != "0"
 
-	/// The shared expert's down product and the routed tail wait for the same barrier and not for each other. The product has few, long threadgroups, the
-	/// tail very many short ones: launched first it gets its cores at once, behind the tail only as that drains. `DARKBLOOM_QWEN4_SHARED_DOWN_FIRST=0`: behind.
-	private static let downFirst = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SHARED_DOWN_FIRST")
-
 	/// The launches over `rows` rows. `form`: 0 dense routed scales and
 	/// biases, 1 interleaved `(scale, bias)` words, 2 `SB20i` packets.
 	/// When `sharedProj != nil`, `sharedProj` produces `ys` and `proj` runs
@@ -343,6 +339,7 @@ enum Qwen4ExpWideGroupTail {
 			// The shared expert's activations are packed beside the front's last launch, not beside the packets.
 			var ready: [MLXArray]?, ends: [MLXArray]?, xr = a[4]
 			var beside: ((MLXArray) -> MLXArray?)?
+			var made: [MLXArray]?
 			if l.accel != nil, routed != nil, routedCount == 1, let matrix = l.matrix, Qwen4ExpWideGroupFront.sharedPlace(rows: l.rows) != .graph {
 				func pack(behind: MLXArray) -> MLXArray? {
 					let x = depends(input: a[0], dependencies: [behind])
@@ -350,6 +347,11 @@ enum Qwen4ExpWideGroupTail {
 					let packed = ends ?? matrix.prep([x])
 					guard packed.count >= 2 else { return nil }
 					if ends == nil { ready = packed }
+					// `Qwen4ExpLaunchOrder.sharedDown` 1: the shared expert's product ahead of the routed experts' in their group.
+					if Qwen4ExpLaunchOrder.sharedDown == 1, ends != nil {
+						made = matrix.settledProduct(packed, a)
+						return made?.first
+					}
 					return packed[0]
 				}
 				if besideTailRows {
@@ -365,16 +367,8 @@ enum Qwen4ExpWideGroupTail {
 				ready = packed
 				xr = depends(input: xr, dependencies: [packed[0]])
 			}
-			var product: [MLXArray]?, first: (() -> MLXArray?)?
-			if downFirst, l.accel != nil, routed != nil, let settled = l.matrix?.settled, sink != nil {
-				first = {
-					guard let ends, let table = settled.bound ?? settled.product.table(a[1], a[2], a[3]) else { return nil }
-					product = settled.product(ends, table)
-					return product?.first
-				}
-			}
 			if let accel = l.accel, let routed, routedCount == 1,
-				let y = accel(xr, a[6], a[7], scores: a[8], routed, beside: beside, first: first)
+				let y = accel(xr, a[6], a[7], scores: a[8], routed, beside: beside)
 			{
 				yp = [y]
 			} else if let pairs = l.pairs, let bank = pairs.bank.lookup(a[6], metadata) {
@@ -388,7 +382,7 @@ enum Qwen4ExpWideGroupTail {
 			}
 			guard yp.count == 1 else { return nil }
 			if let matrix = l.matrix {
-				if let ends, let sink, let y = matrix.close(a, yp[0], a[8 + routedCount], packed: ends, sink, made: product) { return y }
+				if let ends, let sink, let y = matrix.close(a, yp[0], a[8 + routedCount], packed: ends, sink, made: made) { return y }
 				return matrix.apply(a, yp[0], a[8 + routedCount], packed: ready)
 			}
 			if let finish = l.sharedReduce {
@@ -1135,8 +1129,12 @@ enum Qwen4ExpWideGroupTail {
 			return settled.product.pack(x)
 		}
 
-		/// `down` and `sum` for a sum that `sink` alone reads. The residual has the bits it gets from those two, the sum itself may not. `made`: the
-		/// product, where it has run already.
+		func settledProduct(_ packed: [MLXArray], _ a: [MLXArray]) -> [MLXArray]? {
+			guard let settled, let table = settled.bound ?? settled.product.table(a[1], a[2], a[3]) else { return nil }
+			return settled.product(packed, table)
+		}
+
+		/// `down` and `sum` for a sum that `sink` alone reads. The residual has the bits it gets from those two, the sum itself may not.
 		func close(
 			_ a: [MLXArray], _ routed: MLXArray, _ gate: MLXArray, packed: [MLXArray], _ sink: Qwen4ExpSettledQ8.Sink, made: [MLXArray]? = nil
 		) -> MLXArray? {

@@ -32,7 +32,13 @@
 // S = 8 W slots, slot = 8 token + rank.
 //   route:  ids u32 [W, 8] -> frags u32 [F, 3]: expert, first place, rows 1 ... 16; list u32 [S]: slot by place; frag_count u32 [1]
 //   prep:   x bf16 [1, W, 2048] -> xs, sums: as the packets' prep writes them; marks u32 [W, 4]: a bit for each step and lane
-//   tiles:  xs, sums, marks, panel, coef, frags, list, frag_count -> y bf16 [S, 512]
+//   tiles:  xs, sums, marks, panel, coef (and pairs, keys), frags, list, frag_count -> y bf16 [S, 512]
+//
+// Scale and bias in 20 bits (`Small`): 7 of the scale, 7 of the bias, the scale's sign (the bias has the other one) and 5 for both exponents, one of the
+// layer's 32 commonest pairs. An expert with a pair that does not fit is read from `coef`. Every pair is compared with the bank at load. In the tile eight
+// lanes and both halves of a group use the same pairs: each lane unpacks one block, once, and all read it in threadgroup memory. More of that memory than
+// before costs far more than the reads save, so a SIMD group adds its two halves itself, in the same order, and `hold` is half as large.
+// `DARKBLOOM_QWEN4_REPLAY_PAIRS_20`: the widths that use it, "104,128" by default; "0": none.
 import Foundation
 import MLX
 import MLXLMCommon
@@ -48,12 +54,53 @@ enum Qwen4ExpReplayFront {
 	static let skips = Set((Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_REPLAY_SKIPS"] ?? "0").split(separator: ",")
 		.compactMap { Int($0.trimmingCharacters(in: .whitespaces)) })
 
+	static let smallWidths = Set((Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_REPLAY_PAIRS_20"] ?? "104,128").split(separator: ",")
+		.compactMap { Int($0.trimmingCharacters(in: .whitespaces)) })
+
 	// MARK: Banks
 
 	/// One layer's weights: the prompt's gate/up panels and the front's scale and bias table.
 	struct Bank {
 		let panel: MLXArray  // [256][32 stripes of 16 gate and 16 up rows][32 groups of 64 columns][288]
 		let coef: MLXArray  // `Qwen4ExpAccelFront.Table.coef`
+		var small: Small?
+	}
+
+	/// A layer's gate and up scales and biases, 20 bits a pair, in the order of use.
+	struct Small {
+		let pairs: MLXArray  // u32 [experts][32 blocks of 16 outputs][4 SIMD groups][32 lanes x 4 low words, 32 high words]
+		let keys: MLXArray  // u32 [40]: 32 pairs of exponents, then a bit for each expert that is read from `coef`
+		let full: [Int]  // those experts
+		static let bytesPerExpert = 32 * 4 * 160 * 4
+
+		/// nil when a pair comes back as another one, or a launch fails.
+		static func make(_ s: MLXArray, _ b: MLXArray) throws -> Small? {
+			guard s.ndim == 3, s.dtype == .bfloat16, b.dtype == .bfloat16, b.shape == s.shape, s.dim(1) == 1024, s.dim(2) == 32, s.dim(0) <= 256 else { return nil }
+			let experts = s.dim(0), exponent = MLXArray(UInt16(255))
+			let es: MLXArray = (s.view(dtype: .uint16) >> MLXArray(UInt16(7))) & exponent, eb: MLXArray = (b.view(dtype: .uint16) >> MLXArray(UInt16(7))) & exponent
+			let both: MLXArray = (es.asType(.int32) * 256 + eb.asType(.int32)).flattened()
+			let counts = MLXArray.zeros([65_536], dtype: .int32).at[both].add(MLXArray(Int32(1)))
+			try checkedEval(counts)
+			let number = counts.asArray(Int32.self), present = number.indices.filter { number[$0] > 0 }
+			let common = present.sorted { number[$0] == number[$1] ? $0 < $1 : number[$0] > number[$1] }.prefix(32)
+			var keys = [UInt32](repeating: 0x8000_0000, count: 32) + [UInt32](repeating: 0, count: 8)
+			for (i, pair) in common.enumerated() { keys[i] |= UInt32(pair >> 8) << 7 | UInt32(pair & 255) << 23 }
+			func launch(_ kernel: MLXFast.MLXFastKernel, _ inputs: [MLXArray], _ shapes: [[Int]]) -> [MLXArray] {
+				kernel(
+					inputs, grid: (32, 128, experts), threadGroup: (32, 1, 1), outputShapes: shapes,
+					outputDTypes: [DType](repeating: .uint32, count: shapes.count), initValue: 0xFFFF)
+			}
+			let packed = launch(packKernel, [s, b, MLXArray(keys)], [[experts * 128 * 160], [experts, 128]])
+			guard packed.count == 2 else { return nil }
+			let outside = packed[1].max(axis: 1)
+			try checkedEval([packed[0], outside])
+			let full = outside.asArray(UInt32.self).enumerated().filter { $0.element != 0 }.map { $0.offset }
+			for e in full { keys[32 + e / 32] |= UInt32(1) << UInt32(e % 32) }
+			let final = MLXArray(keys)
+			guard let wrong = launch(unpackKernel, [s, b, packed[0], final], [[experts, 128]]).first?.max() else { return nil }
+			try checkedEval([wrong, final])
+			return wrong.item(UInt32.self) == 0 ? Small(pairs: packed[0], keys: final, full: full) : nil
+		}
 	}
 
 	struct Banks {
@@ -65,11 +112,15 @@ enum Qwen4ExpReplayFront {
 			return entries[id]
 		}
 
-		/// nil without a panel for every layer in the plain layout, or when one code, scale or bias differs from the layer's own.
+		/// nil without a panel for every layer in the plain layout, or when one code, scale or bias differs from the layer's own. `small`: also without room
+		/// for the 20-bit pairs; `known`: the other width's banks, whose pairs serve here too.
 		static func make(
-			_ banks: [[MLXArray]], panels: [Qwen4ExpPrefillMoEAhead.Panel?], tables: Qwen4ExpAccelFront.Tables
+			_ banks: [[MLXArray]], panels: [Qwen4ExpPrefillMoEAhead.Panel?], tables: Qwen4ExpAccelFront.Tables, small: Bool = false, known: Banks? = nil
 		) throws -> Banks? {
 			guard !banks.isEmpty, banks.count == panels.count else { return nil }
+			let cap = min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory))
+			let room = Memory.activeMemory + (banks.count + 8) * 256 * Small.bytesPerExpert + min(25 << 30, cap / 3) < cap
+			guard !small || known != nil || room else { return nil }
 			var entries = [Qwen4ExpWideWindow.MatrixBank.Key: Bank]()
 			for (bank, found) in zip(banks, panels) {
 				guard bank.count == 12, let panel = found, panel.gateUp, !panel.bytePairs, !panel.sb20,
@@ -84,7 +135,12 @@ enum Qwen4ExpReplayFront {
 				let count = wrong[0].sum()
 				try checkedEval(count)
 				guard count.item(UInt32.self) == 0 else { return nil }
-				entries[id] = Bank(panel: panel.data, coef: table.coef)
+				var made: Small?
+				if small {
+					made = try known?.lookup(bank[9], bank[10], bank[11])?.small ?? Small.make(bank[10], bank[11])
+					guard made != nil else { return nil }
+				}
+				entries[id] = Bank(panel: panel.data, coef: table.coef, small: made)
 			}
 			return Banks(tables: tables, entries: entries)
 		}
@@ -94,6 +150,7 @@ enum Qwen4ExpReplayFront {
 
 	struct Plan {
 		let rows: Int
+		let small: Bool
 		let route, prep, tiles: Launch
 		/// The tail's cut where the front holds none of its own: by the tail's constant, whatever the present front cuts by.
 		let tail: Launch
@@ -104,22 +161,28 @@ enum Qwen4ExpReplayFront {
 		var without = Set<ObjectIdentifier>()
 
 		func bank(_ w: MLXArray, _ s: MLXArray, _ b: MLXArray) -> Bank? { bound ?? banks.lookup(w, s, b) }
+
+		/// `scaled`: `prep`'s three outputs.
+		func rowsOut(_ scaled: [MLXArray], _ bank: Bank, _ frags: MLXArray, _ list: MLXArray, _ count: MLXArray) -> MLXArray? {
+			guard small else { return tiles(scaled + [bank.panel, bank.coef, frags, list, count]).first }
+			return bank.small.flatMap { tiles(scaled + [bank.panel, bank.coef, $0.pairs, $0.keys, frags, list, count]).first }
+		}
 	}
 
 	/// `filled`, for the comparison at load: every output holds a value of its own before the launch writes, 0 for route and prep and -2^30 for y. What a
 	/// launch leaves out cannot pass as what an earlier one left in the same memory.
-	static func makePlan(rows w: Int, banks: Banks, filled: Bool = false) -> Plan? {
-		guard enabled, widths.contains(w) else { return nil }
+	static func makePlan(rows w: Int, banks: Banks, filled: Bool = false, small: Bool = false) -> Plan? {
+		guard enabled, widths.contains(w), let kernel = small ? smallTilesKernel : tilesKernel else { return nil }
 		let s = 8 * w, frags = mostFragments(w)
 		return Plan(
-			rows: w,
+			rows: w, small: small,
 			route: routeKernel.prepare(
 				template: [("W", w)], grid: (256, 1, 1), threadGroup: (256, 1, 1),
 				outputShapes: [[frags, 3], [s], [1]], outputDTypes: [.uint32, .uint32, .uint32], initValue: filled ? 0 : nil),
 			prep: prepKernel.prepare(
 				grid: (128, w, 1), threadGroup: (128, 1, 1),
 				outputShapes: [[w, 2048], [w, 128], [w, 4]], outputDTypes: [.bfloat16, .float32, .uint32], initValue: filled ? 0 : nil),
-			tiles: tilesLaunch(tilesKernel, rows: w, filled: filled),
+			tiles: tilesLaunch(kernel, rows: w, filled: filled),
 			tail: Qwen4ExpAccelFront.routeLaunch(rows: w, Qwen4ExpAccelFront.tailCut), banks: banks)
 	}
 
@@ -229,6 +292,61 @@ inline Codes replay_codes(uint lo) {
 }
 
 """
+
+	/// A lane's block of pairs: four outputs of gate, then of up, scales before biases. q = 16 half + 4 step + block.
+	static let unpack = """
+inline bool small_has(const device uint* keys, uint e) { return ((keys[32u + (e >> 5u)] >> (e & 31u)) & 1u) == 0u; }
+inline void small_pairs(const device uint* pairs, const device uint* keys, uint unit, uint q, thread uint4* mine) {
+  const uint4 low = ((const device uint4*)pairs)[unit * 40u + q]; const uint high = pairs[unit * 160u + 128u + q];
+  EACH(g, 2) {
+    const ushort4 f = as_type<ushort4>(g == 0u ? low.xy : low.zw), t = ushort4(uint4(high >> (16u * g)) >> uint4(0u, 4u, 8u, 12u)) & ushort4(15);
+    const ushort4 key = (f >> ushort4(14)) | ((t & ushort4(7)) << ushort4(2)), sign = (t >> ushort4(3)) << ushort4(15);
+    ushort4 ks, kb;
+    EACH(j, 4) { const ushort2 v = as_type<ushort2>(keys[key[j]]); ks[j] = v.x; kb[j] = v.y; }
+    mine[g] = uint4(as_type<uint2>(ushort4((ks | (f & ushort4(127))) ^ sign)), as_type<uint2>(ushort4((kb | ((f >> ushort4(7)) & ushort4(127))) ^ sign)));
+  }
+}
+
+"""
+	private static let blockOf = """
+const uint q = thread_index_in_simdgroup, unit = threadgroup_position_in_grid.y, e = threadgroup_position_in_grid.z;
+const uint n = (unit >> 2u) * 16u + (q & 3u) * 4u, group = ((q >> 2u) & 3u) * 8u + 2u * (unit & 3u) + (q >> 4u);
+ushort4 s[2], b[2];
+EACH(g, 2) EACH(j, 4) {
+  const uint at = (e * 1024u + g * 512u + n + j) * 32u + group;
+  s[g][j] = as_type<ushort>(s_r[at]); b[g][j] = as_type<ushort>(b_r[at]);
+}
+
+"""
+	private static let packKernel = MLXFast.metalKernel(
+		name: "qwen4_replay_front_pack", inputNames: ["s_r", "b_r", "keys"], outputNames: ["pairs", "outside"],
+		source: blockOf + """
+uint4 low = 0u; uint high = 0u; bool out = false;
+EACH(g, 2) EACH(j, 4) {
+  const uint sv = s[g][j], bv = b[g][j], want = (sv & 0x7f80u) | ((bv & 0x7f80u) << 16u) | 0x80000000u;
+  uint key = 32u;
+  EACH(i, 32) if (keys[i] == want) key = min(key, i);
+  out = out || key == 32u || ((sv ^ bv) & 0x8000u) == 0u; key &= 31u;
+  low[2u * g + (j >> 1u)] |= ((sv & 127u) | ((bv & 127u) << 7u) | ((key & 3u) << 14u)) << (16u * (j & 1u));
+  high |= ((key >> 2u) | ((sv >> 15u) << 3u)) << (16u * g + 4u * j);
+}
+const uint base = (e * 128u + unit) * 160u;
+((device uint4*)(pairs + base))[q] = low; pairs[base + 128u + q] = high;
+const uint any_out = uint(simd_any(out));
+if (q == 0u) outside[e * 128u + unit] = any_out;
+""", header: plainHeader, ensureRowContiguous: true)
+	/// Each pair as the tile unpacks it against the bank's.
+	private static let unpackKernel = MLXFast.metalKernel(
+		name: "qwen4_replay_front_unpack", inputNames: ["s_r", "b_r", "pairs", "keys"], outputNames: ["wrong"],
+		source: blockOf + """
+uint4 mine[2]; bool bad = false;
+if (small_has(keys, e)) {
+  small_pairs(pairs, keys, e * 128u + unit, q, mine);
+  EACH(g, 2) bad = bad || any(as_type<ushort4>(mine[g].xy) != s[g]) || any(as_type<ushort4>(mine[g].zw) != b[g]);
+}
+const uint any_bad = uint(simd_any(bad));
+if (q == 0u) wrong[e * 128u + unit] = any_bad;
+""", header: plainHeader + unpack, ensureRowContiguous: true)
 
 	static let prepSource = """
 // One token a threadgroup, 512 columns a SIMD group, 16 a lane: what a lane of the packets adds in one step.
@@ -380,12 +498,54 @@ if (tg.y >= frag_count[0]) return;
 if (f.z <= 8u) replay_tile<1>(xs, sums, marks, panel, coef, list, y, hold, (threadgroup float*)spare + 160u * simdgroup_index_in_threadgroup, f, tg.x, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
 else replay_tile<2>(xs, sums, marks, panel, coef, list, y, hold, (threadgroup float*)spare + 160u * simdgroup_index_in_threadgroup, f, tg.x, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
 """
-	private static func makeTiles(_ name: String, _ text: String) -> MLXFast.MLXFastKernel {
-		MLXFast.metalKernel(
-			name: name, inputNames: ["xs", "sums", "marks", "panel", "coef", "frags", "list", "frag_count"], outputNames: ["y"],
-			source: tilesSource, header: matrixHeader + activation + codes + text, ensureRowContiguous: true)
+	/// `text`: `tileHeader`, or for `small` the one with `smallChanges`.
+	private static func makeTiles(_ name: String, _ text: String, small: Bool = false) -> MLXFast.MLXFastKernel? {
+		(small ? changed(tilesSource, smallSource) : tilesSource).map {
+			MLXFast.metalKernel(
+				name: name, inputNames: ["xs", "sums", "marks", "panel", "coef"] + (small ? ["pairs", "keys"] : []) + ["frags", "list", "frag_count"], outputNames: ["y"],
+				source: $0, header: matrixHeader + activation + codes + (small ? unpack : "") + text, ensureRowContiguous: true)
+		}
 	}
 	private static let tilesKernel = makeTiles("qwen4_replay_front_tiles", tileHeader)
+	private static let smallTilesKernel = changed(tileHeader, smallChanges).flatMap { makeTiles("qwen4_replay_front_tiles_20", $0, small: true) }
+
+	private static let smallSource: [(from: String, to: String)] = [
+		("hold[8 * 32 * 4], spare[4 * 40];", "hold[4 * 32 * 4], spare[4 * 40]; threadgroup uint4 share[4 * 64];"),
+		("replay_tile<1>(xs, sums, marks, panel, coef, list, y, hold,", "replay_tile<1>(xs, sums, marks, panel, coef, pairs, keys, list, y, hold, share + 64u * simdgroup_index_in_threadgroup,"),
+		("replay_tile<2>(xs, sums, marks, panel, coef, list, y, hold,", "replay_tile<2>(xs, sums, marks, panel, coef, pairs, keys, list, y, hold, share + 64u * simdgroup_index_in_threadgroup,"),
+	]
+	/// The tile with `Small`: the pairs from `share`, and `hold` with one place a SIMD group for the sum of its two halves.
+	static let smallChanges: [(from: String, to: String)] = [
+		("const device ushort* coef,", "const device ushort* coef, const device uint* pairs, const device uint* keys,"),
+		("threadgroup float4* hold,", "threadgroup float4* hold, threadgroup uint4* share,"),
+		("  _Pragma(\"clang loop unroll(disable)\")\n  for (uint pair = 0;", """
+  // Lane (kx, ry) has the pairs of half ry / 4 and step ry % 4 for its four columns; every lane writes its own place and reads those of its columns.
+  uint4 mine[2];
+  if (small_has(keys, e)) small_pairs(pairs, keys, (e * 32u + cb) * 4u + sid, 4u * ry + (kx >> 2u), mine);
+  else {
+    const device ushort* c = coef + ic + ((ry & 3u) * 8u + 2u * sid + (ry >> 2u)) * 64u;
+    EACH(g, 2) mine[g] = uint4(*(const device uint2*)(c + g * 16u * 2048u), *(const device uint2*)(c + g * 16u * 2048u + 32u));
+  }
+  EACH(g, 2) share[2u * (4u * ry + (kx >> 2u)) + g] = mine[g];
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  float4 first[2 * LIVE];                             // the first half's sum, while `hold` takes the second's
+  _Pragma("clang loop unroll(disable)")
+  for (uint pair = 0;
+"""),
+		("""
+      const device bfloat* c = (const device bfloat*)coef + ic + (8u * k + h) * 64u;
+      const float4 sg = float4(*(const device bfloat4*)c), bg = float4(*(const device bfloat4*)(c + 32));
+      const float4 su = float4(*(const device bfloat4*)(c + 16u * 2048u)), bu = float4(*(const device bfloat4*)(c + 16u * 2048u + 32u));
+""", """
+      const threadgroup uint4* c = share + 2u * (4u * (4u * (pair >> 1u) + k) + (kx >> 2u));
+      const uint4 c0 = c[0], c1 = c[1];
+      const float4 sg = float4(as_type<bfloat4>(c0.xy)), bg = float4(as_type<bfloat4>(c0.zw)), su = float4(as_type<bfloat4>(c1.xy)), bu = float4(as_type<bfloat4>(c1.zw));
+"""),
+		("hold[(h * 2u * LIVE + v) * 32u + lane];", "hold[(sid * 2u * LIVE + v) * 32u + lane];"),
+		("      to = pr == 0u ? two : to + two;", "      if (pair == 2u) first[v] = to;\n      to = pr == 0u ? two : pair == 1u ? to + two : first[v] + (to + two);"),
+		("    float4 n[8];\n    EACH(h, 8) n[h]", "    float4 n[4];\n    EACH(h, 4) n[h]"),
+		("((n[0] + n[1]) + (n[2] + n[3])) + ((n[4] + n[5]) + (n[6] + n[7]))", "(n[0] + n[1]) + (n[2] + n[3])"),
+	]
 
 	// MARK: What the proof takes from the machine
 
@@ -414,7 +574,7 @@ else replay_tile<2>(xs, sums, marks, panel, coef, list, y, hold, (threadgroup fl
 				MLXArray(w, [count, 1024, 256]), MLXArray(s, [count, 1024, 32]).view(dtype: .bfloat16),
 				MLXArray(b, [count, 1024, 32]).view(dtype: .bfloat16),
 			]
-			replay = Bank(panel: MLXArray(panel, [count, 1024, 288]), coef: MLXArray(coef))
+			replay = Bank(panel: MLXArray(panel, [count, 1024, 288]), coef: MLXArray(coef), small: (try? Small.make(bank[1], bank[2])) ?? nil)
 		}
 
 		static func weights() -> (w: [UInt32], s: [UInt16], b: [UInt16], panel: [UInt32], coef: [UInt16]) {
@@ -439,8 +599,9 @@ else replay_tile<2>(xs, sums, marks, panel, coef, list, y, hold, (threadgroup fl
 						w[row * 256 + 2 * g + 1] = words[1]
 					}
 					for g in 0 ..< 32 {
-						// Scales of 2^-8 ... 2^-5 and biases some -7 times them; now and then a zero or an end of the allowed range.
-						let odd = draw.next(32), sign = UInt16(draw.next(2)) << 15
+						// Scales of 2^-8 ... 2^-5 and biases some -7 times them; in the first half of the experts now and then a zero or an end of the
+						// allowed range, more pairs of exponents than `Small` has keys for: those experts are read from `coef`, the others are not.
+						let any = draw.next(32), odd = e < Built.experts / 2 ? any : 31, sign = UInt16(draw.next(2)) << 15
 						let size = UInt16((119 + draw.next(4)) << 7 + draw.next(128))
 						s[row * 32 + g] = (odd == 0 ? 0 : (odd == 1 ? 0x2B80 : (odd == 2 ? 0x4380 : size))) | sign
 						b[row * 32 + g] = (odd == 3 ? 0 : (odd == 4 ? 0x2B80 : (odd == 5 ? 0x4380 : size + 0x0160))) | (sign ^ 0x8000)
@@ -677,18 +838,22 @@ value[thread_position_in_grid.y * 65536u + x] = isnan(product) ? 0x7FC00000u : a
 		rows w: Int, plan: Plan, built: Built, packets: (_ x: MLXArray, _ ids: [UInt32]) -> [MLXArray]?,
 		whole: (_ x: MLXArray, _ ids: [UInt32]) -> [MLXArray]?
 	) throws -> String? {
-		guard let base = Qwen4ExpExpertFront.wideGroupedHeader(), let text = changed(tileHeader, countChanges) else { return "a text is not there" }
+		guard let base = Qwen4ExpExpertFront.wideGroupedHeader(), let served = plan.small ? changed(tileHeader, smallChanges) : tileHeader, let text = changed(served, countChanges),
+			let countKernel = makeTiles("qwen4_replay_front_count" + (plan.small ? "_20" : ""), countHeader + text, small: plan.small)
+		else { return "a text is not there" }
+		let coefs = [built.replay.panel, built.replay.coef] + (plan.small ? built.replay.small.map { [$0.pairs, $0.keys] } ?? [] : [])
+		if plan.small, !(0 < (built.replay.small?.full.count ?? 0) && (built.replay.small?.full.count ?? 0) < Built.experts) { return "the made bank does not have both kinds of experts" }
 		func input(_ x: [UInt16]) -> MLXArray { MLXArray(x, [1, w, 2048]).view(dtype: .bfloat16) }
 		let sums = sumsInput(rows: w), edge = edgeInput(rows: w), count = sums.frags.count / 3, room = 3 * mostFragments(w) - sums.frags.count
 		guard room >= 0 else { return "too many fragments" }
 		let xs = plan.prep([input(sums.x)]), marks = plan.prep([input(edge.x)])
 		guard xs.count == 3, marks.count == 3 else { return "a launch failed" }
 		// The unit's own sums; the unit u stands where the sums of x are. Once without a mark, for the loop that has no marked path, and once for the other.
-		let counter = tilesLaunch(makeTiles("qwen4_replay_front_count", countHeader + text), rows: w, filled: true)
+		let counter = tilesLaunch(countKernel, rows: w, filled: true)
 		let unit = MLXArray(sums.unit, [w, 128]), list = MLXArray(sums.list), number = MLXArray([UInt32(count)])
 		let frags = MLXArray(sums.frags + [UInt32](repeating: 0, count: room), [room / 3 + count, 3])
 		let wrong = [[UInt32](repeating: 0, count: 4 * w), marksForSums(rows: w)].flatMap {
-			counter([xs[0], unit, MLXArray($0, [w, 4]), built.replay.panel, built.replay.coef, frags, list, number])
+			counter([xs[0], unit, MLXArray($0, [w, 4])] + coefs + [frags, list, number])
 		}
 		let kernel = MLXFast.metalKernel(
 			name: "qwen4_replay_front_activation", inputNames: ["none"], outputNames: ["value"],

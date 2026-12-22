@@ -15,7 +15,8 @@ import MLXNN
 ///   order from this file's kernel (no bank has that many blocks), a control.
 /// - `DARKBLOOM_QWEN4_PREFILL_DENSE_BANKS`: which banks, a comma list of
 ///   `gdn_in`, `gdn_out`, `qsa_q`, `qsa_o`, `ple_key`, `ple_value`, `qsa_k`, `qsa_v` (default: all). `ple_key` and `ple_value` are
-///   the per-layer embedding's projections; they stay on MLX's product unless `DARKBLOOM_QWEN4_PREFILL_DENSE_PLE=1`. `qsa_k` and `qsa_v`
+///   the per-layer embedding's projections. Use the resident product for each bank that matches MLX
+///   on the full window and both halves. `DARKBLOOM_QWEN4_PREFILL_DENSE_PLE=0` keeps MLX's product. `qsa_k` and `qsa_v`
 ///   are the attention's keys and values: MLX takes two launches each there, the second behind a barrier, so the values' product ran
 ///   behind the query instead of beside it. `DARKBLOOM_QWEN4_PREFILL_DENSE_KV=0` leaves them on it.
 /// - `DARKBLOOM_QWEN4_PREFILL_DENSE_BCF`: `0|off` keeps the 18.4 KiB staged
@@ -131,7 +132,7 @@ enum Qwen4ExpPrefillDense {
 	/// `x` `[rows, K]` bf16 -> `[rows, N]`.
 	private static func run(
 		_ kind: Kind, _ bank: QuantizedLinear, _ x: MLXArray, variant: Variant = .stock,
-		expanded: MLXArray? = nil, panel: Panel? = nil, even: Bool? = nil
+		expanded: MLXArray? = nil, panel: Panel? = nil
 	) -> MLXArray {
 		let rows = x.dim(0)
 		if let expanded {
@@ -156,16 +157,6 @@ enum Qwen4ExpPrefillDense {
 							("T", x.dtype), ("K", kind.k), ("N", kind.n),
 							("SM", sm), ("SN", 32), ("SG", sg), ("BAND", kind == .qsaQ ? 2 : (qsaWideBand ? 8 : 4)),
 						], grid: (32 * sg * (kind.n / 32), rows / (sm * sg), 1),
-						threadGroup: (32 * sg, 1, 1), outputShapes: [[rows, kind.n]],
-						outputDTypes: [x.dtype])[0]
-				}
-				if rows == 256, even ?? lock.withLock({ evenKinds.contains(kind) }), let directEven {
-					let count = kind.n / 32 * (rows / (sm * sg)), whole = count - count / 8
-					return directEven(
-						[x, expanded], template: [
-							("T", x.dtype), ("K", kind.k), ("N", kind.n),
-							("SM", sm), ("SN", 32), ("SG", sg), ("WHOLE", whole),
-						], grid: (32 * sg * (2 * count - whole), 1, 1),
 						threadGroup: (32 * sg, 1, 1), outputShapes: [[rows, kind.n]],
 						outputDTypes: [x.dtype])[0]
 				}
@@ -223,7 +214,7 @@ enum Qwen4ExpPrefillDense {
 		jobs += gdn.map { (.gdnOut, $0.outProj) }
 		jobs += attention.map { (.qsaQ, $0.qProj) }
 		jobs += attention.map { (.qsaO, $0.oProj) }
-		if ["1", "on", "true"].contains(Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PREFILL_DENSE_PLE"] ?? "") {
+		if Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PREFILL_DENSE_PLE") {
 			jobs += ple.map { (.pleKey, $0.keyProj) }
 			jobs += ple.map { (.pleValue, $0.valueProj) }
 		}
@@ -276,7 +267,6 @@ enum Qwen4ExpPrefillDense {
 			}
 		}
 		lock.withLock { table = next }
-		prepareEven(Array(next.values))
 		preparePhases(inputs, banks: next)
 		let cached = next.values.filter { $0.expanded != nil }.count
 		FileHandle.standardError.write(Data("[qwen4-prefill-dense] resident BF16 \(cached)/\(next.count)\n".utf8))
@@ -442,71 +432,6 @@ for (uint off=0; off<uint(K); off+=16u) {
 }
 tile.store(y+m0*N+n0,N);
 """
-
-	// Half windows only. Seven eighths of the tiles as in `direct`, the others with half the rows, last: equal
-	// tiles leave cores idle in the last round (256 on 40 cores: seven rounds for 6.4). Every output keeps its
-	// product and K order. `DARKBLOOM_QWEN4_PREFILL_DENSE_EVEN=0`: off, `force`: without the race.
-	nonisolated(unsafe) private static var evenKinds = Set<Kind>()
-	private static let directEven: MLXFast.MLXFastKernel? = {
-		let rows = "const uint m0 = gy * BM + "
-		guard directSource.components(separatedBy: bandAnchor).count == 2,
-			directSource.components(separatedBy: rows).count == 2
-		else { return nil }
-		func block(_ tile: String, _ text: String) -> String {
-			text.replacingOccurrences(of: bandAnchor, with: "const uint gx=(\(tile))%uint(N/SN), gy=(\(tile))/uint(N/SN);")
-		}
-		let half = directSource.replacingOccurrences(of: rows, with: "const uint m0 = (gy * 2u + ((g - uint(WHOLE)) & 1u)) * BM + ")
-			.replacingOccurrences(of: "SM", with: "(SM/2)")
-		return MLXFast.metalKernel(
-			name: "qwen4_prompt_dense_even", inputNames: ["x", "w"], outputNames: ["y"],
-			source: "const uint g = threadgroup_position_in_grid.x;\nif (g < uint(WHOLE)) {\n" + block("g", directSource)
-				+ "\n} else {\n" + block("uint(WHOLE) + (g - uint(WHOLE)) / 2u", half) + "\n}\n",
-			header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n",
-			ensureRowContiguous: true)
-	}()
-
-	/// Every bank of a kind bit for bit, then a chain of launches that wait for each other, as in the pass.
-	private static func prepareEven(_ banks: [Bank]) {
-		let setting = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PREFILL_DENSE_EVEN"]?
-			.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-		lock.withLock { evenKinds = [] }
-		guard setting != "0", directEven != nil else { return }
-		for kind in [Kind.gdnIn, .gdnOut] {
-			let list = banks.filter { $0.kind == kind && $0.expanded != nil && $0.panel == nil }
-			guard !list.isEmpty else { continue }
-			var ratio = 1.0, same = false
-			let serves = (try? withError { fault -> Bool in
-				let xs = (0 ..< 2).map { i in
-					(MLXRandom.normal([256, kind.k], key: MLXRandom.key(UInt64(8470 + i))) * Float(i == 0 ? 1 : 24)).asType(.bfloat16)
-				}
-				for b in list {
-					let got = xs.map { run(kind, b.bank, $0, expanded: b.expanded, even: true) }
-					let want = xs.map { run(kind, b.bank, $0, expanded: b.expanded, even: false) }
-					guard try Qwen4ExpGDNPrefill.sameBits(got, want) else { return false }
-					try fault.check()
-				}
-				same = true
-				if setting == "force" { return true }
-				let zero = MLXArray(Float(0)).asType(.bfloat16)
-				let r = try Qwen4ExpPrefillMoEAhead.coldRace(pairs: 30, cutoff: 0.995) { alternate in
-					var x = xs[0]
-					var y = x
-					for b in list.prefix(12) {
-						y = run(kind, b.bank, x, expanded: b.expanded, even: alternate)
-						x = xs[0] + y[0, 0] * zero
-					}
-					return [y]
-				}
-				try fault.check()
-				ratio = r.ratio
-				return r.won
-			}) ?? false
-			if serves { lock.withLock { _ = evenKinds.insert(kind) } }
-			FileHandle.standardError.write(Data(("[qwen4-prefill-dense] even shares \(kind.name): "
-				+ (same ? "\(list.count) banks bit-identical" : "DIFFERENT")
-				+ String(format: ", ratio %.4f, ", ratio) + (serves ? "served" : "stays out") + "\n").utf8))
-		}
-	}
 
 	private static let direct = MLXFast.metalKernel(
 		name: "qwen4_prompt_dense_direct", inputNames: ["x", "w"], outputNames: ["y"],

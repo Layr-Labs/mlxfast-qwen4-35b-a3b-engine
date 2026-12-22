@@ -55,11 +55,13 @@ enum Qwen4ExpLaunchOrder {
 	}
 	/// `DARKBLOOM_QWEN4_ORDER_ROUTER=1...3`: what the routed front needs of `x` alone runs beside the router, not beside the route.
 	/// 2 inside one load against 0: 0.072 +- 0.025 ms less with 24 and 104 rows, no change at 128; 1 loses.
-	/// 0: `DARKBLOOM_QWEN4_FRONT_ROWS_BESIDE_ROUTER` (a120fdd5) serves the same order and more. Read only with that switch off.
-	static let router = read("ROUTER", 0)
+	static let router = read("ROUTER", 2)
 	/// `DARKBLOOM_QWEN4_ORDER_INJECT=1, 2`: the mixer's injection beside its product, not beside its closing.
 	/// Both lose: 0.11 to 0.18 ms.
 	static let inject = read("INJECT", 0)
+	/// `DARKBLOOM_QWEN4_ORDER_SHARED_DOWN=1`: the shared expert's down projection ahead of the routed experts'.
+	/// Inside one load: 0.165 +- 0.018 ms less with 24 and 104 rows, 0.201 +- 0.027 at 128.
+	static let sharedDown = read("SHARED_DOWN", 1)
 	/// `DARKBLOOM_QWEN4_ORDER_KEYS=1`: the attention's keys ahead of its query.
 	static let keys = read("KEYS", 0)
 }

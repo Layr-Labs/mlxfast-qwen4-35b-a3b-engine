@@ -5854,7 +5854,8 @@ else {
 				}
 				if let times = chainedTimes(arms.map(\.set), mixers: cold, inputs: mk(w, 2, 0x5748_5000)) {
 					let best = times.indices.min(by: { times[$0] < times[$1] }) ?? 0
-					let given = Qwen4ExpAccelUp.togetherForced ? arms.firstIndex { ($0.set.tiles?.tile.together ?? 1) > 1 } : nil
+					let given = Qwen4ExpAccelUp.togetherForced ? arms.firstIndex { ($0.set.tiles?.tile.together ?? 1) > 1 }
+						: Qwen4ExpAccelUp.pinned(w, among: arms.map { $0.set.tiles?.tile ?? .small })
 					let serves = given ?? (times[best] < 0.99 * times[0] ? best : 0)
 					chosen = arms[serves]
 					upForms = arms.compactMap(\.set.tiles)
@@ -6034,7 +6035,7 @@ else {
 					return set
 				}
 				if streams.count == cold.count, let times = chainedTimes(sets, mixers: cold, inputs: streams),
-					let best = times.indices.min(by: { times[$0] < times[$1] })
+					let best = Qwen4ExpAccelUp.pinned(w, among: upForms.map(\.tile)) ?? times.indices.min(by: { times[$0] < times[$1] })
 				{
 					var set = sets[best]
 					let other = upForms[best].tile != present, serves = !other || exact(set) != nil
@@ -6043,6 +6044,16 @@ else {
 					Qwen4ExpAccelUp.say("\(w) rows behind the front, us a mixer: " + zip(upForms, times).map { String(format: "%@ %.1f", $0.tile.name, $1) }.joined(separator: ", ")
 						+ "; \(serves ? upForms[best].tile.name : present.name) serves" + (serves ? "" : ", the fastest differs"))
 				}
+			}
+			if let base = chosen, base.set.front?.form == .runs, let tiles = base.set.tiles?.openPairs(),
+				let plain = passed.first(where: { !$0.set.sums })?.set.up
+			{
+				var set = base.set
+				set.tiles = tiles
+				set.lateOnly = true
+				let fault = tiles.differs(banked, inputs: samples.map { $0.0 }, reference: plain) ?? (exact(set) == nil ? "the whole mixer differs" : nil)
+				Qwen4ExpAccelUp.say("W=\(w): open2 " + (fault.map { "not used, " + $0 } ?? "bit-exact on \(banked.count) mixers, serves"))
+				if fault == nil { chosen?.set.tiles = tiles }
 			}
 			// The opening round has no matrix-unit up. Its sets race once more, all mixers chained, and each set with a fragment down launch also
 			// with the unrolled one in 3x1 tiles.
