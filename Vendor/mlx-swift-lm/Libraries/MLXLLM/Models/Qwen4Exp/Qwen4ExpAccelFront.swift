@@ -137,6 +137,8 @@ enum Qwen4ExpAccelFront {
 		var place: MLXArray
 		/// What the tail's rows pass makes, where the front's last launch has made it already.
 		var prepared = [MLXArray]()
+		/// The routed experts' front was one launch (`Qwen4ExpReplayFront`).
+		var replayed = false
 	}
 
 	struct Plan {
@@ -617,42 +619,42 @@ const uint e = tiles[2u * tile] & 255u, q0 = tiles[2u * tile + 1u] & 0xffffu, ow
 	/// `reopen`: a value (row to[1], column to[0]) whose place in the product is not the expected one. `settle`: what follows a word's bounds.
 	/// `counted`: the row factors are `countedRowsSource`'s.
 	private static func tileText(reopen: String, settle: String, counted: Bool = false) -> String { """
-        tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> L(const_cast<device bfloat*>(rounded) + q0 * uint(K), dextents<int32_t, 2>(K, MT));
-        tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> Y((device uchar*)const_cast<device uint*>(w_r + (e * 1024u + n0) * 256u), dextents<int32_t, 2>(K, NT));
-        constexpr auto desc = matmul2d_descriptor(MT, NT, 64, false, true, false, matmul2d_descriptor::mode::multiply);
-        matmul2d<desc, execution_simdgroups<SG>> op;
-        auto l0 = L.template slice<64, MT>(0, 0); auto y0 = Y.template slice<64, NT>(0, 0);
-        auto il = op.template get_destination_cooperative_tensor<decltype(l0), decltype(y0), float>();
-        constexpr uint C = uint(MT * NT) / uint(32 * SG);
-        #define HOLDS(T, i) (uint(i) < uint(T.get_capacity()) && T.is_valid_element(uint16_t(i)))
-        #define PLACED(T, i, m, n) (HOLDS(T, i) && uint(T.get_multidimensional_index(uint16_t(i))[0]) == uint(n) && uint(T.get_multidimensional_index(uint16_t(i))[1]) == uint(m))
-        #define REOPEN(i) { const auto to = il.get_multidimensional_index(uint16_t(i)); \(reopen) }
-        using Real = vec<float, VEC>;
-        using Word = vec<bfloat, VEC>;
-        using Flags = vec<bool, VEC>;
-        Real tot[C / VEC], run[C / VEC]; ushort mi[C / VEC], ni[C / VEC]; bool fits[C / VEC];
-        _Pragma("clang loop unroll(full)")
-        for (uint16_t c = 0; c < C / VEC; ++c) {
-          const auto at = il.get_multidimensional_index(uint16_t(VEC * c)); tot[c] = 0; run[c] = 0; ni[c] = ushort(at[0]); mi[c] = ushort(at[1]);
-          bool ok = (ni[c] & uint(VEC - 1)) == 0u;
-          _Pragma("clang loop unroll(full)")
-          for (uint16_t j = 0; j < VEC; ++j) ok = ok && PLACED(il, VEC * c + j, mi[c], ni[c] + j);
-          fits[c] = ok;
-        }
-        _Pragma("clang loop unroll(disable)")
-        for (int g = 0; g < K / 64; ++g) {
-          auto ls = L.template slice<64, MT>(g * 64, 0); auto ys = Y.template slice<64, NT>(g * 64, 0);
-          op.run(ls, ys, il);
-          _Pragma("clang loop unroll(full)")
-          for (uint16_t c = 0; c < C / VEC; ++c) {
-            const uint n = n0 + ni[c], at = ((e * 32u + (n >> 5u)) * 32u + uint(g)) * 64u + (n & 31u);
-            const Real sv = Real(*(const device Word*)(coef + at)), bv = Real(*(const device Word*)(coef + at + 32u));
-            const float2 gx = ((const device float2*)grp)[(q0 + mi[c]) * 32u + uint(g)];
-            // s sum(rounded * (c - 8)) + (b + 8 s) sum(x). Counted: s sum(x c) + b sum(x).
-            Real dot;
-            _Pragma("clang loop unroll(full)")
-            for (uint16_t j = 0; j < VEC; ++j) dot[j] = il[VEC * c + j];
-            \(counted ? """
+              tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> L(const_cast<device bfloat*>(rounded) + q0 * uint(K), dextents<int32_t, 2>(K, MT));
+              tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> Y((device uchar*)const_cast<device uint*>(w_r + (e * 1024u + n0) * 256u), dextents<int32_t, 2>(K, NT));
+              constexpr auto desc = matmul2d_descriptor(MT, NT, 64, false, true, false, matmul2d_descriptor::mode::multiply);
+              matmul2d<desc, execution_simdgroups<SG>> op;
+              auto l0 = L.template slice<64, MT>(0, 0); auto y0 = Y.template slice<64, NT>(0, 0);
+              auto il = op.template get_destination_cooperative_tensor<decltype(l0), decltype(y0), float>();
+              constexpr uint C = uint(MT * NT) / uint(32 * SG);
+              #define HOLDS(T, i) (uint(i) < uint(T.get_capacity()) && T.is_valid_element(uint16_t(i)))
+              #define PLACED(T, i, m, n) (HOLDS(T, i) && uint(T.get_multidimensional_index(uint16_t(i))[0]) == uint(n) && uint(T.get_multidimensional_index(uint16_t(i))[1]) == uint(m))
+              #define REOPEN(i) { const auto to = il.get_multidimensional_index(uint16_t(i)); \(reopen) }
+              using Real = vec<float, VEC>;
+              using Word = vec<bfloat, VEC>;
+              using Flags = vec<bool, VEC>;
+              Real tot[C / VEC], run[C / VEC]; ushort mi[C / VEC], ni[C / VEC]; bool fits[C / VEC];
+              _Pragma("clang loop unroll(full)")
+              for (uint16_t c = 0; c < C / VEC; ++c) {
+              const auto at = il.get_multidimensional_index(uint16_t(VEC * c)); tot[c] = 0; run[c] = 0; ni[c] = ushort(at[0]); mi[c] = ushort(at[1]);
+              bool ok = (ni[c] & uint(VEC - 1)) == 0u;
+              _Pragma("clang loop unroll(full)")
+              for (uint16_t j = 0; j < VEC; ++j) ok = ok && PLACED(il, VEC * c + j, mi[c], ni[c] + j);
+              fits[c] = ok;
+              }
+              _Pragma("clang loop unroll(disable)")
+              for (int g = 0; g < K / 64; ++g) {
+              auto ls = L.template slice<64, MT>(g * 64, 0); auto ys = Y.template slice<64, NT>(g * 64, 0);
+              op.run(ls, ys, il);
+              _Pragma("clang loop unroll(full)")
+              for (uint16_t c = 0; c < C / VEC; ++c) {
+              const uint n = n0 + ni[c], at = ((e * 32u + (n >> 5u)) * 32u + uint(g)) * 64u + (n & 31u);
+              const Real sv = Real(*(const device Word*)(coef + at)), bv = Real(*(const device Word*)(coef + at + 32u));
+              const float2 gx = ((const device float2*)grp)[(q0 + mi[c]) * 32u + uint(g)];
+              // s sum(rounded * (c - 8)) + (b + 8 s) sum(x). Counted: s sum(x c) + b sum(x).
+              Real dot;
+              _Pragma("clang loop unroll(full)")
+              for (uint16_t j = 0; j < VEC; ++j) dot[j] = il[VEC * c + j];
+              \(counted ? """
               // |t|: its own rounding and three levels of the closing tree, over sums of whole groups; the last level is |tot|, added below.
               const Real t = fma(dot, sv, gx.x * bv);
               tot[c] += t;
@@ -921,15 +923,15 @@ if (step == 0u && lane < 8u) { const uint pl = place[m * 8u + lane]; if ((pl >> 
 		header: header + "\n#define SIDES \(sides)\n#define COUNTED \(count)\n", ensureRowContiguous: true), closingTile(count)) }
 
 	private static func closingTileHeader(_ count: Int) -> String { header + "\n#define COUNTED \(count)\n" + """
-        // open: two words for each row, a bit a column; behind them the count of the rows taken.
-        template<int VEC, int MT, int NT, int K, int SG>
-        inline void front_tile_bounds(
-            const device bfloat* rounded, const device float2* grp, const device bfloat* lim,
-            const device uint* w_r, const device ushort* coef, const device bfloat* caps, device bfloat* y1,
-            uint e, uint q0, uint own, uint n0, threadgroup atomic_uint* open) {
-          \(tileText(
-            reopen: "if (uint(to[1]) < own) atomic_fetch_or_explicit(&open[2u * uint(to[1]) + (uint(to[0]) >> 5u)], ((1u << VEC) - 1u) << (uint(to[0]) & 31u & ~uint(VEC - 1)), memory_order_relaxed);",
-            settle: """
+              // open: two words for each row, a bit a column; behind them the count of the rows taken.
+              template<int VEC, int MT, int NT, int K, int SG>
+              inline void front_tile_bounds(
+              const device bfloat* rounded, const device float2* grp, const device bfloat* lim,
+              const device uint* w_r, const device ushort* coef, const device bfloat* caps, device bfloat* y1,
+              uint e, uint q0, uint own, uint n0, threadgroup atomic_uint* open) {
+              \(tileText(
+              reopen: "if (uint(to[1]) < own) atomic_fetch_or_explicit(&open[2u * uint(to[1]) + (uint(to[0]) >> 5u)], ((1u << VEC) - 1u) << (uint(to[0]) & 31u & ~uint(VEC - 1)), memory_order_relaxed);",
+              settle: """
                 uint bits = 0;
                 _Pragma("clang loop unroll(full)")
                 for (uint16_t j = 0; j < VEC; ++j) bits |= same[j] ? 0u : (1u << j);

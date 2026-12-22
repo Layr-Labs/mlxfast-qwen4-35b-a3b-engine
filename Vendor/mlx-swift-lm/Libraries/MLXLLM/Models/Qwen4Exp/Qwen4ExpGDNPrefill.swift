@@ -1454,11 +1454,13 @@ private struct PromptDelta {
 		header: ilpHeader,
 		ensureRowContiguous: true, mathMode: .safe)
 
+	/// From `133958f7` (akki-rock05): see COLUMNS in `mrSource`. `DARKBLOOM_QWEN4_GDN_PROMPT_COLUMNS=0`: no.
+	private static let columnsOn = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_PROMPT_COLUMNS")
 	private static let mrKernel = MLXFast.metalKernel(
 		name: "qwen4_gdn_prompt_xor_mr",
 		inputNames: ["q", "k", "v", "g", "beta", "state_in"],
 		outputNames: ["y", "state_out"], source: mrSource,
-		header: ilpHeader,
+		header: "#define COLUMNS \(columnsOn ? 1 : 0)\n" + ilpHeader,
 		ensureRowContiguous: true, mathMode: .safe)
 
 	// `ilpSource` with R value rows per lane: lane (lr, rg) of SIMD group y
@@ -1471,9 +1473,13 @@ static_assert(R == 2 || R == 4, "rows per lane");
 const uint lane = thread_index_in_simdgroup;
 // ALTERNATE: the threadgroups of two SIMD groups at one z take different heads; for a fixed y this is a permutation of the 32 heads.
 const uint hv = thread_position_in_grid.z ^ (ALTERNATE ? thread_position_in_grid.y >> 1u : 0u);
-const uint lr = lane & 7u;
+// COLUMNS (akki-rock05, 133958f7): the four independent row groups of a SIMD group take every fourth lane. The three XOR
+// distances scale by four, so each pair of the reduction is the same.
+constexpr bool columns = COLUMNS && STEPS == 256 && R == 2;
+constexpr ushort step = columns ? 4 : 1;
+const uint lr = columns ? (lane >> 2u) : (lane & 7u);
 const uint d = lr * 16u;
-const uint row0 = hv * 128u + (thread_position_in_grid.y * 4u + (lane >> 3)) * R;
+const uint row0 = hv * 128u + (thread_position_in_grid.y * 4u + (columns ? (lane & 3u) : (lane >> 3u))) * R;
 const uint qk = (hv >> 1) * 128u + d;
 float4 s[R][4];
 float pending[R];
@@ -1490,8 +1496,13 @@ for (uint t = 0; t < STEPS; ++t) {
     const float gt = g[t * 32u + hv];
     const float bt = beta[t * 32u + hv];
     float vt[R];
+	if constexpr (columns) {
+		const float2 val = float2(*(const device vec<T,2>*)(v + t * 4096u + row0));
+		vt[0] = val.x; vt[1] = val.y;
+	} else {
     #pragma clang loop unroll(full)
     for (int r = 0; r < R; ++r) vt[r] = float(v[t * 4096u + row0 + r]);
+	}
     const uint4 kr0 = *(const device uint4*)(k + off);
     const uint4 kr1 = *(const device uint4*)(k + off + 8);
     const uint4 qr0 = *(const device uint4*)(q + off);
@@ -1514,14 +1525,18 @@ for (uint t = 0; t < STEPS; ++t) {
     for (ushort m = 1; m < 8; m *= 2) {
         #pragma clang loop unroll(full)
         for (int r = 0; r < R; ++r) {
-            mem[r] += simd_shuffle_xor(mem[r], m);
-            pending[r] += simd_shuffle_xor(pending[r], m);
+			mem[r] += simd_shuffle_xor(mem[r], ushort(m * step));
+			pending[r] += simd_shuffle_xor(pending[r], ushort(m * step));
+		}
         }
+	if constexpr (columns) {
+		if (t != 0 && lr == 0)
+			*(device vec<T,2>*)(y + (t-1)*4096u + row0) = vec<T,2>(T(pending[0]),T(pending[1]));
     }
     #pragma clang loop unroll(full)
     for (int r = 0; r < R; ++r) {
         const float delta = (vt[r] - mem[r]) * bt;
-        if (t != 0 && lr == 0) y[(t - 1) * 4096u + row0 + r] = T(pending[r]);
+		if (!columns && t != 0 && lr == 0) y[(t - 1) * 4096u + row0 + r] = T(pending[r]);
         pending[r] = qwen4_update_dot4x4_ilp(
             s[r][0], s[r][1], s[r][2], s[r][3], kf0, kf1, kf2, kf3,
             qf0, qf1, qf2, qf3, delta);
@@ -1530,9 +1545,9 @@ for (uint t = 0; t < STEPS; ++t) {
 #pragma clang loop unroll(full)
 for (int r = 0; r < R; ++r) {
     float p = pending[r];
-    p += simd_shuffle_xor(p, 1);
-    p += simd_shuffle_xor(p, 2);
-    p += simd_shuffle_xor(p, 4);
+	p += simd_shuffle_xor(p, ushort(1 * step));
+	p += simd_shuffle_xor(p, ushort(2 * step));
+	p += simd_shuffle_xor(p, ushort(4 * step));
     if (lr == 0) y[(STEPS - 1) * 4096u + row0 + r] = T(p);
     const uint base = (row0 + r) * 128u + d;
     #pragma clang loop unroll(full)
