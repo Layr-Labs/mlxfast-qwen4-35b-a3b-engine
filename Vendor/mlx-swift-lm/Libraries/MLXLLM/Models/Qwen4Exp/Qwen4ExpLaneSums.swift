@@ -29,91 +29,91 @@ import MLXLMCommon
 /// and `fold8` (multi-bank 8-bit QSA/PLE verify fold). Unset: `defaultUses`.
 /// Read once: every use is a kernel text.
 enum Qwen4ExpLaneSums {
-    static let allUses: Set<String> = [
-        "gdn", "upmix", "quad", "head", "v8s", "v8", "tail", "front", "fold8",
-    ]
-    static let defaultUses: Set<String> = allUses
-    static let uses: Set<String> = {
-        guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_LANE_SUMS"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty
-        else { return defaultUses }
-        if ["0", "false", "no", "off", "none"].contains(raw) { return [] }
-        if ["1", "true", "yes", "on", "all"].contains(raw) { return allUses }
-        return Set(raw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) })
-            .intersection(allUses)
-    }()
-    static func on(_ use: String) -> Bool { uses.contains(use) }
+	static let allUses: Set<String> = [
+		"gdn", "upmix", "quad", "head", "v8s", "v8", "tail", "front", "fold8",
+	]
+	static let defaultUses: Set<String> = allUses
+	static let uses: Set<String> = {
+		guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_LANE_SUMS"]?
+			.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty
+		else { return defaultUses }
+		if ["0", "false", "no", "off", "none"].contains(raw) { return [] }
+		if ["1", "true", "yes", "on", "all"].contains(raw) { return allUses }
+		return Set(raw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) })
+			.intersection(allUses)
+	}()
+	static func on(_ use: String) -> Bool { uses.contains(use) }
 
-    /// One line on stderr per launch family that takes the lane sums.
-    static func report(_ name: String, applied: Bool) {
-        FileHandle.standardError.write(
-            Data("[qwen4-lane-sums] \(name): \(applied ? "on" : "pattern not found, kept")\n".utf8))
-    }
+	/// One line on stderr per launch family that takes the lane sums.
+	static func report(_ name: String, applied: Bool) {
+		FileHandle.standardError.write(
+			Data("[qwen4-lane-sums] \(name): \(applied ? "on" : "pattern not found, kept")\n".utf8))
+	}
 
-    /// Every match of `pattern` replaced by the literal `template` where
-    /// there are exactly `count` matches; nil otherwise.
-    static func replacingMatches(
-        _ text: String, _ pattern: String, _ template: String, count: Int
-    ) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
-        let range = NSRange(text.startIndex..., in: text)
-        guard regex.numberOfMatches(in: text, range: range) == count else { return nil }
-        return regex.stringByReplacingMatches(
-            in: text, range: range,
-            withTemplate: NSRegularExpression.escapedTemplate(for: template))
-    }
+	/// Every match of `pattern` replaced by the literal `template` where
+	/// there are exactly `count` matches; nil otherwise.
+	static func replacingMatches(
+		_ text: String, _ pattern: String, _ template: String, count: Int
+	) -> String? {
+		guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+		let range = NSRange(text.startIndex..., in: text)
+		guard regex.numberOfMatches(in: text, range: range) == count else { return nil }
+		return regex.stringByReplacingMatches(
+			in: text, range: range,
+			withTemplate: NSRegularExpression.escapedTemplate(for: template))
+	}
 
-    static let header = """
+	static let header = """
 
-// Lane l ends with simd_sum(v[l % N]): the butterfly over lane strides
-// 1, 2, 4, 8, 16, whose first log2(N) steps each keep half the values.
-template <int M, int STRIDE>
-struct Qwen4LaneHalve {
-  __attribute__((always_inline)) static inline float run(const thread float* v, uint lane) {
-    const bool upper = (lane & uint(STRIDE)) != 0u;
-    float next[M / 2];
-    _Pragma("clang loop unroll(full)")
-    for (int i = 0; i < M / 2; ++i) {
-      const float va = v[2 * i], vb = v[2 * i + 1];
-      const float keep = select(va, vb, upper);
-      const float send = select(vb, va, upper);
-      next[i] = keep + simd_shuffle_xor(send, ushort(STRIDE));
-    }
-    return Qwen4LaneHalve<M / 2, 2 * STRIDE>::run(next, lane);
-  }
-};
-template <int STRIDE>
-struct Qwen4LaneHalve<1, STRIDE> {
-  __attribute__((always_inline)) static inline float run(const thread float* v, uint) {
-    float x = v[0];
-    _Pragma("clang loop unroll(full)")
-    for (int s = STRIDE; s < 32; s *= 2) x = x + simd_shuffle_xor(x, ushort(s));
-    return x;
-  }
-};
-template <int N>
-__attribute__((always_inline)) inline float qwen4_lane_sum(const thread float* v, uint lane) {
-  static_assert(N == 1 || N == 2 || N == 4 || N == 8 || N == 16 || N == 32, "lane sums: N a power of two <= 32");
-  return Qwen4LaneHalve<N, 1>::run(v, lane);
-}
+        // Lane l ends with simd_sum(v[l % N]): the butterfly over lane strides
+        // 1, 2, 4, 8, 16, whose first log2(N) steps each keep half the values.
+        template <int M, int STRIDE>
+        struct Qwen4LaneHalve {
+          __attribute__((always_inline)) static inline float run(const thread float* v, uint lane) {
+            const bool upper = (lane & uint(STRIDE)) != 0u;
+            float next[M / 2];
+            _Pragma("clang loop unroll(full)")
+            for (int i = 0; i < M / 2; ++i) {
+              const float va = v[2 * i], vb = v[2 * i + 1];
+              const float keep = select(va, vb, upper);
+              const float send = select(vb, va, upper);
+              next[i] = keep + simd_shuffle_xor(send, ushort(STRIDE));
+            }
+            return Qwen4LaneHalve<M / 2, 2 * STRIDE>::run(next, lane);
+          }
+        };
+        template <int STRIDE>
+        struct Qwen4LaneHalve<1, STRIDE> {
+          __attribute__((always_inline)) static inline float run(const thread float* v, uint) {
+            float x = v[0];
+            _Pragma("clang loop unroll(full)")
+            for (int s = STRIDE; s < 32; s *= 2) x = x + simd_shuffle_xor(x, ushort(s));
+            return x;
+          }
+        };
+        template <int N>
+        __attribute__((always_inline)) inline float qwen4_lane_sum(const thread float* v, uint lane) {
+          static_assert(N == 1 || N == 2 || N == 4 || N == 8 || N == 16 || N == 32, "lane sums: N a power of two <= 32");
+          return Qwen4LaneHalve<N, 1>::run(v, lane);
+        }
 
-// simd_sum(v[r]) for r < 4 in every lane (the same bits), in place.
-inline void qwen4_all_sum4(thread float* v, uint lane) {
-  const bool b0 = (lane & 1u) != 0u;
-  const bool b1 = (lane & 2u) != 0u;
-  const float x = qwen4_lane_sum<4>(v, lane);
-  const float y1 = simd_shuffle_xor(x, ushort(1));
-  const float y2 = simd_shuffle_xor(x, ushort(2));
-  const float y3 = simd_shuffle_xor(y1, ushort(2));
-  const float p = b0 ? y1 : x;
-  const float q = b0 ? x : y1;
-  const float r = b0 ? y3 : y2;
-  const float u = b0 ? y2 : y3;
-  v[0] = b1 ? r : p;
-  v[1] = b1 ? u : q;
-  v[2] = b1 ? p : r;
-  v[3] = b1 ? q : u;
-}
+        // simd_sum(v[r]) for r < 4 in every lane (the same bits), in place.
+        inline void qwen4_all_sum4(thread float* v, uint lane) {
+          const bool b0 = (lane & 1u) != 0u;
+          const bool b1 = (lane & 2u) != 0u;
+          const float x = qwen4_lane_sum<4>(v, lane);
+          const float y1 = simd_shuffle_xor(x, ushort(1));
+          const float y2 = simd_shuffle_xor(x, ushort(2));
+          const float y3 = simd_shuffle_xor(y1, ushort(2));
+          const float p = b0 ? y1 : x;
+          const float q = b0 ? x : y1;
+          const float r = b0 ? y3 : y2;
+          const float u = b0 ? y2 : y3;
+          v[0] = b1 ? r : p;
+          v[1] = b1 ? u : q;
+          v[2] = b1 ? p : r;
+          v[3] = b1 ? q : u;
+        }
 
-"""
+        """
 }

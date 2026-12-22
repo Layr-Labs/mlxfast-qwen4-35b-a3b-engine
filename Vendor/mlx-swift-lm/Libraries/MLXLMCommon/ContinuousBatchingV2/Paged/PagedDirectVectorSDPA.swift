@@ -624,120 +624,120 @@ enum PagedDirectVectorSDPA {
 		}
 	}
 
-    private static let kernelHeader = """
-struct PagedDirectSigmoid {
-  template <typename U>
-  U operator()(U x) thread {
-    auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
-    return (x < 0) ? y : 1 - y;
-  }
-};
+	private static let kernelHeader = """
+        struct PagedDirectSigmoid {
+          template <typename U>
+          U operator()(U x) thread {
+            auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
+            return (x < 0) ? y : 1 - y;
+          }
+        };
 
-template <typename T>
-inline void paged_direct_load8_aligned(const device T* ptr, thread float* out) {
-  for (int i = 0; i < 8; ++i) {
-    out[i] = float(ptr[i]);
-  }
-}
+        template <typename T>
+        inline void paged_direct_load8_aligned(const device T* ptr, thread float* out) {
+          for (int i = 0; i < 8; ++i) {
+            out[i] = float(ptr[i]);
+          }
+        }
 
-template <>
-inline void paged_direct_load8_aligned<half>(const device half* ptr, thread float* out) {
-  uint4 packed = *((const device uint4*)(ptr));
-  ushort2 a = as_type<ushort2>(packed.x);
-  ushort2 b = as_type<ushort2>(packed.y);
-  ushort2 c = as_type<ushort2>(packed.z);
-  ushort2 d = as_type<ushort2>(packed.w);
-  out[0] = float(as_type<half>(a.x));
-  out[1] = float(as_type<half>(a.y));
-  out[2] = float(as_type<half>(b.x));
-  out[3] = float(as_type<half>(b.y));
-  out[4] = float(as_type<half>(c.x));
-  out[5] = float(as_type<half>(c.y));
-  out[6] = float(as_type<half>(d.x));
-  out[7] = float(as_type<half>(d.y));
-}
+        template <>
+        inline void paged_direct_load8_aligned<half>(const device half* ptr, thread float* out) {
+          uint4 packed = *((const device uint4*)(ptr));
+          ushort2 a = as_type<ushort2>(packed.x);
+          ushort2 b = as_type<ushort2>(packed.y);
+          ushort2 c = as_type<ushort2>(packed.z);
+          ushort2 d = as_type<ushort2>(packed.w);
+          out[0] = float(as_type<half>(a.x));
+          out[1] = float(as_type<half>(a.y));
+          out[2] = float(as_type<half>(b.x));
+          out[3] = float(as_type<half>(b.y));
+          out[4] = float(as_type<half>(c.x));
+          out[5] = float(as_type<half>(c.y));
+          out[6] = float(as_type<half>(d.x));
+          out[7] = float(as_type<half>(d.y));
+        }
 
-template <>
-inline void paged_direct_load8_aligned<bfloat16_t>(
-    const device bfloat16_t* ptr, thread float* out) {
-  uint4 packed = *((const device uint4*)(ptr));
-  ushort2 a = as_type<ushort2>(packed.x);
-  ushort2 b = as_type<ushort2>(packed.y);
-  ushort2 c = as_type<ushort2>(packed.z);
-  ushort2 d = as_type<ushort2>(packed.w);
-  out[0] = float(as_type<bfloat16_t>(a.x));
-  out[1] = float(as_type<bfloat16_t>(a.y));
-  out[2] = float(as_type<bfloat16_t>(b.x));
-  out[3] = float(as_type<bfloat16_t>(b.y));
-  out[4] = float(as_type<bfloat16_t>(c.x));
-  out[5] = float(as_type<bfloat16_t>(c.y));
-  out[6] = float(as_type<bfloat16_t>(d.x));
-  out[7] = float(as_type<bfloat16_t>(d.y));
-}
+        template <>
+        inline void paged_direct_load8_aligned<bfloat16_t>(
+            const device bfloat16_t* ptr, thread float* out) {
+          uint4 packed = *((const device uint4*)(ptr));
+          ushort2 a = as_type<ushort2>(packed.x);
+          ushort2 b = as_type<ushort2>(packed.y);
+          ushort2 c = as_type<ushort2>(packed.z);
+          ushort2 d = as_type<ushort2>(packed.w);
+          out[0] = float(as_type<bfloat16_t>(a.x));
+          out[1] = float(as_type<bfloat16_t>(a.y));
+          out[2] = float(as_type<bfloat16_t>(b.x));
+          out[3] = float(as_type<bfloat16_t>(b.y));
+          out[4] = float(as_type<bfloat16_t>(c.x));
+          out[5] = float(as_type<bfloat16_t>(c.y));
+          out[6] = float(as_type<bfloat16_t>(d.x));
+          out[7] = float(as_type<bfloat16_t>(d.y));
+        }
 
-template <typename T>
-inline void paged_direct_copy8_to_seg(
-    device T* dst,
-    const device T* src_base,
-    int64_t base_off,
-    int64_t step) {
-  for (int i = 0; i < 8; ++i) {
-    dst[i] = src_base[base_off + int64_t(i) * step];
-  }
-}
+        template <typename T>
+        inline void paged_direct_copy8_to_seg(
+            device T* dst,
+            const device T* src_base,
+            int64_t base_off,
+            int64_t step) {
+          for (int i = 0; i < 8; ++i) {
+            dst[i] = src_base[base_off + int64_t(i) * step];
+          }
+        }
 
-template <>
-inline void paged_direct_copy8_to_seg<half>(
-    device half* dst,
-    const device half* src_base,
-    int64_t base_off,
-    int64_t step) {
-  ushort2 a = ushort2(
-      as_type<ushort>(src_base[base_off + int64_t(0) * step]),
-      as_type<ushort>(src_base[base_off + int64_t(1) * step]));
-  ushort2 b = ushort2(
-      as_type<ushort>(src_base[base_off + int64_t(2) * step]),
-      as_type<ushort>(src_base[base_off + int64_t(3) * step]));
-  ushort2 c = ushort2(
-      as_type<ushort>(src_base[base_off + int64_t(4) * step]),
-      as_type<ushort>(src_base[base_off + int64_t(5) * step]));
-  ushort2 d = ushort2(
-      as_type<ushort>(src_base[base_off + int64_t(6) * step]),
-      as_type<ushort>(src_base[base_off + int64_t(7) * step]));
-  uint4 packed;
-  packed.x = as_type<uint>(a);
-  packed.y = as_type<uint>(b);
-  packed.z = as_type<uint>(c);
-  packed.w = as_type<uint>(d);
-  *((device uint4*)(dst)) = packed;
-}
+        template <>
+        inline void paged_direct_copy8_to_seg<half>(
+            device half* dst,
+            const device half* src_base,
+            int64_t base_off,
+            int64_t step) {
+          ushort2 a = ushort2(
+              as_type<ushort>(src_base[base_off + int64_t(0) * step]),
+              as_type<ushort>(src_base[base_off + int64_t(1) * step]));
+          ushort2 b = ushort2(
+              as_type<ushort>(src_base[base_off + int64_t(2) * step]),
+              as_type<ushort>(src_base[base_off + int64_t(3) * step]));
+          ushort2 c = ushort2(
+              as_type<ushort>(src_base[base_off + int64_t(4) * step]),
+              as_type<ushort>(src_base[base_off + int64_t(5) * step]));
+          ushort2 d = ushort2(
+              as_type<ushort>(src_base[base_off + int64_t(6) * step]),
+              as_type<ushort>(src_base[base_off + int64_t(7) * step]));
+          uint4 packed;
+          packed.x = as_type<uint>(a);
+          packed.y = as_type<uint>(b);
+          packed.z = as_type<uint>(c);
+          packed.w = as_type<uint>(d);
+          *((device uint4*)(dst)) = packed;
+        }
 
-template <>
-inline void paged_direct_copy8_to_seg<bfloat16_t>(
-    device bfloat16_t* dst,
-    const device bfloat16_t* src_base,
-    int64_t base_off,
-    int64_t step) {
-  ushort2 a = ushort2(
-      as_type<ushort>(src_base[base_off + int64_t(0) * step]),
-      as_type<ushort>(src_base[base_off + int64_t(1) * step]));
-  ushort2 b = ushort2(
-      as_type<ushort>(src_base[base_off + int64_t(2) * step]),
-      as_type<ushort>(src_base[base_off + int64_t(3) * step]));
-  ushort2 c = ushort2(
-      as_type<ushort>(src_base[base_off + int64_t(4) * step]),
-      as_type<ushort>(src_base[base_off + int64_t(5) * step]));
-  ushort2 d = ushort2(
-      as_type<ushort>(src_base[base_off + int64_t(6) * step]),
-      as_type<ushort>(src_base[base_off + int64_t(7) * step]));
-  uint4 packed;
-  packed.x = as_type<uint>(a);
-  packed.y = as_type<uint>(b);
-  packed.z = as_type<uint>(c);
-  packed.w = as_type<uint>(d);
-  *((device uint4*)(dst)) = packed;
-}
-"""
+        template <>
+        inline void paged_direct_copy8_to_seg<bfloat16_t>(
+            device bfloat16_t* dst,
+            const device bfloat16_t* src_base,
+            int64_t base_off,
+            int64_t step) {
+          ushort2 a = ushort2(
+              as_type<ushort>(src_base[base_off + int64_t(0) * step]),
+              as_type<ushort>(src_base[base_off + int64_t(1) * step]));
+          ushort2 b = ushort2(
+              as_type<ushort>(src_base[base_off + int64_t(2) * step]),
+              as_type<ushort>(src_base[base_off + int64_t(3) * step]));
+          ushort2 c = ushort2(
+              as_type<ushort>(src_base[base_off + int64_t(4) * step]),
+              as_type<ushort>(src_base[base_off + int64_t(5) * step]));
+          ushort2 d = ushort2(
+              as_type<ushort>(src_base[base_off + int64_t(6) * step]),
+              as_type<ushort>(src_base[base_off + int64_t(7) * step]));
+          uint4 packed;
+          packed.x = as_type<uint>(a);
+          packed.y = as_type<uint>(b);
+          packed.z = as_type<uint>(c);
+          packed.w = as_type<uint>(d);
+          *((device uint4*)(dst)) = packed;
+        }
+        """
 
 	/// Whether MLX tracks the page buffer as an output of these launches. It is
 	/// ONE buffer for every attention layer, so tracked, any later launch that
@@ -812,24 +812,24 @@ inline void paged_direct_copy8_to_seg<bfloat16_t>(
 				"previous", "scale",
 			],
 			outputNames: ["out", "fence", "next_offsets"],
-            source: both[..<end.lowerBound] + """
-float mine = out_vals[0];
-  _Pragma("clang loop unroll(full)")
-  for (int j = 1; j < 8; ++j) mine = simd_lid == uint(j) ? out_vals[j] : mine;
-  if (simd_lid < 8) {
-    const int qh = q_head_base + h;
-    const size_t o_base =
-        (size_t(q_seq_idx) * size_t(HQ) + size_t(qh)) * D + size_t(out_d0);
-    const int64_t gb =
-        int64_t(q_seq_idx) * g_s1 + int64_t(qh) * g_s2 + int64_t(out_d0) * g_s3;
-    PagedDirectSigmoid sig;
-    const T attn_val = static_cast<T>(
-        total_sum == 0.0f ? mine : metal::precise::divide(mine, total_sum));
-    const T g_val = gate[gb + int64_t(simd_lid) * g_s3];
-    out[o_base + size_t(simd_lid)] = attn_val * sig(g_val);
-  }
-}
-""",
+			source: both[..<end.lowerBound] + """
+                float mine = out_vals[0];
+                  _Pragma("clang loop unroll(full)")
+                  for (int j = 1; j < 8; ++j) mine = simd_lid == uint(j) ? out_vals[j] : mine;
+                  if (simd_lid < 8) {
+                    const int qh = q_head_base + h;
+                    const size_t o_base =
+                        (size_t(q_seq_idx) * size_t(HQ) + size_t(qh)) * D + size_t(out_d0);
+                    const int64_t gb =
+                        int64_t(q_seq_idx) * g_s1 + int64_t(qh) * g_s2 + int64_t(out_d0) * g_s3;
+                    PagedDirectSigmoid sig;
+                    const T attn_val = static_cast<T>(
+                        total_sum == 0.0f ? mine : metal::precise::divide(mine, total_sum));
+                    const T g_val = gate[gb + int64_t(simd_lid) * g_s3];
+                    out[o_base + size_t(simd_lid)] = attn_val * sig(g_val);
+                  }
+                }
+                """,
 			header: kernelHeader + "\n#define CBV2_PAGED_VERIFY_PLAN 1\n")
 	}()
 
@@ -854,30 +854,30 @@ float mine = out_vals[0];
 		guard
 			let declared = replacing(
 				kernelSource,
-                """
-threadgroup float outputs[4][BN * BD];
-threadgroup float max_scores[BN];
-threadgroup float sum_exp_scores[BN];
-""",
-                """
-constexpr int CAP = 6;
-threadgroup float xch[CAP * BN * BD];
-threadgroup float xms[2 * HPT * BN];
-"""),
+				"""
+                threadgroup float outputs[4][BN * BD];
+                threadgroup float max_scores[BN];
+                threadgroup float sum_exp_scores[BN];
+                """,
+				"""
+                constexpr int CAP = 6;
+                threadgroup float xch[CAP * BN * BD];
+                threadgroup float xms[2 * HPT * BN];
+                """),
 			let paged = replacing(
 				declared,
-                """
-int i = int(simd_gid);
-for (; i < hist_limit; i += BN) {
-  const int page = table[i >> 4];
-""",
-                """
-int i = int(simd_gid);
-int page_next = i < hist_limit ? table[i >> 4] : 0;
-for (; i < hist_limit; i += BN) {
-  const int page = page_next;
-  if (i + BN < hist_limit) page_next = table[(i + BN) >> 4];
-"""),
+				"""
+                int i = int(simd_gid);
+                for (; i < hist_limit; i += BN) {
+                  const int page = table[i >> 4];
+                """,
+				"""
+                int i = int(simd_gid);
+                int page_next = i < hist_limit ? table[i >> 4] : 0;
+                for (; i < hist_limit; i += BN) {
+                  const int page = page_next;
+                  if (i + BN < hist_limit) page_next = table[(i + BN) >> 4];
+                """),
 			let end = paged.range(of: marker), paged.components(separatedBy: marker).count == 2
 		else { return nil }
 		return pageKernel(
@@ -888,82 +888,82 @@ for (; i < hist_limit; i += BN) {
 				"previous", "scale",
 			],
 			outputNames: ["out", "fence", "next_offsets"],
-            source: paged[..<end.lowerBound] + """
-// Cross-simdgroup reduction: every head's eight value chunks go through
-// threadgroup memory CAP chunks at a time (sdpa_vector's order per value).
-const int64_t g_s1 = gate_strides[1];
-const int64_t g_s2 = gate_strides[2];
-const int64_t g_s3 = gate_strides[3];
-const int out_d0 = int(simd_gid) * 8;
-constexpr int CH = 8 * HPT;
-if (simd_lid == 0) {
-  _Pragma("clang loop unroll(full)")
-  for (int h = 0; h < HPT; ++h) {
-    xms[h * BN + int(simd_gid)] = max_score[h];
-    xms[(HPT + h) * BN + int(simd_gid)] = sum_exp_score[h];
-  }
-}
-float factor[HPT];
-float total_sum[HPT];
-float out_vals[HPT][8];
-_Pragma("clang loop unroll(full)")
-for (int c0 = 0; c0 < CH; c0 += CAP) {
-  if (c0 > 0) {
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-  _Pragma("clang loop unroll(full)")
-  for (int c = 0; c < CAP; ++c) {
-    if (c0 + c < CH) {
-      xch[c * BN * BD + simd_lid * BD + simd_gid] = o[(c0 + c) / 8][(c0 + c) % 8];
-    }
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (c0 == 0) {
-    _Pragma("clang loop unroll(full)")
-    for (int h = 0; h < HPT; ++h) {
-      float ms = xms[h * BN + int(simd_lid)];
-      float new_max = simd_max(ms);
-      factor[h] = metal::fast::exp(ms - new_max);
-      total_sum[h] = simd_sum(xms[(HPT + h) * BN + int(simd_lid)] * factor[h]);
-    }
-  }
-  _Pragma("clang loop unroll(full)")
-  for (int c = 0; c < CAP; ++c) {
-    if (c0 + c < CH) {
-      out_vals[(c0 + c) / 8][(c0 + c) % 8] =
-          simd_sum(xch[c * BN * BD + simd_gid * BD + simd_lid] * factor[(c0 + c) / 8]);
-    }
-  }
-}
-// Lane 8h + j finishes value j of head h: its division, gate and product.
-float mine = out_vals[0][0];
-float mine_sum = total_sum[0];
-_Pragma("clang loop unroll(full)")
-for (int h = 0; h < HPT; ++h) {
-  _Pragma("clang loop unroll(full)")
-  for (int j = 0; j < 8; ++j) {
-    if (h + j > 0 && simd_lid == uint(8 * h + j)) {
-      mine = out_vals[h][j];
-      mine_sum = total_sum[h];
-    }
-  }
-}
-if (simd_lid < uint(8 * HPT)) {
-  const int h = int(simd_lid) / 8;
-  const int j = int(simd_lid) % 8;
-  const int qh = q_head_base + h;
-  const size_t o_base =
-      (size_t(q_seq_idx) * size_t(HQ) + size_t(qh)) * D + size_t(out_d0);
-  const int64_t gb =
-      int64_t(q_seq_idx) * g_s1 + int64_t(qh) * g_s2 + int64_t(out_d0) * g_s3;
-  PagedDirectSigmoid sig;
-  const T attn_val = static_cast<T>(
-      mine_sum == 0.0f ? mine : metal::precise::divide(mine, mine_sum));
-  const T g_val = gate[gb + int64_t(j) * g_s3];
-  out[o_base + size_t(j)] = attn_val * sig(g_val);
-}
+			source: paged[..<end.lowerBound] + """
+                // Cross-simdgroup reduction: every head's eight value chunks go through
+                // threadgroup memory CAP chunks at a time (sdpa_vector's order per value).
+                const int64_t g_s1 = gate_strides[1];
+                const int64_t g_s2 = gate_strides[2];
+                const int64_t g_s3 = gate_strides[3];
+                const int out_d0 = int(simd_gid) * 8;
+                constexpr int CH = 8 * HPT;
+                if (simd_lid == 0) {
+                  _Pragma("clang loop unroll(full)")
+                  for (int h = 0; h < HPT; ++h) {
+                    xms[h * BN + int(simd_gid)] = max_score[h];
+                    xms[(HPT + h) * BN + int(simd_gid)] = sum_exp_score[h];
+                  }
+                }
+                float factor[HPT];
+                float total_sum[HPT];
+                float out_vals[HPT][8];
+                _Pragma("clang loop unroll(full)")
+                for (int c0 = 0; c0 < CH; c0 += CAP) {
+                  if (c0 > 0) {
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                  }
+                  _Pragma("clang loop unroll(full)")
+                  for (int c = 0; c < CAP; ++c) {
+                    if (c0 + c < CH) {
+                      xch[c * BN * BD + simd_lid * BD + simd_gid] = o[(c0 + c) / 8][(c0 + c) % 8];
+                    }
+                  }
+                  threadgroup_barrier(mem_flags::mem_threadgroup);
+                  if (c0 == 0) {
+                    _Pragma("clang loop unroll(full)")
+                    for (int h = 0; h < HPT; ++h) {
+                      float ms = xms[h * BN + int(simd_lid)];
+                      float new_max = simd_max(ms);
+                      factor[h] = metal::fast::exp(ms - new_max);
+                      total_sum[h] = simd_sum(xms[(HPT + h) * BN + int(simd_lid)] * factor[h]);
+                    }
+                  }
+                  _Pragma("clang loop unroll(full)")
+                  for (int c = 0; c < CAP; ++c) {
+                    if (c0 + c < CH) {
+                      out_vals[(c0 + c) / 8][(c0 + c) % 8] =
+                          simd_sum(xch[c * BN * BD + simd_gid * BD + simd_lid] * factor[(c0 + c) / 8]);
+                    }
+                  }
+                }
+                // Lane 8h + j finishes value j of head h: its division, gate and product.
+                float mine = out_vals[0][0];
+                float mine_sum = total_sum[0];
+                _Pragma("clang loop unroll(full)")
+                for (int h = 0; h < HPT; ++h) {
+                  _Pragma("clang loop unroll(full)")
+                  for (int j = 0; j < 8; ++j) {
+                    if (h + j > 0 && simd_lid == uint(8 * h + j)) {
+                      mine = out_vals[h][j];
+                      mine_sum = total_sum[h];
+                    }
+                  }
+                }
+                if (simd_lid < uint(8 * HPT)) {
+                  const int h = int(simd_lid) / 8;
+                  const int j = int(simd_lid) % 8;
+                  const int qh = q_head_base + h;
+                  const size_t o_base =
+                      (size_t(q_seq_idx) * size_t(HQ) + size_t(qh)) * D + size_t(out_d0);
+                  const int64_t gb =
+                      int64_t(q_seq_idx) * g_s1 + int64_t(qh) * g_s2 + int64_t(out_d0) * g_s3;
+                  PagedDirectSigmoid sig;
+                  const T attn_val = static_cast<T>(
+                      mine_sum == 0.0f ? mine : metal::precise::divide(mine, mine_sum));
+                  const T g_val = gate[gb + int64_t(j) * g_s3];
+                  out[o_base + size_t(j)] = attn_val * sig(g_val);
+                }
 
-""",
+                """,
 			header: kernelHeader + "\n#define CBV2_PAGED_VERIFY_PLAN 1\n")
 	}()
 
@@ -1028,36 +1028,36 @@ if (simd_lid < uint(8 * HPT)) {
 		return differing
 	}
 
-    private static let fastHeader = kernelHeader + """
+	private static let fastHeader = kernelHeader + """
 
-template <typename T>
-inline void paged_direct_unpack8(uint4 packed, thread float* out) {
-  ushort2 a = as_type<ushort2>(packed.x);
-  ushort2 b = as_type<ushort2>(packed.y);
-  ushort2 c = as_type<ushort2>(packed.z);
-  ushort2 d = as_type<ushort2>(packed.w);
-  out[0] = float(as_type<T>(a.x));
-  out[1] = float(as_type<T>(a.y));
-  out[2] = float(as_type<T>(b.x));
-  out[3] = float(as_type<T>(b.y));
-  out[4] = float(as_type<T>(c.x));
-  out[5] = float(as_type<T>(c.y));
-  out[6] = float(as_type<T>(d.x));
-  out[7] = float(as_type<T>(d.y));
-}
+        template <typename T>
+        inline void paged_direct_unpack8(uint4 packed, thread float* out) {
+          ushort2 a = as_type<ushort2>(packed.x);
+          ushort2 b = as_type<ushort2>(packed.y);
+          ushort2 c = as_type<ushort2>(packed.z);
+          ushort2 d = as_type<ushort2>(packed.w);
+          out[0] = float(as_type<T>(a.x));
+          out[1] = float(as_type<T>(a.y));
+          out[2] = float(as_type<T>(b.x));
+          out[3] = float(as_type<T>(b.y));
+          out[4] = float(as_type<T>(c.x));
+          out[5] = float(as_type<T>(c.y));
+          out[6] = float(as_type<T>(d.x));
+          out[7] = float(as_type<T>(d.y));
+        }
 
-inline void paged_direct_online_step(
-    float score, const thread float* vv,
-    thread float& ms, thread float& ses, thread float* acc) {
-  float nm = max(ms, score);
-  float fac = metal::fast::exp(ms - nm);
-  float es = metal::fast::exp(score - nm);
-  ms = nm;
-  ses = ses * fac + es;
-  _Pragma("clang loop unroll(full)")
-  for (int j = 0; j < 8; ++j) acc[j] = acc[j] * fac + es * vv[j];
-}
-"""
+        inline void paged_direct_online_step(
+            float score, const thread float* vv,
+            thread float& ms, thread float& ses, thread float* acc) {
+          float nm = max(ms, score);
+          float fac = metal::fast::exp(ms - nm);
+          float es = metal::fast::exp(score - nm);
+          ms = nm;
+          ses = ses * fac + es;
+          _Pragma("clang loop unroll(full)")
+          for (int j = 0; j < 8; ++j) acc[j] = acc[j] * fac + es * vv[j];
+        }
+        """
 
 	private static let fastVerifyKernel = pageKernel(
 		name: "cbv2_paged_verify_sdpa_vector_gated_fast",
@@ -1108,51 +1108,51 @@ inline void paged_direct_online_step(
 	/// (strides 1, 2, 4, 8, 16) with the first three steps shared. nil when the stock loop
 	/// is not found exactly once.
 	private static let fastKernelSourceW3: String? = {
-        let stock = """
-  float acc = 0.0f;
-  _Pragma("clang loop unroll(full)")
-  for (int j = 0; j < 8; ++j) {
-    const float total = simd_sum(x[h][j]);
-    acc = int(simd_lid & 7u) == j ? total : acc;
-  }
+		let stock = """
+              float acc = 0.0f;
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 8; ++j) {
+                const float total = simd_sum(x[h][j]);
+                acc = int(simd_lid & 7u) == j ? total : acc;
+              }
 
-"""
+            """
 		guard fastKernelSource.components(separatedBy: stock).count == 2 else { return nil }
 		return fastKernelSource.replacingOccurrences(
 			of: stock, with: "  float acc = cbv2_w3_lane_sum8(x[h], simd_lid);\n")
 	}()
 
-    private static let w3LaneHeader = """
+	private static let w3LaneHeader = """
 
-template <int M, int STRIDE>
-struct Cbv2W3LaneHalve {
-  __attribute__((always_inline)) static inline float run(const thread float* v, uint lane) {
-    const bool upper = (lane & uint(STRIDE)) != 0u;
-    float next[M / 2];
-    _Pragma("clang loop unroll(full)")
-    for (int i = 0; i < M / 2; ++i) {
-      const float va = v[2 * i], vb = v[2 * i + 1];
-      const float keep = select(va, vb, upper);
-      const float send = select(vb, va, upper);
-      next[i] = keep + simd_shuffle_xor(send, ushort(STRIDE));
-    }
-    return Cbv2W3LaneHalve<M / 2, 2 * STRIDE>::run(next, lane);
-  }
-};
-template <int STRIDE>
-struct Cbv2W3LaneHalve<1, STRIDE> {
-  __attribute__((always_inline)) static inline float run(const thread float* v, uint) {
-    float x = v[0];
-    _Pragma("clang loop unroll(full)")
-    for (int s = STRIDE; s < 32; s *= 2) x = x + simd_shuffle_xor(x, ushort(s));
-    return x;
-  }
-};
-__attribute__((always_inline)) inline float cbv2_w3_lane_sum8(const thread float* v, uint lane) {
-  return Cbv2W3LaneHalve<8, 1>::run(v, lane);
-}
+        template <int M, int STRIDE>
+        struct Cbv2W3LaneHalve {
+          __attribute__((always_inline)) static inline float run(const thread float* v, uint lane) {
+            const bool upper = (lane & uint(STRIDE)) != 0u;
+            float next[M / 2];
+            _Pragma("clang loop unroll(full)")
+            for (int i = 0; i < M / 2; ++i) {
+              const float va = v[2 * i], vb = v[2 * i + 1];
+              const float keep = select(va, vb, upper);
+              const float send = select(vb, va, upper);
+              next[i] = keep + simd_shuffle_xor(send, ushort(STRIDE));
+            }
+            return Cbv2W3LaneHalve<M / 2, 2 * STRIDE>::run(next, lane);
+          }
+        };
+        template <int STRIDE>
+        struct Cbv2W3LaneHalve<1, STRIDE> {
+          __attribute__((always_inline)) static inline float run(const thread float* v, uint) {
+            float x = v[0];
+            _Pragma("clang loop unroll(full)")
+            for (int s = STRIDE; s < 32; s *= 2) x = x + simd_shuffle_xor(x, ushort(s));
+            return x;
+          }
+        };
+        __attribute__((always_inline)) inline float cbv2_w3_lane_sum8(const thread float* v, uint lane) {
+          return Cbv2W3LaneHalve<8, 1>::run(v, lane);
+        }
 
-"""
+        """
 
 	private static let fastVerifyKernelW3 = pageKernel(
 		name: "cbv2_paged_verify_sdpa_vector_gated_fast_w3",
@@ -1261,293 +1261,293 @@ __attribute__((always_inline)) inline float cbv2_w3_lane_sum8(const thread float
 		source: wideRegKernelSource,
 		header: fastHeader)
 
-    private static let wideRegKernelSource = """
-constexpr int BN = 32, BD = 32, D = 256, S = 16, NQ = HPT, RB = REDUCE_BLOCK;
-threadgroup float outputs[RB][BN * BD];
-const int hg_idx = int(threadgroup_position_in_grid.x);
-const int tok = int(threadgroup_position_in_grid.y);
-const uint lin = thread_index_in_threadgroup;
-const uint simd_gid = simdgroup_index_in_threadgroup;
-const uint simd_lid = thread_index_in_simdgroup;
-const int pk = int(simd_gid) + 32 * int(simd_lid);
-const int page_raw = (pk < table_shape[0] * 16) ? table[pk >> 4] : 0;
-const int frontier = meta[1], bound0 = meta[3];
-const size_t v_offset = size_t(vbase[0]);
-if (hg_idx == 0 && tok == 0) {
-  const int64_t k_s1 = k_strides[1], k_s2 = k_strides[2], k_s3 = k_strides[3];
-  const int64_t v_s1 = v_strides[1], v_s2 = v_strides[2], v_s3 = v_strides[3];
-  for (int vidx = int(lin); vidx < KVH * W * 32; vidx += 1024) {
-    const int vec_d = vidx & 31, row_t = vidx >> 5, wh = row_t / W, wt = row_t % W;
-    const int pos = frontier + wt, wpage = table[pos >> 4] - bound0, wslot = pos & 15;
-    const size_t dst = (((size_t)wpage * KVH + size_t(wh)) * S + size_t(wslot)) * D + size_t(vec_d) * 8;
-    paged_direct_copy8_to_seg<T>(segment + dst, k,
-        int64_t(wh) * k_s1 + int64_t(wt) * k_s2 + int64_t(vec_d * 8) * k_s3, k_s3);
-    paged_direct_copy8_to_seg<T>(segment + v_offset + dst, v,
-        int64_t(wh) * v_s1 + int64_t(wt) * v_s2 + int64_t(vec_d * 8) * v_s3, v_s3);
-  }
-  if (lin == 0u) {
-    fence[0] = previous[0] + 1;
-    next_offsets[0] = offsets[0] + W;
-  }
-}
-const int q_head_base = hg_idx * HPT, kv_head_idx = q_head_base / GQA;
-const int my_page = page_raw - bound0, d0 = int(simd_lid) * 8;
-const float q_scale = scale[0];
-float o[NQ][8], max_score[NQ], sum_exp_score[NQ];
-float qv[QMODE == 1 ? NQ : 1][QMODE == 1 ? 8 : 1];
-uint4 qpk[QMODE == 2 ? NQ : 1];
-{
-  const int64_t q_s1 = q_strides[1], q_s2 = q_strides[2], q_s3 = q_strides[3];
-  const bool q_vec = (q_s3 == 1);
-  _Pragma("clang loop unroll(full)")
-  for (int qi = 0; qi < NQ; ++qi) {
-    const int qh = q_head_base + qi;
-    const int64_t qb = int64_t(qh) * q_s1 + int64_t(tok) * q_s2 + int64_t(d0) * q_s3;
-    uint4 raw;
-    if (q_vec && (reinterpret_cast<ulong>(q + qb) & 15ul) == 0ul) {
-      raw = *((const device uint4*)(q + qb));
-    } else {
-      vec<T, 4> a, b;
-      _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) {
-        a[j] = q[qb + int64_t(j) * q_s3];
-        b[j] = q[qb + int64_t(4 + j) * q_s3];
-      }
-      raw = uint4(as_type<uint2>(a), as_type<uint2>(b));
-    }
-    if (QMODE == 1) {
-      float tmp[8];
-      paged_direct_unpack8<T>(raw, tmp);
-      _Pragma("clang loop unroll(full)") for (int j = 0; j < 8; ++j) qv[qi][j] = q_scale * tmp[j];
-    } else {
-      qpk[qi] = raw;
-    }
-    _Pragma("clang loop unroll(full)") for (int j = 0; j < 8; ++j) o[qi][j] = 0.0f;
-    max_score[qi] = -metal::numeric_limits<float>::max();
-    sum_exp_score[qi] = 0.0f;
-  }
-}
-const device T* kbase = segment + size_t(kv_head_idx * S * D + d0);
-const device T* vbase_p = kbase + v_offset;
-float buf[8];
-int i = int(simd_gid), it = 0;
-for (; i < frontier; i += BN, ++it) {
-  const int lp = simd_shuffle(my_page, ushort(it));
-  const size_t src = size_t(uint(lp) * uint(KVH * S * D)) + size_t(uint(i & 15) * uint(D));
-  const uint4 kp = *((const device uint4*)(kbase + src));
-  const uint4 vp = *((const device uint4*)(vbase_p + src));
-  paged_direct_unpack8<T>(kp, buf);
-  float sc[NQ];
-  _Pragma("clang loop unroll(full)")
-  for (int qi = 0; qi < NQ; ++qi) {
-    float s = 0.0f;
-    if (QMODE == 1) {
-      _Pragma("clang loop unroll(full)") for (int j = 0; j < 8; ++j) s += qv[qi][j] * buf[j];
-    } else {
-      const vec<T, 4> qa = as_type<vec<T, 4>>(qpk[qi].xy);
-      const vec<T, 4> qb = as_type<vec<T, 4>>(qpk[qi].zw);
-      _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) s += (q_scale * static_cast<float>(qa[j])) * buf[j];
-      _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) s += (q_scale * static_cast<float>(qb[j])) * buf[4 + j];
-    }
-    sc[qi] = FOLD_MODE == 3 ? s : simd_sum(s);
-  }
-  if constexpr (FOLD_MODE == 3) {
-    // Each lane combines the adjacent pair for one of the two
-    // heads, then reduces that head with the same butterfly.
-    static_assert(FOLD_MODE != 3 || NQ == 2, "Paired dot requires two heads");
-    const bool odd_score = (simd_lid & 1u) != 0u;
-    float dot_score = (odd_score ? sc[1] : sc[0])
-      + simd_shuffle_xor(odd_score ? sc[0] : sc[1], ushort(1));
-    _Pragma("clang loop unroll(full)")
-    for (int bit = 2; bit < 32; bit *= 2)
-      dot_score += simd_shuffle_xor(dot_score, ushort(bit));
-    const float other = simd_shuffle_xor(dot_score, ushort(1));
-    sc[0] = odd_score ? other : dot_score;
-    sc[1] = odd_score ? dot_score : other;
-  }
-  paged_direct_unpack8<T>(vp, buf);
-  _Pragma("clang loop unroll(full)")
-  for (int qi = 0; qi < NQ; ++qi)
-    paged_direct_online_step(sc[qi], buf, max_score[qi], sum_exp_score[qi], o[qi]);
-}
-const int limit = frontier + tok + 1;
-if (i < limit) {
-  const int64_t k_s1 = k_strides[1], k_s2 = k_strides[2], k_s3 = k_strides[3];
-  const int64_t v_s1 = v_strides[1], v_s2 = v_strides[2], v_s3 = v_strides[3];
-  const bool k_vec = (k_s3 == 1), v_vec = (v_s3 == 1);
-  for (; i < limit; i += BN) {
-    const int lt = i - frontier;
-    const int64_t kb = int64_t(kv_head_idx) * k_s1 + int64_t(lt) * k_s2 + int64_t(d0) * k_s3;
-    const int64_t vb = int64_t(kv_head_idx) * v_s1 + int64_t(lt) * v_s2 + int64_t(d0) * v_s3;
-    if (k_vec && (reinterpret_cast<ulong>(k + kb) & 15ul) == 0ul)
-      paged_direct_unpack8<T>(*((const device uint4*)(k + kb)), buf);
-    else _Pragma("clang loop unroll(full)") for (int j = 0; j < 8; ++j)
-      buf[j] = static_cast<float>(k[kb + int64_t(j) * k_s3]);
-    float sc[NQ];
-    _Pragma("clang loop unroll(full)")
-    for (int qi = 0; qi < NQ; ++qi) {
-      float s = 0.0f;
-      if (QMODE == 1) {
-        _Pragma("clang loop unroll(full)") for (int j = 0; j < 8; ++j) s += qv[qi][j] * buf[j];
-      } else {
-        const vec<T, 4> qa = as_type<vec<T, 4>>(qpk[qi].xy);
-        const vec<T, 4> qb = as_type<vec<T, 4>>(qpk[qi].zw);
-        _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) s += (q_scale * static_cast<float>(qa[j])) * buf[j];
-        _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) s += (q_scale * static_cast<float>(qb[j])) * buf[4 + j];
-      }
-      sc[qi] = FOLD_MODE == 3 ? s : simd_sum(s);
-    }
-    if constexpr (FOLD_MODE == 3) {
-      // Each lane combines the adjacent pair for one of the two
-      // heads, then reduces that head with the same butterfly.
-      static_assert(FOLD_MODE != 3 || NQ == 2, "Paired dot requires two heads");
-      const bool odd_score = (simd_lid & 1u) != 0u;
-      float dot_score = (odd_score ? sc[1] : sc[0])
-        + simd_shuffle_xor(odd_score ? sc[0] : sc[1], ushort(1));
-      _Pragma("clang loop unroll(full)")
-      for (int bit = 2; bit < 32; bit *= 2)
-        dot_score += simd_shuffle_xor(dot_score, ushort(bit));
-      const float other = simd_shuffle_xor(dot_score, ushort(1));
-      sc[0] = odd_score ? other : dot_score;
-      sc[1] = odd_score ? dot_score : other;
-    }
-    if (v_vec && (reinterpret_cast<ulong>(v + vb) & 15ul) == 0ul)
-      paged_direct_unpack8<T>(*((const device uint4*)(v + vb)), buf);
-    else _Pragma("clang loop unroll(full)") for (int j = 0; j < 8; ++j)
-      buf[j] = static_cast<float>(v[vb + int64_t(j) * v_s3]);
-    _Pragma("clang loop unroll(full)")
-    for (int qi = 0; qi < NQ; ++qi)
-      paged_direct_online_step(sc[qi], buf, max_score[qi], sum_exp_score[qi], o[qi]);
-  }
-}
-const int out_d0 = int(simd_gid) * 8, jl = int(simd_lid & 7u);
-const int64_t g_s1 = gate_strides[1], g_s2 = gate_strides[2], g_s3 = gate_strides[3];
-T g_pre[NQ];
-if (simd_lid < 8u) {
-  _Pragma("clang loop unroll(full)")
-  for (int qi = 0; qi < NQ; ++qi) {
-    const int qh = q_head_base + qi;
-    g_pre[qi] = gate[int64_t(tok) * g_s1 + int64_t(qh) * g_s2 + int64_t(out_d0 + jl) * g_s3];
-  }
-}
-if (simd_lid == 0u) {
-  _Pragma("clang loop unroll(full)")
-  for (int qi = 0; qi < NQ; ++qi) {
-    outputs[0][qi * BN + int(simd_gid)] = max_score[qi];
-    outputs[0][(NQ + qi) * BN + int(simd_gid)] = sum_exp_score[qi];
-  }
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-float fac_all[NQ], sum_all[NQ];
-_Pragma("clang loop unroll(full)")
-for (int qi = 0; qi < NQ; ++qi) {
-  const float ms = outputs[0][qi * BN + int(simd_lid)];
-  const float fac = metal::fast::exp(ms - simd_max(ms));
-  fac_all[qi] = fac;
-  sum_all[qi] = simd_sum(outputs[0][(NQ + qi) * BN + int(simd_lid)] * fac);
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-const uint col = FOLD_MODE >= 2 ? ((simd_gid + simd_lid) & 31u) : (simd_gid ^ simd_lid);
-const uint xw = simd_lid * uint(BD) + col;
-const uint xr = simd_gid * uint(BD) + col;
-#pragma clang loop unroll(full)
-for (int qi = 0; qi < NQ; ++qi) {
-  const float fac = fac_all[qi], total_sum = sum_all[qi];
-  float acc = 0.0f;
-  _Pragma("clang loop unroll(full)")
-  for (int c0 = 0; c0 < 8; c0 += RB) {
-    if constexpr (FOLD_MODE != 0) {
-      // Consecutive chunks transpose in opposite directions. A thread
-      // overwrites only its previous read address. Both mappings are
-      // one-to-one, so only the publication barrier is required.
-      static_assert(RB == 4, "The folded transpose uses four components");
-      const uint dst = c0 == 0 ? xw : xr;
-      const uint src = c0 == 0 ? xr : xw;
-      _Pragma("clang loop unroll(full)")
-      for (int b = 0; b < 4; ++b) outputs[b][dst] = o[qi][c0+b];
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      // Each lane needs only component (lane mod 4). Follow the usual
-      // XOR butterfly, sharing exchanges across the four reductions.
-      const bool odd = (simd_lid & 1u) != 0u;
-      const bool high = (simd_lid & 2u) != 0u;
-      const float2 evens = float2(outputs[0][src], outputs[2][src]) * fac;
-      const float2 odds = float2(outputs[1][src], outputs[3][src]) * fac;
-      const float2 half_sums = (odd ? odds : evens)
-        + simd_shuffle_xor(odd ? evens : odds, ushort(1));
-      float val4 = (high ? half_sums.y : half_sums.x)
-        + simd_shuffle_xor(high ? half_sums.x : half_sums.y, ushort(2));
-      _Pragma("clang loop unroll(full)")
-      for (int bit = 4; bit < 32; bit *= 2)
-        val4 = val4 + simd_shuffle_xor(val4, ushort(bit));
-      if ((jl & 4) == c0) acc = val4;
-    } else {
-      if (qi > 0 || c0 > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
-      _Pragma("clang loop unroll(full)") for (int b = 0; b < RB; ++b) outputs[b][xw] = o[qi][c0 + b];
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      _Pragma("clang loop unroll(full)")
-      for (int b = 0; b < RB; ++b) {
-        const float total = simd_sum(outputs[b][xr] * fac);
-        acc = jl == (c0 + b) ? total : acc;
-      }
-    }
-  }
-  const float val = total_sum == 0.0f ? acc : metal::precise::divide(acc, total_sum);
-  if (simd_lid < 8u) {
-    const int qh = q_head_base + qi;
-    const size_t o_base = (size_t(tok) * size_t(HQ) + size_t(qh)) * D + size_t(out_d0);
-    PagedDirectSigmoid sig;
-    out[o_base + size_t(jl)] = static_cast<T>(val) * sig(g_pre[qi]);
-  }
-}
-"""
+	private static let wideRegKernelSource = """
+        constexpr int BN = 32, BD = 32, D = 256, S = 16, NQ = HPT, RB = REDUCE_BLOCK;
+        threadgroup float outputs[RB][BN * BD];
+        const int hg_idx = int(threadgroup_position_in_grid.x);
+        const int tok = int(threadgroup_position_in_grid.y);
+        const uint lin = thread_index_in_threadgroup;
+        const uint simd_gid = simdgroup_index_in_threadgroup;
+        const uint simd_lid = thread_index_in_simdgroup;
+        const int pk = int(simd_gid) + 32 * int(simd_lid);
+        const int page_raw = (pk < table_shape[0] * 16) ? table[pk >> 4] : 0;
+        const int frontier = meta[1], bound0 = meta[3];
+        const size_t v_offset = size_t(vbase[0]);
+        if (hg_idx == 0 && tok == 0) {
+          const int64_t k_s1 = k_strides[1], k_s2 = k_strides[2], k_s3 = k_strides[3];
+          const int64_t v_s1 = v_strides[1], v_s2 = v_strides[2], v_s3 = v_strides[3];
+          for (int vidx = int(lin); vidx < KVH * W * 32; vidx += 1024) {
+            const int vec_d = vidx & 31, row_t = vidx >> 5, wh = row_t / W, wt = row_t % W;
+            const int pos = frontier + wt, wpage = table[pos >> 4] - bound0, wslot = pos & 15;
+            const size_t dst = (((size_t)wpage * KVH + size_t(wh)) * S + size_t(wslot)) * D + size_t(vec_d) * 8;
+            paged_direct_copy8_to_seg<T>(segment + dst, k,
+                int64_t(wh) * k_s1 + int64_t(wt) * k_s2 + int64_t(vec_d * 8) * k_s3, k_s3);
+            paged_direct_copy8_to_seg<T>(segment + v_offset + dst, v,
+                int64_t(wh) * v_s1 + int64_t(wt) * v_s2 + int64_t(vec_d * 8) * v_s3, v_s3);
+          }
+          if (lin == 0u) {
+            fence[0] = previous[0] + 1;
+            next_offsets[0] = offsets[0] + W;
+          }
+        }
+        const int q_head_base = hg_idx * HPT, kv_head_idx = q_head_base / GQA;
+        const int my_page = page_raw - bound0, d0 = int(simd_lid) * 8;
+        const float q_scale = scale[0];
+        float o[NQ][8], max_score[NQ], sum_exp_score[NQ];
+        float qv[QMODE == 1 ? NQ : 1][QMODE == 1 ? 8 : 1];
+        uint4 qpk[QMODE == 2 ? NQ : 1];
+        {
+          const int64_t q_s1 = q_strides[1], q_s2 = q_strides[2], q_s3 = q_strides[3];
+          const bool q_vec = (q_s3 == 1);
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi) {
+            const int qh = q_head_base + qi;
+            const int64_t qb = int64_t(qh) * q_s1 + int64_t(tok) * q_s2 + int64_t(d0) * q_s3;
+            uint4 raw;
+            if (q_vec && (reinterpret_cast<ulong>(q + qb) & 15ul) == 0ul) {
+              raw = *((const device uint4*)(q + qb));
+            } else {
+              vec<T, 4> a, b;
+              _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) {
+                a[j] = q[qb + int64_t(j) * q_s3];
+                b[j] = q[qb + int64_t(4 + j) * q_s3];
+              }
+              raw = uint4(as_type<uint2>(a), as_type<uint2>(b));
+            }
+            if (QMODE == 1) {
+              float tmp[8];
+              paged_direct_unpack8<T>(raw, tmp);
+              _Pragma("clang loop unroll(full)") for (int j = 0; j < 8; ++j) qv[qi][j] = q_scale * tmp[j];
+            } else {
+              qpk[qi] = raw;
+            }
+            _Pragma("clang loop unroll(full)") for (int j = 0; j < 8; ++j) o[qi][j] = 0.0f;
+            max_score[qi] = -metal::numeric_limits<float>::max();
+            sum_exp_score[qi] = 0.0f;
+          }
+        }
+        const device T* kbase = segment + size_t(kv_head_idx * S * D + d0);
+        const device T* vbase_p = kbase + v_offset;
+        float buf[8];
+        int i = int(simd_gid), it = 0;
+        for (; i < frontier; i += BN, ++it) {
+          const int lp = simd_shuffle(my_page, ushort(it));
+          const size_t src = size_t(uint(lp) * uint(KVH * S * D)) + size_t(uint(i & 15) * uint(D));
+          const uint4 kp = *((const device uint4*)(kbase + src));
+          const uint4 vp = *((const device uint4*)(vbase_p + src));
+          paged_direct_unpack8<T>(kp, buf);
+          float sc[NQ];
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi) {
+            float s = 0.0f;
+            if (QMODE == 1) {
+              _Pragma("clang loop unroll(full)") for (int j = 0; j < 8; ++j) s += qv[qi][j] * buf[j];
+            } else {
+              const vec<T, 4> qa = as_type<vec<T, 4>>(qpk[qi].xy);
+              const vec<T, 4> qb = as_type<vec<T, 4>>(qpk[qi].zw);
+              _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) s += (q_scale * static_cast<float>(qa[j])) * buf[j];
+              _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) s += (q_scale * static_cast<float>(qb[j])) * buf[4 + j];
+            }
+            sc[qi] = FOLD_MODE == 3 ? s : simd_sum(s);
+          }
+          if constexpr (FOLD_MODE == 3) {
+            // Each lane combines the adjacent pair for one of the two
+            // heads, then reduces that head with the same butterfly.
+            static_assert(FOLD_MODE != 3 || NQ == 2, "Paired dot requires two heads");
+            const bool odd_score = (simd_lid & 1u) != 0u;
+            float dot_score = (odd_score ? sc[1] : sc[0])
+              + simd_shuffle_xor(odd_score ? sc[0] : sc[1], ushort(1));
+            _Pragma("clang loop unroll(full)")
+            for (int bit = 2; bit < 32; bit *= 2)
+              dot_score += simd_shuffle_xor(dot_score, ushort(bit));
+            const float other = simd_shuffle_xor(dot_score, ushort(1));
+            sc[0] = odd_score ? other : dot_score;
+            sc[1] = odd_score ? dot_score : other;
+          }
+          paged_direct_unpack8<T>(vp, buf);
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi)
+            paged_direct_online_step(sc[qi], buf, max_score[qi], sum_exp_score[qi], o[qi]);
+        }
+        const int limit = frontier + tok + 1;
+        if (i < limit) {
+          const int64_t k_s1 = k_strides[1], k_s2 = k_strides[2], k_s3 = k_strides[3];
+          const int64_t v_s1 = v_strides[1], v_s2 = v_strides[2], v_s3 = v_strides[3];
+          const bool k_vec = (k_s3 == 1), v_vec = (v_s3 == 1);
+          for (; i < limit; i += BN) {
+            const int lt = i - frontier;
+            const int64_t kb = int64_t(kv_head_idx) * k_s1 + int64_t(lt) * k_s2 + int64_t(d0) * k_s3;
+            const int64_t vb = int64_t(kv_head_idx) * v_s1 + int64_t(lt) * v_s2 + int64_t(d0) * v_s3;
+            if (k_vec && (reinterpret_cast<ulong>(k + kb) & 15ul) == 0ul)
+              paged_direct_unpack8<T>(*((const device uint4*)(k + kb)), buf);
+            else _Pragma("clang loop unroll(full)") for (int j = 0; j < 8; ++j)
+              buf[j] = static_cast<float>(k[kb + int64_t(j) * k_s3]);
+            float sc[NQ];
+            _Pragma("clang loop unroll(full)")
+            for (int qi = 0; qi < NQ; ++qi) {
+              float s = 0.0f;
+              if (QMODE == 1) {
+                _Pragma("clang loop unroll(full)") for (int j = 0; j < 8; ++j) s += qv[qi][j] * buf[j];
+              } else {
+                const vec<T, 4> qa = as_type<vec<T, 4>>(qpk[qi].xy);
+                const vec<T, 4> qb = as_type<vec<T, 4>>(qpk[qi].zw);
+                _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) s += (q_scale * static_cast<float>(qa[j])) * buf[j];
+                _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) s += (q_scale * static_cast<float>(qb[j])) * buf[4 + j];
+              }
+              sc[qi] = FOLD_MODE == 3 ? s : simd_sum(s);
+            }
+            if constexpr (FOLD_MODE == 3) {
+              // Each lane combines the adjacent pair for one of the two
+              // heads, then reduces that head with the same butterfly.
+              static_assert(FOLD_MODE != 3 || NQ == 2, "Paired dot requires two heads");
+              const bool odd_score = (simd_lid & 1u) != 0u;
+              float dot_score = (odd_score ? sc[1] : sc[0])
+                + simd_shuffle_xor(odd_score ? sc[0] : sc[1], ushort(1));
+              _Pragma("clang loop unroll(full)")
+              for (int bit = 2; bit < 32; bit *= 2)
+                dot_score += simd_shuffle_xor(dot_score, ushort(bit));
+              const float other = simd_shuffle_xor(dot_score, ushort(1));
+              sc[0] = odd_score ? other : dot_score;
+              sc[1] = odd_score ? dot_score : other;
+            }
+            if (v_vec && (reinterpret_cast<ulong>(v + vb) & 15ul) == 0ul)
+              paged_direct_unpack8<T>(*((const device uint4*)(v + vb)), buf);
+            else _Pragma("clang loop unroll(full)") for (int j = 0; j < 8; ++j)
+              buf[j] = static_cast<float>(v[vb + int64_t(j) * v_s3]);
+            _Pragma("clang loop unroll(full)")
+            for (int qi = 0; qi < NQ; ++qi)
+              paged_direct_online_step(sc[qi], buf, max_score[qi], sum_exp_score[qi], o[qi]);
+          }
+        }
+        const int out_d0 = int(simd_gid) * 8, jl = int(simd_lid & 7u);
+        const int64_t g_s1 = gate_strides[1], g_s2 = gate_strides[2], g_s3 = gate_strides[3];
+        T g_pre[NQ];
+        if (simd_lid < 8u) {
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi) {
+            const int qh = q_head_base + qi;
+            g_pre[qi] = gate[int64_t(tok) * g_s1 + int64_t(qh) * g_s2 + int64_t(out_d0 + jl) * g_s3];
+          }
+        }
+        if (simd_lid == 0u) {
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi) {
+            outputs[0][qi * BN + int(simd_gid)] = max_score[qi];
+            outputs[0][(NQ + qi) * BN + int(simd_gid)] = sum_exp_score[qi];
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float fac_all[NQ], sum_all[NQ];
+        _Pragma("clang loop unroll(full)")
+        for (int qi = 0; qi < NQ; ++qi) {
+          const float ms = outputs[0][qi * BN + int(simd_lid)];
+          const float fac = metal::fast::exp(ms - simd_max(ms));
+          fac_all[qi] = fac;
+          sum_all[qi] = simd_sum(outputs[0][(NQ + qi) * BN + int(simd_lid)] * fac);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint col = FOLD_MODE >= 2 ? ((simd_gid + simd_lid) & 31u) : (simd_gid ^ simd_lid);
+        const uint xw = simd_lid * uint(BD) + col;
+        const uint xr = simd_gid * uint(BD) + col;
+        #pragma clang loop unroll(full)
+        for (int qi = 0; qi < NQ; ++qi) {
+          const float fac = fac_all[qi], total_sum = sum_all[qi];
+          float acc = 0.0f;
+          _Pragma("clang loop unroll(full)")
+          for (int c0 = 0; c0 < 8; c0 += RB) {
+            if constexpr (FOLD_MODE != 0) {
+              // Consecutive chunks transpose in opposite directions. A thread
+              // overwrites only its previous read address. Both mappings are
+              // one-to-one, so only the publication barrier is required.
+              static_assert(RB == 4, "The folded transpose uses four components");
+              const uint dst = c0 == 0 ? xw : xr;
+              const uint src = c0 == 0 ? xr : xw;
+              _Pragma("clang loop unroll(full)")
+              for (int b = 0; b < 4; ++b) outputs[b][dst] = o[qi][c0+b];
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              // Each lane needs only component (lane mod 4). Follow the usual
+              // XOR butterfly, sharing exchanges across the four reductions.
+              const bool odd = (simd_lid & 1u) != 0u;
+              const bool high = (simd_lid & 2u) != 0u;
+              const float2 evens = float2(outputs[0][src], outputs[2][src]) * fac;
+              const float2 odds = float2(outputs[1][src], outputs[3][src]) * fac;
+              const float2 half_sums = (odd ? odds : evens)
+                + simd_shuffle_xor(odd ? evens : odds, ushort(1));
+              float val4 = (high ? half_sums.y : half_sums.x)
+                + simd_shuffle_xor(high ? half_sums.x : half_sums.y, ushort(2));
+              _Pragma("clang loop unroll(full)")
+              for (int bit = 4; bit < 32; bit *= 2)
+                val4 = val4 + simd_shuffle_xor(val4, ushort(bit));
+              if ((jl & 4) == c0) acc = val4;
+            } else {
+              if (qi > 0 || c0 > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+              _Pragma("clang loop unroll(full)") for (int b = 0; b < RB; ++b) outputs[b][xw] = o[qi][c0 + b];
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              _Pragma("clang loop unroll(full)")
+              for (int b = 0; b < RB; ++b) {
+                const float total = simd_sum(outputs[b][xr] * fac);
+                acc = jl == (c0 + b) ? total : acc;
+              }
+            }
+          }
+          const float val = total_sum == 0.0f ? acc : metal::precise::divide(acc, total_sum);
+          if (simd_lid < 8u) {
+            const int qh = q_head_base + qi;
+            const size_t o_base = (size_t(tok) * size_t(HQ) + size_t(qh)) * D + size_t(out_d0);
+            PagedDirectSigmoid sig;
+            out[o_base + size_t(jl)] = static_cast<T>(val) * sig(g_pre[qi]);
+          }
+        }
+        """
 
 	// Match the existing eight-term FP32 fragment probe before attempting paged QK.
 	private static let checkDot = MLXFast.metalKernel(
 		name: "cbv2_sdpa_fragment_order", inputNames: ["seed"], outputNames: ["diff"],
-        source: """
-const uint lane = thread_index_in_simdgroup;
-const uint r = ((lane/4)&4)+((lane/2)%4);
-const uint c = ((lane/4)&2)*2+(lane%2)*2;
-const uint g = thread_position_in_grid.x/32u;
-const uint v = g + seed[0];
-using Mat = simdgroup_matrix<float,8,8>;
-Mat A, B, D;
-for (uint t=0; t<2; ++t) {
-    A.thread_elements()[t] = qk_probe_x(v,r,c+t);
-    B.thread_elements()[t] = qk_probe_w(v,r,c+t);
-}
-simdgroup_multiply_accumulate(D,A,B,make_filled_simdgroup_matrix<float,8,8>(0.0f));
-uint bad = 0;
-for (uint t=0; t<2; ++t) {
-    float expected = 0;
-    for (uint h=0; h<8; ++h)
-        expected += qk_probe_x(v,r,h) * qk_probe_w(v,h,c+t);
-    bad |= as_type<uint>(expected) ^ as_type<uint>(D.thread_elements()[t]);
-}
-diff[thread_position_in_grid.x] = bad;
-""", header: """
-#include <metal_simdgroup_matrix>
-using namespace metal;
-inline uint qk_probe_bits(uint u) {
-    u ^= u >> 16;
-    u *= 0x85ebca6bu;
-    u ^= u >> 13;
-    return u;
-}
-inline float qk_probe_x(uint v, uint i, uint h) {
-    if (v < 64) {
-        if (h == v / 8) return 67108864.0f;
-        if (h == v % 8) return -67108864.0f;
-        return h == i ? 1.0f : 0.0f;
-    }
-    const uint b = qk_probe_bits(v*64u+i*8u+h);
-    const uint e = 127u - ((b>>9) % (v%2 == 0 ? 13u : 93u));
-    return as_type<float>((b & 0x807f0000u) | (e << 23));
-}
-inline float qk_probe_w(uint v, uint h, uint j) {
-    if (v < 64) return 1.0f;
-    return float(qk_probe_bits(v*467u+h*8u+j) & 255u);
-}
-""", ensureRowContiguous: true)
+		source: """
+            const uint lane = thread_index_in_simdgroup;
+            const uint r = ((lane/4)&4)+((lane/2)%4);
+            const uint c = ((lane/4)&2)*2+(lane%2)*2;
+            const uint g = thread_position_in_grid.x/32u;
+            const uint v = g + seed[0];
+            using Mat = simdgroup_matrix<float,8,8>;
+            Mat A, B, D;
+            for (uint t=0; t<2; ++t) {
+                A.thread_elements()[t] = qk_probe_x(v,r,c+t);
+                B.thread_elements()[t] = qk_probe_w(v,r,c+t);
+            }
+            simdgroup_multiply_accumulate(D,A,B,make_filled_simdgroup_matrix<float,8,8>(0.0f));
+            uint bad = 0;
+            for (uint t=0; t<2; ++t) {
+                float expected = 0;
+                for (uint h=0; h<8; ++h)
+                    expected += qk_probe_x(v,r,h) * qk_probe_w(v,h,c+t);
+                bad |= as_type<uint>(expected) ^ as_type<uint>(D.thread_elements()[t]);
+            }
+            diff[thread_position_in_grid.x] = bad;
+            """, header: """
+            #include <metal_simdgroup_matrix>
+            using namespace metal;
+            inline uint qk_probe_bits(uint u) {
+                u ^= u >> 16;
+                u *= 0x85ebca6bu;
+                u ^= u >> 13;
+                return u;
+            }
+            inline float qk_probe_x(uint v, uint i, uint h) {
+                if (v < 64) {
+                    if (h == v / 8) return 67108864.0f;
+                    if (h == v % 8) return -67108864.0f;
+                    return h == i ? 1.0f : 0.0f;
+                }
+                const uint b = qk_probe_bits(v*64u+i*8u+h);
+                const uint e = 127u - ((b>>9) % (v%2 == 0 ? 13u : 93u));
+                return as_type<float>((b & 0x807f0000u) | (e << 23));
+            }
+            inline float qk_probe_w(uint v, uint h, uint j) {
+                if (v < 64) return 1.0f;
+                return float(qk_probe_bits(v*467u+h*8u+j) & 255u);
+            }
+            """, ensureRowContiguous: true)
 
 	private static func verifiedOrder() -> Bool {
 		(try? withError { error -> Bool in
@@ -1597,7 +1597,6 @@ inline float qk_probe_w(uint v, uint h, uint j) {
 	// maximum, o + f v where it is not, f the step's exp. It scales the 32 sums, adds them in a tree and divides by S, the same chain
 	// over ones. Written out, the numerator is a sum of w(key) v(key), each w a product of the factors behind its key.
 	//
-	// The layout, the weights over S and the test behind the gate's factor are from `ed83fcf2` (ercumentyildirim).
 	// Here one launch forms the same factors, the same S and each w; the matrix units add up w v in their own order; and an output
 	// counts only if everything the two orders can lose leaves its bf16, times the gate, the same. The last launch repeats the original chain
 	// for the rest.
@@ -1648,28 +1647,28 @@ inline float qk_probe_w(uint v, uint h, uint j) {
 	private static let unitsRoundToNearest: Bool = (try? withError { fault -> Bool in
 		let probe = MLXFast.metalKernel(
 			name: "cbv2_sdpa_units_nearest", inputNames: ["hi", "vt"], outputNames: ["sums"],
-            source: """
-const uint tile = threadgroup_position_in_grid.x;
-using E = dextents<int32_t, 2>;
-tensor<device half, E, tensor_inline> H(const_cast<device half*>(hi) + tile * 512u, E(32, 16));
-tensor<device bfloat, E, tensor_inline> V(const_cast<device bfloat*>(vt) + tile * 1024u, E(32, 32));
-constexpr auto values = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
-matmul2d<values, execution_simdgroup> op;
-auto h = H.template slice<32, 16>(0, 0);
-auto v = V.template slice<32, 32>(0, 0);
-auto p = op.template get_destination_cooperative_tensor<decltype(h), decltype(v), float>();
-op.run(h, v, p);
-for (uint16_t i = 0; i < p.get_capacity(); ++i) {
-  const auto at = p.get_multidimensional_index(i);
-  sums[tile * 512u + uint(at[1]) * 32u + uint(at[0])] = p[i];
-}
-""", header: """
-#include <metal_tensor>
-#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
-using namespace metal;
-using namespace mpp::tensor_ops;
+			source: """
+                const uint tile = threadgroup_position_in_grid.x;
+                using E = dextents<int32_t, 2>;
+                tensor<device half, E, tensor_inline> H(const_cast<device half*>(hi) + tile * 512u, E(32, 16));
+                tensor<device bfloat, E, tensor_inline> V(const_cast<device bfloat*>(vt) + tile * 1024u, E(32, 32));
+                constexpr auto values = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
+                matmul2d<values, execution_simdgroup> op;
+                auto h = H.template slice<32, 16>(0, 0);
+                auto v = V.template slice<32, 32>(0, 0);
+                auto p = op.template get_destination_cooperative_tensor<decltype(h), decltype(v), float>();
+                op.run(h, v, p);
+                for (uint16_t i = 0; i < p.get_capacity(); ++i) {
+                  const auto at = p.get_multidimensional_index(i);
+                  sums[tile * 512u + uint(at[1]) * 32u + uint(at[0])] = p[i];
+                }
+                """, header: """
+                #include <metal_tensor>
+                #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+                using namespace metal;
+                using namespace mpp::tensor_ops;
 
-""")
+                """)
 		let tiles = 48
 		var state: UInt64 = 81
 		func draw(_ n: Int) -> Int { state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407; return Int(state >> 40) % n }
@@ -1755,309 +1754,309 @@ using namespace mpp::tensor_ops;
 	private static let settledStore = pageKernel(
 		name: "cbv2_sdpa_settled_store", inputNames: ["k", "v", "segment", "table", "meta", "vbase", "previous"],
 		outputNames: ["stored"],
-        source: """
-const uint lane = thread_index_in_simdgroup, wt = threadgroup_position_in_grid.x, wh = simdgroup_index_in_threadgroup;
-const int pos = meta[1] + int(wt);
-const size_t dst = ((size_t(table[pos >> 4] - meta[3]) * 2 + wh) * 16 + size_t(pos & 15)) * 256 + lane * 8;
-paged_direct_copy8_to_seg<T>(segment + dst, k,
-    int64_t(wh) * k_strides[1] + int64_t(wt) * k_strides[2] + int64_t(lane * 8u) * k_strides[3], k_strides[3]);
-paged_direct_copy8_to_seg<T>(segment + size_t(vbase[0]) + dst, v,
-    int64_t(wh) * v_strides[1] + int64_t(wt) * v_strides[2] + int64_t(lane * 8u) * v_strides[3], v_strides[3]);
-if (thread_position_in_grid.x == 0) stored[0] = previous[0] + 1;
-""", header: kernelHeader)
+		source: """
+            const uint lane = thread_index_in_simdgroup, wt = threadgroup_position_in_grid.x, wh = simdgroup_index_in_threadgroup;
+            const int pos = meta[1] + int(wt);
+            const size_t dst = ((size_t(table[pos >> 4] - meta[3]) * 2 + wh) * 16 + size_t(pos & 15)) * 256 + lane * 8;
+            paged_direct_copy8_to_seg<T>(segment + dst, k,
+                int64_t(wh) * k_strides[1] + int64_t(wt) * k_strides[2] + int64_t(lane * 8u) * k_strides[3], k_strides[3]);
+            paged_direct_copy8_to_seg<T>(segment + size_t(vbase[0]) + dst, v,
+                int64_t(wh) * v_strides[1] + int64_t(wt) * v_strides[2] + int64_t(lane * 8u) * v_strides[3], v_strides[3]);
+            if (thread_position_in_grid.x == 0) stored[0] = previous[0] + 1;
+            """, header: kernelHeader)
 
 	/// The values of all keys as the product reads them: for each 32 components the blocks of 32 keys, one behind the other, in a block
 	/// component after component. And the largest size among eight neighbouring keys.
 	private static let settledTurn = MLXFast.metalKernel(
 		name: "cbv2_sdpa_settled_turn", inputNames: ["v", "segment", "table", "meta", "vbase", "previous"],
 		outputNames: ["vt", "vmax"],
-        source: """
-const uint g = thread_index_in_simdgroup, key = threadgroup_position_in_grid.x * 32u + g;
-const uint d0 = threadgroup_position_in_grid.y * 32u, kvh = threadgroup_position_in_grid.z, frontier = uint(meta[1]);
-const bool old = key < frontier, live = key < frontier + uint(W);
-const int64_t step = old ? 1 : v_strides[3];
-const device T* at = old
-    ? segment + size_t(vbase[0]) + ((size_t(table[key / 16u] - meta[3]) * 2 + kvh) * 16 + (key & 15u)) * 256 + d0
-    : v + int64_t(kvh) * v_strides[1] + int64_t(key - frontier) * v_strides[2] + int64_t(d0) * step;
-const bool whole = step == 1 && (reinterpret_cast<ulong>(at) & 15ul) == 0ul;
-_Pragma("clang loop unroll(full)")
-for (uint i = 0; i < 4u; ++i) {
-  vec<T, 4> x[2] = {vec<T, 4>(0), vec<T, 4>(0)};
-  if (live) {
-    if (whole) {
-      const uint4 raw = *(const device uint4*)(at + 8u * i);
-      x[0] = as_type<vec<T, 4>>(raw.xy);
-      x[1] = as_type<vec<T, 4>>(raw.zw);
-    } else {
-      _Pragma("clang loop unroll(full)")
-      for (uint c = 0; c < 8u; ++c) x[c / 4u][c & 3u] = at[int64_t(8u * i + c) * step];
-    }
-  }
-  _Pragma("clang loop unroll(full)")
-  for (uint c = 0; c < 8u; ++c) {
-    const T y = x[c / 4u][c & 3u];
-    const uint to = kvh * 256u + d0 + 8u * i + c;
-    vt[((to >> 5u) * uint(ST) + key / 32u) * 1024u + (to & 31u) * 32u + g] = y;
-    // From 2^64 on, and for NaN, the outputs it reaches stay open: neither chain can overflow below that.
-    float m = fabs(float(y));
-    m = m < 0x1p64f ? m : INFINITY;
-    _Pragma("clang loop unroll(full)")
-    for (ushort bit = 1; bit < 8; bit *= 2) m = max(m, simd_shuffle_xor(m, bit));
-    if ((g & 7u) == 0u) vmax[to * uint(ST * 4) + key / 8u] = T(m);
-  }
-}
-""", header: "using namespace metal;\n", ensureRowContiguous: false)
+		source: """
+            const uint g = thread_index_in_simdgroup, key = threadgroup_position_in_grid.x * 32u + g;
+            const uint d0 = threadgroup_position_in_grid.y * 32u, kvh = threadgroup_position_in_grid.z, frontier = uint(meta[1]);
+            const bool old = key < frontier, live = key < frontier + uint(W);
+            const int64_t step = old ? 1 : v_strides[3];
+            const device T* at = old
+                ? segment + size_t(vbase[0]) + ((size_t(table[key / 16u] - meta[3]) * 2 + kvh) * 16 + (key & 15u)) * 256 + d0
+                : v + int64_t(kvh) * v_strides[1] + int64_t(key - frontier) * v_strides[2] + int64_t(d0) * step;
+            const bool whole = step == 1 && (reinterpret_cast<ulong>(at) & 15ul) == 0ul;
+            _Pragma("clang loop unroll(full)")
+            for (uint i = 0; i < 4u; ++i) {
+              vec<T, 4> x[2] = {vec<T, 4>(0), vec<T, 4>(0)};
+              if (live) {
+                if (whole) {
+                  const uint4 raw = *(const device uint4*)(at + 8u * i);
+                  x[0] = as_type<vec<T, 4>>(raw.xy);
+                  x[1] = as_type<vec<T, 4>>(raw.zw);
+                } else {
+                  _Pragma("clang loop unroll(full)")
+                  for (uint c = 0; c < 8u; ++c) x[c / 4u][c & 3u] = at[int64_t(8u * i + c) * step];
+                }
+              }
+              _Pragma("clang loop unroll(full)")
+              for (uint c = 0; c < 8u; ++c) {
+                const T y = x[c / 4u][c & 3u];
+                const uint to = kvh * 256u + d0 + 8u * i + c;
+                vt[((to >> 5u) * uint(ST) + key / 32u) * 1024u + (to & 31u) * 32u + g] = y;
+                // From 2^64 on, and for NaN, the outputs it reaches stay open: neither chain can overflow below that.
+                float m = fabs(float(y));
+                m = m < 0x1p64f ? m : INFINITY;
+                _Pragma("clang loop unroll(full)")
+                for (ushort bit = 1; bit < 8; bit *= 2) m = max(m, simd_shuffle_xor(m, bit));
+                if ((g & 7u) == 0u) vmax[to * uint(ST * 4) + key / 8u] = T(m);
+              }
+            }
+            """, header: "using namespace metal;\n", ensureRowContiguous: false)
 
 	/// A SIMD group for each token and head, a lane for each class: `finish`'s factors and S, then each key's weight from the last key back.
 	private static let settledWeights = MLXFast.metalKernel(
 		name: "cbv2_sdpa_settled_weights", inputNames: ["scores", "meta"], outputNames: ["parts", "charge", "sums"],
-        source: """
-const uint g = thread_index_in_simdgroup, head = threadgroup_position_in_grid.y;
-const uint tok = threadgroup_position_in_grid.x * 4u + simdgroup_index_in_threadgroup;
-const uint n = (uint(meta[1]) + tok + 32u - g) / 32u;      // this class's keys
-const uint row = (head / 8u) * uint(W * 8) + tok * 8u + (head & 7u);
-const device float* sr = scores + ((head / 2u) * uint(W) + tok) * 2048u + (head & 1u) + 2u * g;
-float sc[ST], f[ST];      // f: the factor, with its sign set where the score is a new maximum
-float ms = -metal::numeric_limits<float>::max(), ses = 0.0f;
-_Pragma("clang loop unroll(full)")
-for (uint j = 0; j < uint(ST); ++j) sc[j] = sr[64u * j];
-_Pragma("clang loop unroll(full)")
-for (uint j = 0; j < uint(ST); ++j) {
-  const bool live = j < n, higher = sc[j] > ms;
-  const float x = metal::fast::exp(-metal::abs(ms - sc[j]));
-  const float over = ses * x + 1.0f, under = ses + x;
-  ms = select(ms, max(ms, sc[j]), live);
-  ses = select(ses, select(under, over, higher), live);
-  f[j] = select(x, -x, higher);
-}
-const float fac = metal::fast::exp(ms - simd_max(ms));
-const float all = simd_sum(ses * fac);
-if (g == 0u) sums[row] = all;
-// What stands behind the key, over S, and the charges: 6 = 1 + 5, 44 = 32 + 1 + 4 + 4 + 3.
-float p = fac * metal::precise::divide(1.0f, all), chain = 6.0f, own = 44.0f;
-_Pragma("clang loop unroll(full)")
-for (int j = ST - 1; j >= 0; --j) {
-  const bool live = uint(j) < n, higher = signbit(f[j]);
-  const float px = p * metal::abs(f[j]);
-  const float w = select(0.0f, select(px, p, higher), live);
-  float c = w * (select(2.0f, 1.0f, higher) + chain + own + float(ST - j)) + 0x1p-15f;
-  p = select(p, px, live && higher);
-  chain += select(0.0f, select(1.0f, 2.0f, higher), live);
-  own += select(0.0f, 1.0f, live && higher);
-  const float big = w * 0x1p15f;
-  half h = half(big);
-  h = select(h, 0.0h, h < 0x1p-14h);
-  const uint at = ((row >> 4u) * uint(ST) + uint(j)) * 1024u + (row & 15u) * 32u + g;
-  parts[at] = h;
-  parts[at + 512u] = half((big - float(h)) * 0x1p12f);
-  _Pragma("clang loop unroll(full)")
-  for (ushort bit = 1; bit < 8; bit *= 2) c += simd_shuffle_xor(c, bit);
-  if ((g & 7u) == 0u) charge[row * uint(ST * 4) + uint(j) * 4u + g / 8u] = bfloat(c * 1.01f);
-}
-""", header: "using namespace metal;\n")
+		source: """
+            const uint g = thread_index_in_simdgroup, head = threadgroup_position_in_grid.y;
+            const uint tok = threadgroup_position_in_grid.x * 4u + simdgroup_index_in_threadgroup;
+            const uint n = (uint(meta[1]) + tok + 32u - g) / 32u;      // this class's keys
+            const uint row = (head / 8u) * uint(W * 8) + tok * 8u + (head & 7u);
+            const device float* sr = scores + ((head / 2u) * uint(W) + tok) * 2048u + (head & 1u) + 2u * g;
+            float sc[ST], f[ST];      // f: the factor, with its sign set where the score is a new maximum
+            float ms = -metal::numeric_limits<float>::max(), ses = 0.0f;
+            _Pragma("clang loop unroll(full)")
+            for (uint j = 0; j < uint(ST); ++j) sc[j] = sr[64u * j];
+            _Pragma("clang loop unroll(full)")
+            for (uint j = 0; j < uint(ST); ++j) {
+              const bool live = j < n, higher = sc[j] > ms;
+              const float x = metal::fast::exp(-metal::abs(ms - sc[j]));
+              const float over = ses * x + 1.0f, under = ses + x;
+              ms = select(ms, max(ms, sc[j]), live);
+              ses = select(ses, select(under, over, higher), live);
+              f[j] = select(x, -x, higher);
+            }
+            const float fac = metal::fast::exp(ms - simd_max(ms));
+            const float all = simd_sum(ses * fac);
+            if (g == 0u) sums[row] = all;
+            // What stands behind the key, over S, and the charges: 6 = 1 + 5, 44 = 32 + 1 + 4 + 4 + 3.
+            float p = fac * metal::precise::divide(1.0f, all), chain = 6.0f, own = 44.0f;
+            _Pragma("clang loop unroll(full)")
+            for (int j = ST - 1; j >= 0; --j) {
+              const bool live = uint(j) < n, higher = signbit(f[j]);
+              const float px = p * metal::abs(f[j]);
+              const float w = select(0.0f, select(px, p, higher), live);
+              float c = w * (select(2.0f, 1.0f, higher) + chain + own + float(ST - j)) + 0x1p-15f;
+              p = select(p, px, live && higher);
+              chain += select(0.0f, select(1.0f, 2.0f, higher), live);
+              own += select(0.0f, 1.0f, live && higher);
+              const float big = w * 0x1p15f;
+              half h = half(big);
+              h = select(h, 0.0h, h < 0x1p-14h);
+              const uint at = ((row >> 4u) * uint(ST) + uint(j)) * 1024u + (row & 15u) * 32u + g;
+              parts[at] = h;
+              parts[at + 512u] = half((big - float(h)) * 0x1p12f);
+              _Pragma("clang loop unroll(full)")
+              for (ushort bit = 1; bit < 8; bit *= 2) c += simd_shuffle_xor(c, bit);
+              if ((g & 7u) == 0u) charge[row * uint(ST * 4) + uint(j) * 4u + g / 8u] = bfloat(c * 1.01f);
+            }
+            """, header: "using namespace metal;\n")
 
 	/// 2 tokens x 8 heads by 32 components for each SIMD group: the sums, the bound, and a bit for each output that stays open.
 	private static let settledProduct = MLXFast.metalKernel(
 		name: "cbv2_sdpa_settled_product", inputNames: ["parts", "charge", "vt", "vmax", "meta", "gate"],
 		outputNames: ["first", "open"],
-        source: """
-constexpr int PARTS = ST * 4;
-const uint m0 = threadgroup_position_in_grid.x * 16u, d0 = (threadgroup_position_in_grid.y * 2u + simdgroup_index_in_threadgroup) * 32u;
-const uint kvh = threadgroup_position_in_grid.z, r0 = kvh * uint(W * 8) + m0, c0 = kvh * 256u + d0;
-using E = dextents<int32_t, 2>;
-using Rows = tensor<device half, extents<int32_t, 32, 16>, tensor_inline>;
-using Values = tensor<device bfloat, extents<int32_t, 32, 32>, tensor_inline>;
-device half* rows = const_cast<device half*>(parts) + (r0 >> 4u) * uint(ST) * 1024u;
-device bfloat* cols = const_cast<device bfloat*>(vt) + (c0 >> 5u) * uint(ST) * 1024u;
-tensor<device bfloat, E, tensor_inline> C(const_cast<device bfloat*>(charge) + r0 * uint(PARTS), E(PARTS, 16));
-tensor<device bfloat, E, tensor_inline> M(const_cast<device bfloat*>(vmax) + c0 * uint(PARTS), E(PARTS, 32));
-constexpr auto values = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
-constexpr auto bounds = matmul2d_descriptor(16, 32, PARTS, false, true, false, matmul2d_descriptor::mode::multiply);
-matmul2d<values, execution_simdgroup> op;
-matmul2d<bounds, execution_simdgroup> bop;
-auto p = op.template get_destination_cooperative_tensor<Rows, Values, float>();
-float a[16], b[16];
-#define EACH _Pragma("clang loop unroll(full)") for (uint16_t i = 0; i < 16; ++i)
-EACH { a[i] = 0.0f; b[i] = 0.0f; }
-// Up to the last key the later of the two tokens sees.
-const uint blocks = min((uint(meta[1]) + m0 / 8u + 33u) / 32u, uint(ST));
-_Pragma("clang loop unroll(disable)")
-for (uint k = 0; k < blocks; ++k) {
-  Rows high(rows + k * 1024u, extents<int32_t, 32, 16>()), low(rows + k * 1024u + 512u, extents<int32_t, 32, 16>());
-  Values v(cols + k * 1024u, extents<int32_t, 32, 32>());
-  op.run(high, v, p);
-  EACH a[i] += p[i];
-  op.run(low, v, p);
-  EACH b[i] += p[i];
-}
-auto q0 = C.template slice<PARTS, 16>(0, 0);
-auto x0 = M.template slice<PARTS, 32>(0, 0);
-auto pb = bop.template get_destination_cooperative_tensor<decltype(q0), decltype(x0), float>();
-bop.run(q0, x0, pb);
-const bool fits = p.get_capacity() == 16 && pb.get_capacity() == 16;
-_Pragma("clang loop unroll(full)")
-for (uint16_t c = 0; c < 4; ++c) {
-  const auto at = p.get_multidimensional_index(uint16_t(4 * c));
-  const uint d = d0 + uint(at[0]), row = m0 + uint(at[1]), tok = row / 8u, head = kvh * 8u + (row & 7u);
-  uint marks = 0u;
-  _Pragma("clang loop unroll(full)")
-  for (uint16_t j = 0, i = 4 * c; j < 4; ++j, ++i) {
-    const auto x = p.get_multidimensional_index(i), z = pb.get_multidimensional_index(i);
-    // The two products must place their results alike; if not, everything is open.
-    const bool alike = fits && x[0] == at[0] + j && x[1] == at[1] && z[0] == x[0] && z[1] == x[1];
-    const float t = a[i] * 0x1p-15f + b[i] * 0x1p-27f, e = pb[i] * (0x1p-24f * 1.01f) + 0x1p-100f;
-    // Rounding to bf16 and the gate's factor, which is not negative, are monotone: what is the same at both ends is so between them.
-    PagedDirectSigmoid sig;
-    const bfloat g = sig(gate[int64_t(tok) * gate_strides[1] + int64_t(head) * gate_strides[2] + int64_t(d + j) * gate_strides[3]]);
-    const bfloat from = bfloat(t - e) * g, to = bfloat(t + e) * g;
-    if (ALL_OPEN || !alike || as_type<ushort>(from) != as_type<ushort>(to) || !(e < INFINITY)) marks |= 1u << j;
-    first[(tok * 16u + head) * 256u + d + j] = from;
-  }
-  open[(tok * 16u + head) * 64u + d / 4u] = uchar(marks);
-}
-""", header: """
-#include <metal_tensor>
-#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
-using namespace metal;
-using namespace mpp::tensor_ops;
+		source: """
+            constexpr int PARTS = ST * 4;
+            const uint m0 = threadgroup_position_in_grid.x * 16u, d0 = (threadgroup_position_in_grid.y * 2u + simdgroup_index_in_threadgroup) * 32u;
+            const uint kvh = threadgroup_position_in_grid.z, r0 = kvh * uint(W * 8) + m0, c0 = kvh * 256u + d0;
+            using E = dextents<int32_t, 2>;
+            using Rows = tensor<device half, extents<int32_t, 32, 16>, tensor_inline>;
+            using Values = tensor<device bfloat, extents<int32_t, 32, 32>, tensor_inline>;
+            device half* rows = const_cast<device half*>(parts) + (r0 >> 4u) * uint(ST) * 1024u;
+            device bfloat* cols = const_cast<device bfloat*>(vt) + (c0 >> 5u) * uint(ST) * 1024u;
+            tensor<device bfloat, E, tensor_inline> C(const_cast<device bfloat*>(charge) + r0 * uint(PARTS), E(PARTS, 16));
+            tensor<device bfloat, E, tensor_inline> M(const_cast<device bfloat*>(vmax) + c0 * uint(PARTS), E(PARTS, 32));
+            constexpr auto values = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
+            constexpr auto bounds = matmul2d_descriptor(16, 32, PARTS, false, true, false, matmul2d_descriptor::mode::multiply);
+            matmul2d<values, execution_simdgroup> op;
+            matmul2d<bounds, execution_simdgroup> bop;
+            auto p = op.template get_destination_cooperative_tensor<Rows, Values, float>();
+            float a[16], b[16];
+            #define EACH _Pragma("clang loop unroll(full)") for (uint16_t i = 0; i < 16; ++i)
+            EACH { a[i] = 0.0f; b[i] = 0.0f; }
+            // Up to the last key the later of the two tokens sees.
+            const uint blocks = min((uint(meta[1]) + m0 / 8u + 33u) / 32u, uint(ST));
+            _Pragma("clang loop unroll(disable)")
+            for (uint k = 0; k < blocks; ++k) {
+              Rows high(rows + k * 1024u, extents<int32_t, 32, 16>()), low(rows + k * 1024u + 512u, extents<int32_t, 32, 16>());
+              Values v(cols + k * 1024u, extents<int32_t, 32, 32>());
+              op.run(high, v, p);
+              EACH a[i] += p[i];
+              op.run(low, v, p);
+              EACH b[i] += p[i];
+            }
+            auto q0 = C.template slice<PARTS, 16>(0, 0);
+            auto x0 = M.template slice<PARTS, 32>(0, 0);
+            auto pb = bop.template get_destination_cooperative_tensor<decltype(q0), decltype(x0), float>();
+            bop.run(q0, x0, pb);
+            const bool fits = p.get_capacity() == 16 && pb.get_capacity() == 16;
+            _Pragma("clang loop unroll(full)")
+            for (uint16_t c = 0; c < 4; ++c) {
+              const auto at = p.get_multidimensional_index(uint16_t(4 * c));
+              const uint d = d0 + uint(at[0]), row = m0 + uint(at[1]), tok = row / 8u, head = kvh * 8u + (row & 7u);
+              uint marks = 0u;
+              _Pragma("clang loop unroll(full)")
+              for (uint16_t j = 0, i = 4 * c; j < 4; ++j, ++i) {
+                const auto x = p.get_multidimensional_index(i), z = pb.get_multidimensional_index(i);
+                // The two products must place their results alike; if not, everything is open.
+                const bool alike = fits && x[0] == at[0] + j && x[1] == at[1] && z[0] == x[0] && z[1] == x[1];
+                const float t = a[i] * 0x1p-15f + b[i] * 0x1p-27f, e = pb[i] * (0x1p-24f * 1.01f) + 0x1p-100f;
+                // Rounding to bf16 and the gate's factor, which is not negative, are monotone: what is the same at both ends is so between them.
+                PagedDirectSigmoid sig;
+                const bfloat g = sig(gate[int64_t(tok) * gate_strides[1] + int64_t(head) * gate_strides[2] + int64_t(d + j) * gate_strides[3]]);
+                const bfloat from = bfloat(t - e) * g, to = bfloat(t + e) * g;
+                if (ALL_OPEN || !alike || as_type<ushort>(from) != as_type<ushort>(to) || !(e < INFINITY)) marks |= 1u << j;
+                first[(tok * 16u + head) * 256u + d + j] = from;
+              }
+              open[(tok * 16u + head) * 64u + d / 4u] = uchar(marks);
+            }
+            """, header: """
+            #include <metal_tensor>
+            #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+            using namespace metal;
+            using namespace mpp::tensor_ops;
 
-""" + kernelHeader, ensureRowContiguous: false)
+            """ + kernelHeader, ensureRowContiguous: false)
 
 	/// Four SIMD groups for each token and head, 64 components each: closed outputs are copied, open ones made by `finish`'s chain and tree.
 	private static let settledFinish = MLXFast.metalKernel(
 		name: "cbv2_sdpa_settled_finish",
 		inputNames: ["first", "open", "scores", "sums", "vt", "meta", "gate", "stored", "offsets"],
 		outputNames: ["out", "fence", "next_offsets"],
-        source: """
-const uint g = thread_index_in_simdgroup, tok = threadgroup_position_in_grid.x, head = threadgroup_position_in_grid.y;
-const uint w0 = simdgroup_index_in_threadgroup * 4u, base = (tok * 16u + head) * 256u, kvh = head / 8u;
-if (all(thread_position_in_grid == 0)) {
-  fence[0] = stored[0];
-  next_offsets[0] = offsets[0] + W;
-}
-const uint4 marks = ((const device uint4*)(open + base / 4u))[simdgroup_index_in_threadgroup];      // 4 bits in a byte for each four
-_Pragma("clang loop unroll(full)")
-for (uint i = 0; i < 2u; ++i) {
-  const uint d = w0 * 16u + 32u * i + g, bit = ((g & 15u) / 4u) * 8u + (g & 3u);
-  if (((marks[2u * i + g / 16u] >> bit) & 1u) == 0u) out[base + d] = first[base + d];
-}
-if (!any(marks != 0u)) return;
-const uint n = (uint(meta[1]) + tok + 32u - g) / 32u;
-const device float* sr = scores + ((head / 2u) * uint(W) + tok) * 2048u + (head & 1u) + 2u * g;
-float ms = -metal::numeric_limits<float>::max(), f[ST], sc[ST];
-_Pragma("clang loop unroll(full)")
-for (uint j = 0; j < uint(ST); ++j) sc[j] = sr[64u * j];
-_Pragma("clang loop unroll(full)")
-for (uint j = 0; j < uint(ST); ++j) {
-  const float x = metal::fast::exp(-metal::abs(ms - sc[j]));
-  f[j] = select(x, -x, sc[j] > ms);
-  ms = select(ms, max(ms, sc[j]), j < n);
-}
-const float fac = metal::fast::exp(ms - simd_max(ms)), total_sum = sums[kvh * uint(W * 8) + tok * 8u + (head & 7u)];
-_Pragma("clang loop unroll(disable)")
-for (uint i = 0; i < 4u; ++i) {
-  uint m = marks[i];
-  while (m != 0u) {
-    const uint t = ctz(m), d = (w0 + i) * 16u + (t >> 3u) * 4u + (t & 7u);
-    m &= m - 1u;
-    const device T* vp = vt + (kvh * 8u + (d >> 5u)) * uint(ST) * 1024u + (d & 31u) * 32u + g;
-    T v[ST];
-    _Pragma("clang loop unroll(full)")
-    for (uint j = 0; j < uint(ST); ++j) v[j] = vp[1024u * j];
-    float o = 0.0f;
-    _Pragma("clang loop unroll(full)")
-    for (uint j = 0; j < uint(ST); ++j) {
-      const float x = float(v[j]), over = o * metal::abs(f[j]) + x;
-      float under;
-      {
-        #pragma clang fp contract(off)
-        under = o + f[j] * x;
-      }
-      o = select(o, select(under, over, signbit(f[j])), j < n);
-    }
-    float acc;
-    {
-      #pragma clang fp contract(off)
-      acc = fac * o;
-    }
-    _Pragma("clang loop unroll(full)")
-    for (ushort bit = 1; bit < 32; bit *= 2) acc += simd_shuffle_xor(acc, bit);
-    if (g == 0u) {
-      const float val = total_sum == 0.0f ? acc : metal::precise::divide(acc, total_sum);
-      PagedDirectSigmoid sig;
-      out[base + d] = static_cast<T>(val)
-          * sig(gate[int64_t(tok) * gate_strides[1] + int64_t(head) * gate_strides[2] + int64_t(d) * gate_strides[3]]);
-    }
-  }
-}
-""", header: "using namespace metal;\n" + kernelHeader, ensureRowContiguous: false)
+		source: """
+            const uint g = thread_index_in_simdgroup, tok = threadgroup_position_in_grid.x, head = threadgroup_position_in_grid.y;
+            const uint w0 = simdgroup_index_in_threadgroup * 4u, base = (tok * 16u + head) * 256u, kvh = head / 8u;
+            if (all(thread_position_in_grid == 0)) {
+              fence[0] = stored[0];
+              next_offsets[0] = offsets[0] + W;
+            }
+            const uint4 marks = ((const device uint4*)(open + base / 4u))[simdgroup_index_in_threadgroup];      // 4 bits in a byte for each four
+            _Pragma("clang loop unroll(full)")
+            for (uint i = 0; i < 2u; ++i) {
+              const uint d = w0 * 16u + 32u * i + g, bit = ((g & 15u) / 4u) * 8u + (g & 3u);
+              if (((marks[2u * i + g / 16u] >> bit) & 1u) == 0u) out[base + d] = first[base + d];
+            }
+            if (!any(marks != 0u)) return;
+            const uint n = (uint(meta[1]) + tok + 32u - g) / 32u;
+            const device float* sr = scores + ((head / 2u) * uint(W) + tok) * 2048u + (head & 1u) + 2u * g;
+            float ms = -metal::numeric_limits<float>::max(), f[ST], sc[ST];
+            _Pragma("clang loop unroll(full)")
+            for (uint j = 0; j < uint(ST); ++j) sc[j] = sr[64u * j];
+            _Pragma("clang loop unroll(full)")
+            for (uint j = 0; j < uint(ST); ++j) {
+              const float x = metal::fast::exp(-metal::abs(ms - sc[j]));
+              f[j] = select(x, -x, sc[j] > ms);
+              ms = select(ms, max(ms, sc[j]), j < n);
+            }
+            const float fac = metal::fast::exp(ms - simd_max(ms)), total_sum = sums[kvh * uint(W * 8) + tok * 8u + (head & 7u)];
+            _Pragma("clang loop unroll(disable)")
+            for (uint i = 0; i < 4u; ++i) {
+              uint m = marks[i];
+              while (m != 0u) {
+                const uint t = ctz(m), d = (w0 + i) * 16u + (t >> 3u) * 4u + (t & 7u);
+                m &= m - 1u;
+                const device T* vp = vt + (kvh * 8u + (d >> 5u)) * uint(ST) * 1024u + (d & 31u) * 32u + g;
+                T v[ST];
+                _Pragma("clang loop unroll(full)")
+                for (uint j = 0; j < uint(ST); ++j) v[j] = vp[1024u * j];
+                float o = 0.0f;
+                _Pragma("clang loop unroll(full)")
+                for (uint j = 0; j < uint(ST); ++j) {
+                  const float x = float(v[j]), over = o * metal::abs(f[j]) + x;
+                  float under;
+                  {
+                    #pragma clang fp contract(off)
+                    under = o + f[j] * x;
+                  }
+                  o = select(o, select(under, over, signbit(f[j])), j < n);
+                }
+                float acc;
+                {
+                  #pragma clang fp contract(off)
+                  acc = fac * o;
+                }
+                _Pragma("clang loop unroll(full)")
+                for (ushort bit = 1; bit < 32; bit *= 2) acc += simd_shuffle_xor(acc, bit);
+                if (g == 0u) {
+                  const float val = total_sum == 0.0f ? acc : metal::precise::divide(acc, total_sum);
+                  PagedDirectSigmoid sig;
+                  out[base + d] = static_cast<T>(val)
+                      * sig(gate[int64_t(tok) * gate_strides[1] + int64_t(head) * gate_strides[2] + int64_t(d) * gate_strides[3]]);
+                }
+              }
+            }
+            """, header: "using namespace metal;\n" + kernelHeader, ensureRowContiguous: false)
 
 	private static let fragmentPack = MLXFast.metalKernel(
 		name: "cbv2_sdpa_fragment_pack", inputNames: ["q", "k", "scale"], outputNames: ["packed"],
-        source: """
-// Layout matches the two B elements owned by this lane.
-const uint lane = thread_index_in_simdgroup;
-const uint i = simdgroup_index_in_threadgroup + threadgroup_position_in_grid.x * 4u;
-const uint tok = threadgroup_position_in_grid.y, hg = threadgroup_position_in_grid.z;
-const uint row = ((lane / 4u) & 4u) + ((lane / 2u) % 4u);
-const uint col = ((lane / 4u) & 2u) * 2u + (lane % 2u) * 2u;
-const device T* qp = q + (hg * 8u + col) * q_strides[1] + tok * q_strides[2]
-    + (8u * i + row) * q_strides[3];
-float2 x = float2(qp[0], qp[q_strides[1]]) * scale[0];
-// Copy the new keys once so the hot dot loop can always load adjacent pairs.
-if (i < 4u) {
-  const uint j = i * 32u + lane;
-  const device T* kp = k + hg * k_strides[1] + tok * k_strides[2] + 2u * j * k_strides[3];
-  packed[2048u * W + (hg * W + tok) * 128u + j] = as_type<uint>(bfloat2(kp[0], kp[k_strides[3]]));
-}
-packed[((hg * W + tok) * 32u + i) * 32u + lane] = as_type<uint>(bfloat2(x));
-""", header: "using namespace metal;\n", ensureRowContiguous: false)
+		source: """
+            // Layout matches the two B elements owned by this lane.
+            const uint lane = thread_index_in_simdgroup;
+            const uint i = simdgroup_index_in_threadgroup + threadgroup_position_in_grid.x * 4u;
+            const uint tok = threadgroup_position_in_grid.y, hg = threadgroup_position_in_grid.z;
+            const uint row = ((lane / 4u) & 4u) + ((lane / 2u) % 4u);
+            const uint col = ((lane / 4u) & 2u) * 2u + (lane % 2u) * 2u;
+            const device T* qp = q + (hg * 8u + col) * q_strides[1] + tok * q_strides[2]
+                + (8u * i + row) * q_strides[3];
+            float2 x = float2(qp[0], qp[q_strides[1]]) * scale[0];
+            // Copy the new keys once so the hot dot loop can always load adjacent pairs.
+            if (i < 4u) {
+              const uint j = i * 32u + lane;
+              const device T* kp = k + hg * k_strides[1] + tok * k_strides[2] + 2u * j * k_strides[3];
+              packed[2048u * W + (hg * W + tok) * 128u + j] = as_type<uint>(bfloat2(kp[0], kp[k_strides[3]]));
+            }
+            packed[((hg * W + tok) * 32u + i) * 32u + lane] = as_type<uint>(bfloat2(x));
+            """, header: "using namespace metal;\n", ensureRowContiguous: false)
 
 	private static let fragmentDot = MLXFast.metalKernel(
 		name: "cbv2_sdpa_fragment_dot",
 		inputNames: ["packed", "segment", "table", "meta", "previous"], outputNames: ["scores"],
-        source: """
-// Each SIMD group covers eight causal keys by the eight heads sharing K.
-const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
-const uint tok = threadgroup_position_in_grid.y, hg = threadgroup_position_in_grid.z;
-const uint frontier = meta[1], end = frontier + tok + 1u;
-const uint base = (threadgroup_position_in_grid.x * 4u + sg) * 8u;
-if (base >= end) return;
-const uint row = ((lane / 4u) & 4u) + ((lane / 2u) % 4u);
-const uint col = ((lane / 4u) & 2u) * 2u + (lane % 2u) * 2u;
-const uint key = base + row;
-// Keep all lanes active on the final tile. PV ignores the padding.
-const uint pos = min(key, end - 1u);
-const device T* ptr;
-if (pos < frontier) {
-  ptr = segment + (table[pos / 16u] - meta[3]) * 8192u + hg * 4096u + (pos % 16u) * 256u;
-} else {
-  ptr = (const device T*)(packed + 2048u * W + (hg * W + pos - frontier) * 128u);
-}
-using Mat = simdgroup_matrix<float, 8, 8>;
-float2 parts[32];
-_Pragma("clang loop unroll(full)")
-for (uint i = 0; i < 32; ++i) {
-  const uint d = i * 8u + col;
-  Mat A, B, D;
-  float2 x = float2(as_type<bfloat2>(ushort2(*((const device packed_ushort2*)(ptr + d)))));
-  A.thread_elements()[0] = x.x;
-  A.thread_elements()[1] = x.y;
-  float2 y = float2(as_type<bfloat2>(packed[((hg * W + tok) * 32u + i) * 32u + lane]));
-  B.thread_elements()[0] = y.x;
-  B.thread_elements()[1] = y.y;
-  simdgroup_multiply_accumulate(D, A, B, make_filled_simdgroup_matrix<float, 8, 8>(0.0f));
-  parts[i] = float2(D.thread_elements()[0], D.thread_elements()[1]);
-}
-// Match the adjacent-pair tree used by the twin kernel. Never accumulate across K8 tiles.
-float2 x[8];
-_Pragma("clang loop unroll(full)")
-for (uint j = 0; j < 8; ++j) {
-  x[j] = (parts[4*j] + parts[4*j+1]) + (parts[4*j+2] + parts[4*j+3]);
-}
-float2 pair = ((x[0]+x[1]) + (x[2]+x[3])) + ((x[4]+x[5]) + (x[6]+x[7]));
-((device float2*)scores)[((hg * 4u + col / 2u) * W + tok) * 1024u + key] = pair;
-""", header: "#include <metal_simdgroup_matrix>\nusing namespace metal;\n",
+		source: """
+            // Each SIMD group covers eight causal keys by the eight heads sharing K.
+            const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+            const uint tok = threadgroup_position_in_grid.y, hg = threadgroup_position_in_grid.z;
+            const uint frontier = meta[1], end = frontier + tok + 1u;
+            const uint base = (threadgroup_position_in_grid.x * 4u + sg) * 8u;
+            if (base >= end) return;
+            const uint row = ((lane / 4u) & 4u) + ((lane / 2u) % 4u);
+            const uint col = ((lane / 4u) & 2u) * 2u + (lane % 2u) * 2u;
+            const uint key = base + row;
+            // Keep all lanes active on the final tile. PV ignores the padding.
+            const uint pos = min(key, end - 1u);
+            const device T* ptr;
+            if (pos < frontier) {
+              ptr = segment + (table[pos / 16u] - meta[3]) * 8192u + hg * 4096u + (pos % 16u) * 256u;
+            } else {
+              ptr = (const device T*)(packed + 2048u * W + (hg * W + pos - frontier) * 128u);
+            }
+            using Mat = simdgroup_matrix<float, 8, 8>;
+            float2 parts[32];
+            _Pragma("clang loop unroll(full)")
+            for (uint i = 0; i < 32; ++i) {
+              const uint d = i * 8u + col;
+              Mat A, B, D;
+              float2 x = float2(as_type<bfloat2>(ushort2(*((const device packed_ushort2*)(ptr + d)))));
+              A.thread_elements()[0] = x.x;
+              A.thread_elements()[1] = x.y;
+              float2 y = float2(as_type<bfloat2>(packed[((hg * W + tok) * 32u + i) * 32u + lane]));
+              B.thread_elements()[0] = y.x;
+              B.thread_elements()[1] = y.y;
+              simdgroup_multiply_accumulate(D, A, B, make_filled_simdgroup_matrix<float, 8, 8>(0.0f));
+              parts[i] = float2(D.thread_elements()[0], D.thread_elements()[1]);
+            }
+            // Match the adjacent-pair tree used by the twin kernel. Never accumulate across K8 tiles.
+            float2 x[8];
+            _Pragma("clang loop unroll(full)")
+            for (uint j = 0; j < 8; ++j) {
+              x[j] = (parts[4*j] + parts[4*j+1]) + (parts[4*j+2] + parts[4*j+3]);
+            }
+            float2 pair = ((x[0]+x[1]) + (x[2]+x[3])) + ((x[4]+x[5]) + (x[6]+x[7]));
+            ((device float2*)scores)[((hg * 4u + col / 2u) * W + tok) * 1024u + key] = pair;
+            """, header: "#include <metal_simdgroup_matrix>\nusing namespace metal;\n",
 		ensureRowContiguous: false)
 
 	private static func fragmentPlan(width: Int) -> WidePlan {
@@ -2121,257 +2120,257 @@ float2 pair = ((x[0]+x[1]) + (x[2]+x[3])) + ((x[4]+x[5]) + (x[6]+x[7]));
 		outputNames: ["out", "fence", "next_offsets"],
 		source: wideTwinSource, header: fragmentHeader)
 
-    private static let wideTwinSource = """
-constexpr int BN = 32, BD = 16, D = 256, S = 16, NQ = 2, RB = 4;
-// Each value exchange uses all four floats at a single address.
-// Separate maxima and denominators keep that array free while
-// other groups still read the normalization statistics.
-threadgroup float4 outputs[BN * BD];
-threadgroup float stats[2 * NQ * BN];
-const int hg_idx = int(threadgroup_position_in_grid.x);
-const int tok = int(threadgroup_position_in_grid.y);
-const uint lin = thread_index_in_threadgroup;
-const uint simd_gid = simdgroup_index_in_threadgroup;
-const uint simd_lid = thread_index_in_simdgroup;
-const int pk = 2 * int(simd_gid) + 32 * int(simd_lid);
-const int page_raw = (pk < table_shape[0] * 16) ? table[pk >> 4] : 0;
-const int frontier = meta[1], bound0 = meta[3];
-const size_t v_offset = size_t(vbase[0]);
-if (hg_idx == 0) {
-  const int64_t k_s1 = k_strides[1], k_s2 = k_strides[2], k_s3 = k_strides[3];
-  const int64_t v_s1 = v_strides[1], v_s2 = v_strides[2], v_s3 = v_strides[3];
-  if (lin < uint(KVH*32)) {
-    const int vec_d = int(lin & 31u), wh = int(lin >> 5), wt = tok;
-    const int pos = frontier + wt, wpage = table[pos >> 4] - bound0, wslot = pos & 15;
-    const size_t dst = (((size_t)wpage * KVH + size_t(wh)) * S + size_t(wslot)) * D + size_t(vec_d) * 8;
-    paged_direct_copy8_to_seg<T>(segment + dst, k,
-        int64_t(wh) * k_s1 + int64_t(wt) * k_s2 + int64_t(vec_d * 8) * k_s3, k_s3);
-    paged_direct_copy8_to_seg<T>(segment + v_offset + dst, v,
-        int64_t(wh) * v_s1 + int64_t(wt) * v_s2 + int64_t(vec_d * 8) * v_s3, v_s3);
-  }
-  if (lin == 0u && tok == 0) {
-    fence[0] = previous[0] + 1;
-    next_offsets[0] = offsets[0] + W;
-  }
-}
-const int q_head_base = hg_idx * NQ, kv_head_idx = q_head_base / GQA;
-// Pair adjacent eight-component lanes. Each 16-lane half owns a key.
-// Consecutive even / odd keys are in the same page (S = 16).
-const int my_page = page_raw - bound0;
-const int col_lane = int(simd_lid) >> 1, half_key = int(simd_lid) & 1;
-const int d0 = col_lane * 16, base_key = 2 * int(simd_gid);
-const float q_scale = scale[0];
-float o[NQ][16], max_score[NQ], sum_exp_score[NQ];
-uint4 qpk[NQ][2];
-auto load8 = [&](const device T* p, int64_t step) {
-  if (step == 1 && (reinterpret_cast<ulong>(p) & 15ul) == 0ul)
-    return *((const device uint4*)p);
-  vec<T, 4> lo, hi;
-  _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) {
-    lo[j] = p[int64_t(j) * step];
-    hi[j] = p[int64_t(j + 4) * step];
-  }
-  return uint4(as_type<uint2>(lo), as_type<uint2>(hi));
-};
-_Pragma("clang loop unroll(full)")
-for (int qi = 0; qi < NQ; ++qi) {
-  const int64_t qb = int64_t(q_head_base + qi) * q_strides[1] + int64_t(tok) * q_strides[2]
-    + int64_t(d0) * q_strides[3];
-  _Pragma("clang loop unroll(full)")
-  for (int h = 0; h < 2; ++h) {
-    uint4 raw = load8(q + qb + (h * 8) * q_strides[3], q_strides[3]);
-    // Reuse the two packed query fragments for every visible page.
-    const float4 lo = q_scale * float4(as_type<vec<T, 4>>(raw.xy));
-    const float4 hi = q_scale * float4(as_type<vec<T, 4>>(raw.zw));
-    qpk[qi][h] = uint4(as_type<uint2>(vec<T, 4>(lo)), as_type<uint2>(vec<T, 4>(hi)));
-  }
-  _Pragma("clang loop unroll(full)") for (int j = 0; j < 16; ++j) o[qi][j] = 0.0f;
-  max_score[qi] = -metal::numeric_limits<float>::max();
-  sum_exp_score[qi] = 0.0f;
-}
-#ifdef CBV2_QK_FRAGMENTS
-const device float2* sr = (const device float2*)scores + (hg_idx * W + tok) * 1024;
-auto visit = [&](float2 sc, uint4 v0, uint4 v1) {
-  float buf[16];
-#else
-auto visit = [&](uint4 k0, uint4 k1, uint4 v0, uint4 v1) {
-  float buf[16], sc[NQ];
-  paged_direct_unpack8<T>(k0, buf);
-  paged_direct_unpack8<T>(k1, buf+8);
-  _Pragma("clang loop unroll(full)")
-  for (int qi = 0; qi < NQ; ++qi) {
-    float parts[2];
-    _Pragma("clang loop unroll(full)")
-    for (int h = 0; h < 2; ++h) {
-      float s = 0.0f;
-      float q8[8];
-      paged_direct_unpack8<T>(qpk[qi][h], q8);
-      _Pragma("clang loop unroll(full)")
-      for (int j = 0; j < 8; ++j) s += q8[j] * buf[8 * h + j];
-      parts[h] = s;
-    }
-    sc[qi] = parts[0] + parts[1];
-  }
-  // Offsets 2..16 stay in the same key. Adjacent logical lanes
-  // own different heads until the final exchange.
-  {
-    const bool odd = (col_lane & 1) != 0;
-    float x = (odd ? sc[1] : sc[0]) + simd_shuffle_xor(odd ? sc[0] : sc[1], ushort(2));
-    _Pragma("clang loop unroll(full)")
-    for (int bit = 2; bit < 16; bit *= 2) x += simd_shuffle_xor(x, ushort(2 * bit));
-    const float other = simd_shuffle_xor(x, ushort(2));
-    sc[0] = odd ? other : x; sc[1] = odd ? x : other;
-  }
-#endif
-  paged_direct_unpack8<T>(v0, buf);
-  paged_direct_unpack8<T>(v1, buf+8);
-  _Pragma("clang loop unroll(full)")
-  for (int qi = 0; qi < NQ; ++qi) {
-    float nm = max(max_score[qi], sc[qi]);
-    // The maximum has weight exp(0) = 1. Only scale the smaller term.
-    const bool higher = sc[qi] > max_score[qi];
-#if defined(CBV2_QK_FRAGMENTS) && !defined(CBV2_PV_SELECT_DELTA)
-    // For finite scores the smaller minus the larger is the
-    // negative magnitude of their difference. This lets exp
-    // start independently of the update of the running maximum.
-    const float delta = -metal::abs(max_score[qi] - sc[qi]);
-#else
-    const float delta = (higher ? max_score[qi] : sc[qi]) - nm;
-#endif
-    const float f = metal::fast::exp(delta);
-    max_score[qi] = nm;
-    if (higher) {
-      sum_exp_score[qi] = sum_exp_score[qi] * f + 1.0f;
-      _Pragma("clang loop unroll(full)")
-      for (int j = 0; j < 16; ++j) o[qi][j] = o[qi][j] * f + buf[j];
-    } else {
-      sum_exp_score[qi] += f;
-      _Pragma("clang loop unroll(full)")
-      for (int j = 0; j < 16; ++j) {
-#pragma clang fp contract(off)
-        o[qi][j] = o[qi][j] + f * buf[j];
-      }
-    }
-  }
-};
-const device T* kbase = segment + size_t(kv_head_idx * S * D + d0);
-const device T* vbase_p = kbase + v_offset;
-for (int base = base_key; base < frontier; base += BN) {
-  const int page = simd_shuffle(my_page, ushort(base / BN));
-  const int i = base + half_key;
-  if (i < frontier) {
-    const size_t off = size_t(uint(page) * uint(KVH * S * D)) + uint(i & 15) * uint(D);
-#ifndef CBV2_QK_FRAGMENTS
-    const device uint4* kp = (const device uint4*)(kbase + off);
-#endif
-    const device uint4* vp = (const device uint4*)(vbase_p + off);
-#ifdef CBV2_QK_FRAGMENTS
-    visit(sr[i], vp[0], vp[1]);
-#else
-    visit(kp[0], kp[1], vp[0], vp[1]);
-#endif
-  }
-}
-const int g = base_key + half_key;
-for (int lt = (BN + g - (frontier & 31)) & 31; lt <= tok; lt += BN) {
-#ifndef CBV2_QK_FRAGMENTS
-  const auto kp = k + kv_head_idx * k_strides[1] + lt * k_strides[2] + d0 * k_strides[3];
-#endif
-  const auto vp = v + kv_head_idx * v_strides[1] + lt * v_strides[2] + d0 * v_strides[3];
-#ifdef CBV2_QK_FRAGMENTS
-  visit(sr[frontier + lt],
-#else
-  visit(load8(kp,k_strides[3]),load8(kp+8*k_strides[3],k_strides[3]),
-#endif
-        load8(vp,v_strides[3]),load8(vp+8*v_strides[3],v_strides[3]));
-}
-const int out_d0 = int(simd_gid) * 16, jl = int(simd_lid) & 15;
-const int64_t g_s1 = gate_strides[1], g_s2 = gate_strides[2], g_s3 = gate_strides[3];
-T g_pre[NQ];
-if (simd_lid < 16u) {
-  _Pragma("clang loop unroll(full)")
-  for (int qi = 0; qi < NQ; ++qi) {
-    const int qh = q_head_base + qi;
-    g_pre[qi] = gate[int64_t(tok) * g_s1 + int64_t(qh) * g_s2 + int64_t(out_d0 + jl) * g_s3];
-  }
-}
-if (col_lane == 0) {
-  _Pragma("clang loop unroll(full)")
-  for (int qi = 0; qi < NQ; ++qi) {
-    stats[qi * BN + g] = max_score[qi];
-    stats[(NQ + qi) * BN + g] = sum_exp_score[qi];
-  }
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-float fac_all[NQ], sum_all[NQ];
-_Pragma("clang loop unroll(full)")
-for (int qi = 0; qi < NQ; ++qi) {
-  const float ms = stats[qi * BN + int(simd_lid)];
-  const float fac = metal::fast::exp(ms - simd_max(ms));
-  fac_all[qi] = fac;
-  sum_all[qi] = simd_sum(stats[(NQ + qi) * BN + int(simd_lid)] * fac);
-}
-// Write (component, key) and read (key, component). In physical
-// coordinates this swaps the 4-bit group with bits 1...4 of the
-// lane while preserving bit zero. The permutation is its own
-// inverse, so the next chunk may overwrite this thread's last read.
-const uint xw = uint(col_lane) * 32u + uint(col_lane ^ g);
-const uint xr = simd_gid * 32u + (simd_gid ^ simd_lid);
-#pragma clang loop unroll(full)
-for (int qi = 0; qi < NQ; ++qi) {
-  const float total_sum = sum_all[qi];
-  // Get this key's normalization factor, then perform the first
-  // step of the value butterfly while both keys are in registers.
-  // Adjacent lanes keep alternating components of the combined row.
-  const float fac = simd_shuffle(fac_all[qi], ushort(g));
-  float acc = 0.0f;
-  _Pragma("clang loop unroll(full)")
-  for (int c0 = 0; c0 < 16; c0 += 2 * RB) {
-    const bool rev = ((c0 / (2 * RB)) & 1) != 0;
-    const uint dst = rev ? xr : xw, src = rev ? xw : xr;
-    _Pragma("clang loop unroll(full)")
-    for (int r = 0; r < RB; ++r) {
-#pragma clang fp contract(off)
-      const float even = fac * o[qi][c0 + 2*r], odd = fac * o[qi][c0 + 2*r+1];
-      outputs[dst][r] = (half_key ? odd : even)
-        + simd_shuffle_xor(half_key ? even : odd, ushort(1));
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float vals[RB];
-    _Pragma("clang loop unroll(full)")
-    for (int r = 0; r < RB; ++r) vals[r] = outputs[src][r];
-    // Read back one combined value per pair. Lane bit zero is
-    // now the component parity, so the remaining exchanges use 2..16.
-    const bool upper2 = (simd_lid & 2u) != 0u;
-    float r2[2];
-    _Pragma("clang loop unroll(full)")
-    for (int r = 0; r < 2; ++r) {
-      const float even = vals[2*r], odd = vals[2*r+1];
-      r2[r] = (upper2 ? odd : even)
-        + simd_shuffle_xor(upper2 ? even : odd, ushort(2));
-    }
-    const bool upper4 = (simd_lid & 4u) != 0u;
-    float r1[1];
-    _Pragma("clang loop unroll(full)")
-    for (int r = 0; r < 1; ++r) {
-      const float even = r2[2*r], odd = r2[2*r+1];
-      r1[r] = (upper4 ? odd : even)
-        + simd_shuffle_xor(upper4 ? even : odd, ushort(4));
-    }
-    float val = r1[0];
-    _Pragma("clang loop unroll(full)")
-    for (int bit = 8; bit < 32; bit *= 2) val += simd_shuffle_xor(val, ushort(bit));
-    if (jl / (2 * RB) == c0 / (2 * RB)) acc = val;
-  }
-  const float val = total_sum == 0.0f ? acc : metal::precise::divide(acc, total_sum);
-  if (simd_lid < 16u) {
-    const int qh = q_head_base + qi;
-    const size_t o_base = (size_t(tok) * size_t(HQ) + size_t(qh)) * D + size_t(out_d0);
-    PagedDirectSigmoid sig;
-    out[o_base + size_t(jl)] = static_cast<T>(val) * sig(g_pre[qi]);
-  }
-}
-"""
+	private static let wideTwinSource = """
+        constexpr int BN = 32, BD = 16, D = 256, S = 16, NQ = 2, RB = 4;
+        // Each value exchange uses all four floats at a single address.
+        // Separate maxima and denominators keep that array free while
+        // other groups still read the normalization statistics.
+        threadgroup float4 outputs[BN * BD];
+        threadgroup float stats[2 * NQ * BN];
+        const int hg_idx = int(threadgroup_position_in_grid.x);
+        const int tok = int(threadgroup_position_in_grid.y);
+        const uint lin = thread_index_in_threadgroup;
+        const uint simd_gid = simdgroup_index_in_threadgroup;
+        const uint simd_lid = thread_index_in_simdgroup;
+        const int pk = 2 * int(simd_gid) + 32 * int(simd_lid);
+        const int page_raw = (pk < table_shape[0] * 16) ? table[pk >> 4] : 0;
+        const int frontier = meta[1], bound0 = meta[3];
+        const size_t v_offset = size_t(vbase[0]);
+        if (hg_idx == 0) {
+          const int64_t k_s1 = k_strides[1], k_s2 = k_strides[2], k_s3 = k_strides[3];
+          const int64_t v_s1 = v_strides[1], v_s2 = v_strides[2], v_s3 = v_strides[3];
+          if (lin < uint(KVH*32)) {
+            const int vec_d = int(lin & 31u), wh = int(lin >> 5), wt = tok;
+            const int pos = frontier + wt, wpage = table[pos >> 4] - bound0, wslot = pos & 15;
+            const size_t dst = (((size_t)wpage * KVH + size_t(wh)) * S + size_t(wslot)) * D + size_t(vec_d) * 8;
+            paged_direct_copy8_to_seg<T>(segment + dst, k,
+                int64_t(wh) * k_s1 + int64_t(wt) * k_s2 + int64_t(vec_d * 8) * k_s3, k_s3);
+            paged_direct_copy8_to_seg<T>(segment + v_offset + dst, v,
+                int64_t(wh) * v_s1 + int64_t(wt) * v_s2 + int64_t(vec_d * 8) * v_s3, v_s3);
+          }
+          if (lin == 0u && tok == 0) {
+            fence[0] = previous[0] + 1;
+            next_offsets[0] = offsets[0] + W;
+          }
+        }
+        const int q_head_base = hg_idx * NQ, kv_head_idx = q_head_base / GQA;
+        // Pair adjacent eight-component lanes. Each 16-lane half owns a key.
+        // Consecutive even / odd keys are in the same page (S = 16).
+        const int my_page = page_raw - bound0;
+        const int col_lane = int(simd_lid) >> 1, half_key = int(simd_lid) & 1;
+        const int d0 = col_lane * 16, base_key = 2 * int(simd_gid);
+        const float q_scale = scale[0];
+        float o[NQ][16], max_score[NQ], sum_exp_score[NQ];
+        uint4 qpk[NQ][2];
+        auto load8 = [&](const device T* p, int64_t step) {
+          if (step == 1 && (reinterpret_cast<ulong>(p) & 15ul) == 0ul)
+            return *((const device uint4*)p);
+          vec<T, 4> lo, hi;
+          _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) {
+            lo[j] = p[int64_t(j) * step];
+            hi[j] = p[int64_t(j + 4) * step];
+          }
+          return uint4(as_type<uint2>(lo), as_type<uint2>(hi));
+        };
+        _Pragma("clang loop unroll(full)")
+        for (int qi = 0; qi < NQ; ++qi) {
+          const int64_t qb = int64_t(q_head_base + qi) * q_strides[1] + int64_t(tok) * q_strides[2]
+            + int64_t(d0) * q_strides[3];
+          _Pragma("clang loop unroll(full)")
+          for (int h = 0; h < 2; ++h) {
+            uint4 raw = load8(q + qb + (h * 8) * q_strides[3], q_strides[3]);
+            // Reuse the two packed query fragments for every visible page.
+            const float4 lo = q_scale * float4(as_type<vec<T, 4>>(raw.xy));
+            const float4 hi = q_scale * float4(as_type<vec<T, 4>>(raw.zw));
+            qpk[qi][h] = uint4(as_type<uint2>(vec<T, 4>(lo)), as_type<uint2>(vec<T, 4>(hi)));
+          }
+          _Pragma("clang loop unroll(full)") for (int j = 0; j < 16; ++j) o[qi][j] = 0.0f;
+          max_score[qi] = -metal::numeric_limits<float>::max();
+          sum_exp_score[qi] = 0.0f;
+        }
+        #ifdef CBV2_QK_FRAGMENTS
+        const device float2* sr = (const device float2*)scores + (hg_idx * W + tok) * 1024;
+        auto visit = [&](float2 sc, uint4 v0, uint4 v1) {
+          float buf[16];
+        #else
+        auto visit = [&](uint4 k0, uint4 k1, uint4 v0, uint4 v1) {
+          float buf[16], sc[NQ];
+          paged_direct_unpack8<T>(k0, buf);
+          paged_direct_unpack8<T>(k1, buf+8);
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi) {
+            float parts[2];
+            _Pragma("clang loop unroll(full)")
+            for (int h = 0; h < 2; ++h) {
+              float s = 0.0f;
+              float q8[8];
+              paged_direct_unpack8<T>(qpk[qi][h], q8);
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 8; ++j) s += q8[j] * buf[8 * h + j];
+              parts[h] = s;
+            }
+            sc[qi] = parts[0] + parts[1];
+          }
+          // Offsets 2..16 stay in the same key. Adjacent logical lanes
+          // own different heads until the final exchange.
+          {
+            const bool odd = (col_lane & 1) != 0;
+            float x = (odd ? sc[1] : sc[0]) + simd_shuffle_xor(odd ? sc[0] : sc[1], ushort(2));
+            _Pragma("clang loop unroll(full)")
+            for (int bit = 2; bit < 16; bit *= 2) x += simd_shuffle_xor(x, ushort(2 * bit));
+            const float other = simd_shuffle_xor(x, ushort(2));
+            sc[0] = odd ? other : x; sc[1] = odd ? x : other;
+          }
+        #endif
+          paged_direct_unpack8<T>(v0, buf);
+          paged_direct_unpack8<T>(v1, buf+8);
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi) {
+            float nm = max(max_score[qi], sc[qi]);
+            // The maximum has weight exp(0) = 1. Only scale the smaller term.
+            const bool higher = sc[qi] > max_score[qi];
+        #if defined(CBV2_QK_FRAGMENTS) && !defined(CBV2_PV_SELECT_DELTA)
+            // For finite scores the smaller minus the larger is the
+            // negative magnitude of their difference. This lets exp
+            // start independently of the update of the running maximum.
+            const float delta = -metal::abs(max_score[qi] - sc[qi]);
+        #else
+            const float delta = (higher ? max_score[qi] : sc[qi]) - nm;
+        #endif
+            const float f = metal::fast::exp(delta);
+            max_score[qi] = nm;
+            if (higher) {
+              sum_exp_score[qi] = sum_exp_score[qi] * f + 1.0f;
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 16; ++j) o[qi][j] = o[qi][j] * f + buf[j];
+            } else {
+              sum_exp_score[qi] += f;
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 16; ++j) {
+        #pragma clang fp contract(off)
+                o[qi][j] = o[qi][j] + f * buf[j];
+              }
+            }
+          }
+        };
+        const device T* kbase = segment + size_t(kv_head_idx * S * D + d0);
+        const device T* vbase_p = kbase + v_offset;
+        for (int base = base_key; base < frontier; base += BN) {
+          const int page = simd_shuffle(my_page, ushort(base / BN));
+          const int i = base + half_key;
+          if (i < frontier) {
+            const size_t off = size_t(uint(page) * uint(KVH * S * D)) + uint(i & 15) * uint(D);
+        #ifndef CBV2_QK_FRAGMENTS
+            const device uint4* kp = (const device uint4*)(kbase + off);
+        #endif
+            const device uint4* vp = (const device uint4*)(vbase_p + off);
+        #ifdef CBV2_QK_FRAGMENTS
+            visit(sr[i], vp[0], vp[1]);
+        #else
+            visit(kp[0], kp[1], vp[0], vp[1]);
+        #endif
+          }
+        }
+        const int g = base_key + half_key;
+        for (int lt = (BN + g - (frontier & 31)) & 31; lt <= tok; lt += BN) {
+        #ifndef CBV2_QK_FRAGMENTS
+          const auto kp = k + kv_head_idx * k_strides[1] + lt * k_strides[2] + d0 * k_strides[3];
+        #endif
+          const auto vp = v + kv_head_idx * v_strides[1] + lt * v_strides[2] + d0 * v_strides[3];
+        #ifdef CBV2_QK_FRAGMENTS
+          visit(sr[frontier + lt],
+        #else
+          visit(load8(kp,k_strides[3]),load8(kp+8*k_strides[3],k_strides[3]),
+        #endif
+                load8(vp,v_strides[3]),load8(vp+8*v_strides[3],v_strides[3]));
+        }
+        const int out_d0 = int(simd_gid) * 16, jl = int(simd_lid) & 15;
+        const int64_t g_s1 = gate_strides[1], g_s2 = gate_strides[2], g_s3 = gate_strides[3];
+        T g_pre[NQ];
+        if (simd_lid < 16u) {
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi) {
+            const int qh = q_head_base + qi;
+            g_pre[qi] = gate[int64_t(tok) * g_s1 + int64_t(qh) * g_s2 + int64_t(out_d0 + jl) * g_s3];
+          }
+        }
+        if (col_lane == 0) {
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi) {
+            stats[qi * BN + g] = max_score[qi];
+            stats[(NQ + qi) * BN + g] = sum_exp_score[qi];
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float fac_all[NQ], sum_all[NQ];
+        _Pragma("clang loop unroll(full)")
+        for (int qi = 0; qi < NQ; ++qi) {
+          const float ms = stats[qi * BN + int(simd_lid)];
+          const float fac = metal::fast::exp(ms - simd_max(ms));
+          fac_all[qi] = fac;
+          sum_all[qi] = simd_sum(stats[(NQ + qi) * BN + int(simd_lid)] * fac);
+        }
+        // Write (component, key) and read (key, component). In physical
+        // coordinates this swaps the 4-bit group with bits 1...4 of the
+        // lane while preserving bit zero. The permutation is its own
+        // inverse, so the next chunk may overwrite this thread's last read.
+        const uint xw = uint(col_lane) * 32u + uint(col_lane ^ g);
+        const uint xr = simd_gid * 32u + (simd_gid ^ simd_lid);
+        #pragma clang loop unroll(full)
+        for (int qi = 0; qi < NQ; ++qi) {
+          const float total_sum = sum_all[qi];
+          // Get this key's normalization factor, then perform the first
+          // step of the value butterfly while both keys are in registers.
+          // Adjacent lanes keep alternating components of the combined row.
+          const float fac = simd_shuffle(fac_all[qi], ushort(g));
+          float acc = 0.0f;
+          _Pragma("clang loop unroll(full)")
+          for (int c0 = 0; c0 < 16; c0 += 2 * RB) {
+            const bool rev = ((c0 / (2 * RB)) & 1) != 0;
+            const uint dst = rev ? xr : xw, src = rev ? xw : xr;
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < RB; ++r) {
+        #pragma clang fp contract(off)
+              const float even = fac * o[qi][c0 + 2*r], odd = fac * o[qi][c0 + 2*r+1];
+              outputs[dst][r] = (half_key ? odd : even)
+                + simd_shuffle_xor(half_key ? even : odd, ushort(1));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float vals[RB];
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < RB; ++r) vals[r] = outputs[src][r];
+            // Read back one combined value per pair. Lane bit zero is
+            // now the component parity, so the remaining exchanges use 2..16.
+            const bool upper2 = (simd_lid & 2u) != 0u;
+            float r2[2];
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < 2; ++r) {
+              const float even = vals[2*r], odd = vals[2*r+1];
+              r2[r] = (upper2 ? odd : even)
+                + simd_shuffle_xor(upper2 ? even : odd, ushort(2));
+            }
+            const bool upper4 = (simd_lid & 4u) != 0u;
+            float r1[1];
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < 1; ++r) {
+              const float even = r2[2*r], odd = r2[2*r+1];
+              r1[r] = (upper4 ? odd : even)
+                + simd_shuffle_xor(upper4 ? even : odd, ushort(4));
+            }
+            float val = r1[0];
+            _Pragma("clang loop unroll(full)")
+            for (int bit = 8; bit < 32; bit *= 2) val += simd_shuffle_xor(val, ushort(bit));
+            if (jl / (2 * RB) == c0 / (2 * RB)) acc = val;
+          }
+          const float val = total_sum == 0.0f ? acc : metal::precise::divide(acc, total_sum);
+          if (simd_lid < 16u) {
+            const int qh = q_head_base + qi;
+            const size_t o_base = (size_t(tok) * size_t(HQ) + size_t(qh)) * D + size_t(out_d0);
+            PagedDirectSigmoid sig;
+            out[o_base + size_t(jl)] = static_cast<T>(val) * sig(g_pre[qi]);
+          }
+        }
+        """
 
 	private static func wideTwinLaunch(width: Int) -> MLXFast.MLXFastKernel.Launch {
 		wideTwinKernel.prepare(
@@ -2458,833 +2457,833 @@ for (int qi = 0; qi < NQ; ++qi) {
 		return made
 	}()
 
-    private static let pair8KernelSource = """
-constexpr int BN = 32, BD = 32, BDP = BD + 1, D = 256, S = 16, NQ = 2 * HPT, RB = 3;
-threadgroup float outputs[RB][BN * BDP];
-threadgroup float max_scores[NQ][BN];
-threadgroup float sum_exp_scores[NQ][BN];
-const int hg_idx = int(threadgroup_position_in_grid.x);
-const int q_pair_idx = int(threadgroup_position_in_grid.y);
-const uint lin = thread_index_in_threadgroup;
-const uint simd_gid = simdgroup_index_in_threadgroup;
-const uint simd_lid = thread_index_in_simdgroup;
-const int pk = int(simd_gid) + 32 * int(simd_lid);
-const int page_raw = (pk < table_shape[0] * 16) ? table[pk >> 4] : 0;
-const int frontier = meta[1], bound0 = meta[3];
-const size_t v_offset = size_t(vbase[0]);
-if (hg_idx == 0 && q_pair_idx == 0) {
-  const int64_t k_s1 = k_strides[1], k_s2 = k_strides[2], k_s3 = k_strides[3];
-  const int64_t v_s1 = v_strides[1], v_s2 = v_strides[2], v_s3 = v_strides[3];
-  for (int vidx = int(lin); vidx < KVH * 8 * 32; vidx += 1024) {
-    const int vec_d = vidx & 31, row_t = vidx >> 5, wh = row_t >> 3, wt = row_t & 7;
-    const int pos = frontier + wt, wpage = table[pos >> 4] - bound0, wslot = pos & 15;
-    const size_t dst = (((size_t)wpage * KVH + size_t(wh)) * S + size_t(wslot)) * D + size_t(vec_d) * 8;
-    paged_direct_copy8_to_seg<T>(segment + dst, k,
-        int64_t(wh) * k_s1 + int64_t(wt) * k_s2 + int64_t(vec_d * 8) * k_s3, k_s3);
-    paged_direct_copy8_to_seg<T>(segment + v_offset + dst, v,
-        int64_t(wh) * v_s1 + int64_t(wt) * v_s2 + int64_t(vec_d * 8) * v_s3, v_s3);
-  }
-  if (lin == 0u) {
-    fence[0] = previous[0] + 1;
-    const int off0 = offsets[0];
-    next_offsets_a[0] = off0 + 4;
-    next_offsets_b[0] = off0 + 8;
-  }
-}
-const int q_head_base = hg_idx * HPT, kv_head_idx = q_head_base / GQA;
-const int my_page = page_raw - bound0, d0 = int(simd_lid) * 8;
-const float q_scale = scale[0];
-float qv[NQ][8], o[NQ][8], max_score[NQ], sum_exp_score[NQ];
-{
-  const int64_t q_s1 = q_strides[1], q_s2 = q_strides[2], q_s3 = q_strides[3];
-  _Pragma("clang loop unroll(full)")
-  for (int qi = 0; qi < NQ; ++qi) {
-    const int tok = q_pair_idx + (qi / HPT) * 4, qh = q_head_base + (qi % HPT);
-    const int64_t qb = int64_t(qh) * q_s1 + int64_t(tok) * q_s2 + int64_t(d0) * q_s3;
-    _Pragma("clang loop unroll(full)")
-    for (int j = 0; j < 8; ++j) {
-      qv[qi][j] = q_scale * static_cast<float>(q[qb + int64_t(j) * q_s3]);
-      o[qi][j] = 0.0f;
-    }
-    max_score[qi] = -metal::numeric_limits<float>::max();
-    sum_exp_score[qi] = 0.0f;
-  }
-}
-const device T* kbase = segment + size_t(kv_head_idx * S * D + d0);
-const device T* vbase_p = kbase + v_offset;
-float buf[8];
-int i = int(simd_gid), it = 0;
-for (; i < frontier; i += BN, ++it) {
-  const int lp = simd_shuffle(my_page, ushort(it));
-  const size_t src = size_t(uint(lp) * uint(KVH * S * D)) + size_t(uint(i & 15) * uint(D));
-  const uint4 kp = *((const device uint4*)(kbase + src));
-  const uint4 vp = *((const device uint4*)(vbase_p + src));
-  paged_direct_unpack8<T>(kp, buf);
-  float sc[NQ];
-  _Pragma("clang loop unroll(full)")
-  for (int qi = 0; qi < NQ; ++qi) {
-    float s = 0.0f;
-    _Pragma("clang loop unroll(full)")
-    for (int j = 0; j < 8; ++j) s += qv[qi][j] * buf[j];
-    sc[qi] = simd_sum(s);
-  }
-  paged_direct_unpack8<T>(vp, buf);
-  _Pragma("clang loop unroll(full)")
-  for (int qi = 0; qi < NQ; ++qi)
-    paged_direct_online_step(sc[qi], buf, max_score[qi], sum_exp_score[qi], o[qi]);
-}
-const int limit_a = frontier + q_pair_idx + 1, limit_b = frontier + q_pair_idx + 5;
-if (i < limit_b) {
-  const int64_t k_s1 = k_strides[1], k_s2 = k_strides[2], k_s3 = k_strides[3];
-  const int64_t v_s1 = v_strides[1], v_s2 = v_strides[2], v_s3 = v_strides[3];
-  const int lt = i - frontier;
-  const int64_t kb = int64_t(kv_head_idx) * k_s1 + int64_t(lt) * k_s2 + int64_t(d0) * k_s3;
-  const int64_t vb = int64_t(kv_head_idx) * v_s1 + int64_t(lt) * v_s2 + int64_t(d0) * v_s3;
-  _Pragma("clang loop unroll(full)")
-  for (int j = 0; j < 8; ++j) buf[j] = static_cast<float>(k[kb + int64_t(j) * k_s3]);
-  float sc[NQ];
-  _Pragma("clang loop unroll(full)")
-  for (int qi = 0; qi < NQ; ++qi) {
-    if (qi >= HPT || i < limit_a) {
-      float s = 0.0f;
-      _Pragma("clang loop unroll(full)")
-      for (int j = 0; j < 8; ++j) s += qv[qi][j] * buf[j];
-      sc[qi] = simd_sum(s);
-    } else { sc[qi] = 0.0f; }
-  }
-  _Pragma("clang loop unroll(full)")
-  for (int j = 0; j < 8; ++j) buf[j] = static_cast<float>(v[vb + int64_t(j) * v_s3]);
-  _Pragma("clang loop unroll(full)")
-  for (int qi = 0; qi < NQ; ++qi)
-    if (qi >= HPT || i < limit_a)
-      paged_direct_online_step(sc[qi], buf, max_score[qi], sum_exp_score[qi], o[qi]);
-}
-const int out_d0 = int(simd_gid) * 8, jl = int(simd_lid & 7u);
-if (simd_lid == 0u) {
-  _Pragma("clang loop unroll(full)")
-  for (int qi = 0; qi < NQ; ++qi) {
-    max_scores[qi][simd_gid] = max_score[qi];
-    sum_exp_scores[qi][simd_gid] = sum_exp_score[qi];
-  }
-}
-const int64_t g_s1 = gate_strides[1], g_s2 = gate_strides[2], g_s3 = gate_strides[3];
-threadgroup_barrier(mem_flags::mem_threadgroup);
-#pragma clang loop unroll(full)
-for (int qi = 0; qi < NQ; ++qi) {
-  const float ms = max_scores[qi][simd_lid];
-  const float fac = metal::fast::exp(ms - simd_max(ms));
-  const float total_sum = simd_sum(sum_exp_scores[qi][simd_lid] * fac);
-  float acc = 0.0f;
-  _Pragma("clang loop unroll(full)")
-  for (int c0 = 0; c0 < 8; c0 += RB) {
-    if (qi > 0 || c0 > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
-    _Pragma("clang loop unroll(full)")
-    for (int b = 0; b < RB; ++b)
-      if (c0 + b < 8) outputs[b][simd_lid * BDP + simd_gid] = o[qi][c0 + b];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    _Pragma("clang loop unroll(full)")
-    for (int b = 0; b < RB; ++b)
-      if (c0 + b < 8) {
-        const float total = simd_sum(outputs[b][simd_gid * BDP + simd_lid] * fac);
-        acc = jl == (c0 + b) ? total : acc;
-      }
-  }
-  const float val = total_sum == 0.0f ? acc : metal::precise::divide(acc, total_sum);
-  const int tok = q_pair_idx + (qi / HPT) * 4, qh = q_head_base + (qi % HPT);
-  float my_y = 0.0f;
-  if (simd_lid < 8u) {
-    const size_t o_base = (size_t(tok) * size_t(HQ) + size_t(qh)) * D + size_t(out_d0);
-    const int64_t gb = int64_t(tok) * g_s1 + int64_t(qh) * g_s2 + int64_t(out_d0 + jl) * g_s3;
-    PagedDirectSigmoid sig;
-    const T y_val = static_cast<T>(val) * sig(gate[gb]);
-    out[o_base + size_t(jl)] = y_val;
-    my_y = static_cast<float>(y_val);
-  }
-  const float y1 = simd_shuffle(my_y, ushort(1));
-  const float y2 = simd_shuffle(my_y, ushort(2));
-  const float y3 = simd_shuffle(my_y, ushort(3));
-  const float y4 = simd_shuffle(my_y, ushort(4));
-  const float y5 = simd_shuffle(my_y, ushort(5));
-  const float y6 = simd_shuffle(my_y, ushort(6));
-  const float y7 = simd_shuffle(my_y, ushort(7));
-  if (simd_lid == 0u) {
-    float lane_sum = 0.0f;
-    lane_sum += my_y; lane_sum += y1; lane_sum += y2; lane_sum += y3;
-    lane_sum += y4; lane_sum += y5; lane_sum += y6; lane_sum += y7;
-    out_sums[(size_t(tok) * size_t(HQ) + size_t(qh)) * (D / 8) + size_t(simd_gid)] = lane_sum;
-  }
-}
-"""
+	private static let pair8KernelSource = """
+        constexpr int BN = 32, BD = 32, BDP = BD + 1, D = 256, S = 16, NQ = 2 * HPT, RB = 3;
+        threadgroup float outputs[RB][BN * BDP];
+        threadgroup float max_scores[NQ][BN];
+        threadgroup float sum_exp_scores[NQ][BN];
+        const int hg_idx = int(threadgroup_position_in_grid.x);
+        const int q_pair_idx = int(threadgroup_position_in_grid.y);
+        const uint lin = thread_index_in_threadgroup;
+        const uint simd_gid = simdgroup_index_in_threadgroup;
+        const uint simd_lid = thread_index_in_simdgroup;
+        const int pk = int(simd_gid) + 32 * int(simd_lid);
+        const int page_raw = (pk < table_shape[0] * 16) ? table[pk >> 4] : 0;
+        const int frontier = meta[1], bound0 = meta[3];
+        const size_t v_offset = size_t(vbase[0]);
+        if (hg_idx == 0 && q_pair_idx == 0) {
+          const int64_t k_s1 = k_strides[1], k_s2 = k_strides[2], k_s3 = k_strides[3];
+          const int64_t v_s1 = v_strides[1], v_s2 = v_strides[2], v_s3 = v_strides[3];
+          for (int vidx = int(lin); vidx < KVH * 8 * 32; vidx += 1024) {
+            const int vec_d = vidx & 31, row_t = vidx >> 5, wh = row_t >> 3, wt = row_t & 7;
+            const int pos = frontier + wt, wpage = table[pos >> 4] - bound0, wslot = pos & 15;
+            const size_t dst = (((size_t)wpage * KVH + size_t(wh)) * S + size_t(wslot)) * D + size_t(vec_d) * 8;
+            paged_direct_copy8_to_seg<T>(segment + dst, k,
+                int64_t(wh) * k_s1 + int64_t(wt) * k_s2 + int64_t(vec_d * 8) * k_s3, k_s3);
+            paged_direct_copy8_to_seg<T>(segment + v_offset + dst, v,
+                int64_t(wh) * v_s1 + int64_t(wt) * v_s2 + int64_t(vec_d * 8) * v_s3, v_s3);
+          }
+          if (lin == 0u) {
+            fence[0] = previous[0] + 1;
+            const int off0 = offsets[0];
+            next_offsets_a[0] = off0 + 4;
+            next_offsets_b[0] = off0 + 8;
+          }
+        }
+        const int q_head_base = hg_idx * HPT, kv_head_idx = q_head_base / GQA;
+        const int my_page = page_raw - bound0, d0 = int(simd_lid) * 8;
+        const float q_scale = scale[0];
+        float qv[NQ][8], o[NQ][8], max_score[NQ], sum_exp_score[NQ];
+        {
+          const int64_t q_s1 = q_strides[1], q_s2 = q_strides[2], q_s3 = q_strides[3];
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi) {
+            const int tok = q_pair_idx + (qi / HPT) * 4, qh = q_head_base + (qi % HPT);
+            const int64_t qb = int64_t(qh) * q_s1 + int64_t(tok) * q_s2 + int64_t(d0) * q_s3;
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < 8; ++j) {
+              qv[qi][j] = q_scale * static_cast<float>(q[qb + int64_t(j) * q_s3]);
+              o[qi][j] = 0.0f;
+            }
+            max_score[qi] = -metal::numeric_limits<float>::max();
+            sum_exp_score[qi] = 0.0f;
+          }
+        }
+        const device T* kbase = segment + size_t(kv_head_idx * S * D + d0);
+        const device T* vbase_p = kbase + v_offset;
+        float buf[8];
+        int i = int(simd_gid), it = 0;
+        for (; i < frontier; i += BN, ++it) {
+          const int lp = simd_shuffle(my_page, ushort(it));
+          const size_t src = size_t(uint(lp) * uint(KVH * S * D)) + size_t(uint(i & 15) * uint(D));
+          const uint4 kp = *((const device uint4*)(kbase + src));
+          const uint4 vp = *((const device uint4*)(vbase_p + src));
+          paged_direct_unpack8<T>(kp, buf);
+          float sc[NQ];
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi) {
+            float s = 0.0f;
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < 8; ++j) s += qv[qi][j] * buf[j];
+            sc[qi] = simd_sum(s);
+          }
+          paged_direct_unpack8<T>(vp, buf);
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi)
+            paged_direct_online_step(sc[qi], buf, max_score[qi], sum_exp_score[qi], o[qi]);
+        }
+        const int limit_a = frontier + q_pair_idx + 1, limit_b = frontier + q_pair_idx + 5;
+        if (i < limit_b) {
+          const int64_t k_s1 = k_strides[1], k_s2 = k_strides[2], k_s3 = k_strides[3];
+          const int64_t v_s1 = v_strides[1], v_s2 = v_strides[2], v_s3 = v_strides[3];
+          const int lt = i - frontier;
+          const int64_t kb = int64_t(kv_head_idx) * k_s1 + int64_t(lt) * k_s2 + int64_t(d0) * k_s3;
+          const int64_t vb = int64_t(kv_head_idx) * v_s1 + int64_t(lt) * v_s2 + int64_t(d0) * v_s3;
+          _Pragma("clang loop unroll(full)")
+          for (int j = 0; j < 8; ++j) buf[j] = static_cast<float>(k[kb + int64_t(j) * k_s3]);
+          float sc[NQ];
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi) {
+            if (qi >= HPT || i < limit_a) {
+              float s = 0.0f;
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 8; ++j) s += qv[qi][j] * buf[j];
+              sc[qi] = simd_sum(s);
+            } else { sc[qi] = 0.0f; }
+          }
+          _Pragma("clang loop unroll(full)")
+          for (int j = 0; j < 8; ++j) buf[j] = static_cast<float>(v[vb + int64_t(j) * v_s3]);
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi)
+            if (qi >= HPT || i < limit_a)
+              paged_direct_online_step(sc[qi], buf, max_score[qi], sum_exp_score[qi], o[qi]);
+        }
+        const int out_d0 = int(simd_gid) * 8, jl = int(simd_lid & 7u);
+        if (simd_lid == 0u) {
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi) {
+            max_scores[qi][simd_gid] = max_score[qi];
+            sum_exp_scores[qi][simd_gid] = sum_exp_score[qi];
+          }
+        }
+        const int64_t g_s1 = gate_strides[1], g_s2 = gate_strides[2], g_s3 = gate_strides[3];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (int qi = 0; qi < NQ; ++qi) {
+          const float ms = max_scores[qi][simd_lid];
+          const float fac = metal::fast::exp(ms - simd_max(ms));
+          const float total_sum = simd_sum(sum_exp_scores[qi][simd_lid] * fac);
+          float acc = 0.0f;
+          _Pragma("clang loop unroll(full)")
+          for (int c0 = 0; c0 < 8; c0 += RB) {
+            if (qi > 0 || c0 > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+            _Pragma("clang loop unroll(full)")
+            for (int b = 0; b < RB; ++b)
+              if (c0 + b < 8) outputs[b][simd_lid * BDP + simd_gid] = o[qi][c0 + b];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            _Pragma("clang loop unroll(full)")
+            for (int b = 0; b < RB; ++b)
+              if (c0 + b < 8) {
+                const float total = simd_sum(outputs[b][simd_gid * BDP + simd_lid] * fac);
+                acc = jl == (c0 + b) ? total : acc;
+              }
+          }
+          const float val = total_sum == 0.0f ? acc : metal::precise::divide(acc, total_sum);
+          const int tok = q_pair_idx + (qi / HPT) * 4, qh = q_head_base + (qi % HPT);
+          float my_y = 0.0f;
+          if (simd_lid < 8u) {
+            const size_t o_base = (size_t(tok) * size_t(HQ) + size_t(qh)) * D + size_t(out_d0);
+            const int64_t gb = int64_t(tok) * g_s1 + int64_t(qh) * g_s2 + int64_t(out_d0 + jl) * g_s3;
+            PagedDirectSigmoid sig;
+            const T y_val = static_cast<T>(val) * sig(gate[gb]);
+            out[o_base + size_t(jl)] = y_val;
+            my_y = static_cast<float>(y_val);
+          }
+          const float y1 = simd_shuffle(my_y, ushort(1));
+          const float y2 = simd_shuffle(my_y, ushort(2));
+          const float y3 = simd_shuffle(my_y, ushort(3));
+          const float y4 = simd_shuffle(my_y, ushort(4));
+          const float y5 = simd_shuffle(my_y, ushort(5));
+          const float y6 = simd_shuffle(my_y, ushort(6));
+          const float y7 = simd_shuffle(my_y, ushort(7));
+          if (simd_lid == 0u) {
+            float lane_sum = 0.0f;
+            lane_sum += my_y; lane_sum += y1; lane_sum += y2; lane_sum += y3;
+            lane_sum += y4; lane_sum += y5; lane_sum += y6; lane_sum += y7;
+            out_sums[(size_t(tok) * size_t(HQ) + size_t(qh)) * (D / 8) + size_t(simd_gid)] = lane_sum;
+          }
+        }
+        """
 
 	/// Software-pipelined depth-1 KV prefetch (+8 regs, 0 spill) + 128-bit unit-stride
 	/// `q` loads + hoisted `g_pre[4]` gate loads + XOR-swizzled 4-bank `16.00 KiB` TGP
 	/// (`outputs[4][32 * 32]`, aliasing `max_scores`/`sum_exp_scores` in `outputs[0]`
 	/// to cut `24 -> 17` 1024-thread barriers with 0 bank conflicts and 0 ULP diff).
 	/// Kill: `DARKBLOOM_QWEN4_QSA_PAIR8_PIPE=0`.
-    private static let pair8PipeKernelSource = """
-constexpr int BN = 32, BD = 32, D = 256, S = 16, NQ = 2 * HPT;
-threadgroup float outputs[4][BN * BD];
-const int hg_idx = int(threadgroup_position_in_grid.x);
-const int q_pair_idx = int(threadgroup_position_in_grid.y);
-const uint lin = thread_index_in_threadgroup;
-const uint simd_gid = simdgroup_index_in_threadgroup;
-const uint simd_lid = thread_index_in_simdgroup;
-const int pk = int(simd_gid) + 32 * int(simd_lid);
-const int page_raw = (pk < table_shape[0] * 16) ? table[pk >> 4] : 0;
-const int frontier = meta[1], bound0 = meta[3];
-const size_t v_offset = size_t(vbase[0]);
-if (hg_idx == 0 && q_pair_idx == 0) {
-  const int64_t k_s1 = k_strides[1], k_s2 = k_strides[2], k_s3 = k_strides[3];
-  const int64_t v_s1 = v_strides[1], v_s2 = v_strides[2], v_s3 = v_strides[3];
-  for (int vidx = int(lin); vidx < KVH * 8 * 32; vidx += 1024) {
-    const int vec_d = vidx & 31, row_t = vidx >> 5, wh = row_t >> 3, wt = row_t & 7;
-    const int pos = frontier + wt, wpage = table[pos >> 4] - bound0, wslot = pos & 15;
-    const size_t dst = (((size_t)wpage * KVH + size_t(wh)) * S + size_t(wslot)) * D + size_t(vec_d) * 8;
-    paged_direct_copy8_to_seg<T>(segment + dst, k,
-        int64_t(wh) * k_s1 + int64_t(wt) * k_s2 + int64_t(vec_d * 8) * k_s3, k_s3);
-    paged_direct_copy8_to_seg<T>(segment + v_offset + dst, v,
-        int64_t(wh) * v_s1 + int64_t(wt) * v_s2 + int64_t(vec_d * 8) * v_s3, v_s3);
-  }
-  if (lin == 0u) {
-    fence[0] = previous[0] + 1;
-    const int off0 = offsets[0];
-    next_offsets_a[0] = off0 + 4;
-    next_offsets_b[0] = off0 + 8;
-  }
-}
-const int q_head_base = hg_idx * HPT, kv_head_idx = q_head_base / GQA;
-const int my_page = page_raw - bound0, d0 = int(simd_lid) * 8;
-const float q_scale = scale[0];
-static_assert(NQ * D == BN * BD, "q_tg");
-threadgroup float* q_tg = &outputs[0][0];
-float o[NQ][8], max_score[NQ], sum_exp_score[NQ];
-{
-  const int64_t q_s1 = q_strides[1], q_s2 = q_strides[2], q_s3 = q_strides[3];
-  const bool q_vec = (q_s3 == 1);
-  _Pragma("clang loop unroll(full)")
-  for (int qi = 0; qi < NQ; ++qi) {
-    if (simd_gid == 0u) {
-      const int tok = q_pair_idx + (qi / HPT) * 4, qh = q_head_base + (qi % HPT);
-      const int64_t qb = int64_t(qh) * q_s1 + int64_t(tok) * q_s2 + int64_t(d0) * q_s3;
-      float tmp[8];
-      if (q_vec && (reinterpret_cast<ulong>(q + qb) & 15ul) == 0ul)
-        paged_direct_unpack8<T>(*((const device uint4*)(q + qb)), tmp);
-      else _Pragma("clang loop unroll(full)") for (int j = 0; j < 8; ++j)
-        tmp[j] = static_cast<float>(q[qb + int64_t(j) * q_s3]);
-      _Pragma("clang loop unroll(full)")
-      for (int j = 0; j < 8; ++j) q_tg[qi * D + j * 32 + int(simd_lid)] = q_scale * tmp[j];
-    }
-    _Pragma("clang loop unroll(full)") for (int j = 0; j < 8; ++j) o[qi][j] = 0.0f;
-    max_score[qi] = -metal::numeric_limits<float>::max();
-    sum_exp_score[qi] = 0.0f;
-  }
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-const device T* kbase = segment + size_t(kv_head_idx * S * D + d0);
-const device T* vbase_p = kbase + v_offset;
-float buf[8];
-int i = int(simd_gid), it = 0;
-uint4 kp_cur = uint4(0), vp_cur = uint4(0);
-if (i < frontier) {
-  const int lp0 = simd_shuffle(my_page, ushort(0));
-  const size_t src0 = size_t(uint(lp0) * uint(KVH * S * D)) + size_t(uint(i & 15) * uint(D));
-  kp_cur = *((const device uint4*)(kbase + src0));
-  vp_cur = *((const device uint4*)(vbase_p + src0));
-}
-for (; i < frontier; i += BN, ++it) {
-  const int i_next = i + BN;
-  const bool has_next = i_next < frontier;
-  uint4 kp_next = uint4(0), vp_next = uint4(0);
-  if (has_next) {
-    const int lp_next = simd_shuffle(my_page, ushort(it + 1));
-    const size_t src_next =
-        size_t(uint(lp_next) * uint(KVH * S * D)) + size_t(uint(i_next & 15) * uint(D));
-    kp_next = *((const device uint4*)(kbase + src_next));
-    vp_next = *((const device uint4*)(vbase_p + src_next));
-  }
-  paged_direct_unpack8<T>(kp_cur, buf);
-  float sc[NQ];
-  _Pragma("clang loop unroll(full)")
-  for (int qi = 0; qi < NQ; ++qi) {
-    float s = 0.0f;
-    _Pragma("clang loop unroll(full)")
-    for (int j = 0; j < 8; ++j) s += q_tg[qi * D + j * 32 + int(simd_lid)] * buf[j];
-    sc[qi] = simd_sum(s);
-  }
-  paged_direct_unpack8<T>(vp_cur, buf);
-  _Pragma("clang loop unroll(full)")
-  for (int qi = 0; qi < NQ; ++qi)
-    paged_direct_online_step(sc[qi], buf, max_score[qi], sum_exp_score[qi], o[qi]);
-  kp_cur = kp_next;
-  vp_cur = vp_next;
-}
-const int limit_a = frontier + q_pair_idx + 1, limit_b = frontier + q_pair_idx + 5;
-if (i < limit_b) {
-  const int64_t k_s1 = k_strides[1], k_s2 = k_strides[2], k_s3 = k_strides[3];
-  const int64_t v_s1 = v_strides[1], v_s2 = v_strides[2], v_s3 = v_strides[3];
-  const int lt = i - frontier;
-  const int64_t kb = int64_t(kv_head_idx) * k_s1 + int64_t(lt) * k_s2 + int64_t(d0) * k_s3;
-  const int64_t vb = int64_t(kv_head_idx) * v_s1 + int64_t(lt) * v_s2 + int64_t(d0) * v_s3;
-  _Pragma("clang loop unroll(full)")
-  for (int j = 0; j < 8; ++j) buf[j] = static_cast<float>(k[kb + int64_t(j) * k_s3]);
-  float sc[NQ];
-  _Pragma("clang loop unroll(full)")
-  for (int qi = 0; qi < NQ; ++qi) {
-    if (qi >= HPT || i < limit_a) {
-      float s = 0.0f;
-      _Pragma("clang loop unroll(full)")
-      for (int j = 0; j < 8; ++j) s += q_tg[qi * D + j * 32 + int(simd_lid)] * buf[j];
-      sc[qi] = simd_sum(s);
-    } else { sc[qi] = 0.0f; }
-  }
-  _Pragma("clang loop unroll(full)")
-  for (int j = 0; j < 8; ++j) buf[j] = static_cast<float>(v[vb + int64_t(j) * v_s3]);
-  _Pragma("clang loop unroll(full)")
-  for (int qi = 0; qi < NQ; ++qi)
-    if (qi >= HPT || i < limit_a)
-      paged_direct_online_step(sc[qi], buf, max_score[qi], sum_exp_score[qi], o[qi]);
-}
-const int out_d0 = int(simd_gid) * 8, jl = int(simd_lid & 7u);
-const int64_t g_s1 = gate_strides[1], g_s2 = gate_strides[2], g_s3 = gate_strides[3];
-T g_pre[NQ];
-if (simd_lid < 8u) {
-  _Pragma("clang loop unroll(full)")
-  for (int qi = 0; qi < NQ; ++qi) {
-    const int tok = q_pair_idx + (qi / HPT) * 4, qh = q_head_base + (qi % HPT);
-    g_pre[qi] = gate[int64_t(tok) * g_s1 + int64_t(qh) * g_s2 + int64_t(out_d0 + jl) * g_s3];
-  }
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-if (simd_lid == 0u) {
-  _Pragma("clang loop unroll(full)")
-  for (int qi = 0; qi < NQ; ++qi) {
-    outputs[0][qi * BN + int(simd_gid)] = max_score[qi];
-    outputs[0][(NQ + qi) * BN + int(simd_gid)] = sum_exp_score[qi];
-  }
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-float fac_all[NQ], sum_all[NQ];
-_Pragma("clang loop unroll(full)")
-for (int qi = 0; qi < NQ; ++qi) {
-  const float ms = outputs[0][qi * BN + int(simd_lid)];
-  const float fac = metal::fast::exp(ms - simd_max(ms));
-  fac_all[qi] = fac;
-  sum_all[qi] = simd_sum(outputs[0][(NQ + qi) * BN + int(simd_lid)] * fac);
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-const uint xw = simd_lid * uint(BD) + (simd_gid ^ simd_lid);
-const uint xr = simd_gid * uint(BD) + (simd_gid ^ simd_lid);
-#pragma clang loop unroll(full)
-for (int qi = 0; qi < NQ; ++qi) {
-  const float fac = fac_all[qi];
-  const float total_sum = sum_all[qi];
-  float acc = 0.0f;
-  _Pragma("clang loop unroll(full)")
-  for (int c0 = 0; c0 < 8; c0 += 4) {
-    if (qi > 0 || c0 > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
-    _Pragma("clang loop unroll(full)")
-    for (int b = 0; b < 4; ++b) outputs[b][xw] = o[qi][c0 + b];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    _Pragma("clang loop unroll(full)")
-    for (int b = 0; b < 4; ++b) {
-      const float total = simd_sum(outputs[b][xr] * fac);
-      acc = jl == (c0 + b) ? total : acc;
-    }
-  }
-  const float val = total_sum == 0.0f ? acc : metal::precise::divide(acc, total_sum);
-  const int tok = q_pair_idx + (qi / HPT) * 4, qh = q_head_base + (qi % HPT);
-  float my_y = 0.0f;
-  if (simd_lid < 8u) {
-    const size_t o_base = (size_t(tok) * size_t(HQ) + size_t(qh)) * D + size_t(out_d0);
-    PagedDirectSigmoid sig;
-    const T y_val = static_cast<T>(val) * sig(g_pre[qi]);
-    out[o_base + size_t(jl)] = y_val;
-    my_y = static_cast<float>(y_val);
-  }
-  const float y1 = simd_shuffle(my_y, ushort(1));
-  const float y2 = simd_shuffle(my_y, ushort(2));
-  const float y3 = simd_shuffle(my_y, ushort(3));
-  const float y4 = simd_shuffle(my_y, ushort(4));
-  const float y5 = simd_shuffle(my_y, ushort(5));
-  const float y6 = simd_shuffle(my_y, ushort(6));
-  const float y7 = simd_shuffle(my_y, ushort(7));
-  if (simd_lid == 0u) {
-    float lane_sum = 0.0f;
-    lane_sum += my_y; lane_sum += y1; lane_sum += y2; lane_sum += y3;
-    lane_sum += y4; lane_sum += y5; lane_sum += y6; lane_sum += y7;
-    out_sums[(size_t(tok) * size_t(HQ) + size_t(qh)) * (D / 8) + size_t(simd_gid)] = lane_sum;
-  }
-}
-"""
-
-    private static let fastKernelSource = """
-constexpr int BN = 32;
-constexpr int BD = 32;
-constexpr int D = 256;
-constexpr int S = 16;
-
-constexpr int BDP = BD + 1;
-constexpr int RB = 6;
-threadgroup float outputs[RB][BN * BDP];
-threadgroup float max_scores[HPT][BN];
-threadgroup float sum_exp_scores[HPT][BN];
-#ifdef CBV2_QK_PREWORK
-threadgroup T qrow[HPT][D];
-threadgroup T krow[4][D];
-#endif
-
-const int hg_idx = int(threadgroup_position_in_grid.x);
-const int q_seq_idx = int(threadgroup_position_in_grid.y);
-const uint lin = thread_index_in_threadgroup;
-const uint simd_gid = simdgroup_index_in_threadgroup;
-const uint simd_lid = thread_index_in_simdgroup;
-
-// Lane l holds the page of this simdgroup's key iteration l (bounded by the
-// table's own length, so this read does not wait for meta).
-const int pk = int(simdgroup_index_in_threadgroup) + 32 * int(thread_index_in_simdgroup);
-const int page_raw = (pk < table_shape[0] * 16) ? table[pk >> 4] : 0;
-const int N = meta[0];
-const int frontier = meta[1];
-const int qL = meta[2];
-const int bound0 = meta[3];
-const size_t v_offset = size_t(vbase[0]);
-
-// Fused single-writer in-place KV write, as in the verify launch.
-#ifndef CBV2_QK_PREWORK
-if (hg_idx == 0 && q_seq_idx == 0) {
-  const int total_vecs = KVH * qL * 32;
-  const int64_t k_s1 = k_strides[1];
-  const int64_t k_s2 = k_strides[2];
-  const int64_t k_s3 = k_strides[3];
-  const int64_t v_s1 = v_strides[1];
-  const int64_t v_s2 = v_strides[2];
-  const int64_t v_s3 = v_strides[3];
-  for (int vidx = int(lin); vidx < total_vecs; vidx += 1024) {
-    const int vec_d = vidx & 31;
-    const int row_t = vidx >> 5;
-    const int wh = row_t / qL;
-    const int wt = row_t % qL;
-    const int pos = frontier + wt;
-    const int wpage = table[pos >> 4] - bound0;
-    const int wslot = pos & 15;
-    const size_t dst =
-        (((size_t)wpage * KVH + size_t(wh)) * S + size_t(wslot)) * D
-        + size_t(vec_d) * 8;
-    const int64_t k_base =
-        int64_t(wh) * k_s1 + int64_t(wt) * k_s2 + int64_t(vec_d * 8) * k_s3;
-    const int64_t v_base =
-        int64_t(wh) * v_s1 + int64_t(wt) * v_s2 + int64_t(vec_d * 8) * v_s3;
-    paged_direct_copy8_to_seg<T>(segment + dst, k, k_base, k_s3);
-    paged_direct_copy8_to_seg<T>(segment + v_offset + dst, v, v_base, v_s3);
-  }
-  if (lin == 0) {
-    fence[0] = previous[0] + 1;
-    next_offsets[0] = offsets[0] + qL;
-  }
-}
-#endif
-
-const int q_head_base = hg_idx * HPT;
-const int limit = DO_CAUSAL ? (N - qL + q_seq_idx + 1) : N;
-const int hist_limit = min(frontier, limit);
-const int my_page = page_raw - bound0;
-const int jl = int(simd_lid & 7u);
-T g_pre[HPT];
-{
-  const int64_t g_s1 = gate_strides[1];
-  const int64_t g_s2 = gate_strides[2];
-  const int64_t g_s3 = gate_strides[3];
-  _Pragma("clang loop unroll(full)")
-  for (int h = 0; h < HPT; ++h) {
-    const int64_t gb = int64_t(q_seq_idx) * g_s1 + int64_t(q_head_base + h) * g_s2
-        + int64_t(int(simd_gid) * 8 + jl) * g_s3;
-    g_pre[h] = gate[gb];
-  }
-}
-const int kv_head_idx = q_head_base / GQA;
-const int d0 = int(simd_lid) * 8;
-const float q_scale = scale[0];
-
-#ifdef CBV2_QK_PREWORK
-// q/k norm and rope of this threadgroup's rows (q_norm / k_norm, then the
-// rope of the first ROT values), each row with `qwen4_qsa_qk_norm_rope`'s
-// per-row code: simdgroup s < HPT takes the query row of head q_head_base + s,
-// HPT <= s < HPT + qL the key row of token s - HPT of this kv head.
-{
-  constexpr int N_READS = 4;
-  constexpr int BLOCKS = D / (32 * N_READS);
-  constexpr int HALF = ROT / 2;
-  static_assert(HALF == 8 * N_READS, "a rope partner sits 8 lanes up");
-  const int sgp = int(simd_gid);
-  const bool is_q = sgp < HPT;
-  if (is_q || sgp < HPT + qL) {
-    const uint lane = simd_lid;
-    const int l = is_q ? q_seq_idx : sgp - HPT;
-    const int64_t base = is_q
-        ? int64_t(l) * xq_strides[1] + int64_t(q_head_base + sgp) * xq_strides[2]
-        : int64_t(l) * xk_strides[1] + int64_t(kv_head_idx) * xk_strides[2];
-    const int64_t step = is_q ? xq_strides[3] : xk_strides[3];
-    const int offset = int(offsets[0]);
-    const float pos_l = static_cast<float>(int(l) + offset);
-    float costheta[N_READS];
-    float sintheta[N_READS];
-    for (int i2 = 0; i2 < N_READS; ++i2) {
-      const int d = int(lane) * N_READS + i2;
-      float dd = static_cast<float>(d) / static_cast<float>(HALF);
-      float inv_freq = metal::precise::exp2(-dd * log_base[0]);
-      float L_ = 1.0f * pos_l;
-      float theta = L_ * inv_freq;
-      costheta[i2] = metal::fast::cos(theta);
-      sintheta[i2] = metal::fast::sin(theta);
-    }
-    float values[BLOCKS * N_READS];
-    float wvs[BLOCKS * N_READS];
-    for (int blk = 0; blk < BLOCKS; ++blk) {
-      for (int i2 = 0; i2 < N_READS; ++i2) {
-        const int idx = blk * 32 * N_READS + int(lane) * N_READS + i2;
-        wvs[blk * N_READS + i2] =
-            static_cast<float>(is_q ? wq[idx * wq_strides[0]] : wk[idx * wk_strides[0]]);
-      }
-    }
-    float total = 0.0f;
-    {
-      #pragma clang fp reassociate(off)
-      #pragma clang fp contract(off)
-      for (int blk = 0; blk < BLOCKS; ++blk) {
-        for (int i2 = 0; i2 < N_READS; ++i2) {
-          const int idx = blk * 32 * N_READS + int(lane) * N_READS + i2;
-          const float v0 = static_cast<float>(is_q ? xq[base + idx * step] : xk[base + idx * step]);
-          values[blk * N_READS + i2] = v0;
-          const float squared = v0 * v0;
-          total = squared + total;
+	private static let pair8PipeKernelSource = """
+        constexpr int BN = 32, BD = 32, D = 256, S = 16, NQ = 2 * HPT;
+        threadgroup float outputs[4][BN * BD];
+        const int hg_idx = int(threadgroup_position_in_grid.x);
+        const int q_pair_idx = int(threadgroup_position_in_grid.y);
+        const uint lin = thread_index_in_threadgroup;
+        const uint simd_gid = simdgroup_index_in_threadgroup;
+        const uint simd_lid = thread_index_in_simdgroup;
+        const int pk = int(simd_gid) + 32 * int(simd_lid);
+        const int page_raw = (pk < table_shape[0] * 16) ? table[pk >> 4] : 0;
+        const int frontier = meta[1], bound0 = meta[3];
+        const size_t v_offset = size_t(vbase[0]);
+        if (hg_idx == 0 && q_pair_idx == 0) {
+          const int64_t k_s1 = k_strides[1], k_s2 = k_strides[2], k_s3 = k_strides[3];
+          const int64_t v_s1 = v_strides[1], v_s2 = v_strides[2], v_s3 = v_strides[3];
+          for (int vidx = int(lin); vidx < KVH * 8 * 32; vidx += 1024) {
+            const int vec_d = vidx & 31, row_t = vidx >> 5, wh = row_t >> 3, wt = row_t & 7;
+            const int pos = frontier + wt, wpage = table[pos >> 4] - bound0, wslot = pos & 15;
+            const size_t dst = (((size_t)wpage * KVH + size_t(wh)) * S + size_t(wslot)) * D + size_t(vec_d) * 8;
+            paged_direct_copy8_to_seg<T>(segment + dst, k,
+                int64_t(wh) * k_s1 + int64_t(wt) * k_s2 + int64_t(vec_d * 8) * k_s3, k_s3);
+            paged_direct_copy8_to_seg<T>(segment + v_offset + dst, v,
+                int64_t(wh) * v_s1 + int64_t(wt) * v_s2 + int64_t(vec_d * 8) * v_s3, v_s3);
+          }
+          if (lin == 0u) {
+            fence[0] = previous[0] + 1;
+            const int off0 = offsets[0];
+            next_offsets_a[0] = off0 + 4;
+            next_offsets_b[0] = off0 + 8;
+          }
         }
-      }
-      total = 0.0f + total;
-    }
-    total = simd_sum(total);
-    T nrm[BLOCKS * N_READS];
-    {
-      #pragma clang fp reassociate(off)
-      #pragma clang fp contract(off)
-      const float mean = total * (1.0f / float(D));
-      const float shifted = mean + eps[0];
-      const float inv = metal::precise::rsqrt(shifted);
-      for (int e = 0; e < BLOCKS * N_READS; ++e) {
-        const float n = values[e] * inv;
-        const float wscale = 1.0f + wvs[e];
-        nrm[e] = static_cast<T>(n * wscale);
-      }
-    }
-    threadgroup T* row = is_q ? qrow[sgp] : krow[sgp - HPT];
-    T partner[N_READS];
-    for (int i2 = 0; i2 < N_READS; ++i2) {
-      partner[i2] = simd_shuffle_down(nrm[i2], ushort(HALF / N_READS));
-    }
-    for (int blk = 0; blk < BLOCKS; ++blk) {
-      for (int i2 = 0; i2 < N_READS; ++i2) {
-        const int d = blk * 32 * N_READS + int(lane) * N_READS + i2;
-        if (d >= ROT) {
-          row[d] = nrm[blk * N_READS + i2];
-        } else if (d < HALF) {
-          float x1 = static_cast<float>(nrm[i2]);
-          float x2 = static_cast<float>(partner[i2]);
-          float rx1 = x1 * costheta[i2] - x2 * sintheta[i2];
-          float rx2 = x1 * sintheta[i2] + x2 * costheta[i2];
-          row[d] = static_cast<T>(rx1);
-          row[d + HALF] = static_cast<T>(rx2);
+        const int q_head_base = hg_idx * HPT, kv_head_idx = q_head_base / GQA;
+        const int my_page = page_raw - bound0, d0 = int(simd_lid) * 8;
+        const float q_scale = scale[0];
+        static_assert(NQ * D == BN * BD, "q_tg");
+        threadgroup float* q_tg = &outputs[0][0];
+        float o[NQ][8], max_score[NQ], sum_exp_score[NQ];
+        {
+          const int64_t q_s1 = q_strides[1], q_s2 = q_strides[2], q_s3 = q_strides[3];
+          const bool q_vec = (q_s3 == 1);
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi) {
+            if (simd_gid == 0u) {
+              const int tok = q_pair_idx + (qi / HPT) * 4, qh = q_head_base + (qi % HPT);
+              const int64_t qb = int64_t(qh) * q_s1 + int64_t(tok) * q_s2 + int64_t(d0) * q_s3;
+              float tmp[8];
+              if (q_vec && (reinterpret_cast<ulong>(q + qb) & 15ul) == 0ul)
+                paged_direct_unpack8<T>(*((const device uint4*)(q + qb)), tmp);
+              else _Pragma("clang loop unroll(full)") for (int j = 0; j < 8; ++j)
+                tmp[j] = static_cast<float>(q[qb + int64_t(j) * q_s3]);
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 8; ++j) q_tg[qi * D + j * 32 + int(simd_lid)] = q_scale * tmp[j];
+            }
+            _Pragma("clang loop unroll(full)") for (int j = 0; j < 8; ++j) o[qi][j] = 0.0f;
+            max_score[qi] = -metal::numeric_limits<float>::max();
+            sum_exp_score[qi] = 0.0f;
+          }
         }
-      }
-    }
-  }
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-// The KV write of this kv head's window tokens: one threadgroup per kv head.
-if (q_seq_idx == 0 && q_head_base % GQA == 0) {
-  const int64_t v_s1 = v_strides[1];
-  const int64_t v_s2 = v_strides[2];
-  const int64_t v_s3 = v_strides[3];
-  for (int vidx = int(lin); vidx < qL * 32; vidx += 1024) {
-    const int vec_d = vidx & 31;
-    const int wt = vidx >> 5;
-    const int pos = frontier + wt;
-    const int wpage = table[pos >> 4] - bound0;
-    const int wslot = pos & 15;
-    const size_t dst =
-        (((size_t)wpage * KVH + size_t(kv_head_idx)) * S + size_t(wslot)) * D
-        + size_t(vec_d) * 8;
-    const int64_t v_base =
-        int64_t(kv_head_idx) * v_s1 + int64_t(wt) * v_s2 + int64_t(vec_d * 8) * v_s3;
-    for (int e = 0; e < 8; ++e) {
-      segment[dst + size_t(e)] = krow[wt][vec_d * 8 + e];
-    }
-    paged_direct_copy8_to_seg<T>(segment + v_offset + dst, v, v_base, v_s3);
-  }
-  if (hg_idx == 0 && lin == 0) {
-    fence[0] = previous[0] + 1;
-    next_offsets[0] = offsets[0] + qL;
-  }
-}
-#endif
-float qv[HPT][8];
-float o[HPT][8];
-float max_score[HPT];
-float sum_exp_score[HPT];
-
-#ifndef CBV2_QK_PREWORK
-const int64_t q_s1 = q_strides[1];
-const int64_t q_s2 = q_strides[2];
-const int64_t q_s3 = q_strides[3];
-_Pragma("clang loop unroll(full)")
-for (int h = 0; h < HPT; ++h) {
-  const int qh = q_head_base + h;
-  const int64_t qb =
-      int64_t(qh) * q_s1 + int64_t(q_seq_idx) * q_s2 + int64_t(d0) * q_s3;
-  _Pragma("clang loop unroll(full)")
-  for (int j = 0; j < 8; ++j) {
-    qv[h][j] = q_scale * static_cast<float>(q[qb + int64_t(j) * q_s3]);
-    o[h][j] = 0.0f;
-  }
-  max_score[h] = -metal::numeric_limits<float>::max();
-  sum_exp_score[h] = 0.0f;
-}
-#else
-_Pragma("clang loop unroll(full)")
-for (int h = 0; h < HPT; ++h) {
-  _Pragma("clang loop unroll(full)")
-  for (int j = 0; j < 8; ++j) {
-    qv[h][j] = q_scale * static_cast<float>(qrow[h][d0 + j]);
-    o[h][j] = 0.0f;
-  }
-  max_score[h] = -metal::numeric_limits<float>::max();
-  sum_exp_score[h] = 0.0f;
-}
-#endif
-
-float kv[8];
-float vv[8];
-// This simdgroup's key among the newest tokens [frontier, limit), if any, read
-// before the history loop.
-const int i_new = frontier + ((int(simd_gid) - frontier) % BN + BN) % BN;
-float kn[8];
-float vn[8];
-if (i_new < limit) {
-  const int64_t v_s1 = v_strides[1];
-  const int64_t v_s2 = v_strides[2];
-  const int64_t v_s3 = v_strides[3];
-  const int local_t = i_new - frontier;
-  const int64_t vb =
-      int64_t(kv_head_idx) * v_s1 + int64_t(local_t) * v_s2 + int64_t(d0) * v_s3;
-#ifdef CBV2_QK_PREWORK
-  _Pragma("clang loop unroll(full)")
-  for (int j = 0; j < 8; ++j) {
-    kn[j] = static_cast<float>(krow[local_t][d0 + j]);
-    vn[j] = static_cast<float>(v[vb + int64_t(j) * v_s3]);
-  }
-#else
-  const int64_t k_s1 = k_strides[1];
-  const int64_t k_s2 = k_strides[2];
-  const int64_t k_s3 = k_strides[3];
-  const int64_t kb =
-      int64_t(kv_head_idx) * k_s1 + int64_t(local_t) * k_s2 + int64_t(d0) * k_s3;
-  _Pragma("clang loop unroll(full)")
-  for (int j = 0; j < 8; ++j) {
-    kn[j] = static_cast<float>(k[kb + int64_t(j) * k_s3]);
-    vn[j] = static_cast<float>(v[vb + int64_t(j) * v_s3]);
-  }
-#endif
-}
-// Page p, slot s of this kv head and lane: kbase + p * KVH * S * D + s * D.
-const device T* kbase = segment + size_t(kv_head_idx * S * D + d0);
-const device T* vbase_p = kbase + v_offset;
-
-// Pass 1: historical keys [0, hist_limit) from the paged segment, UNR keys'
-// loads issued before their scores and updates.
-int i = int(simd_gid);
-{
-  int it = 0;
-  for (; i + BN * (UNR - 1) < hist_limit; i += BN * UNR, it += UNR) {
-    uint4 kp[UNR];
-    uint4 vp[UNR];
-    _Pragma("clang loop unroll(full)")
-    for (int u = 0; u < UNR; ++u) {
-      const int ii = i + BN * u;
-      const int lp = simd_shuffle(my_page, ushort(it + u));
-      const size_t src = size_t(uint(lp) * uint(KVH * S * D)) + size_t(uint(ii & 15) * uint(D));
-      kp[u] = *((const device uint4*)(kbase + src));
-      vp[u] = *((const device uint4*)(vbase_p + src));
-    }
-    float sc[UNR][HPT];
-    _Pragma("clang loop unroll(full)")
-    for (int u = 0; u < UNR; ++u) {
-      paged_direct_unpack8<T>(kp[u], kv);
-      _Pragma("clang loop unroll(full)")
-      for (int h = 0; h < HPT; ++h) {
-        float score = 0.0f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const device T* kbase = segment + size_t(kv_head_idx * S * D + d0);
+        const device T* vbase_p = kbase + v_offset;
+        float buf[8];
+        int i = int(simd_gid), it = 0;
+        uint4 kp_cur = uint4(0), vp_cur = uint4(0);
+        if (i < frontier) {
+          const int lp0 = simd_shuffle(my_page, ushort(0));
+          const size_t src0 = size_t(uint(lp0) * uint(KVH * S * D)) + size_t(uint(i & 15) * uint(D));
+          kp_cur = *((const device uint4*)(kbase + src0));
+          vp_cur = *((const device uint4*)(vbase_p + src0));
+        }
+        for (; i < frontier; i += BN, ++it) {
+          const int i_next = i + BN;
+          const bool has_next = i_next < frontier;
+          uint4 kp_next = uint4(0), vp_next = uint4(0);
+          if (has_next) {
+            const int lp_next = simd_shuffle(my_page, ushort(it + 1));
+            const size_t src_next =
+                size_t(uint(lp_next) * uint(KVH * S * D)) + size_t(uint(i_next & 15) * uint(D));
+            kp_next = *((const device uint4*)(kbase + src_next));
+            vp_next = *((const device uint4*)(vbase_p + src_next));
+          }
+          paged_direct_unpack8<T>(kp_cur, buf);
+          float sc[NQ];
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi) {
+            float s = 0.0f;
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < 8; ++j) s += q_tg[qi * D + j * 32 + int(simd_lid)] * buf[j];
+            sc[qi] = simd_sum(s);
+          }
+          paged_direct_unpack8<T>(vp_cur, buf);
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi)
+            paged_direct_online_step(sc[qi], buf, max_score[qi], sum_exp_score[qi], o[qi]);
+          kp_cur = kp_next;
+          vp_cur = vp_next;
+        }
+        const int limit_a = frontier + q_pair_idx + 1, limit_b = frontier + q_pair_idx + 5;
+        if (i < limit_b) {
+          const int64_t k_s1 = k_strides[1], k_s2 = k_strides[2], k_s3 = k_strides[3];
+          const int64_t v_s1 = v_strides[1], v_s2 = v_strides[2], v_s3 = v_strides[3];
+          const int lt = i - frontier;
+          const int64_t kb = int64_t(kv_head_idx) * k_s1 + int64_t(lt) * k_s2 + int64_t(d0) * k_s3;
+          const int64_t vb = int64_t(kv_head_idx) * v_s1 + int64_t(lt) * v_s2 + int64_t(d0) * v_s3;
+          _Pragma("clang loop unroll(full)")
+          for (int j = 0; j < 8; ++j) buf[j] = static_cast<float>(k[kb + int64_t(j) * k_s3]);
+          float sc[NQ];
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi) {
+            if (qi >= HPT || i < limit_a) {
+              float s = 0.0f;
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 8; ++j) s += q_tg[qi * D + j * 32 + int(simd_lid)] * buf[j];
+              sc[qi] = simd_sum(s);
+            } else { sc[qi] = 0.0f; }
+          }
+          _Pragma("clang loop unroll(full)")
+          for (int j = 0; j < 8; ++j) buf[j] = static_cast<float>(v[vb + int64_t(j) * v_s3]);
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi)
+            if (qi >= HPT || i < limit_a)
+              paged_direct_online_step(sc[qi], buf, max_score[qi], sum_exp_score[qi], o[qi]);
+        }
+        const int out_d0 = int(simd_gid) * 8, jl = int(simd_lid & 7u);
+        const int64_t g_s1 = gate_strides[1], g_s2 = gate_strides[2], g_s3 = gate_strides[3];
+        T g_pre[NQ];
+        if (simd_lid < 8u) {
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi) {
+            const int tok = q_pair_idx + (qi / HPT) * 4, qh = q_head_base + (qi % HPT);
+            g_pre[qi] = gate[int64_t(tok) * g_s1 + int64_t(qh) * g_s2 + int64_t(out_d0 + jl) * g_s3];
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd_lid == 0u) {
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi) {
+            outputs[0][qi * BN + int(simd_gid)] = max_score[qi];
+            outputs[0][(NQ + qi) * BN + int(simd_gid)] = sum_exp_score[qi];
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float fac_all[NQ], sum_all[NQ];
         _Pragma("clang loop unroll(full)")
-        for (int j = 0; j < 8; ++j) {
-          score += qv[h][j] * kv[j];
+        for (int qi = 0; qi < NQ; ++qi) {
+          const float ms = outputs[0][qi * BN + int(simd_lid)];
+          const float fac = metal::fast::exp(ms - simd_max(ms));
+          fac_all[qi] = fac;
+          sum_all[qi] = simd_sum(outputs[0][(NQ + qi) * BN + int(simd_lid)] * fac);
         }
-        sc[u][h] = simd_sum(score);
-      }
-    }
-    _Pragma("clang loop unroll(full)")
-    for (int u = 0; u < UNR; ++u) {
-      paged_direct_unpack8<T>(vp[u], vv);
-      _Pragma("clang loop unroll(full)")
-      for (int h = 0; h < HPT; ++h) {
-        const float score = sc[u][h];
-        float new_max = max(max_score[h], score);
-        float factor = metal::fast::exp(max_score[h] - new_max);
-        float exp_score = metal::fast::exp(score - new_max);
-        max_score[h] = new_max;
-        sum_exp_score[h] = sum_exp_score[h] * factor + exp_score;
-        _Pragma("clang loop unroll(full)")
-        for (int j = 0; j < 8; ++j) {
-          o[h][j] = o[h][j] * factor + exp_score * vv[j];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint xw = simd_lid * uint(BD) + (simd_gid ^ simd_lid);
+        const uint xr = simd_gid * uint(BD) + (simd_gid ^ simd_lid);
+        #pragma clang loop unroll(full)
+        for (int qi = 0; qi < NQ; ++qi) {
+          const float fac = fac_all[qi];
+          const float total_sum = sum_all[qi];
+          float acc = 0.0f;
+          _Pragma("clang loop unroll(full)")
+          for (int c0 = 0; c0 < 8; c0 += 4) {
+            if (qi > 0 || c0 > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+            _Pragma("clang loop unroll(full)")
+            for (int b = 0; b < 4; ++b) outputs[b][xw] = o[qi][c0 + b];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            _Pragma("clang loop unroll(full)")
+            for (int b = 0; b < 4; ++b) {
+              const float total = simd_sum(outputs[b][xr] * fac);
+              acc = jl == (c0 + b) ? total : acc;
+            }
+          }
+          const float val = total_sum == 0.0f ? acc : metal::precise::divide(acc, total_sum);
+          const int tok = q_pair_idx + (qi / HPT) * 4, qh = q_head_base + (qi % HPT);
+          float my_y = 0.0f;
+          if (simd_lid < 8u) {
+            const size_t o_base = (size_t(tok) * size_t(HQ) + size_t(qh)) * D + size_t(out_d0);
+            PagedDirectSigmoid sig;
+            const T y_val = static_cast<T>(val) * sig(g_pre[qi]);
+            out[o_base + size_t(jl)] = y_val;
+            my_y = static_cast<float>(y_val);
+          }
+          const float y1 = simd_shuffle(my_y, ushort(1));
+          const float y2 = simd_shuffle(my_y, ushort(2));
+          const float y3 = simd_shuffle(my_y, ushort(3));
+          const float y4 = simd_shuffle(my_y, ushort(4));
+          const float y5 = simd_shuffle(my_y, ushort(5));
+          const float y6 = simd_shuffle(my_y, ushort(6));
+          const float y7 = simd_shuffle(my_y, ushort(7));
+          if (simd_lid == 0u) {
+            float lane_sum = 0.0f;
+            lane_sum += my_y; lane_sum += y1; lane_sum += y2; lane_sum += y3;
+            lane_sum += y4; lane_sum += y5; lane_sum += y6; lane_sum += y7;
+            out_sums[(size_t(tok) * size_t(HQ) + size_t(qh)) * (D / 8) + size_t(simd_gid)] = lane_sum;
+          }
         }
-      }
-    }
-  }
-  for (; i < hist_limit; i += BN, ++it) {
-    const int lp = simd_shuffle(my_page, ushort(it));
-    const size_t src = size_t(uint(lp) * uint(KVH * S * D)) + size_t(uint(i & 15) * uint(D));
-    paged_direct_unpack8<T>(*((const device uint4*)(kbase + src)), kv);
-    paged_direct_unpack8<T>(*((const device uint4*)(vbase_p + src)), vv);
-    _Pragma("clang loop unroll(full)")
-    for (int h = 0; h < HPT; ++h) {
-      float score = 0.0f;
-      _Pragma("clang loop unroll(full)")
-      for (int j = 0; j < 8; ++j) {
-        score += qv[h][j] * kv[j];
-      }
-      score = simd_sum(score);
-      float new_max = max(max_score[h], score);
-      float factor = metal::fast::exp(max_score[h] - new_max);
-      float exp_score = metal::fast::exp(score - new_max);
-      max_score[h] = new_max;
-      sum_exp_score[h] = sum_exp_score[h] * factor + exp_score;
-      _Pragma("clang loop unroll(full)")
-      for (int j = 0; j < 8; ++j) {
-        o[h][j] = o[h][j] * factor + exp_score * vv[j];
-      }
-    }
-  }
-}
+        """
 
-// Pass 2: the newest key, if this simdgroup has one (i == i_new here).
-if (i < limit) {
-  _Pragma("clang loop unroll(full)")
-  for (int h = 0; h < HPT; ++h) {
-    float score = 0.0f;
-    _Pragma("clang loop unroll(full)")
-    for (int j = 0; j < 8; ++j) {
-      score += qv[h][j] * kn[j];
-    }
-    score = simd_sum(score);
-    float new_max = max(max_score[h], score);
-    float factor = metal::fast::exp(max_score[h] - new_max);
-    float exp_score = metal::fast::exp(score - new_max);
-    max_score[h] = new_max;
-    sum_exp_score[h] = sum_exp_score[h] * factor + exp_score;
-    _Pragma("clang loop unroll(full)")
-    for (int j = 0; j < 8; ++j) {
-      o[h][j] = o[h][j] * factor + exp_score * vn[j];
-    }
-  }
-}
+	private static let fastKernelSource = """
+            constexpr int BN = 32;
+            constexpr int BD = 32;
+            constexpr int D = 256;
+            constexpr int S = 16;
 
-// Cross-simdgroup reduction in the reference order. The 8 * HPT output values
-// of each simdgroup are transposed through a padded buffer RB at a time; each
-// dimension's sum over the 32 simdgroups is one simd_sum, and lane j keeps
-// dimension j.
-const int out_d0 = int(simd_gid) * 8;
-constexpr int NV = 8 * HPT;
-constexpr int ROUNDS = (NV + RB - 1) / RB;
-float x[HPT][8];
-float factor[HPT];
-float total_sum[HPT];
-_Pragma("clang loop unroll(full)")
-for (int r = 0; r < ROUNDS; ++r) {
-  if (r > 0) {
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-  if (r == 0 && simd_lid == 0) {
-    _Pragma("clang loop unroll(full)")
-    for (int h = 0; h < HPT; ++h) {
-      max_scores[h][simd_gid] = max_score[h];
-      sum_exp_scores[h][simd_gid] = sum_exp_score[h];
-    }
-  }
-  _Pragma("clang loop unroll(full)")
-  for (int b = 0; b < RB; ++b) {
-    const int f = r * RB + b;
-    if (f < NV) {
-      outputs[b][simd_lid * BDP + simd_gid] = o[f / 8][f % 8];
-    }
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (r == 0) {
-    _Pragma("clang loop unroll(full)")
-    for (int h = 0; h < HPT; ++h) {
-      const float ms = max_scores[h][simd_lid];
-      const float new_max = simd_max(ms);
-      factor[h] = metal::fast::exp(ms - new_max);
-      total_sum[h] = simd_sum(sum_exp_scores[h][simd_lid] * factor[h]);
-    }
-  }
-  _Pragma("clang loop unroll(full)")
-  for (int b = 0; b < RB; ++b) {
-    const int f = r * RB + b;
-    if (f < NV) {
-      x[f / 8][f % 8] = outputs[b][simd_gid * BDP + simd_lid] * factor[f / 8];
-    }
-  }
-}
-_Pragma("clang loop unroll(full)")
-for (int h = 0; h < HPT; ++h) {
-  float acc = 0.0f;
-  _Pragma("clang loop unroll(full)")
-  for (int j = 0; j < 8; ++j) {
-    const float total = simd_sum(x[h][j]);
-    acc = int(simd_lid & 7u) == j ? total : acc;
-  }
-  const float val = total_sum[h] == 0.0f ? acc : metal::precise::divide(acc, total_sum[h]);
-  if (simd_lid < 8) {
-    const int qh = q_head_base + h;
-    const size_t o_base =
-        (size_t(q_seq_idx) * size_t(HQ) + size_t(qh)) * D + size_t(out_d0);
-    PagedDirectSigmoid sig;
-    const T attn_val = static_cast<T>(val);
-    out[o_base + size_t(jl)] = attn_val * sig(g_pre[h]);
-  }
-}
-"""
+            constexpr int BDP = BD + 1;
+            constexpr int RB = 6;
+            threadgroup float outputs[RB][BN * BDP];
+            threadgroup float max_scores[HPT][BN];
+            threadgroup float sum_exp_scores[HPT][BN];
+            #ifdef CBV2_QK_PREWORK
+            threadgroup T qrow[HPT][D];
+            threadgroup T krow[4][D];
+            #endif
+
+            const int hg_idx = int(threadgroup_position_in_grid.x);
+            const int q_seq_idx = int(threadgroup_position_in_grid.y);
+            const uint lin = thread_index_in_threadgroup;
+            const uint simd_gid = simdgroup_index_in_threadgroup;
+            const uint simd_lid = thread_index_in_simdgroup;
+
+            // Lane l holds the page of this simdgroup's key iteration l (bounded by the
+            // table's own length, so this read does not wait for meta).
+            const int pk = int(simdgroup_index_in_threadgroup) + 32 * int(thread_index_in_simdgroup);
+            const int page_raw = (pk < table_shape[0] * 16) ? table[pk >> 4] : 0;
+            const int N = meta[0];
+            const int frontier = meta[1];
+            const int qL = meta[2];
+            const int bound0 = meta[3];
+            const size_t v_offset = size_t(vbase[0]);
+
+            // Fused single-writer in-place KV write, as in the verify launch.
+            #ifndef CBV2_QK_PREWORK
+            if (hg_idx == 0 && q_seq_idx == 0) {
+              const int total_vecs = KVH * qL * 32;
+              const int64_t k_s1 = k_strides[1];
+              const int64_t k_s2 = k_strides[2];
+              const int64_t k_s3 = k_strides[3];
+              const int64_t v_s1 = v_strides[1];
+              const int64_t v_s2 = v_strides[2];
+              const int64_t v_s3 = v_strides[3];
+              for (int vidx = int(lin); vidx < total_vecs; vidx += 1024) {
+                const int vec_d = vidx & 31;
+                const int row_t = vidx >> 5;
+                const int wh = row_t / qL;
+                const int wt = row_t % qL;
+                const int pos = frontier + wt;
+                const int wpage = table[pos >> 4] - bound0;
+                const int wslot = pos & 15;
+                const size_t dst =
+                    (((size_t)wpage * KVH + size_t(wh)) * S + size_t(wslot)) * D
+                    + size_t(vec_d) * 8;
+                const int64_t k_base =
+                    int64_t(wh) * k_s1 + int64_t(wt) * k_s2 + int64_t(vec_d * 8) * k_s3;
+                const int64_t v_base =
+                    int64_t(wh) * v_s1 + int64_t(wt) * v_s2 + int64_t(vec_d * 8) * v_s3;
+                paged_direct_copy8_to_seg<T>(segment + dst, k, k_base, k_s3);
+                paged_direct_copy8_to_seg<T>(segment + v_offset + dst, v, v_base, v_s3);
+              }
+              if (lin == 0) {
+                fence[0] = previous[0] + 1;
+                next_offsets[0] = offsets[0] + qL;
+              }
+            }
+            #endif
+
+            const int q_head_base = hg_idx * HPT;
+            const int limit = DO_CAUSAL ? (N - qL + q_seq_idx + 1) : N;
+            const int hist_limit = min(frontier, limit);
+            const int my_page = page_raw - bound0;
+            const int jl = int(simd_lid & 7u);
+            T g_pre[HPT];
+            {
+              const int64_t g_s1 = gate_strides[1];
+              const int64_t g_s2 = gate_strides[2];
+              const int64_t g_s3 = gate_strides[3];
+              _Pragma("clang loop unroll(full)")
+              for (int h = 0; h < HPT; ++h) {
+                const int64_t gb = int64_t(q_seq_idx) * g_s1 + int64_t(q_head_base + h) * g_s2
+                    + int64_t(int(simd_gid) * 8 + jl) * g_s3;
+                g_pre[h] = gate[gb];
+              }
+            }
+            const int kv_head_idx = q_head_base / GQA;
+            const int d0 = int(simd_lid) * 8;
+            const float q_scale = scale[0];
+
+            #ifdef CBV2_QK_PREWORK
+            // q/k norm and rope of this threadgroup's rows (q_norm / k_norm, then the
+            // rope of the first ROT values), each row with `qwen4_qsa_qk_norm_rope`'s
+            // per-row code: simdgroup s < HPT takes the query row of head q_head_base + s,
+            // HPT <= s < HPT + qL the key row of token s - HPT of this kv head.
+            {
+              constexpr int N_READS = 4;
+              constexpr int BLOCKS = D / (32 * N_READS);
+              constexpr int HALF = ROT / 2;
+              static_assert(HALF == 8 * N_READS, "a rope partner sits 8 lanes up");
+              const int sgp = int(simd_gid);
+              const bool is_q = sgp < HPT;
+              if (is_q || sgp < HPT + qL) {
+                const uint lane = simd_lid;
+                const int l = is_q ? q_seq_idx : sgp - HPT;
+                const int64_t base = is_q
+                    ? int64_t(l) * xq_strides[1] + int64_t(q_head_base + sgp) * xq_strides[2]
+                    : int64_t(l) * xk_strides[1] + int64_t(kv_head_idx) * xk_strides[2];
+                const int64_t step = is_q ? xq_strides[3] : xk_strides[3];
+                const int offset = int(offsets[0]);
+                const float pos_l = static_cast<float>(int(l) + offset);
+                float costheta[N_READS];
+                float sintheta[N_READS];
+                for (int i2 = 0; i2 < N_READS; ++i2) {
+                  const int d = int(lane) * N_READS + i2;
+                  float dd = static_cast<float>(d) / static_cast<float>(HALF);
+                  float inv_freq = metal::precise::exp2(-dd * log_base[0]);
+                  float L_ = 1.0f * pos_l;
+                  float theta = L_ * inv_freq;
+                  costheta[i2] = metal::fast::cos(theta);
+                  sintheta[i2] = metal::fast::sin(theta);
+                }
+                float values[BLOCKS * N_READS];
+                float wvs[BLOCKS * N_READS];
+                for (int blk = 0; blk < BLOCKS; ++blk) {
+                  for (int i2 = 0; i2 < N_READS; ++i2) {
+                    const int idx = blk * 32 * N_READS + int(lane) * N_READS + i2;
+                    wvs[blk * N_READS + i2] =
+                        static_cast<float>(is_q ? wq[idx * wq_strides[0]] : wk[idx * wk_strides[0]]);
+                  }
+                }
+                float total = 0.0f;
+                {
+                  #pragma clang fp reassociate(off)
+                  #pragma clang fp contract(off)
+                  for (int blk = 0; blk < BLOCKS; ++blk) {
+                    for (int i2 = 0; i2 < N_READS; ++i2) {
+                      const int idx = blk * 32 * N_READS + int(lane) * N_READS + i2;
+                      const float v0 = static_cast<float>(is_q ? xq[base + idx * step] : xk[base + idx * step]);
+                      values[blk * N_READS + i2] = v0;
+                      const float squared = v0 * v0;
+                      total = squared + total;
+                    }
+                  }
+                  total = 0.0f + total;
+                }
+                total = simd_sum(total);
+                T nrm[BLOCKS * N_READS];
+                {
+                  #pragma clang fp reassociate(off)
+                  #pragma clang fp contract(off)
+                  const float mean = total * (1.0f / float(D));
+                  const float shifted = mean + eps[0];
+                  const float inv = metal::precise::rsqrt(shifted);
+                  for (int e = 0; e < BLOCKS * N_READS; ++e) {
+                    const float n = values[e] * inv;
+                    const float wscale = 1.0f + wvs[e];
+                    nrm[e] = static_cast<T>(n * wscale);
+                  }
+                }
+                threadgroup T* row = is_q ? qrow[sgp] : krow[sgp - HPT];
+                T partner[N_READS];
+                for (int i2 = 0; i2 < N_READS; ++i2) {
+                  partner[i2] = simd_shuffle_down(nrm[i2], ushort(HALF / N_READS));
+                }
+                for (int blk = 0; blk < BLOCKS; ++blk) {
+                  for (int i2 = 0; i2 < N_READS; ++i2) {
+                    const int d = blk * 32 * N_READS + int(lane) * N_READS + i2;
+                    if (d >= ROT) {
+                      row[d] = nrm[blk * N_READS + i2];
+                    } else if (d < HALF) {
+                      float x1 = static_cast<float>(nrm[i2]);
+                      float x2 = static_cast<float>(partner[i2]);
+                      float rx1 = x1 * costheta[i2] - x2 * sintheta[i2];
+                      float rx2 = x1 * sintheta[i2] + x2 * costheta[i2];
+                      row[d] = static_cast<T>(rx1);
+                      row[d + HALF] = static_cast<T>(rx2);
+                    }
+                  }
+                }
+              }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            // The KV write of this kv head's window tokens: one threadgroup per kv head.
+            if (q_seq_idx == 0 && q_head_base % GQA == 0) {
+              const int64_t v_s1 = v_strides[1];
+              const int64_t v_s2 = v_strides[2];
+              const int64_t v_s3 = v_strides[3];
+              for (int vidx = int(lin); vidx < qL * 32; vidx += 1024) {
+                const int vec_d = vidx & 31;
+                const int wt = vidx >> 5;
+                const int pos = frontier + wt;
+                const int wpage = table[pos >> 4] - bound0;
+                const int wslot = pos & 15;
+                const size_t dst =
+                    (((size_t)wpage * KVH + size_t(kv_head_idx)) * S + size_t(wslot)) * D
+                    + size_t(vec_d) * 8;
+                const int64_t v_base =
+                    int64_t(kv_head_idx) * v_s1 + int64_t(wt) * v_s2 + int64_t(vec_d * 8) * v_s3;
+                for (int e = 0; e < 8; ++e) {
+                  segment[dst + size_t(e)] = krow[wt][vec_d * 8 + e];
+                }
+                paged_direct_copy8_to_seg<T>(segment + v_offset + dst, v, v_base, v_s3);
+              }
+              if (hg_idx == 0 && lin == 0) {
+                fence[0] = previous[0] + 1;
+                next_offsets[0] = offsets[0] + qL;
+              }
+            }
+            #endif
+            float qv[HPT][8];
+            float o[HPT][8];
+            float max_score[HPT];
+            float sum_exp_score[HPT];
+
+            #ifndef CBV2_QK_PREWORK
+            const int64_t q_s1 = q_strides[1];
+            const int64_t q_s2 = q_strides[2];
+            const int64_t q_s3 = q_strides[3];
+            _Pragma("clang loop unroll(full)")
+            for (int h = 0; h < HPT; ++h) {
+              const int qh = q_head_base + h;
+              const int64_t qb =
+                  int64_t(qh) * q_s1 + int64_t(q_seq_idx) * q_s2 + int64_t(d0) * q_s3;
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 8; ++j) {
+                qv[h][j] = q_scale * static_cast<float>(q[qb + int64_t(j) * q_s3]);
+                o[h][j] = 0.0f;
+              }
+              max_score[h] = -metal::numeric_limits<float>::max();
+              sum_exp_score[h] = 0.0f;
+            }
+            #else
+            _Pragma("clang loop unroll(full)")
+            for (int h = 0; h < HPT; ++h) {
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 8; ++j) {
+                qv[h][j] = q_scale * static_cast<float>(qrow[h][d0 + j]);
+                o[h][j] = 0.0f;
+              }
+              max_score[h] = -metal::numeric_limits<float>::max();
+              sum_exp_score[h] = 0.0f;
+            }
+            #endif
+
+            float kv[8];
+            float vv[8];
+            // This simdgroup's key among the newest tokens [frontier, limit), if any, read
+            // before the history loop.
+            const int i_new = frontier + ((int(simd_gid) - frontier) % BN + BN) % BN;
+            float kn[8];
+            float vn[8];
+            if (i_new < limit) {
+              const int64_t v_s1 = v_strides[1];
+              const int64_t v_s2 = v_strides[2];
+              const int64_t v_s3 = v_strides[3];
+              const int local_t = i_new - frontier;
+              const int64_t vb =
+                  int64_t(kv_head_idx) * v_s1 + int64_t(local_t) * v_s2 + int64_t(d0) * v_s3;
+            #ifdef CBV2_QK_PREWORK
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 8; ++j) {
+                kn[j] = static_cast<float>(krow[local_t][d0 + j]);
+                vn[j] = static_cast<float>(v[vb + int64_t(j) * v_s3]);
+              }
+            #else
+              const int64_t k_s1 = k_strides[1];
+              const int64_t k_s2 = k_strides[2];
+              const int64_t k_s3 = k_strides[3];
+              const int64_t kb =
+                  int64_t(kv_head_idx) * k_s1 + int64_t(local_t) * k_s2 + int64_t(d0) * k_s3;
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 8; ++j) {
+                kn[j] = static_cast<float>(k[kb + int64_t(j) * k_s3]);
+                vn[j] = static_cast<float>(v[vb + int64_t(j) * v_s3]);
+              }
+            #endif
+            }
+            // Page p, slot s of this kv head and lane: kbase + p * KVH * S * D + s * D.
+            const device T* kbase = segment + size_t(kv_head_idx * S * D + d0);
+            const device T* vbase_p = kbase + v_offset;
+
+            // Pass 1: historical keys [0, hist_limit) from the paged segment, UNR keys'
+            // loads issued before their scores and updates.
+            int i = int(simd_gid);
+            {
+              int it = 0;
+              for (; i + BN * (UNR - 1) < hist_limit; i += BN * UNR, it += UNR) {
+                uint4 kp[UNR];
+                uint4 vp[UNR];
+                _Pragma("clang loop unroll(full)")
+                for (int u = 0; u < UNR; ++u) {
+                  const int ii = i + BN * u;
+                  const int lp = simd_shuffle(my_page, ushort(it + u));
+                  const size_t src = size_t(uint(lp) * uint(KVH * S * D)) + size_t(uint(ii & 15) * uint(D));
+                  kp[u] = *((const device uint4*)(kbase + src));
+                  vp[u] = *((const device uint4*)(vbase_p + src));
+                }
+                float sc[UNR][HPT];
+                _Pragma("clang loop unroll(full)")
+                for (int u = 0; u < UNR; ++u) {
+                  paged_direct_unpack8<T>(kp[u], kv);
+                  _Pragma("clang loop unroll(full)")
+                  for (int h = 0; h < HPT; ++h) {
+                    float score = 0.0f;
+                    _Pragma("clang loop unroll(full)")
+                    for (int j = 0; j < 8; ++j) {
+                      score += qv[h][j] * kv[j];
+                    }
+                    sc[u][h] = simd_sum(score);
+                  }
+                }
+                _Pragma("clang loop unroll(full)")
+                for (int u = 0; u < UNR; ++u) {
+                  paged_direct_unpack8<T>(vp[u], vv);
+                  _Pragma("clang loop unroll(full)")
+                  for (int h = 0; h < HPT; ++h) {
+                    const float score = sc[u][h];
+                    float new_max = max(max_score[h], score);
+                    float factor = metal::fast::exp(max_score[h] - new_max);
+                    float exp_score = metal::fast::exp(score - new_max);
+                    max_score[h] = new_max;
+                    sum_exp_score[h] = sum_exp_score[h] * factor + exp_score;
+                    _Pragma("clang loop unroll(full)")
+                    for (int j = 0; j < 8; ++j) {
+                      o[h][j] = o[h][j] * factor + exp_score * vv[j];
+                    }
+                  }
+                }
+              }
+              for (; i < hist_limit; i += BN, ++it) {
+                const int lp = simd_shuffle(my_page, ushort(it));
+                const size_t src = size_t(uint(lp) * uint(KVH * S * D)) + size_t(uint(i & 15) * uint(D));
+                paged_direct_unpack8<T>(*((const device uint4*)(kbase + src)), kv);
+                paged_direct_unpack8<T>(*((const device uint4*)(vbase_p + src)), vv);
+                _Pragma("clang loop unroll(full)")
+                for (int h = 0; h < HPT; ++h) {
+                  float score = 0.0f;
+                  _Pragma("clang loop unroll(full)")
+                  for (int j = 0; j < 8; ++j) {
+                    score += qv[h][j] * kv[j];
+                  }
+                  score = simd_sum(score);
+                  float new_max = max(max_score[h], score);
+                  float factor = metal::fast::exp(max_score[h] - new_max);
+                  float exp_score = metal::fast::exp(score - new_max);
+                  max_score[h] = new_max;
+                  sum_exp_score[h] = sum_exp_score[h] * factor + exp_score;
+                  _Pragma("clang loop unroll(full)")
+                  for (int j = 0; j < 8; ++j) {
+                    o[h][j] = o[h][j] * factor + exp_score * vv[j];
+                  }
+                }
+              }
+            }
+
+            // Pass 2: the newest key, if this simdgroup has one (i == i_new here).
+            if (i < limit) {
+              _Pragma("clang loop unroll(full)")
+              for (int h = 0; h < HPT; ++h) {
+                float score = 0.0f;
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < 8; ++j) {
+                  score += qv[h][j] * kn[j];
+                }
+                score = simd_sum(score);
+                float new_max = max(max_score[h], score);
+                float factor = metal::fast::exp(max_score[h] - new_max);
+                float exp_score = metal::fast::exp(score - new_max);
+                max_score[h] = new_max;
+                sum_exp_score[h] = sum_exp_score[h] * factor + exp_score;
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < 8; ++j) {
+                  o[h][j] = o[h][j] * factor + exp_score * vn[j];
+                }
+              }
+            }
+
+            // Cross-simdgroup reduction in the reference order. The 8 * HPT output values
+            // of each simdgroup are transposed through a padded buffer RB at a time; each
+            // dimension's sum over the 32 simdgroups is one simd_sum, and lane j keeps
+            // dimension j.
+            const int out_d0 = int(simd_gid) * 8;
+            constexpr int NV = 8 * HPT;
+            constexpr int ROUNDS = (NV + RB - 1) / RB;
+            float x[HPT][8];
+            float factor[HPT];
+            float total_sum[HPT];
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < ROUNDS; ++r) {
+              if (r > 0) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+              }
+              if (r == 0 && simd_lid == 0) {
+                _Pragma("clang loop unroll(full)")
+                for (int h = 0; h < HPT; ++h) {
+                  max_scores[h][simd_gid] = max_score[h];
+                  sum_exp_scores[h][simd_gid] = sum_exp_score[h];
+                }
+              }
+              _Pragma("clang loop unroll(full)")
+              for (int b = 0; b < RB; ++b) {
+                const int f = r * RB + b;
+                if (f < NV) {
+                  outputs[b][simd_lid * BDP + simd_gid] = o[f / 8][f % 8];
+                }
+              }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              if (r == 0) {
+                _Pragma("clang loop unroll(full)")
+                for (int h = 0; h < HPT; ++h) {
+                  const float ms = max_scores[h][simd_lid];
+                  const float new_max = simd_max(ms);
+                  factor[h] = metal::fast::exp(ms - new_max);
+                  total_sum[h] = simd_sum(sum_exp_scores[h][simd_lid] * factor[h]);
+                }
+              }
+              _Pragma("clang loop unroll(full)")
+              for (int b = 0; b < RB; ++b) {
+                const int f = r * RB + b;
+                if (f < NV) {
+                  x[f / 8][f % 8] = outputs[b][simd_gid * BDP + simd_lid] * factor[f / 8];
+                }
+              }
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int h = 0; h < HPT; ++h) {
+              float acc = 0.0f;
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 8; ++j) {
+                const float total = simd_sum(x[h][j]);
+                acc = int(simd_lid & 7u) == j ? total : acc;
+              }
+              const float val = total_sum[h] == 0.0f ? acc : metal::precise::divide(acc, total_sum[h]);
+              if (simd_lid < 8) {
+                const int qh = q_head_base + h;
+                const size_t o_base =
+                    (size_t(q_seq_idx) * size_t(HQ) + size_t(qh)) * D + size_t(out_d0);
+                PagedDirectSigmoid sig;
+                const T attn_val = static_cast<T>(val);
+                out[o_base + size_t(jl)] = attn_val * sig(g_pre[h]);
+              }
+            }
+            """
 
 	// Keep diagonal values in registers. Their slots hold the per-group softmax
 	// statistics. Alternating the transpose direction lets each thread overwrite
 	// only its own last read, with one publish barrier per four output channels.
 	private static let fastKernelSource16K: String = {
-        let oldDecl = """
-constexpr int BDP = BD + 1;
-constexpr int RB = 6;
-threadgroup float outputs[RB][BN * BDP];
-threadgroup float max_scores[HPT][BN];
-threadgroup float sum_exp_scores[HPT][BN];
-#ifdef CBV2_QK_PREWORK
-threadgroup T qrow[HPT][D];
-threadgroup T krow[4][D];
-#endif
-"""
-        let newDecl = """
-constexpr int RB = 4;
-threadgroup float outputs[RB][BN * BD];
-#ifdef CBV2_QK_PREWORK
-threadgroup T* qrow_flat = (threadgroup T*)(&outputs[0][0]);
-threadgroup T* krow_flat = qrow_flat + HPT * D;
-#define qrow_el(h, d) qrow_flat[(h) * D + (d)]
-#define krow_el(w, d) krow_flat[(w) * D + (d)]
-#endif
-"""
+		let oldDecl = """
+            constexpr int BDP = BD + 1;
+            constexpr int RB = 6;
+            threadgroup float outputs[RB][BN * BDP];
+            threadgroup float max_scores[HPT][BN];
+            threadgroup float sum_exp_scores[HPT][BN];
+            #ifdef CBV2_QK_PREWORK
+            threadgroup T qrow[HPT][D];
+            threadgroup T krow[4][D];
+            #endif
+            """
+		let newDecl = """
+            constexpr int RB = 4;
+            threadgroup float outputs[RB][BN * BD];
+            #ifdef CBV2_QK_PREWORK
+            threadgroup T* qrow_flat = (threadgroup T*)(&outputs[0][0]);
+            threadgroup T* krow_flat = qrow_flat + HPT * D;
+            #define qrow_el(h, d) qrow_flat[(h) * D + (d)]
+            #define krow_el(w, d) krow_flat[(w) * D + (d)]
+            #endif
+            """
 		let marker = "// Cross-simdgroup reduction in the reference order."
 		var s = fastKernelSource
 			.replacingOccurrences(of: oldDecl, with: newDecl)
@@ -3295,304 +3294,304 @@ threadgroup T* krow_flat = qrow_flat + HPT * D;
 			.replacingOccurrences(of: "qrow[h][d0 + j]", with: "qrow_el(h, d0 + j)")
 			.replacingOccurrences(of: "krow[local_t][d0 + j]", with: "krow_el(local_t, d0 + j)")
 		guard let cut = s.range(of: marker) else { return fastKernelSource }
-        return String(s[..<cut.lowerBound]) + """
-static_assert(HPT == 1 || HPT == 2, "four banks hold up to two pairs of softmax statistics");
-const int out_d0 = int(simd_gid) * 8;
-const uint col = (simd_gid + simd_lid) & 31u;
-const uint a = simd_lid * BD + col;
-const uint b = simd_gid * BD + col;
-const bool diagonal = simd_gid == simd_lid;
-float acc_h[HPT] = {};
-float factor[HPT], total_sum[HPT];
-#ifdef CBV2_QK_PREWORK
-threadgroup_barrier(mem_flags::mem_threadgroup);
-#endif
-if (diagonal) {
-  _Pragma("clang loop unroll(full)")
-  for (int h = 0; h < HPT; ++h) {
-    outputs[2 * h][a] = max_score[h];
-    outputs[2 * h + 1][a] = sum_exp_score[h];
-  }
-}
-_Pragma("clang loop unroll(full)")
-for (int r = 0; r < 8 * HPT / RB; ++r) {
-  const uint dst = (r & 1) ? b : a;
-  const uint src = (r & 1) ? a : b;
-  const int h = r * RB / 8, j = r * RB % 8;
-  if (!diagonal) {
-    _Pragma("clang loop unroll(full)")
-    for (int i = 0; i < RB; ++i) outputs[i][dst] = o[h][j + i];
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (j == 0) {
-    const uint diag = simd_lid * BD + ((2u * simd_lid) & 31u);
-    const float ms = outputs[2 * h][diag];
-    factor[h] = metal::fast::exp(ms - simd_max(ms));
-    total_sum[h] = simd_sum(outputs[2 * h + 1][diag] * factor[h]);
-  }
-  _Pragma("clang loop unroll(full)")
-  for (int i = 0; i < RB; ++i) {
-    const float value = diagonal ? o[h][j + i] : outputs[i][src];
-    const float total = simd_sum(value * factor[h]);
-    if (jl == j + i) acc_h[h] = total;
-  }
-}
-_Pragma("clang loop unroll(full)")
-for (int h = 0; h < HPT; ++h) {
-  const float val = total_sum[h] == 0.0f ? acc_h[h] : metal::precise::divide(acc_h[h], total_sum[h]);
-  if (simd_lid < 8) {
-    const int qh = q_head_base + h;
-    const size_t o_base =
-        (size_t(q_seq_idx) * size_t(HQ) + size_t(qh)) * D + size_t(out_d0);
-    PagedDirectSigmoid sig;
-    const T attn_val = static_cast<T>(val);
-    out[o_base + size_t(jl)] = attn_val * sig(g_pre[h]);
-  }
-}
-#ifdef CBV2_QK_PREWORK
-#undef qrow_el
-#undef krow_el
-#endif
-"""
+		return String(s[..<cut.lowerBound]) + """
+            static_assert(HPT == 1 || HPT == 2, "four banks hold up to two pairs of softmax statistics");
+            const int out_d0 = int(simd_gid) * 8;
+            const uint col = (simd_gid + simd_lid) & 31u;
+            const uint a = simd_lid * BD + col;
+            const uint b = simd_gid * BD + col;
+            const bool diagonal = simd_gid == simd_lid;
+            float acc_h[HPT] = {};
+            float factor[HPT], total_sum[HPT];
+            #ifdef CBV2_QK_PREWORK
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #endif
+            if (diagonal) {
+              _Pragma("clang loop unroll(full)")
+              for (int h = 0; h < HPT; ++h) {
+                outputs[2 * h][a] = max_score[h];
+                outputs[2 * h + 1][a] = sum_exp_score[h];
+              }
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < 8 * HPT / RB; ++r) {
+              const uint dst = (r & 1) ? b : a;
+              const uint src = (r & 1) ? a : b;
+              const int h = r * RB / 8, j = r * RB % 8;
+              if (!diagonal) {
+                _Pragma("clang loop unroll(full)")
+                for (int i = 0; i < RB; ++i) outputs[i][dst] = o[h][j + i];
+              }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              if (j == 0) {
+                const uint diag = simd_lid * BD + ((2u * simd_lid) & 31u);
+                const float ms = outputs[2 * h][diag];
+                factor[h] = metal::fast::exp(ms - simd_max(ms));
+                total_sum[h] = simd_sum(outputs[2 * h + 1][diag] * factor[h]);
+              }
+              _Pragma("clang loop unroll(full)")
+              for (int i = 0; i < RB; ++i) {
+                const float value = diagonal ? o[h][j + i] : outputs[i][src];
+                const float total = simd_sum(value * factor[h]);
+                if (jl == j + i) acc_h[h] = total;
+              }
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int h = 0; h < HPT; ++h) {
+              const float val = total_sum[h] == 0.0f ? acc_h[h] : metal::precise::divide(acc_h[h], total_sum[h]);
+              if (simd_lid < 8) {
+                const int qh = q_head_base + h;
+                const size_t o_base =
+                    (size_t(q_seq_idx) * size_t(HQ) + size_t(qh)) * D + size_t(out_d0);
+                PagedDirectSigmoid sig;
+                const T attn_val = static_cast<T>(val);
+                out[o_base + size_t(jl)] = attn_val * sig(g_pre[h]);
+              }
+            }
+            #ifdef CBV2_QK_PREWORK
+            #undef qrow_el
+            #undef krow_el
+            #endif
+            """
 	}()
 
-    private static let kernelSource = """
-constexpr int BN = 32;
-constexpr int BD = 32;
-constexpr int D = 256;
-constexpr int S = 16;
+	private static let kernelSource = """
+            constexpr int BN = 32;
+            constexpr int BD = 32;
+            constexpr int D = 256;
+            constexpr int S = 16;
 
-threadgroup float outputs[4][BN * BD];
-threadgroup float max_scores[BN];
-threadgroup float sum_exp_scores[BN];
+            threadgroup float outputs[4][BN * BD];
+            threadgroup float max_scores[BN];
+            threadgroup float sum_exp_scores[BN];
 
-const int hg_idx = int(threadgroup_position_in_grid.x);
-const int q_seq_idx = int(threadgroup_position_in_grid.y);
-const uint lin = thread_index_in_threadgroup;
-const uint simd_gid = simdgroup_index_in_threadgroup;
-const uint simd_lid = thread_index_in_simdgroup;
+            const int hg_idx = int(threadgroup_position_in_grid.x);
+            const int q_seq_idx = int(threadgroup_position_in_grid.y);
+            const uint lin = thread_index_in_threadgroup;
+            const uint simd_gid = simdgroup_index_in_threadgroup;
+            const uint simd_lid = thread_index_in_simdgroup;
 
-const int N = meta[0];
-const int frontier = meta[1];
-const int qL = meta[2];
-const int bound0 = meta[3];
-const size_t v_offset = size_t(vbase[0]);
+            const int N = meta[0];
+            const int frontier = meta[1];
+            const int qL = meta[2];
+            const int bound0 = meta[3];
+            const size_t v_offset = size_t(vbase[0]);
 
-// Fused single-writer in-place KV write for the window's L tokens.
-// Every threadgroup reads tokens [frontier, N) directly from k/v,
-// never from the newly written segment slots, so this is race-free.
-if (hg_idx == 0 && q_seq_idx == 0) {
-  const int total_vecs = KVH * qL * 32;
-  const int64_t k_s1 = k_strides[1];
-  const int64_t k_s2 = k_strides[2];
-  const int64_t k_s3 = k_strides[3];
-  const int64_t v_s1 = v_strides[1];
-  const int64_t v_s2 = v_strides[2];
-  const int64_t v_s3 = v_strides[3];
-  for (int vidx = int(lin); vidx < total_vecs; vidx += 1024) {
-    const int vec_d = vidx & 31;
-    const int row_t = vidx >> 5;
-    const int wh = row_t / qL;
-    const int wt = row_t % qL;
-#ifdef CBV2_PAGED_VERIFY_PLAN
-    const int pos = frontier + wt;
-    const int wpage = table[pos >> 4] - bound0;
-    const int wslot = pos & 15;
-#else
-    const int wpage = write_slots[wt * 2];
-    const int wslot = write_slots[wt * 2 + 1];
-#endif
-    const size_t dst =
-        (((size_t)wpage * KVH + size_t(wh)) * S + size_t(wslot)) * D
-        + size_t(vec_d) * 8;
-    const int64_t k_base =
-        int64_t(wh) * k_s1 + int64_t(wt) * k_s2 + int64_t(vec_d * 8) * k_s3;
-    const int64_t v_base =
-        int64_t(wh) * v_s1 + int64_t(wt) * v_s2 + int64_t(vec_d * 8) * v_s3;
-    paged_direct_copy8_to_seg<T>(segment + dst, k, k_base, k_s3);
-    paged_direct_copy8_to_seg<T>(segment + v_offset + dst, v, v_base, v_s3);
-  }
-  if (lin == 0) {
-    fence[0] = previous[0] + 1;
-#ifdef CBV2_PAGED_VERIFY_PLAN
-    next_offsets[0] = offsets[0] + qL;
-#endif
-  }
-}
+            // Fused single-writer in-place KV write for the window's L tokens.
+            // Every threadgroup reads tokens [frontier, N) directly from k/v,
+            // never from the newly written segment slots, so this is race-free.
+            if (hg_idx == 0 && q_seq_idx == 0) {
+              const int total_vecs = KVH * qL * 32;
+              const int64_t k_s1 = k_strides[1];
+              const int64_t k_s2 = k_strides[2];
+              const int64_t k_s3 = k_strides[3];
+              const int64_t v_s1 = v_strides[1];
+              const int64_t v_s2 = v_strides[2];
+              const int64_t v_s3 = v_strides[3];
+              for (int vidx = int(lin); vidx < total_vecs; vidx += 1024) {
+                const int vec_d = vidx & 31;
+                const int row_t = vidx >> 5;
+                const int wh = row_t / qL;
+                const int wt = row_t % qL;
+            #ifdef CBV2_PAGED_VERIFY_PLAN
+                const int pos = frontier + wt;
+                const int wpage = table[pos >> 4] - bound0;
+                const int wslot = pos & 15;
+            #else
+                const int wpage = write_slots[wt * 2];
+                const int wslot = write_slots[wt * 2 + 1];
+            #endif
+                const size_t dst =
+                    (((size_t)wpage * KVH + size_t(wh)) * S + size_t(wslot)) * D
+                    + size_t(vec_d) * 8;
+                const int64_t k_base =
+                    int64_t(wh) * k_s1 + int64_t(wt) * k_s2 + int64_t(vec_d * 8) * k_s3;
+                const int64_t v_base =
+                    int64_t(wh) * v_s1 + int64_t(wt) * v_s2 + int64_t(vec_d * 8) * v_s3;
+                paged_direct_copy8_to_seg<T>(segment + dst, k, k_base, k_s3);
+                paged_direct_copy8_to_seg<T>(segment + v_offset + dst, v, v_base, v_s3);
+              }
+              if (lin == 0) {
+                fence[0] = previous[0] + 1;
+            #ifdef CBV2_PAGED_VERIFY_PLAN
+                next_offsets[0] = offsets[0] + qL;
+            #endif
+              }
+            }
 
-const int q_head_base = hg_idx * HPT;
-const int kv_head_idx = q_head_base / GQA;
-const int d0 = int(simd_lid) * 8;
-const float q_scale = scale[0];
+            const int q_head_base = hg_idx * HPT;
+            const int kv_head_idx = q_head_base / GQA;
+            const int d0 = int(simd_lid) * 8;
+            const float q_scale = scale[0];
 
-float qv[HPT][8];
-float o[HPT][8];
-float max_score[HPT];
-float sum_exp_score[HPT];
+            float qv[HPT][8];
+            float o[HPT][8];
+            float max_score[HPT];
+            float sum_exp_score[HPT];
 
-const int64_t q_s1 = q_strides[1];
-const int64_t q_s2 = q_strides[2];
-const int64_t q_s3 = q_strides[3];
-_Pragma("clang loop unroll(full)")
-for (int h = 0; h < HPT; ++h) {
-  const int qh = q_head_base + h;
-  const int64_t qb =
-      int64_t(qh) * q_s1 + int64_t(q_seq_idx) * q_s2 + int64_t(d0) * q_s3;
-  _Pragma("clang loop unroll(full)")
-  for (int j = 0; j < 8; ++j) {
-    qv[h][j] = q_scale * static_cast<float>(q[qb + int64_t(j) * q_s3]);
-    o[h][j] = 0.0f;
-  }
-  max_score[h] = -metal::numeric_limits<float>::max();
-  sum_exp_score[h] = 0.0f;
-}
+            const int64_t q_s1 = q_strides[1];
+            const int64_t q_s2 = q_strides[2];
+            const int64_t q_s3 = q_strides[3];
+            _Pragma("clang loop unroll(full)")
+            for (int h = 0; h < HPT; ++h) {
+              const int qh = q_head_base + h;
+              const int64_t qb =
+                  int64_t(qh) * q_s1 + int64_t(q_seq_idx) * q_s2 + int64_t(d0) * q_s3;
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 8; ++j) {
+                qv[h][j] = q_scale * static_cast<float>(q[qb + int64_t(j) * q_s3]);
+                o[h][j] = 0.0f;
+              }
+              max_score[h] = -metal::numeric_limits<float>::max();
+              sum_exp_score[h] = 0.0f;
+            }
 
-const int limit = DO_CAUSAL ? (N - qL + q_seq_idx + 1) : N;
-const int hist_limit = min(frontier, limit);
-float kv[8];
-float vv[8];
+            const int limit = DO_CAUSAL ? (N - qL + q_seq_idx + 1) : N;
+            const int hist_limit = min(frontier, limit);
+            float kv[8];
+            float vv[8];
 
-// Pass 1: historical keys [0, hist_limit) read directly from paged segment.
-int i = int(simd_gid);
-for (; i < hist_limit; i += BN) {
-  const int page = table[i >> 4];
-  const int local_page = page - bound0;
-  const size_t src =
-      (((size_t)local_page * KVH + size_t(kv_head_idx)) * S + size_t(i & 15)) * D
-      + size_t(d0);
-  paged_direct_load8_aligned<T>(segment + src, kv);
-  paged_direct_load8_aligned<T>(segment + v_offset + src, vv);
-  _Pragma("clang loop unroll(full)")
-  for (int h = 0; h < HPT; ++h) {
-    float score = 0.0f;
-    _Pragma("clang loop unroll(full)")
-    for (int j = 0; j < 8; ++j) {
-      score += qv[h][j] * kv[j];
-    }
-    score = simd_sum(score);
-    float new_max = max(max_score[h], score);
-    float factor = metal::fast::exp(max_score[h] - new_max);
-    float exp_score = metal::fast::exp(score - new_max);
-    max_score[h] = new_max;
-    sum_exp_score[h] = sum_exp_score[h] * factor + exp_score;
-    _Pragma("clang loop unroll(full)")
-    for (int j = 0; j < 8; ++j) {
-      o[h][j] = o[h][j] * factor + exp_score * vv[j];
-    }
-  }
-}
+            // Pass 1: historical keys [0, hist_limit) read directly from paged segment.
+            int i = int(simd_gid);
+            for (; i < hist_limit; i += BN) {
+              const int page = table[i >> 4];
+              const int local_page = page - bound0;
+              const size_t src =
+                  (((size_t)local_page * KVH + size_t(kv_head_idx)) * S + size_t(i & 15)) * D
+                  + size_t(d0);
+              paged_direct_load8_aligned<T>(segment + src, kv);
+              paged_direct_load8_aligned<T>(segment + v_offset + src, vv);
+              _Pragma("clang loop unroll(full)")
+              for (int h = 0; h < HPT; ++h) {
+                float score = 0.0f;
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < 8; ++j) {
+                  score += qv[h][j] * kv[j];
+                }
+                score = simd_sum(score);
+                float new_max = max(max_score[h], score);
+                float factor = metal::fast::exp(max_score[h] - new_max);
+                float exp_score = metal::fast::exp(score - new_max);
+                max_score[h] = new_max;
+                sum_exp_score[h] = sum_exp_score[h] * factor + exp_score;
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < 8; ++j) {
+                  o[h][j] = o[h][j] * factor + exp_score * vv[j];
+                }
+              }
+            }
 
-// Pass 2: newest keys [frontier, limit) read directly from input k/v.
-if (i < limit) {
-  const int64_t k_s1 = k_strides[1];
-  const int64_t k_s2 = k_strides[2];
-  const int64_t k_s3 = k_strides[3];
-  const int64_t v_s1 = v_strides[1];
-  const int64_t v_s2 = v_strides[2];
-  const int64_t v_s3 = v_strides[3];
-  for (; i < limit; i += BN) {
-    const int local_t = i - frontier;
-    const int64_t kb =
-        int64_t(kv_head_idx) * k_s1 + int64_t(local_t) * k_s2 + int64_t(d0) * k_s3;
-    const int64_t vb =
-        int64_t(kv_head_idx) * v_s1 + int64_t(local_t) * v_s2 + int64_t(d0) * v_s3;
-    _Pragma("clang loop unroll(full)")
-    for (int j = 0; j < 8; ++j) {
-      kv[j] = static_cast<float>(k[kb + int64_t(j) * k_s3]);
-      vv[j] = static_cast<float>(v[vb + int64_t(j) * v_s3]);
-    }
-    _Pragma("clang loop unroll(full)")
-    for (int h = 0; h < HPT; ++h) {
-      float score = 0.0f;
-      _Pragma("clang loop unroll(full)")
-      for (int j = 0; j < 8; ++j) {
-        score += qv[h][j] * kv[j];
-      }
-      score = simd_sum(score);
-      float new_max = max(max_score[h], score);
-      float factor = metal::fast::exp(max_score[h] - new_max);
-      float exp_score = metal::fast::exp(score - new_max);
-      max_score[h] = new_max;
-      sum_exp_score[h] = sum_exp_score[h] * factor + exp_score;
-      _Pragma("clang loop unroll(full)")
-      for (int j = 0; j < 8; ++j) {
-        o[h][j] = o[h][j] * factor + exp_score * vv[j];
-      }
-    }
-  }
-}
+            // Pass 2: newest keys [frontier, limit) read directly from input k/v.
+            if (i < limit) {
+              const int64_t k_s1 = k_strides[1];
+              const int64_t k_s2 = k_strides[2];
+              const int64_t k_s3 = k_strides[3];
+              const int64_t v_s1 = v_strides[1];
+              const int64_t v_s2 = v_strides[2];
+              const int64_t v_s3 = v_strides[3];
+              for (; i < limit; i += BN) {
+                const int local_t = i - frontier;
+                const int64_t kb =
+                    int64_t(kv_head_idx) * k_s1 + int64_t(local_t) * k_s2 + int64_t(d0) * k_s3;
+                const int64_t vb =
+                    int64_t(kv_head_idx) * v_s1 + int64_t(local_t) * v_s2 + int64_t(d0) * v_s3;
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < 8; ++j) {
+                  kv[j] = static_cast<float>(k[kb + int64_t(j) * k_s3]);
+                  vv[j] = static_cast<float>(v[vb + int64_t(j) * v_s3]);
+                }
+                _Pragma("clang loop unroll(full)")
+                for (int h = 0; h < HPT; ++h) {
+                  float score = 0.0f;
+                  _Pragma("clang loop unroll(full)")
+                  for (int j = 0; j < 8; ++j) {
+                    score += qv[h][j] * kv[j];
+                  }
+                  score = simd_sum(score);
+                  float new_max = max(max_score[h], score);
+                  float factor = metal::fast::exp(max_score[h] - new_max);
+                  float exp_score = metal::fast::exp(score - new_max);
+                  max_score[h] = new_max;
+                  sum_exp_score[h] = sum_exp_score[h] * factor + exp_score;
+                  _Pragma("clang loop unroll(full)")
+                  for (int j = 0; j < 8; ++j) {
+                    o[h][j] = o[h][j] * factor + exp_score * vv[j];
+                  }
+                }
+              }
+            }
 
-// Cross-simdgroup reduction (exact sdpa_vector order, 4-bank buffer)
-// + fused sigmoid output gate into contiguous [1, qL, HQ * D] layout.
-const int64_t g_s1 = gate_strides[1];
-const int64_t g_s2 = gate_strides[2];
-const int64_t g_s3 = gate_strides[3];
-const int out_d0 = int(simd_gid) * 8;
+            // Cross-simdgroup reduction (exact sdpa_vector order, 4-bank buffer)
+            // + fused sigmoid output gate into contiguous [1, qL, HQ * D] layout.
+            const int64_t g_s1 = gate_strides[1];
+            const int64_t g_s2 = gate_strides[2];
+            const int64_t g_s3 = gate_strides[3];
+            const int out_d0 = int(simd_gid) * 8;
 
-_Pragma("clang loop unroll(full)")
-for (int h = 0; h < HPT; ++h) {
-  if (h > 0) {
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-  if (simd_lid == 0) {
-    max_scores[simd_gid] = max_score[h];
-    sum_exp_scores[simd_gid] = sum_exp_score[h];
-  }
-#ifdef CBV2_PAGED_VERIFY_PLAN
-  // These stores are independent of max_scores and sum_exp_scores.
-  // Publish all three arrays across the same barrier.
-  _Pragma("clang loop unroll(full)")
-  for (int j = 0; j < 4; ++j) {
-    outputs[j][simd_lid * BD + simd_gid] = o[h][j];
-  }
-#endif
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  float ms = max_scores[simd_lid];
-  float new_max = simd_max(ms);
-  float factor = metal::fast::exp(ms - new_max);
-  float total_sum = simd_sum(sum_exp_scores[simd_lid] * factor);
+            _Pragma("clang loop unroll(full)")
+            for (int h = 0; h < HPT; ++h) {
+              if (h > 0) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+              }
+              if (simd_lid == 0) {
+                max_scores[simd_gid] = max_score[h];
+                sum_exp_scores[simd_gid] = sum_exp_score[h];
+              }
+            #ifdef CBV2_PAGED_VERIFY_PLAN
+              // These stores are independent of max_scores and sum_exp_scores.
+              // Publish all three arrays across the same barrier.
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 4; ++j) {
+                outputs[j][simd_lid * BD + simd_gid] = o[h][j];
+              }
+            #endif
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              float ms = max_scores[simd_lid];
+              float new_max = simd_max(ms);
+              float factor = metal::fast::exp(ms - new_max);
+              float total_sum = simd_sum(sum_exp_scores[simd_lid] * factor);
 
-#ifndef CBV2_PAGED_VERIFY_PLAN
-  _Pragma("clang loop unroll(full)")
-  for (int j = 0; j < 4; ++j) {
-    outputs[j][simd_lid * BD + simd_gid] = o[h][j];
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-#endif
-  float out_vals[8];
-  _Pragma("clang loop unroll(full)")
-  for (int j = 0; j < 4; ++j) {
-    float acc = simd_sum(outputs[j][simd_gid * BD + simd_lid] * factor);
-    out_vals[j] = total_sum == 0.0f ? acc : metal::precise::divide(acc, total_sum);
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  _Pragma("clang loop unroll(full)")
-  for (int j = 0; j < 4; ++j) {
-    outputs[j][simd_lid * BD + simd_gid] = o[h][4 + j];
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  _Pragma("clang loop unroll(full)")
-  for (int j = 0; j < 4; ++j) {
-    float acc = simd_sum(outputs[j][simd_gid * BD + simd_lid] * factor);
-    out_vals[4 + j] = total_sum == 0.0f ? acc : metal::precise::divide(acc, total_sum);
-  }
+            #ifndef CBV2_PAGED_VERIFY_PLAN
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 4; ++j) {
+                outputs[j][simd_lid * BD + simd_gid] = o[h][j];
+              }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+            #endif
+              float out_vals[8];
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 4; ++j) {
+                float acc = simd_sum(outputs[j][simd_gid * BD + simd_lid] * factor);
+                out_vals[j] = total_sum == 0.0f ? acc : metal::precise::divide(acc, total_sum);
+              }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 4; ++j) {
+                outputs[j][simd_lid * BD + simd_gid] = o[h][4 + j];
+              }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 4; ++j) {
+                float acc = simd_sum(outputs[j][simd_gid * BD + simd_lid] * factor);
+                out_vals[4 + j] = total_sum == 0.0f ? acc : metal::precise::divide(acc, total_sum);
+              }
 
-  if (simd_lid == 0) {
-    const int qh = q_head_base + h;
-    const size_t o_base =
-        (size_t(q_seq_idx) * size_t(HQ) + size_t(qh)) * D + size_t(out_d0);
-    const int64_t gb =
-        int64_t(q_seq_idx) * g_s1 + int64_t(qh) * g_s2 + int64_t(out_d0) * g_s3;
-    PagedDirectSigmoid sig;
-    _Pragma("clang loop unroll(full)")
-    for (int j = 0; j < 8; ++j) {
-      const T attn_val = static_cast<T>(out_vals[j]);
-      const T g_val = gate[gb + int64_t(j) * g_s3];
-      out[o_base + size_t(j)] = attn_val * sig(g_val);
-    }
-  }
-}
-"""
+              if (simd_lid == 0) {
+                const int qh = q_head_base + h;
+                const size_t o_base =
+                    (size_t(q_seq_idx) * size_t(HQ) + size_t(qh)) * D + size_t(out_d0);
+                const int64_t gb =
+                    int64_t(q_seq_idx) * g_s1 + int64_t(qh) * g_s2 + int64_t(out_d0) * g_s3;
+                PagedDirectSigmoid sig;
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < 8; ++j) {
+                  const T attn_val = static_cast<T>(out_vals[j]);
+                  const T g_val = gate[gb + int64_t(j) * g_s3];
+                  out[o_base + size_t(j)] = attn_val * sig(g_val);
+                }
+              }
+            }
+            """
 
 	/// One verify window of the self-check: `fastVerifyKernel` against
 	/// `verifyKernel` on the same inputs (separate segment copies), bit for

@@ -34,231 +34,231 @@ import MLXLMCommon
 import MLXNN
 
 enum Qwen4ExpAccelFront {
-    typealias Launch = MLXFast.MLXFastKernel.Launch
+	typealias Launch = MLXFast.MLXFastKernel.Launch
 
-    static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_FRONT_ACCEL")
-    static let widths = [104, 128]
+	static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_FRONT_ACCEL")
+	static let widths = [104, 128]
 
-    /// How an expert's slots beyond its full tiles of 32 are cut: fewer than `least` go to packets, up to `split` make a tile of
-    /// 16 rows and packets for what exceeds it, more make a tile of 32.
-    struct Cut: Equatable {
-        let least, split: Int
-        /// `least` 8 ... 17: `route` holds at most W tiles of 16 rows, and leaves out at most 16 slots of an expert. `split` 16 ... 31:
-        /// a tile of 32 has at least 17 slots, so there are at most W / 2.
-        var valid: Bool { (8 ... 17).contains(least) && (16 ... 31).contains(split) }
+	/// How an expert's slots beyond its full tiles of 32 are cut: fewer than `least` go to packets, up to `split` make a tile of
+	/// 16 rows and packets for what exceeds it, more make a tile of 32.
+	struct Cut: Equatable {
+		let least, split: Int
+		/// `least` 8 ... 17: `route` holds at most W tiles of 16 rows, and leaves out at most 16 slots of an expert. `split` 16 ... 31:
+		/// a tile of 32 has at least 17 slots, so there are at most W / 2.
+		var valid: Bool { (8 ... 17).contains(least) && (16 ... 31).contains(split) }
 
-        /// `DARKBLOOM_QWEN4_WIDE_<side>_TILE_LEAST` and `_TILE_SPLIT`. A value that is no number or out of range: the default.
-        static func named(_ side: String, _ own: Cut) -> Cut {
-            let env = ProcessInfo.processInfo.environment
-            let asked = Cut(
-                least: env["DARKBLOOM_QWEN4_WIDE_\(side)_TILE_LEAST"].flatMap { Int($0) } ?? own.least,
-                split: env["DARKBLOOM_QWEN4_WIDE_\(side)_TILE_SPLIT"].flatMap { Int($0) } ?? own.split)
-            return asked.valid ? asked : own
-        }
-    }
-    /// Off: on recorded routes the front loses 5 us a layer with 10 and 15 to 17 with 8, and the tail, which shared its route, gains 2.5 at most.
-    /// `DARKBLOOM_QWEN4_WIDE_FRONT_LEAST_RACE=1`: one cut of 12 for both, raced at load against 10 and 8, as before.
-    static let leastRaceEnabled = ["1", "on", "true", "yes"].contains(
-        (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_FRONT_LEAST_RACE"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
-    /// A tile of 16 rows costs the front as much as one of 32, the tail half as much: each has its own cut and route launch, side by side. From the
-    /// route to the tail 4 to 5 us a layer less than with one cut of 12 (recorded routes, 104 and 128 rows).
-    static let frontCut = Cut.named("FRONT", Cut(least: leastRaceEnabled ? 12 : 14, split: 16))
-    static let tailCut = Cut.named("TAIL", Cut(least: leastRaceEnabled ? 12 : 10, split: 16))
-    static let unified64Enabled = enabled && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_FRONT_UNIFIED_NT64")
-    /// The joined launch with 32 columns on two SIMD groups (`fe3935ed`, akki-rock05), raced after the one with 64.
-    static let unified32Enabled = unified64Enabled && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_FRONT_UNIFIED_NT32")
+		/// `DARKBLOOM_QWEN4_WIDE_<side>_TILE_LEAST` and `_TILE_SPLIT`. A value that is no number or out of range: the default.
+		static func named(_ side: String, _ own: Cut) -> Cut {
+			let env = ProcessInfo.processInfo.environment
+			let asked = Cut(
+				least: env["DARKBLOOM_QWEN4_WIDE_\(side)_TILE_LEAST"].flatMap { Int($0) } ?? own.least,
+				split: env["DARKBLOOM_QWEN4_WIDE_\(side)_TILE_SPLIT"].flatMap { Int($0) } ?? own.split)
+			return asked.valid ? asked : own
+		}
+	}
+	/// Off: on recorded routes the front loses 5 us a layer with 10 and 15 to 17 with 8, and the tail, which shared its route, gains 2.5 at most.
+	/// `DARKBLOOM_QWEN4_WIDE_FRONT_LEAST_RACE=1`: one cut of 12 for both, raced at load against 10 and 8, as before.
+	static let leastRaceEnabled = ["1", "on", "true", "yes"].contains(
+		(Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_FRONT_LEAST_RACE"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+	/// A tile of 16 rows costs the front as much as one of 32, the tail half as much: each has its own cut and route launch, side by side. From the
+	/// route to the tail 4 to 5 us a layer less than with one cut of 12 (recorded routes, 104 and 128 rows).
+	static let frontCut = Cut.named("FRONT", Cut(least: leastRaceEnabled ? 12 : 14, split: 16))
+	static let tailCut = Cut.named("TAIL", Cut(least: leastRaceEnabled ? 12 : 10, split: 16))
+	static let unified64Enabled = enabled && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_FRONT_UNIFIED_NT64")
+	/// The joined launch with 32 columns on two SIMD groups (`fe3935ed`, akki-rock05), raced after the one with 64.
+	static let unified32Enabled = unified64Enabled && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_FRONT_UNIFIED_NT32")
 
-    /// The codes are never negative, so every partial sum of x c lies between -15 times the negative and 15 times the positive
-    /// part of |x|: the common grid follows the larger of the two instead of their sum, is often one bit finer, and fewer values
-    /// have to be computed again. Front and tail. `DARKBLOOM_QWEN4_WIDE_ACCEL_SIDES=0`: the sum.
-    static let sides = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_ACCEL_SIDES")
+	/// The codes are never negative, so every partial sum of x c lies between -15 times the negative and 15 times the positive
+	/// part of |x|: the common grid follows the larger of the two instead of their sum, is often one bit finer, and fewer values
+	/// have to be computed again. Front and tail. `DARKBLOOM_QWEN4_WIDE_ACCEL_SIDES=0`: the sum.
+	static let sides = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_ACCEL_SIDES")
 
-    // MARK: Tables
+	// MARK: Tables
 
-    /// One layer's immutable tables, made once at load.
-    struct Table {
-        let coef: MLXArray  // [256][N / 32][K / 64][32 scales, 32 biases], 16 bits each
-        let caps: MLXArray  // [256][N][96] bf16, rounded up
-    }
+	/// One layer's immutable tables, made once at load.
+	struct Table {
+		let coef: MLXArray  // [256][N / 32][K / 64][32 scales, 32 biases], 16 bits each
+		let caps: MLXArray  // [256][N][96] bf16, rounded up
+	}
 
-    struct Tables {
-        let columnsPerLane: Int
-        let columnsPerLane64: Int?
-        private let stream: StreamOrDevice
-        private let snapshots: [MLXArray]  // held, so that an identity stays its own
-        private let entries: [Qwen4ExpWideWindow.MatrixBank.Key: Table]
+	struct Tables {
+		let columnsPerLane: Int
+		let columnsPerLane64: Int?
+		private let stream: StreamOrDevice
+		private let snapshots: [MLXArray]  // held, so that an identity stays its own
+		private let entries: [Qwen4ExpWideWindow.MatrixBank.Key: Table]
 
-        func lookup(_ w: MLXArray, _ s: MLXArray, _ b: MLXArray) -> Table? {
-            guard stream == .default, let id = Qwen4ExpWideWindow.MatrixBank.key(w, s, b) else { return nil }
-            return entries[id]
-        }
+		func lookup(_ w: MLXArray, _ s: MLXArray, _ b: MLXArray) -> Table? {
+			guard stream == .default, let id = Qwen4ExpWideWindow.MatrixBank.key(w, s, b) else { return nil }
+			return entries[id]
+		}
 
-        /// nil when a layer's coefficients are outside the range the allowance was derived for, or without room.
-        static func make(_ banks: [[MLXArray]]) throws -> Tables? {
-            let cap = min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory)), each = 256 * 1024 * (64 + 96) * 2
-            guard !banks.isEmpty, banks.count <= 64, Device.defaultDevice().deviceType == .gpu,
-                Memory.activeMemory + (banks.count + 2) * each + min(25 << 30, cap / 3) < cap,
-                let columnsPerLane = try vectorWidth(nt: 32)
-            else { return nil }
-            let columnsPerLane64 = unified64Enabled ? (try? vectorWidth(nt: 64, groups: 4)) : nil
-            var entries = [Qwen4ExpWideWindow.MatrixBank.Key: Table](), snapshots = [MLXArray]()
-            for bank in banks {
-                guard bank.count == 12 else { return nil }
-                let (w, s, b) = (bank[9], bank[10], bank[11])
-                guard w.dtype == .uint32, w.shape == [256, 1024, 256], s.shape == [256, 1024, 32], b.shape == s.shape,
-                    s.dtype == .bfloat16, b.dtype == .bfloat16, let id = Qwen4ExpWideWindow.MatrixBank.key(w, s, b)
-                else { return nil }
-                if entries[id] != nil { continue }
-                func within(_ a: MLXArray) -> MLXArray {
-                    let size: MLXArray = abs(a.asType(.float32))
-                    return all((size .== 0) .|| ((size .>= Float(0x1p-40)) .&& (size .<= Float(256))))
-                }
-                let inside = within(s) .&& within(b), out = columns([w, s, b])
-                guard out.count == 2 else { return nil }
-                try checkedEval(out + [inside])
-                guard inside.item(Bool.self) else { return nil }
-                for source in [w, s, b] {
-                    var context = mlx_array_new()
-                    guard mlx_array_set(&context, source.ctx) == 0 else { mlx_array_free(context); return nil }
-                    snapshots.append(MLXArray(context))
-                }
-                entries[id] = Table(coef: out[0], caps: out[1])
-            }
-            return Tables(columnsPerLane: columnsPerLane, columnsPerLane64: columnsPerLane64, stream: .default, snapshots: snapshots, entries: entries)
-        }
-    }
+		/// nil when a layer's coefficients are outside the range the allowance was derived for, or without room.
+		static func make(_ banks: [[MLXArray]]) throws -> Tables? {
+			let cap = min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory)), each = 256 * 1024 * (64 + 96) * 2
+			guard !banks.isEmpty, banks.count <= 64, Device.defaultDevice().deviceType == .gpu,
+				Memory.activeMemory + (banks.count + 2) * each + min(25 << 30, cap / 3) < cap,
+				let columnsPerLane = try vectorWidth(nt: 32)
+			else { return nil }
+			let columnsPerLane64 = unified64Enabled ? (try? vectorWidth(nt: 64, groups: 4)) : nil
+			var entries = [Qwen4ExpWideWindow.MatrixBank.Key: Table](), snapshots = [MLXArray]()
+			for bank in banks {
+				guard bank.count == 12 else { return nil }
+				let (w, s, b) = (bank[9], bank[10], bank[11])
+				guard w.dtype == .uint32, w.shape == [256, 1024, 256], s.shape == [256, 1024, 32], b.shape == s.shape,
+					s.dtype == .bfloat16, b.dtype == .bfloat16, let id = Qwen4ExpWideWindow.MatrixBank.key(w, s, b)
+				else { return nil }
+				if entries[id] != nil { continue }
+				func within(_ a: MLXArray) -> MLXArray {
+					let size: MLXArray = abs(a.asType(.float32))
+					return all((size .== 0) .|| ((size .>= Float(0x1p-40)) .&& (size .<= Float(256))))
+				}
+				let inside = within(s) .&& within(b), out = columns([w, s, b])
+				guard out.count == 2 else { return nil }
+				try checkedEval(out + [inside])
+				guard inside.item(Bool.self) else { return nil }
+				for source in [w, s, b] {
+					var context = mlx_array_new()
+					guard mlx_array_set(&context, source.ctx) == 0 else { mlx_array_free(context); return nil }
+					snapshots.append(MLXArray(context))
+				}
+				entries[id] = Table(coef: out[0], caps: out[1])
+			}
+			return Tables(columnsPerLane: columnsPerLane, columnsPerLane64: columnsPerLane64, stream: .default, snapshots: snapshots, entries: entries)
+		}
+	}
 
-    // MARK: One width
+	// MARK: One width
 
-    struct Routed {
-        var all: [MLXArray]  // the tail's packets: jobs, slots, job_count
-        let left: [MLXArray]  // the packets of the slots without a tile
-        let tiles32, tiles16, count: MLXArray
-        var place: MLXArray
-        /// What the tail's rows pass makes, where the front's last launch has made it already.
-        var prepared = [MLXArray]()
-        /// The routed experts' front was one launch (`Qwen4ExpReplayFront`).
-        var replayed = false
-    }
+	struct Routed {
+		var all: [MLXArray]  // the tail's packets: jobs, slots, job_count
+		let left: [MLXArray]  // the packets of the slots without a tile
+		let tiles32, tiles16, count: MLXArray
+		var place: MLXArray
+		/// What the tail's rows pass makes, where the front's last launch has made it already.
+		var prepared = [MLXArray]()
+		/// The same for the shared expert's down projection (`Qwen4ExpSlotSum`), from the launch behind its gate and up.
+		var sharedRows = [MLXArray]()
+	}
 
-    struct Plan {
-        let rows: Int
-        let unified: Bool
-        let route, prep, tile32, tile16, finish: Launch
-        let tables: Tables
-        /// Resolved before a trace, where arrays have no identity.
-        var bound: Table?
-        /// Tiles that form their open values again themselves.
-        var closing: Closing?
-        /// How many joined tiles of 64 columns the launch has room for.
-        var joined64: Int?
+	struct Plan {
+		let rows: Int
+		let unified: Bool
+		let route, prep, tile32, tile16, finish: Launch
+		let tables: Tables
+		/// Resolved before a trace, where arrays have no identity.
+		var bound: Table?
+		/// Tiles that form their open values again themselves.
+		var closing: Closing?
+		/// How many joined tiles of 64 columns the launch has room for.
+		var joined64: Int?
 
-        func table(_ w: MLXArray, _ s: MLXArray, _ b: MLXArray) -> Table? { bound ?? tables.lookup(w, s, b) }
+		func table(_ w: MLXArray, _ s: MLXArray, _ b: MLXArray) -> Table? { bound ?? tables.lookup(w, s, b) }
 
-        func routed(_ ids: MLXArray) -> Routed? { Qwen4ExpAccelFront.routed(route, ids) }
+		func routed(_ ids: MLXArray) -> Routed? { Qwen4ExpAccelFront.routed(route, ids) }
 
-        /// The tiles' results, and the packets without a tile, to be launched after them.
-        /// `first`: makes a launch to go before the tiles, given an output of the rows' launch to wait for.
-        /// `exact`: the activations and their sums as the packets read them, and the bank's scales and biases, for tiles that close.
-        func tiles(
-            _ x: MLXArray, after ready: [MLXArray], w: MLXArray, _ r: Routed, _ t: Table, exact: [MLXArray], first: ((MLXArray) -> MLXArray?)? = nil
-        ) -> (done: [MLXArray], left: [MLXArray])? {
-            let v = (closing?.prep ?? prep)([x, depends(input: r.place, dependencies: ready)])
-            guard v.count == (closing == nil ? 3 : 4) else { return nil }
-            var tiles32 = r.tiles32
-            if let first {
-                guard let before = first(v[0]) else { return nil }
-                tiles32 = depends(input: tiles32, dependencies: [before])
-            }
-            if let closing {
-                guard exact.count == 4, let done = closing.tile(v[0 ..< 3] + [w, t.coef, t.caps, tiles32, r.tiles16, r.count] + exact + [v[3]]).first
-                else { return nil }
-                return ([done], [depends(input: r.left[0], dependencies: [done])] + r.left[1...])
-            }
-            if unified {
-                let both = tile32(v + [w, t.coef, t.caps, tiles32, r.tiles16, r.count])
-                guard both.count == 2 else { return nil }
-                return (both, [depends(input: r.left[0], dependencies: [both[0]])] + r.left[1...])
-            }
-            let large = tile32(v + [w, t.coef, t.caps, tiles32, r.count])
-            guard large.count == 2 else { return nil }
-            let small = tile16(v + [w, t.coef, t.caps, depends(input: r.tiles16, dependencies: [large[0]]), r.count])
-            guard small.count == 2 else { return nil }
-            return (small + large, [depends(input: r.left[0], dependencies: [small[0]])] + r.left[1...])
-        }
+		/// The tiles' results, and the packets without a tile, to be launched after them.
+		/// `first`: makes a launch to go before the tiles, given an output of the rows' launch to wait for.
+		/// `exact`: the activations and their sums as the packets read them, and the bank's scales and biases, for tiles that close.
+		func tiles(
+			_ x: MLXArray, after ready: [MLXArray], w: MLXArray, _ r: Routed, _ t: Table, exact: [MLXArray], first: ((MLXArray) -> MLXArray?)? = nil
+		) -> (done: [MLXArray], left: [MLXArray])? {
+			let v = (closing?.prep ?? prep)([x, depends(input: r.place, dependencies: ready)])
+			guard v.count == (closing == nil ? 3 : 4) else { return nil }
+			var tiles32 = r.tiles32
+			if let first {
+				guard let before = first(v[0]) else { return nil }
+				tiles32 = depends(input: tiles32, dependencies: [before])
+			}
+			if let closing {
+				guard exact.count == 4, let done = closing.tile(v[0 ..< 3] + [w, t.coef, t.caps, tiles32, r.tiles16, r.count] + exact + [v[3]]).first
+				else { return nil }
+				return ([done], [depends(input: r.left[0], dependencies: [done])] + r.left[1...])
+			}
+			if unified {
+				let both = tile32(v + [w, t.coef, t.caps, tiles32, r.tiles16, r.count])
+				guard both.count == 2 else { return nil }
+				return (both, [depends(input: r.left[0], dependencies: [both[0]])] + r.left[1...])
+			}
+			let large = tile32(v + [w, t.coef, t.caps, tiles32, r.count])
+			guard large.count == 2 else { return nil }
+			let small = tile16(v + [w, t.coef, t.caps, depends(input: r.tiles16, dependencies: [large[0]]), r.count])
+			guard small.count == 2 else { return nil }
+			return (small + large, [depends(input: r.left[0], dependencies: [small[0]])] + r.left[1...])
+		}
 
-        /// `packed`: the present packets' output over `tiles(...).left`.
-        func join(_ done: [MLXArray], packed: MLXArray, scaled: [MLXArray], bank: [MLXArray], _ r: Routed) -> MLXArray? {
-            Qwen4ExpServedLog.note(
-                .front, closing != nil ? "matrix units, joined launch that closes, then packets"
-                    : (unified ? "matrix units, joined launch, then packets" : "matrix units, then packets"), (2048, 1024, rows))
-            if let closing { return closing.finish([r.place, packed] + done).first }
-            return finish(scaled + bank + [r.place, packed] + done).first
-        }
-    }
+		/// `packed`: the present packets' output over `tiles(...).left`.
+		func join(_ done: [MLXArray], packed: MLXArray, scaled: [MLXArray], bank: [MLXArray], _ r: Routed) -> MLXArray? {
+			Qwen4ExpServedLog.note(
+				.front, closing != nil ? "matrix units, joined launch that closes, then packets"
+					: (unified ? "matrix units, joined launch, then packets" : "matrix units, then packets"), (2048, 1024, rows))
+			if let closing { return closing.finish([r.place, packed] + done).first }
+			return finish(scaled + bank + [r.place, packed] + done).first
+		}
+	}
 
-    static func routed(_ route: Launch, _ ids: MLXArray) -> Routed? {
-        let r = route([ids])
-        guard r.count == 10 else { return nil }
-        return Routed(all: Array(r[0 ..< 3]), left: Array(r[3 ..< 6]), tiles32: r[6], tiles16: r[7], count: r[8], place: r[9])
-    }
+	static func routed(_ route: Launch, _ ids: MLXArray) -> Routed? {
+		let r = route([ids])
+		guard r.count == 10 else { return nil }
+		return Routed(all: Array(r[0 ..< 3]), left: Array(r[3 ..< 6]), tiles32: r[6], tiles16: r[7], count: r[8], place: r[9])
+	}
 
-    /// Everything one projection needs, from one launch: an expert's slots come in the order of the atomic tickets, so the lists
-    /// of two launches must not be mixed.
-    static func routeLaunch(rows w: Int, _ cut: Cut) -> Launch {
-        let s = 8 * w, jobs = (s + 768) / 4
-        return routeKernel.prepare(
-            template: [("W", w), ("R", cut.least), ("CUT", cut.split)], grid: (32, 8, 1), threadGroup: (32, 8, 1),
-            outputShapes: [[jobs], [2 * jobs], [1], [jobs], [2 * jobs], [1], [w / 2, 2], [w, 2], [2], [s]],
-            outputDTypes: Array(repeating: .uint32, count: 10))
-    }
+	/// Everything one projection needs, from one launch: an expert's slots come in the order of the atomic tickets, so the lists
+	/// of two launches must not be mixed.
+	static func routeLaunch(rows w: Int, _ cut: Cut) -> Launch {
+		let s = 8 * w, jobs = (s + 768) / 4
+		return routeKernel.prepare(
+			template: [("W", w), ("R", cut.least), ("CUT", cut.split)], grid: (32, 8, 1), threadGroup: (32, 8, 1),
+			outputShapes: [[jobs], [2 * jobs], [1], [jobs], [2 * jobs], [1], [w / 2, 2], [w, 2], [2], [s]],
+			outputDTypes: Array(repeating: .uint32, count: 10))
+	}
 
-    static func makePlan(rows w: Int, tables: Tables, cut: Cut = frontCut, unified64: Bool = false, columns nt: Int = 64) -> Plan? {
-        guard enabled, widths.contains(w), cut.valid else { return nil }
-        let s = 8 * w
-        let prepLaunch = rowsKernel.prepare(
-            grid: (128 * w, 1, 1), threadGroup: (128, 1, 1),
-            outputShapes: [[s + 32, 2048], [s + 32, 32, 2], [s + 32, 96]],
-            outputDTypes: [.bfloat16, .float32, .bfloat16])
-        if unified64 {
-            guard nt == 64 || (nt == 32 && unified32Enabled),
-                let vec64 = nt == 64 ? tables.columnsPerLane64 : Optional(tables.columnsPerLane) else { return nil }
-            let threads = 2 * nt  // a SIMD group for sixteen columns
-            // The two lists consume disjoint slots. A full tile takes 32,
-            // a partial large tile more than split, and a small tile at
-            // least cut.least slots. One grid can use their joint bound.
-            let tileLimit = s / min(cut.least, cut.split + 1)
-            let uni = unifiedTileKernel.prepare(
-                template: [("K", 2048), ("NT", nt), ("SG", nt / 16), ("VEC", vec64)],
-                grid: (threads * tileLimit, 1024 / nt, 1), threadGroup: (threads, 1, 1),
-                outputShapes: [[s, 1024], [s, 1024 / vec64]], outputDTypes: [.bfloat16, .uint8])
-            let fin = unifiedFinishKernel.prepare(
-                template: [("VEC", vec64)], grid: (128, s, 4), threadGroup: (128, 1, 1),
-                outputShapes: [[s, 512]], outputDTypes: [.bfloat16])
-            return Plan(rows: w, unified: true, route: routeLaunch(rows: w, cut), prep: prepLaunch, tile32: uni, tile16: uni, finish: fin, tables: tables,
-                joined64: nt == 64 ? tileLimit : nil)
-        }
-        func tile(_ m: Int) -> Launch {
-            tileKernel.prepare(
-                template: [("K", 2048), ("MT", m), ("NT", tileColumns), ("SG", 2), ("VEC", tables.columnsPerLane)],
-                grid: (64 * (m == 32 ? w / 2 : w), 1024 / tileColumns, 1), threadGroup: (64, 1, 1),
-                outputShapes: [[s, 1024], [s, 1024 / tables.columnsPerLane]], outputDTypes: [.bfloat16, .uint8])
-        }
-        return Plan(
-            rows: w, unified: false,
-            route: routeLaunch(rows: w, cut),
-            prep: prepLaunch,
-            tile32: tile(32), tile16: tile(16),
-            finish: finishKernel.prepare(
-                template: [("VEC", tables.columnsPerLane)], grid: (32, 16, s), threadGroup: (32, 1, 1),
-                outputShapes: [[s, 512]], outputDTypes: [.bfloat16]),
-            tables: tables)
-    }
+	static func makePlan(rows w: Int, tables: Tables, cut: Cut = frontCut, unified64: Bool = false, columns nt: Int = 64) -> Plan? {
+		guard enabled, widths.contains(w), cut.valid else { return nil }
+		let s = 8 * w
+		let prepLaunch = rowsKernel.prepare(
+			grid: (128 * w, 1, 1), threadGroup: (128, 1, 1),
+			outputShapes: [[s + 32, 2048], [s + 32, 32, 2], [s + 32, 96]],
+			outputDTypes: [.bfloat16, .float32, .bfloat16])
+		if unified64 {
+			guard nt == 64 || (nt == 32 && unified32Enabled),
+				let vec64 = nt == 64 ? tables.columnsPerLane64 : Optional(tables.columnsPerLane) else { return nil }
+			let threads = 2 * nt  // a SIMD group for sixteen columns
+			// The two lists consume disjoint slots. A full tile takes 32,
+			// a partial large tile more than split, and a small tile at
+			// least cut.least slots. One grid can use their joint bound.
+			let tileLimit = s / min(cut.least, cut.split + 1)
+			let uni = unifiedTileKernel.prepare(
+				template: [("K", 2048), ("NT", nt), ("SG", nt / 16), ("VEC", vec64)],
+				grid: (threads * tileLimit, 1024 / nt, 1), threadGroup: (threads, 1, 1),
+				outputShapes: [[s, 1024], [s, 1024 / vec64]], outputDTypes: [.bfloat16, .uint8])
+			let fin = unifiedFinishKernel.prepare(
+				template: [("VEC", vec64)], grid: (128, s, 4), threadGroup: (128, 1, 1),
+				outputShapes: [[s, 512]], outputDTypes: [.bfloat16])
+			return Plan(rows: w, unified: true, route: routeLaunch(rows: w, cut), prep: prepLaunch, tile32: uni, tile16: uni, finish: fin, tables: tables,
+				joined64: nt == 64 ? tileLimit : nil)
+		}
+		func tile(_ m: Int) -> Launch {
+			tileKernel.prepare(
+				template: [("K", 2048), ("MT", m), ("NT", tileColumns), ("SG", 2), ("VEC", tables.columnsPerLane)],
+				grid: (64 * (m == 32 ? w / 2 : w), 1024 / tileColumns, 1), threadGroup: (64, 1, 1),
+				outputShapes: [[s, 1024], [s, 1024 / tables.columnsPerLane]], outputDTypes: [.bfloat16, .uint8])
+		}
+		return Plan(
+			rows: w, unified: false,
+			route: routeLaunch(rows: w, cut),
+			prep: prepLaunch,
+			tile32: tile(32), tile16: tile(16),
+			finish: finishKernel.prepare(
+				template: [("VEC", tables.columnsPerLane)], grid: (32, 16, s), threadGroup: (32, 1, 1),
+				outputShapes: [[s, 512]], outputDTypes: [.bfloat16]),
+			tables: tables)
+	}
 
-    // MARK: Kernels
+	// MARK: Kernels
 
-    /// One threadgroup of 256 threads, one for each expert. A slot's place in its expert is an atomic ticket.
-    static let routeSource = """
+	/// One threadgroup of 256 threads, one for each expert. A slot's place in its expert is an atomic ticket.
+	static let routeSource = """
         constexpr uint SLOTS = uint(W) * 8u, PASSES = (SLOTS + 255u) / 256u, ROOM = SLOTS + 3u * 256u;
         const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup, tid = sg * 32u + lane;
         threadgroup atomic_uint counts[256];
@@ -324,17 +324,17 @@ enum Qwen4ExpAccelFront {
           ((device uint2*)tiles32)[(first.w & 65535u) + q] = uint2(tid | ((first.x + 8u * q) << 8u), (first.y + 32u * q) | (min(32u, count - 32u * q) << 16u));
         if (slim != 0u) ((device uint2*)tiles16)[first.w >> 16u] = uint2(tid | ((first.x + 8u * whole) << 8u), (first.y + 32u * whole) | (min(16u, over) << 16u));
         """
-    private static let routeKernel = MLXFast.metalKernel(
-        name: "qwen4_accel_front_route", inputNames: ["ids"],
-        outputNames: ["jobs", "slots", "job_count", "jobs2", "slots2", "count2", "tiles32", "tiles16", "tile_count", "place"],
-        source: routeSource, header: "using namespace metal;\n", ensureRowContiguous: true)
+	private static let routeKernel = MLXFast.metalKernel(
+		name: "qwen4_accel_front_route", inputNames: ["ids"],
+		outputNames: ["jobs", "slots", "job_count", "jobs2", "slots2", "count2", "tiles32", "tiles16", "tile_count", "place"],
+		source: routeSource, header: "using namespace metal;\n", ensureRowContiguous: true)
 
-    // Verify the reduction on whole numbers with low-order bits spread across
-    // the group. Inspect both matrix layouts before forming vector loads.
-    private static func vectorWidth(nt: Int, groups: Int = 2) throws -> Int? {
-        let probe = MLXFast.metalKernel(
-            name: "qwen4_accel_front_layout_n\(nt)", inputNames: ["x", "w", "px", "pw"],
-            outputNames: ["places"], source: """
+	// Verify the reduction on whole numbers with low-order bits spread across
+	// the group. Inspect both matrix layouts before forming vector loads.
+	private static func vectorWidth(nt: Int, groups: Int = 2) throws -> Int? {
+		let probe = MLXFast.metalKernel(
+			name: "qwen4_accel_front_layout_n\(nt)", inputNames: ["x", "w", "px", "pw"],
+			outputNames: ["places"], source: """
                 tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> X(const_cast<device bfloat*>(x), dextents<int32_t, 2>(2048, MT));
                 tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> Y((device uchar*)const_cast<device uint*>(w), dextents<int32_t, 2>(2048, NT));
                 tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> P(const_cast<device bfloat*>(px), dextents<int32_t, 2>(96, MT));
@@ -366,46 +366,46 @@ enum Qwen4ExpAccelFront {
                   places[thread_position_in_grid.x * C + i] = index;
                 }
                 """, header: header, ensureRowContiguous: true)
-        var x = [Float](repeating: 0, count: 32 * 2048)
-        var words = [UInt32](repeating: 0, count: nt * 256)
-        for i in 0 ..< nt {
-            for j in 0 ..< 64 {
-                if i < 32 {
-                    let sign: Float = (j + i) % 3 == 0 ? -1 : 1
-                    x[i * 2048 + j] = sign * (i == j ? 1_040_384 : Float(1 + (j * 7 + i * 19) % 31))
-                }
-                let code = i == 0 ? 15 : ((i * 13 + j * 7) & 15)
-                words[i * 256 + j / 8] |= UInt32(code) << (4 * (j % 8))
-            }
-        }
-        let onesX = MLXArray.ones([32, 96], dtype: .bfloat16)
-        let onesW = MLXArray.ones([nt, 96], dtype: .bfloat16)
-        let inputs = [MLXArray(x, [32, 2048]).asType(.bfloat16), MLXArray(words, [nt, 256]), onesX, onesW]
-        var width = 4
-        for m in [16, 32] {
-            let a = probe(inputs, template: [("MT", m), ("NT", nt), ("SG", groups)], grid: (32 * groups, 1, 1), threadGroup: (32 * groups, 1, 1),
-                          outputShapes: [[m * nt]], outputDTypes: [.uint32])
-            guard a.count == 1 else { return nil }
-            try checkedEval(a)
-            let map = a[0].asArray(UInt32.self)
-            guard map.count == m * nt, Set(map).count == map.count, map.allSatisfy({ $0 < UInt32(m * nt) }) else { return nil }
-            func linear(_ count: Int) -> Bool {
-                for j in map.indices {
-                    let first = map[j - j % count]
-                    if first % UInt32(count) != 0 || map[j] != first + UInt32(j % count) { return false }
-                }
-                return true
-            }
-            guard linear(2) else { return nil }
-            if !linear(4) { width = 2 }
-        }
-        return width
-    }
+		var x = [Float](repeating: 0, count: 32 * 2048)
+		var words = [UInt32](repeating: 0, count: nt * 256)
+		for i in 0 ..< nt {
+			for j in 0 ..< 64 {
+				if i < 32 {
+					let sign: Float = (j + i) % 3 == 0 ? -1 : 1
+					x[i * 2048 + j] = sign * (i == j ? 1_040_384 : Float(1 + (j * 7 + i * 19) % 31))
+				}
+				let code = i == 0 ? 15 : ((i * 13 + j * 7) & 15)
+				words[i * 256 + j / 8] |= UInt32(code) << (4 * (j % 8))
+			}
+		}
+		let onesX = MLXArray.ones([32, 96], dtype: .bfloat16)
+		let onesW = MLXArray.ones([nt, 96], dtype: .bfloat16)
+		let inputs = [MLXArray(x, [32, 2048]).asType(.bfloat16), MLXArray(words, [nt, 256]), onesX, onesW]
+		var width = 4
+		for m in [16, 32] {
+			let a = probe(inputs, template: [("MT", m), ("NT", nt), ("SG", groups)], grid: (32 * groups, 1, 1), threadGroup: (32 * groups, 1, 1),
+						  outputShapes: [[m * nt]], outputDTypes: [.uint32])
+			guard a.count == 1 else { return nil }
+			try checkedEval(a)
+			let map = a[0].asArray(UInt32.self)
+			guard map.count == m * nt, Set(map).count == map.count, map.allSatisfy({ $0 < UInt32(m * nt) }) else { return nil }
+			func linear(_ count: Int) -> Bool {
+				for j in map.indices {
+					let first = map[j - j % count]
+					if first % UInt32(count) != 0 || map[j] != first + UInt32(j % count) { return false }
+				}
+				return true
+			}
+			guard linear(2) else { return nil }
+			if !linear(4) { width = 2 }
+		}
+		return width
+	}
 
-    static let tileColumns = 32
+	static let tileColumns = 32
 
-    /// Shared by the four kernels below.
-    static let header = """
+	/// Shared by the four kernels below.
+	static let header = """
         #include <metal_tensor>
         #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
         using namespace metal;
@@ -421,7 +421,7 @@ enum Qwen4ExpAccelFront {
 
         """
 
-    static let columnsSource = """
+	static let columnsSource = """
         // Load only: per output row and 64-column group, scale and bias (coef), and what the allowance needs (caps):
         // the norm of s c + b, 8 |s|, the larger of |b| and |b + 8 s|. c = 0 .. 15, the codes as stored.
         const uint g = thread_position_in_grid.x, n = thread_position_in_grid.y, e = thread_position_in_grid.z, row = e * 1024u + n;
@@ -442,15 +442,15 @@ enum Qwen4ExpAccelFront {
         const float norm = sqrt(whole) * grow, codes = 8.0f * abs(s), level = max(abs(b), abs(shifted) * grow);
         caps[row * 96u + g] = UP16(norm); caps[row * 96u + 32u + g] = UP16(codes); caps[row * 96u + 64u + g] = UP16(level);
         """
-    private static func columns(_ a: [MLXArray]) -> [MLXArray] {
-        MLXFast.metalKernel(
-            name: "qwen4_accel_front_columns", inputNames: ["w_r", "s_r", "b_r"], outputNames: ["coef", "caps"],
-            source: columnsSource, header: header, ensureRowContiguous: true
-        )(a, grid: (32, 1024, 256), threadGroup: (32, 1, 1), outputShapes: [[256 * 32 * 32 * 64], [256 * 1024 * 96]],
-            outputDTypes: [.uint16, .bfloat16])
-    }
+	private static func columns(_ a: [MLXArray]) -> [MLXArray] {
+		MLXFast.metalKernel(
+			name: "qwen4_accel_front_columns", inputNames: ["w_r", "s_r", "b_r"], outputNames: ["coef", "caps"],
+			source: columnsSource, header: header, ensureRowContiguous: true
+		)(a, grid: (32, 1024, 256), threadGroup: (32, 1, 1), outputShapes: [[256 * 32 * 32 * 64], [256 * 1024 * 96]],
+			outputDTypes: [.uint16, .bfloat16])
+	}
 
-    static let rowsSource = """
+	static let rowsSource = """
         // One token per threadgroup, 16 columns per lane: a lane holds what one lane of the present kernel adds in one of its four steps.
         // Written once per routed slot of this token that sits on a tile, at the slot's place in expert order.
         const uint m = threadgroup_position_in_grid.x, lane = thread_index_in_simdgroup, step = simdgroup_index_in_threadgroup;
@@ -538,21 +538,21 @@ enum Qwen4ExpAccelFront {
           }
         }
         """
-    private static let rowsKernel = MLXFast.metalKernel(
-        name: "qwen4_accel_front_rows", inputNames: ["x", "place"], outputNames: ["rounded", "grp", "lim"],
-        source: rowsSource, header: header + "\n#define SIDES \(sides)\n", ensureRowContiguous: true)
+	private static let rowsKernel = MLXFast.metalKernel(
+		name: "qwen4_accel_front_rows", inputNames: ["x", "place"], outputNames: ["rounded", "grp", "lim"],
+		source: rowsSource, header: header + "\n#define SIDES \(sides)\n", ensureRowContiguous: true)
 
-    static let tileSource = """
+	static let tileSource = """
         const uint tile = threadgroup_position_in_grid.x, n0 = threadgroup_position_in_grid.y * uint(NT);
         if (tile >= tile_count[MT == 32 ? 0 : 1]) return;
         const uint e = tiles[2u * tile] & 255u, q0 = tiles[2u * tile + 1u] & 0xffffu, own = tiles[2u * tile + 1u] >> 16;
         \(tileMath)
         """
 
-    // Both tile geometries have the same group order, error bound and mask format.
-    private static let tileMath = tileText(
-        reopen: "if (uint(to[1]) < own) mask[(q0 + uint(to[1])) * uint(1024 / VEC) + (n0 + uint(to[0])) / uint(VEC)] = uchar((1u << VEC) - 1u);",
-        settle: """
+	// Both tile geometries have the same group order, error bound and mask format.
+	private static let tileMath = tileText(
+		reopen: "if (uint(to[1]) < own) mask[(q0 + uint(to[1])) * uint(1024 / VEC) + (n0 + uint(to[0])) / uint(VEC)] = uchar((1u << VEC) - 1u);",
+		settle: """
             uint bits = 0;
             _Pragma("clang loop unroll(full)")
             for (uint16_t j = 0; j < VEC; ++j) {
@@ -567,8 +567,8 @@ enum Qwen4ExpAccelFront {
             mask[q * uint(1024 / VEC) + n / uint(VEC)] = uchar(bits);
           """)
 
-    /// `reopen`: a value (row to[1], column to[0]) whose place in the product is not the expected one. `settle`: what follows a word's bounds.
-    private static func tileText(reopen: String, settle: String) -> String { """
+	/// `reopen`: a value (row to[1], column to[0]) whose place in the product is not the expected one. `settle`: what follows a word's bounds.
+	private static func tileText(reopen: String, settle: String) -> String { """
         tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> L(const_cast<device bfloat*>(rounded) + q0 * uint(K), dextents<int32_t, 2>(K, MT));
         tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> Y((device uchar*)const_cast<device uint*>(w_r + (e * 1024u + n0) * 256u), dextents<int32_t, 2>(K, NT));
         constexpr auto desc = matmul2d_descriptor(MT, NT, 64, false, true, false, matmul2d_descriptor::mode::multiply);
@@ -640,11 +640,11 @@ enum Qwen4ExpAccelFront {
         }
         for (uint i = C; i < uint(il.get_capacity()); ++i) if (HOLDS(il, i)) REOPEN(i)
         """ }
-    private static let tileKernel = MLXFast.metalKernel(
-        name: "qwen4_accel_front_tile", inputNames: ["rounded", "grp", "lim", "w_r", "coef", "caps", "tiles", "tile_count"],
-        outputNames: ["y1", "mask"], source: tileSource, header: header, ensureRowContiguous: true)
+	private static let tileKernel = MLXFast.metalKernel(
+		name: "qwen4_accel_front_tile", inputNames: ["rounded", "grp", "lim", "w_r", "coef", "caps", "tiles", "tile_count"],
+		outputNames: ["y1", "mask"], source: tileSource, header: header, ensureRowContiguous: true)
 
-    static let finishSource = """
+	static let finishSource = """
         // One routed slot, 32 of its 512 outputs. A packet's slot is copied. A tile's slot has its marked gate and up values computed again in the
         // present kernel's order (four products, the fours, the steps, 32 lanes), then the gate applied.
         const uint slot = thread_position_in_grid.z, block = thread_position_in_grid.y, lane = thread_index_in_simdgroup;
@@ -657,7 +657,19 @@ enum Qwen4ExpAccelFront {
         \(finishMath)
         """
 
-    private static let finishMath = """
+	/// Codes as FP32, each shifted by 0, 4, 8 or 12: four significant bits, and 15 << 12 fits in finite half. The first form is the packets':
+	/// the two low nibbles by the bits of 1024 + c. `DARKBLOOM_QWEN4_FRONT_FINISH_UNPACK=0`: all four converted from integers.
+	private static let finishUnpack = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FRONT_FINISH_UNPACK") ? """
+        const uint word = pw[j];
+        const half2 da = as_type<half2>((word & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), db = as_type<half2>((word & 0x00F000F0u) | 0x64006400u) - half2(1024.0h);
+        const half2 dc = half2(as_type<ushort2>(word & 0x0f000f00u)), dd = half2(as_type<ushort2>(word & 0xf000f000u));
+        const float4 c0 = float4(float(da.x), float(db.x), float(dc.x), float(dd.x)), c1 = float4(float(da.y), float(db.y), float(dc.y), float(dd.y));
+        """ : """
+        const ushort2 pair=as_type<ushort2>(pw[j]);
+        const ushort4 lo=ushort4(pair.x)&ushort4(15,240,3840,61440), hi=ushort4(pair.y)&ushort4(15,240,3840,61440);
+        const float4 c0 = float4(half4(lo)), c1 = float4(half4(hi));
+        """
+	private static let finishMath = """
         const uint at = q * 1024u + block * 32u + lane;
         bfloat val[2] = {y1[at], y1[at + 512u]};
         // One uncertain operand and two representable outcomes. Evaluate
@@ -704,11 +716,8 @@ enum Qwen4ExpAccelFront {
                 float fours = 0.0f;
                 _Pragma("clang loop unroll(full)")
                 for (uint j = 0; j < 2u; ++j) {
-                  // Each nibble shifted by 0, 4, 8 or 12 has four
-                  // significant bits, and 15 << 12 fits in finite half.
-                  const ushort2 pair=as_type<ushort2>(pw[j]);
-                  const ushort4 lo=ushort4(pair.x)&ushort4(15,240,3840,61440), hi=ushort4(pair.y)&ushort4(15,240,3840,61440);
-                  const float4 c0 = float4(half4(lo)), c1 = float4(half4(hi)), x0 = float4(xv[k * 4u + j * 2u]), x1 = float4(xv[k * 4u + j * 2u + 1u]);
+                  \(finishUnpack)
+                  const float4 x0 = float4(xv[k * 4u + j * 2u]), x1 = float4(xv[k * 4u + j * 2u + 1u]);
                   fours += (x0.x * c0.x + x0.y * c0.y + x0.z * c0.z + x0.w * c0.w);
                   fours += (x1.x * c1.x + x1.y * c1.y + x1.z * c1.z + x1.w * c1.w);
                 }
@@ -726,12 +735,12 @@ enum Qwen4ExpAccelFront {
         const bfloat v = a * sv;
         y[out] = v * b;
         """
-    private static let finishKernel = MLXFast.metalKernel(
-        name: "qwen4_accel_front_finish",
-        inputNames: ["xs", "sums", "w_r", "s_r", "b_r", "place", "yr", "y16", "m16", "y32", "m32"], outputNames: ["y"],
-        source: finishSource, header: header, ensureRowContiguous: true)
+	private static let finishKernel = MLXFast.metalKernel(
+		name: "qwen4_accel_front_finish",
+		inputNames: ["xs", "sums", "w_r", "s_r", "b_r", "place", "yr", "y16", "m16", "y32", "m32"], outputNames: ["y"],
+		source: finishSource, header: header, ensureRowContiguous: true)
 
-    private static let unifiedTileHeader = header + "\n" + """
+	private static let unifiedTileHeader = header + "\n" + """
         template<int VEC, int MT, int NT, int K, int SG>
         inline void front_tile_body(
             const device bfloat* rounded, const device float2* grp, const device bfloat* lim,
@@ -745,11 +754,11 @@ enum Qwen4ExpAccelFront {
         }
         """
 
-    private static let unifiedTileKernel = MLXFast.metalKernel(
-        name: "qwen4_accel_front_tile_unified_nt64",
-        inputNames: ["rounded", "grp", "lim", "w_r", "coef", "caps", "tiles32", "tiles16", "tile_count"],
-        outputNames: ["y1", "mask"],
-        source: """
+	private static let unifiedTileKernel = MLXFast.metalKernel(
+		name: "qwen4_accel_front_tile_unified_nt64",
+		inputNames: ["rounded", "grp", "lim", "w_r", "coef", "caps", "tiles32", "tiles16", "tile_count"],
+		outputNames: ["y1", "mask"],
+		source: """
             const uint n32 = tile_count[0], n16 = tile_count[1], tile = threadgroup_position_in_grid.x, n0 = threadgroup_position_in_grid.y * uint(NT);
             if (tile >= n32 + n16) return;
             if (tile < n32) {
@@ -761,12 +770,12 @@ enum Qwen4ExpAccelFront {
               front_tile_body<VEC, 16, NT, K, SG>(rounded, (const device float2*)grp, lim, w_r, coef, caps, y1, mask, e, q0, own, n0);
             }
             """,
-        header: unifiedTileHeader, ensureRowContiguous: true)
+		header: unifiedTileHeader, ensureRowContiguous: true)
 
-    private static let unifiedFinishKernel = MLXFast.metalKernel(
-        name: "qwen4_accel_front_finish_unified",
-        inputNames: ["xs", "sums", "w_r", "s_r", "b_r", "place", "yr", "y1", "mk"], outputNames: ["y"],
-        source: """
+	private static let unifiedFinishKernel = MLXFast.metalKernel(
+		name: "qwen4_accel_front_finish_unified",
+		inputNames: ["xs", "sums", "w_r", "s_r", "b_r", "place", "yr", "y1", "mk"], outputNames: ["y"],
+		source: """
             const uint slot = threadgroup_position_in_grid.y;
             const uint block = threadgroup_position_in_grid.z * 4u + simdgroup_index_in_threadgroup;
             const uint lane = thread_index_in_simdgroup;
@@ -775,51 +784,51 @@ enum Qwen4ExpAccelFront {
             const uint q = pl & 0xffffu, first = ((pl >> 16) & 255u) * 1024u + block * 32u;
             \(finishMath)
             """,
-        header: header, ensureRowContiguous: true)
+		header: header, ensureRowContiguous: true)
 
-    // MARK: Tiles that close
+	// MARK: Tiles that close
 
-    /// A tile's threadgroup notes the values its bounds leave open in 128 bits of its own memory and forms them again in the present kernel's
-    /// order before it ends, so that the last launch only applies the gate. It was the last launch that formed them: one SIMD group for 32
-    /// outputs of a slot, which waits for its longest list.
-    struct Closing {
-        let prep, tile, finish: Launch
-        /// `finish` and the tail's rows pass in one (`Qwen4ExpAccelTail.joinedRows`): a launch and a barrier less.
-        var joined: Launch?
-    }
+	/// A tile's threadgroup notes the values its bounds leave open in 128 bits of its own memory and forms them again in the present kernel's
+	/// order before it ends, so that the last launch only applies the gate. It was the last launch that formed them: one SIMD group for 32
+	/// outputs of a slot, which waits for its longest list.
+	struct Closing {
+		let prep, tile, finish: Launch
+		/// `finish` and the tail's rows pass in one (`Qwen4ExpAccelTail.joinedRows`).
+		var joined: Launch?
+	}
 
-    /// `DARKBLOOM_QWEN4_FRONT_TILE_CLOSES`: the widths whose tiles of 64 columns close their own values ("104,128", the default; "0": none).
-    static let closingWidths = Set((Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_FRONT_TILE_CLOSES"] ?? "104,128").split(separator: ",")
-        .compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }).intersection(widths)
+	/// `DARKBLOOM_QWEN4_FRONT_TILE_CLOSES`: the widths whose tiles of 64 columns close their own values ("104,128", the default; "0": none).
+	static let closingWidths = Set((Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_FRONT_TILE_CLOSES"] ?? "104,128").split(separator: ",")
+		.compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }).intersection(widths)
 
-    /// `plan` with tiles that close; nil unless it serves joined tiles of 64 columns.
-    static func closing(_ plan: Plan) -> Plan? {
-        guard closingWidths.contains(plan.rows), plan.unified, let tiles = plan.joined64, let vec = plan.tables.columnsPerLane64
-        else { return nil }
-        let w = plan.rows, s = 8 * w
-        var next = plan
-        next.closing = Closing(
-            prep: rowsWithTokensKernel.prepare(
-                grid: (128 * w, 1, 1), threadGroup: (128, 1, 1),
-                outputShapes: [[s + 32, 2048], [s + 32, 32, 2], [s + 32, 96], [s + 32]],
-                outputDTypes: [.bfloat16, .float32, .bfloat16, .uint32]),
-            tile: closingTileKernel.prepare(
-                template: [("K", 2048), ("NT", 64), ("SG", 4), ("VEC", vec)],
-                grid: (128 * tiles, 1024 / 64, 1), threadGroup: (128, 1, 1), outputShapes: [[s, 1024]], outputDTypes: [.bfloat16]),
-            finish: closedFinishKernel.prepare(
-                grid: (128, s, 4), threadGroup: (128, 1, 1), outputShapes: [[s, 512]], outputDTypes: [.bfloat16]))
-        return next
-    }
+	/// `plan` with tiles that close; nil unless it serves joined tiles of 64 columns.
+	static func closing(_ plan: Plan) -> Plan? {
+		guard closingWidths.contains(plan.rows), plan.unified, let tiles = plan.joined64, let vec = plan.tables.columnsPerLane64
+		else { return nil }
+		let w = plan.rows, s = 8 * w
+		var next = plan
+		next.closing = Closing(
+			prep: rowsWithTokensKernel.prepare(
+				grid: (128 * w, 1, 1), threadGroup: (128, 1, 1),
+				outputShapes: [[s + 32, 2048], [s + 32, 32, 2], [s + 32, 96], [s + 32]],
+				outputDTypes: [.bfloat16, .float32, .bfloat16, .uint32]),
+			tile: closingTileKernel.prepare(
+				template: [("K", 2048), ("NT", 64), ("SG", 4), ("VEC", vec)],
+				grid: (128 * tiles, 1024 / 64, 1), threadGroup: (128, 1, 1), outputShapes: [[s, 1024]], outputDTypes: [.bfloat16]),
+			finish: closedFinishKernel.prepare(
+				grid: (128, s, 4), threadGroup: (128, 1, 1), outputShapes: [[s, 512]], outputDTypes: [.bfloat16]))
+		return next
+	}
 
-    private static let rowsWithTokensKernel = MLXFast.metalKernel(
-        name: "qwen4_accel_front_rows_tokens", inputNames: ["x", "place"], outputNames: ["rounded", "grp", "lim", "token"],
-        source: rowsSource + "\n" + """
+	private static let rowsWithTokensKernel = MLXFast.metalKernel(
+		name: "qwen4_accel_front_rows_tokens", inputNames: ["x", "place"], outputNames: ["rounded", "grp", "lim", "token"],
+		source: rowsSource + "\n" + """
             // The token of each of its slots on a tile.
             if (step == 0u && lane < 8u) { const uint pl = place[m * 8u + lane]; if ((pl >> 31) != 0u) token[pl & 0xffffu] = m; }
             """,
-        header: header + "\n#define SIDES \(sides)\n", ensureRowContiguous: true)
+		header: header + "\n#define SIDES \(sides)\n", ensureRowContiguous: true)
 
-    private static let closingTileHeader = header + "\n" + """
+	private static let closingTileHeader = header + "\n" + """
         // open: two words for each row, a bit a column; behind them the count of the rows taken.
         template<int VEC, int MT, int NT, int K, int SG>
         inline void front_tile_bounds(
@@ -884,11 +893,11 @@ enum Qwen4ExpAccelFront {
         }
         """
 
-    private static let closingTileKernel = MLXFast.metalKernel(
-        name: "qwen4_accel_front_tile_closing",
-        inputNames: ["rounded", "grp", "lim", "w_r", "coef", "caps", "tiles32", "tiles16", "tile_count", "xs", "sums", "s_r", "b_r", "token"],
-        outputNames: ["y1"],
-        source: """
+	private static let closingTileKernel = MLXFast.metalKernel(
+		name: "qwen4_accel_front_tile_closing",
+		inputNames: ["rounded", "grp", "lim", "w_r", "coef", "caps", "tiles32", "tiles16", "tile_count", "xs", "sums", "s_r", "b_r", "token"],
+		outputNames: ["y1"],
+		source: """
             const uint n32 = tile_count[0], n16 = tile_count[1], tile = threadgroup_position_in_grid.x, n0 = threadgroup_position_in_grid.y * uint(NT);
             if (tile >= n32 + n16) return;
             const uint sid = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
@@ -904,11 +913,11 @@ enum Qwen4ExpAccelFront {
             threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);   // y1: an open value is written again, by another thread
             front_tile_close(xs, sums, w_r, s_r, b_r, token, y1, e, q0, own, n0, open, lane);
             """,
-        header: closingTileHeader, ensureRowContiguous: true)
+		header: closingTileHeader, ensureRowContiguous: true)
 
-    private static let closedFinishKernel = MLXFast.metalKernel(
-        name: "qwen4_accel_front_finish_closed", inputNames: ["place", "yr", "y1"], outputNames: ["y"],
-        source: """
+	private static let closedFinishKernel = MLXFast.metalKernel(
+		name: "qwen4_accel_front_finish_closed", inputNames: ["place", "yr", "y1"], outputNames: ["y"],
+		source: """
             const uint slot = threadgroup_position_in_grid.y, lane = thread_index_in_simdgroup;
             const uint col = (threadgroup_position_in_grid.z * 4u + simdgroup_index_in_threadgroup) * 32u + lane;
             const uint pl = place[slot], out = slot * 512u + col;
@@ -919,5 +928,5 @@ enum Qwen4ExpAccelFront {
             const bfloat v = a * sv;
             y[out] = v * b;
             """,
-        header: header, ensureRowContiguous: true)
+		header: header, ensureRowContiguous: true)
 }

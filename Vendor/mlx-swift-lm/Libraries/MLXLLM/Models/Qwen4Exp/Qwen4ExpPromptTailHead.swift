@@ -18,215 +18,215 @@ import MLXNN
 ///       `DARKBLOOM_QWEN4_PROMPT_TAIL_1ROW=0` (64-row tail),
 ///       `DARKBLOOM_QWEN4_PROMPT_TAIL_1ROW_COALESCED=0` (legacy 1-row scalar).
 enum Qwen4ExpPromptTailHead {
-    static let environmentKey = "DARKBLOOM_QWEN4_PROMPT_TAIL_HEAD"
+	static let environmentKey = "DARKBLOOM_QWEN4_PROMPT_TAIL_HEAD"
 
-    static let rows = 64
+	static let rows = 64
 
-    static let enabledInProcess: Bool = {
-        let raw = Qwen4ExpEnvironment.snapshot[environmentKey]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "no", "off"].contains(raw ?? "")
-    }()
+	static let enabledInProcess: Bool = {
+		let raw = Qwen4ExpEnvironment.snapshot[environmentKey]?
+			.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+		return !["0", "false", "no", "off"].contains(raw ?? "")
+	}()
 
-    static let oneRowEnabled: Bool = {
-        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PROMPT_TAIL_1ROW"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "no", "off"].contains(raw ?? "")
-    }()
+	static let oneRowEnabled: Bool = {
+		let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PROMPT_TAIL_1ROW"]?
+			.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+		return !["0", "false", "no", "off"].contains(raw ?? "")
+	}()
 
-    static let coalescedEnabled: Bool = {
-        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PROMPT_TAIL_1ROW_COALESCED"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "no", "off"].contains(raw ?? "")
-    }()
+	static let coalescedEnabled: Bool = {
+		let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PROMPT_TAIL_1ROW_COALESCED"]?
+			.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+		return !["0", "false", "no", "off"].contains(raw ?? "")
+	}()
 
-    /// Wave 9D low-GPR (`72 GPR`, `0 B` spill, `4 KiB` TGP `xs`) 2-`uint4` rolling-prefetch
-    /// 6-bit 1-row NAX LM head. `=0` off; `=force` forces `roll2-4sg`; `=8sg` forces `roll2-8sg`.
-    private static let roll2Override: String? = {
-        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PROMPT_TAIL_1ROW_ROLL2"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return (raw == nil || raw!.isEmpty) ? nil : raw
-    }()
+	/// Wave 9D low-GPR (`72 GPR`, `0 B` spill, `4 KiB` TGP `xs`) 2-`uint4` rolling-prefetch
+	/// 6-bit 1-row NAX LM head. `=0` off; `=force` forces `roll2-4sg`; `=8sg` forces `roll2-8sg`.
+	private static let roll2Override: String? = {
+		let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PROMPT_TAIL_1ROW_ROLL2"]?
+			.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+		return (raw == nil || raw!.isEmpty) ? nil : raw
+	}()
 
-    private struct Bank {
-        let sources: [MLXArray]
-        let identities: [UInt]
-        let stream: StreamOrDevice
-        let launch: MLXFast.MLXFastKernel.Launch
-    }
+	private struct Bank {
+		let sources: [MLXArray]
+		let identities: [UInt]
+		let stream: StreamOrDevice
+		let launch: MLXFast.MLXFastKernel.Launch
+	}
 
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var bank: Bank?
+	private static let lock = NSLock()
+	nonisolated(unsafe) private static var bank: Bank?
 
-    private static func identities(_ arrays: [MLXArray]) -> [UInt]? {
-        var ids: [UInt] = []
-        for array in arrays {
-            var id: UInt = 0
-            var canCache = false
-            guard _mlx_array_constant_cache_identity(&id, &canCache, array.ctx) == 0, canCache
-            else { return nil }
-            ids.append(id)
-        }
-        return ids
-    }
+	private static func identities(_ arrays: [MLXArray]) -> [UInt]? {
+		var ids: [UInt] = []
+		for array in arrays {
+			var id: UInt = 0
+			var canCache = false
+			guard _mlx_array_constant_cache_identity(&id, &canCache, array.ctx) == 0, canCache
+			else { return nil }
+			ids.append(id)
+		}
+		return ids
+	}
 
-    static func logits(
-        _ hidden: MLXArray, linear: QuantizedLinear? = nil, head: (MLXArray) -> MLXArray,
-        enabled: Bool = enabledInProcess
-    ) -> MLXArray {
-        guard enabled, hidden.ndim == 3, hidden.dim(1) > rows,
-            CBv2CertifiedTokenRequest.current == nil
-        else { return head(hidden) }
-        let length = hidden.dim(1)
-        if let linear, oneRowEnabled, hidden.dim(0) == 1, hidden.dtype == .bfloat16,
-            let biases = linear.biases, let active = lock.withLock({ bank }),
-            active.stream == .default,
-            identities([linear.weight, linear.scales, biases]) == active.identities,
-            let out = active.launch([
-                hidden[0..., (length - 1)..., 0...], linear.weight, linear.scales, biases,
-            ]).first
-        {
-            return out
-        }
-        let tail = hidden[0..., (length - rows)..., 0...]
-        let logits = head(tail)
-        return logits[0..., (rows - 1)..., 0...]
-    }
+	static func logits(
+		_ hidden: MLXArray, linear: QuantizedLinear? = nil, head: (MLXArray) -> MLXArray,
+		enabled: Bool = enabledInProcess
+	) -> MLXArray {
+		guard enabled, hidden.ndim == 3, hidden.dim(1) > rows,
+			CBv2CertifiedTokenRequest.current == nil
+		else { return head(hidden) }
+		let length = hidden.dim(1)
+		if let linear, oneRowEnabled, hidden.dim(0) == 1, hidden.dtype == .bfloat16,
+			let biases = linear.biases, let active = lock.withLock({ bank }),
+			active.stream == .default,
+			identities([linear.weight, linear.scales, biases]) == active.identities,
+			let out = active.launch([
+				hidden[0..., (length - 1)..., 0...], linear.weight, linear.scales, biases,
+			]).first
+		{
+			return out
+		}
+		let tail = hidden[0..., (length - rows)..., 0...]
+		let logits = head(tail)
+		return logits[0..., (rows - 1)..., 0...]
+	}
 
-    static func prepare(_ linear: Linear?) {
-        lock.withLock { bank = nil }
-        guard enabledInProcess, oneRowEnabled, Device.defaultDevice().deviceType == .gpu,
-            Qwen4ExpHCPrefillNax.available,
-            let head = linear as? QuantizedLinear,
-            ObjectIdentifier(type(of: head)) == ObjectIdentifier(QuantizedLinear.self),
-            head.mode == .affine, head.bits == 6, head.groupSize == 64,
-            head.bias == nil, head.globalScale == nil, let biases = head.biases,
-            head.weight.dtype == .uint32, head.weight.ndim == 2,
-            head.scales.dtype == .bfloat16, biases.dtype == .bfloat16,
-            head.scales.shape == biases.shape
-        else { return }
-        let n = head.weight.dim(0)
-        let k = (head.weight.dim(1) * 16) / 3
-        guard n >= 128, n % 128 == 0, k >= 64, k % 64 == 0,
-            head.weight.dim(1) == (k * 3) / 16,
-            head.scales.shape == [n, k / 64]
-        else { return }
+	static func prepare(_ linear: Linear?) {
+		lock.withLock { bank = nil }
+		guard enabledInProcess, oneRowEnabled, Device.defaultDevice().deviceType == .gpu,
+			Qwen4ExpHCPrefillNax.available,
+			let head = linear as? QuantizedLinear,
+			ObjectIdentifier(type(of: head)) == ObjectIdentifier(QuantizedLinear.self),
+			head.mode == .affine, head.bits == 6, head.groupSize == 64,
+			head.bias == nil, head.globalScale == nil, let biases = head.biases,
+			head.weight.dtype == .uint32, head.weight.ndim == 2,
+			head.scales.dtype == .bfloat16, biases.dtype == .bfloat16,
+			head.scales.shape == biases.shape
+		else { return }
+		let n = head.weight.dim(0)
+		let k = (head.weight.dim(1) * 16) / 3
+		guard n >= 128, n % 128 == 0, k >= 64, k % 64 == 0,
+			head.weight.dim(1) == (k * 3) / 16,
+			head.scales.shape == [n, k / 64]
+		else { return }
 
-        let sources = [head.weight, head.scales, biases].map { array -> MLXArray in
-            var copy = mlx_array_new()
-            mlx_array_set(&copy, array.ctx)
-            return MLXArray(copy)
-        }
-        guard let ids = identities(sources) else { return }
-        let stream = StreamOrDevice.default
+		let sources = [head.weight, head.scales, biases].map { array -> MLXArray in
+			var copy = mlx_array_new()
+			mlx_array_set(&copy, array.ctx)
+			return MLXArray(copy)
+		}
+		guard let ids = identities(sources) else { return }
+		let stream = StreamOrDevice.default
 
-        var selectedLabel = "kept 64-row"
-        var selectedVariant = "64-row"
-        let candidates: [(String, MLXFast.MLXFastKernel)] =
-            coalescedEnabled
-            ? [("coalesced", coalescedOneRowKernel), ("legacy", oneRowKernel)]
-            : [("legacy", oneRowKernel)]
-        var selected: Bank?
-        var cachedTails = [MLXArray]()
-        for (variant, kernel) in candidates {
-            let attempt: (Bank, [MLXArray])? = try? withError { error -> (Bank, [MLXArray])? in
-                let launch = kernel.prepare(
-                    template: [("T", DType.bfloat16), ("K", k), ("N", n)],
-                    grid: (32, 4, n / 128), threadGroup: (32, 4, 1),
-                    outputShapes: [[1, 1, n]], outputDTypes: [.bfloat16])
-                try error.check()
-                var tails = [MLXArray]()
-                for (i, scale) in [Float(0.5), 4, 0.01].enumerated() {
-                    let tail = (MLXRandom.normal(
-                        [1, rows, k], key: MLXRandom.key(UInt64(0x5054_4800 + i))) * scale)
-                        .asType(.bfloat16)
-                    let last = tail[0..., (rows - 1)..., 0...]
-                    let want = head(tail)[0..., (rows - 1)..., 0...]
-                    guard let got = launch([last, sources[0], sources[1], sources[2]]).first,
-                        got.shape == want.shape, got.dtype == want.dtype
-                    else { return nil }
-                    try error.check()
-                    let same = arrayEqual(got.view(dtype: .uint16), want.view(dtype: .uint16))
-                    try error.check()
-                    try checkedEval(same)
-                    guard same.item(Bool.self) else { return nil }
-                    tails.append(tail)
-                }
-                guard tails.count == 3 else { return nil }
-                let faster = try Qwen4ExpKernelChoice.preferAlternative(
-                    "prompt tail 1-row head (\(variant))", outputs: 1
-                ) { useOneRow, i in
-                    let tail = tails[i]
-                    if useOneRow {
-                        return launch([
-                            tail[0..., (rows - 1)..., 0...], sources[0], sources[1], sources[2],
-                        ])
-                    }
-                    return [head(tail)[0..., (rows - 1)..., 0...]]
-                }
-                try error.check()
-                guard faster else { return nil }
-                return (Bank(sources: sources, identities: ids, stream: stream, launch: launch), tails)
-            }
-            if let (b, ts) = attempt {
-                selected = b
-                cachedTails = ts
-                selectedVariant = variant
-                selectedLabel = "selected (\(variant))"
-                break
-            }
-        }
-        if roll2Override == nil || !["0", "false", "no", "off"].contains(roll2Override!) {
-            if cachedTails.count != 3 {
-                cachedTails = []
-                let scales: [Float] = [0.5, 4, 0.01]
-                for i in 0 ..< 3 {
-                    let t: MLXArray = (MLXRandom.normal([1, rows, k], key: MLXRandom.key(UInt64(0x5054_4800 + i))) * scales[i]).asType(.bfloat16)
-                    cachedTails.append(t)
-                }
-            }
-            let f8 = roll2Override == "8sg", forced = roll2Override == "force" || f8
-            let specs: [(String, Int)] = forced ? [(f8 ? "roll2-8sg" : "roll2-4sg", f8 ? 8 : 4)] : [("roll2-4sg", 4), ("roll2-8sg", 8)]
-            for (rname, nsg) in specs {
-                let won: Bank? = try? withError { error -> Bank? in
-                    let launch = roll2OneRowKernel.prepare(
-                        template: [("T", DType.bfloat16), ("K", k), ("N", n), ("NSG", nsg)],
-                        grid: (32, nsg, (n + nsg * 32 - 1) / (nsg * 32)), threadGroup: (32, nsg, 1),
-                        outputShapes: [[1, 1, n]], outputDTypes: [.bfloat16])
-                    try error.check()
-                    for tail in cachedTails {
-                        let last = tail[0..., (rows - 1)..., 0...], want = head(tail)[0..., (rows - 1)..., 0...]
-                        guard let got = launch([last, sources[0], sources[1], sources[2]]).first,
-                            got.shape == want.shape, got.dtype == want.dtype else { return nil }
-                        try error.check()
-                        let same = arrayEqual(got.view(dtype: .uint16), want.view(dtype: .uint16))
-                        try error.check(); try checkedEval(same)
-                        guard same.item(Bool.self) else { return nil }
-                    }
-                    if forced { return Bank(sources: sources, identities: ids, stream: stream, launch: launch) }
-                    let faster = try Qwen4ExpKernelChoice.preferAlternative(
-                        "prompt tail 1-row \(rname) vs \(selectedVariant)", outputs: 1, trials: 16, cutoff: 0.985
-                    ) { alt, i in
-                        let t = cachedTails[i], last = t[0..., (rows - 1)..., 0...]
-                        if alt { return launch([last, sources[0], sources[1], sources[2]]) }
-                        if let cur = selected { return cur.launch([last, sources[0], sources[1], sources[2]]) }
-                        return [head(t)[0..., (rows - 1)..., 0...]]
-                    }
-                    try error.check()
-                    return faster ? Bank(sources: sources, identities: ids, stream: stream, launch: launch) : nil
-                }
-                if let won {
-                    selected = won; selectedVariant = rname
-                    selectedLabel = "selected (\(rname)\(forced ? ", forced" : ""))"
-                }
-            }
-        }
-        lock.withLock { bank = selected }
-        let msg = "[qwen4-prompt-tail-1row] load-time self-check: \(selectedLabel)\n"
-        FileHandle.standardError.write(Data(msg.utf8))
-    }
+		var selectedLabel = "kept 64-row"
+		var selectedVariant = "64-row"
+		let candidates: [(String, MLXFast.MLXFastKernel)] =
+			coalescedEnabled
+			? [("coalesced", coalescedOneRowKernel), ("legacy", oneRowKernel)]
+			: [("legacy", oneRowKernel)]
+		var selected: Bank?
+		var cachedTails = [MLXArray]()
+		for (variant, kernel) in candidates {
+			let attempt: (Bank, [MLXArray])? = try? withError { error -> (Bank, [MLXArray])? in
+				let launch = kernel.prepare(
+					template: [("T", DType.bfloat16), ("K", k), ("N", n)],
+					grid: (32, 4, n / 128), threadGroup: (32, 4, 1),
+					outputShapes: [[1, 1, n]], outputDTypes: [.bfloat16])
+				try error.check()
+				var tails = [MLXArray]()
+				for (i, scale) in [Float(0.5), 4, 0.01].enumerated() {
+					let tail = (MLXRandom.normal(
+						[1, rows, k], key: MLXRandom.key(UInt64(0x5054_4800 + i))) * scale)
+						.asType(.bfloat16)
+					let last = tail[0..., (rows - 1)..., 0...]
+					let want = head(tail)[0..., (rows - 1)..., 0...]
+					guard let got = launch([last, sources[0], sources[1], sources[2]]).first,
+						got.shape == want.shape, got.dtype == want.dtype
+					else { return nil }
+					try error.check()
+					let same = arrayEqual(got.view(dtype: .uint16), want.view(dtype: .uint16))
+					try error.check()
+					try checkedEval(same)
+					guard same.item(Bool.self) else { return nil }
+					tails.append(tail)
+				}
+				guard tails.count == 3 else { return nil }
+				let faster = try Qwen4ExpKernelChoice.preferAlternative(
+					"prompt tail 1-row head (\(variant))", outputs: 1
+				) { useOneRow, i in
+					let tail = tails[i]
+					if useOneRow {
+						return launch([
+							tail[0..., (rows - 1)..., 0...], sources[0], sources[1], sources[2],
+						])
+					}
+					return [head(tail)[0..., (rows - 1)..., 0...]]
+				}
+				try error.check()
+				guard faster else { return nil }
+				return (Bank(sources: sources, identities: ids, stream: stream, launch: launch), tails)
+			}
+			if let (b, ts) = attempt {
+				selected = b
+				cachedTails = ts
+				selectedVariant = variant
+				selectedLabel = "selected (\(variant))"
+				break
+			}
+		}
+		if roll2Override == nil || !["0", "false", "no", "off"].contains(roll2Override!) {
+			if cachedTails.count != 3 {
+				cachedTails = []
+				let scales: [Float] = [0.5, 4, 0.01]
+				for i in 0 ..< 3 {
+					let t: MLXArray = (MLXRandom.normal([1, rows, k], key: MLXRandom.key(UInt64(0x5054_4800 + i))) * scales[i]).asType(.bfloat16)
+					cachedTails.append(t)
+				}
+			}
+			let f8 = roll2Override == "8sg", forced = roll2Override == "force" || f8
+			let specs: [(String, Int)] = forced ? [(f8 ? "roll2-8sg" : "roll2-4sg", f8 ? 8 : 4)] : [("roll2-4sg", 4), ("roll2-8sg", 8)]
+			for (rname, nsg) in specs {
+				let won: Bank? = try? withError { error -> Bank? in
+					let launch = roll2OneRowKernel.prepare(
+						template: [("T", DType.bfloat16), ("K", k), ("N", n), ("NSG", nsg)],
+						grid: (32, nsg, (n + nsg * 32 - 1) / (nsg * 32)), threadGroup: (32, nsg, 1),
+						outputShapes: [[1, 1, n]], outputDTypes: [.bfloat16])
+					try error.check()
+					for tail in cachedTails {
+						let last = tail[0..., (rows - 1)..., 0...], want = head(tail)[0..., (rows - 1)..., 0...]
+						guard let got = launch([last, sources[0], sources[1], sources[2]]).first,
+							got.shape == want.shape, got.dtype == want.dtype else { return nil }
+						try error.check()
+						let same = arrayEqual(got.view(dtype: .uint16), want.view(dtype: .uint16))
+						try error.check(); try checkedEval(same)
+						guard same.item(Bool.self) else { return nil }
+					}
+					if forced { return Bank(sources: sources, identities: ids, stream: stream, launch: launch) }
+					let faster = try Qwen4ExpKernelChoice.preferAlternative(
+						"prompt tail 1-row \(rname) vs \(selectedVariant)", outputs: 1, trials: 16, cutoff: 0.985
+					) { alt, i in
+						let t = cachedTails[i], last = t[0..., (rows - 1)..., 0...]
+						if alt { return launch([last, sources[0], sources[1], sources[2]]) }
+						if let cur = selected { return cur.launch([last, sources[0], sources[1], sources[2]]) }
+						return [head(t)[0..., (rows - 1)..., 0...]]
+					}
+					try error.check()
+					return faster ? Bank(sources: sources, identities: ids, stream: stream, launch: launch) : nil
+				}
+				if let won {
+					selected = won; selectedVariant = rname
+					selectedLabel = "selected (\(rname)\(forced ? ", forced" : ""))"
+				}
+			}
+		}
+		lock.withLock { bank = selected }
+		let msg = "[qwen4-prompt-tail-1row] load-time self-check: \(selectedLabel)\n"
+		FileHandle.standardError.write(Data(msg.utf8))
+	}
 
-    private static let transposeHeader = #"""
+	private static let transposeHeader = #"""
 METAL_FUNC uint4 qwen4_transpose_p24(uint4 p, uint lane) {
   const bool high = (lane & 8u) != 0, odd = (lane & 1u) != 0;
   const uint a0 = simd_shuffle_xor(high ? p.x : p.z, ushort(8));
@@ -240,13 +240,13 @@ METAL_FUNC uint4 qwen4_transpose_p24(uint4 p, uint lane) {
 
 """#
 
-    /// Persistent-acc 2-`uint4` rolling-prefetch 6-bit 1-row NAX LM head:
-    /// `72 GPR` (`-20 GPR` vs `coalesced`), `0 B` spill, `4,096 B` TGP `xs`, direct 1-row store.
-    private static let roll2OneRowKernel = MLXFast.metalKernel(
-        name: "qwen4_prompt_tail_head_nax_6bit_roll2",
-        inputNames: ["x", "w", "scales", "biases"],
-        outputNames: ["y"],
-        source: #"""
+	/// Persistent-acc 2-`uint4` rolling-prefetch 6-bit 1-row NAX LM head:
+	/// `72 GPR` (`-20 GPR` vs `coalesced`), `0 B` spill, `4,096 B` TGP `xs`, direct 1-row store.
+	private static let roll2OneRowKernel = MLXFast.metalKernel(
+		name: "qwen4_prompt_tail_head_nax_6bit_roll2",
+		inputNames: ["x", "w", "scales", "biases"],
+		outputNames: ["y"],
+		source: #"""
 threadgroup T xs[K];
 const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
 const uint tid = sg * 32u + lane;
@@ -309,15 +309,15 @@ if (sc.y == 0) {
   *(device vec<T, 4>*)(y + col + 16 + sc.x) = o1;
 }
 """#,
-        header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n"
-            + transposeHeader,
-        ensureRowContiguous: true, mathMode: .safe)
+		header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n"
+			+ transposeHeader,
+		ensureRowContiguous: true, mathMode: .safe)
 
-    private static let coalescedOneRowKernel = MLXFast.metalKernel(
-        name: "qwen4_prompt_tail_head_nax_6bit_coalesced",
-        inputNames: ["x", "w", "scales", "biases"],
-        outputNames: ["y"],
-        source: #"""
+	private static let coalescedOneRowKernel = MLXFast.metalKernel(
+		name: "qwen4_prompt_tail_head_nax_6bit_coalesced",
+		inputNames: ["x", "w", "scales", "biases"],
+		outputNames: ["y"],
+		source: #"""
 typedef typename BaseNAXFrag::template dtype_frag_t<T> frag_t;
 const int col = (int(threadgroup_position_in_grid.z) * 4 + int(simdgroup_index_in_threadgroup)) * 32;
 if (col >= N) return;
@@ -369,83 +369,83 @@ STEEL_PRAGMA_NO_UNROLL for (int g = 0; g < k_groups; g++) {
 }
 D.store_safe(y + col, N, short2(32, 1));
 """#,
-        header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n"
-            + transposeHeader,
-        ensureRowContiguous: true)
+		header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n"
+			+ transposeHeader,
+		ensureRowContiguous: true)
 
-    private static let oneRowKernel = MLXFast.metalKernel(
-        name: "qwen4_prompt_tail_head_nax_6bit",
-        inputNames: ["x", "w", "scales", "biases"],
-        outputNames: ["y"],
-        source: #"""
-typedef typename BaseNAXFrag::template dtype_frag_t<T> frag_t;
-const int col =
-    (int(threadgroup_position_in_grid.z) * 4 + int(simdgroup_index_in_threadgroup)) * 32;
-if (col >= N) { return; }
-const short2 sc = BaseNAXFrag::get_coord();
-const int k_words = (K * 3) / 16;
-const int k_groups = K / 64;
-const device uint* wp[2][2];
-STEEL_PRAGMA_UNROLL
-for (short b = 0; b < 2; b++) {
-  STEEL_PRAGMA_UNROLL
-  for (short h = 0; h < 2; h++) {
-    const int wr = col + int(b) * 16 + int(sc.y) + int(h) * 8;
-    wp[b][h] = w + size_t(wr) * size_t(k_words);
-  }
-}
-NAXTile<float, 1, 2> D;
-D.clear();
-for (int g = 0; g < k_groups; g++) {
-  float sv[2][2];
-  float bv[2][2];
-  STEEL_PRAGMA_UNROLL
-  for (short b = 0; b < 2; b++) {
-    STEEL_PRAGMA_UNROLL
-    for (short h = 0; h < 2; h++) {
-      const int wr = col + int(b) * 16 + int(sc.y) + int(h) * 8;
-      const size_t go = size_t(wr) * size_t(k_groups) + size_t(g);
-      sv[b][h] = float(scales[go]);
-      bv[b][h] = float(biases[go]);
-    }
-  }
-  STEEL_PRAGMA_UNROLL
-  for (short s_kk = 0; s_kk < 4; s_kk++) {
-    const vec<T, 4> ax = *(const device vec<T, 4>*)(x + g * 64 + int(s_kk) * 16 + sc.x);
-    frag_t A;
-    STEEL_PRAGMA_UNROLL
-    for (short c = 0; c < 4; c++) {
-      A[c] = ax[c];
-      A[4 + c] = ax[c];
-    }
-    const uint q4_idx = uint(s_kk) * 4u + uint(int(sc.x) >> 2);
-    const uint bit_off = (uint(g) * 48u + q4_idx * 3u) * 8u;
-    const uint widx = bit_off >> 5;
-    const uint bshift = bit_off & 31u;
-    frag_t B[2];
-    STEEL_PRAGMA_UNROLL
-    for (short b = 0; b < 2; b++) {
-      STEEL_PRAGMA_UNROLL
-      for (short h = 0; h < 2; h++) {
-        const device uint* p = wp[b][h];
-        const uint p24 = bshift <= 8u
-            ? (p[widx] >> bshift)
-            : ((p[widx] >> bshift) | (p[widx + 1u] << (32u - bshift)));
-        const float scf = sv[b][h];
-        const float bif = bv[b][h];
-        B[b][h * 4 + 0] = static_cast<T>(scf * float(p24 & 0x3fu) + bif);
-        B[b][h * 4 + 1] = static_cast<T>(scf * float((p24 >> 6) & 0x3fu) + bif);
-        B[b][h * 4 + 2] = static_cast<T>(scf * float((p24 >> 12) & 0x3fu) + bif);
-        B[b][h * 4 + 3] = static_cast<T>(scf * float((p24 >> 18) & 0x3fu) + bif);
-      }
-    }
-    BaseNAXFrag::mma(
-        D.frag_at(0, 0), D.frag_at(0, 1), A, metal::bool_constant<false>{},
-        B[0], B[1], metal::bool_constant<true>{});
-  }
-}
-D.store_safe(y + col, N, short2(32, 1));
-"""#,
-        header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n",
-        ensureRowContiguous: true)
+	private static let oneRowKernel = MLXFast.metalKernel(
+		name: "qwen4_prompt_tail_head_nax_6bit",
+		inputNames: ["x", "w", "scales", "biases"],
+		outputNames: ["y"],
+		source: #"""
+            typedef typename BaseNAXFrag::template dtype_frag_t<T> frag_t;
+            const int col =
+                (int(threadgroup_position_in_grid.z) * 4 + int(simdgroup_index_in_threadgroup)) * 32;
+            if (col >= N) { return; }
+            const short2 sc = BaseNAXFrag::get_coord();
+            const int k_words = (K * 3) / 16;
+            const int k_groups = K / 64;
+            const device uint* wp[2][2];
+            STEEL_PRAGMA_UNROLL
+            for (short b = 0; b < 2; b++) {
+              STEEL_PRAGMA_UNROLL
+              for (short h = 0; h < 2; h++) {
+                const int wr = col + int(b) * 16 + int(sc.y) + int(h) * 8;
+                wp[b][h] = w + size_t(wr) * size_t(k_words);
+              }
+            }
+            NAXTile<float, 1, 2> D;
+            D.clear();
+            for (int g = 0; g < k_groups; g++) {
+              float sv[2][2];
+              float bv[2][2];
+              STEEL_PRAGMA_UNROLL
+              for (short b = 0; b < 2; b++) {
+                STEEL_PRAGMA_UNROLL
+                for (short h = 0; h < 2; h++) {
+                  const int wr = col + int(b) * 16 + int(sc.y) + int(h) * 8;
+                  const size_t go = size_t(wr) * size_t(k_groups) + size_t(g);
+                  sv[b][h] = float(scales[go]);
+                  bv[b][h] = float(biases[go]);
+                }
+              }
+              STEEL_PRAGMA_UNROLL
+              for (short s_kk = 0; s_kk < 4; s_kk++) {
+                const vec<T, 4> ax = *(const device vec<T, 4>*)(x + g * 64 + int(s_kk) * 16 + sc.x);
+                frag_t A;
+                STEEL_PRAGMA_UNROLL
+                for (short c = 0; c < 4; c++) {
+                  A[c] = ax[c];
+                  A[4 + c] = ax[c];
+                }
+                const uint q4_idx = uint(s_kk) * 4u + uint(int(sc.x) >> 2);
+                const uint bit_off = (uint(g) * 48u + q4_idx * 3u) * 8u;
+                const uint widx = bit_off >> 5;
+                const uint bshift = bit_off & 31u;
+                frag_t B[2];
+                STEEL_PRAGMA_UNROLL
+                for (short b = 0; b < 2; b++) {
+                  STEEL_PRAGMA_UNROLL
+                  for (short h = 0; h < 2; h++) {
+                    const device uint* p = wp[b][h];
+                    const uint p24 = bshift <= 8u
+                        ? (p[widx] >> bshift)
+                        : ((p[widx] >> bshift) | (p[widx + 1u] << (32u - bshift)));
+                    const float scf = sv[b][h];
+                    const float bif = bv[b][h];
+                    B[b][h * 4 + 0] = static_cast<T>(scf * float(p24 & 0x3fu) + bif);
+                    B[b][h * 4 + 1] = static_cast<T>(scf * float((p24 >> 6) & 0x3fu) + bif);
+                    B[b][h * 4 + 2] = static_cast<T>(scf * float((p24 >> 12) & 0x3fu) + bif);
+                    B[b][h * 4 + 3] = static_cast<T>(scf * float((p24 >> 18) & 0x3fu) + bif);
+                  }
+                }
+                BaseNAXFrag::mma(
+                    D.frag_at(0, 0), D.frag_at(0, 1), A, metal::bool_constant<false>{},
+                    B[0], B[1], metal::bool_constant<true>{});
+              }
+            }
+            D.store_safe(y + col, N, short2(32, 1));
+            """#,
+		header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n",
+		ensureRowContiguous: true)
 }

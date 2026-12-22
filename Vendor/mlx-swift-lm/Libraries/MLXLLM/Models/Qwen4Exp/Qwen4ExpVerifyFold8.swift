@@ -91,7 +91,6 @@ enum Qwen4ExpVerifyFold8 {
 	static func projectPair(
 		_ x: MLXArray, _ first: Linear, _ second: Linear
 	) -> (MLXArray, MLXArray)? {
-		if let wide = Qwen4ExpSettledQ8.pair(x, first, second) { return wide }
 		guard isEnabled,
 			Qwen4ExpDecodeProfile.dumpDirectory == nil,
 			Device.defaultDevice().deviceType == .gpu,
@@ -416,150 +415,150 @@ enum Qwen4ExpVerifyFold8 {
 	}()
 
 	private static let closingReduction: String = useLaneSums
-        ? """
-{
-    constexpr int NV = TC * ROWS;
-    static_assert(NV <= 32, "lane sums: at most 32 values");
-    constexpr int NA0 = NV < 16 ? NV : 16;
-    constexpr int NP = NA0 <= 2 ? 2 : (NA0 <= 4 ? 4 : (NA0 <= 8 ? 8 : 16));
-    constexpr int NR = NV > 16 ? NV - 16 : 0;
-    constexpr int NQ = NR <= 2 ? 2 : (NR <= 4 ? 4 : (NR <= 8 ? 8 : 16));
-    float flat[NP];
-    _Pragma("clang loop unroll(full)")
-    for (int i = 0; i < NP; ++i) {
-        flat[i] = i < NA0 ? result[i / ROWS][i % ROWS] : 0.0f;
-    }
-    const float value = qwen4_lane_sum<NP>(flat, lane);
-    if (lane < uint(NA0)) {
-        const uint t = lane / uint(ROWS);
-        const uint r = lane % uint(ROWS);
-        if (base + r >= start) {
-            y[ulong(t) * ulong(n_size) + ulong(base + r)] = T(value);
-        }
-    }
-    // Values 16 and up (more than 16 per SIMD group): a second
-    // closing sum, again simd_sum's bits for each value.
-    if (NR > 0) {
-        float rest[NQ];
-        _Pragma("clang loop unroll(full)")
-        for (int i = 0; i < NQ; ++i) {
-            rest[i] = i < NR ? result[(16 + i) / ROWS][(16 + i) % ROWS] : 0.0f;
-        }
-        const float tail = qwen4_lane_sum<NQ>(rest, lane);
-        if (lane < uint(NR)) {
-            const uint t = (16u + lane) / uint(ROWS);
-            const uint r = (16u + lane) % uint(ROWS);
-            if (base + r >= start) {
-                y[ulong(t) * ulong(n_size) + ulong(base + r)] = T(tail);
-            }
-        }
-    }
-}
-"""
-        : """
-_Pragma("clang loop unroll(full)")
-for (int t = 0; t < TC; ++t) {
-    _Pragma("clang loop unroll(full)")
-    for (int r = 0; r < ROWS; ++r) {
-        const float value = simd_sum(result[t][r]);
-        if (lane == 0u && base + uint(r) >= start) {
-            y[ulong(t) * ulong(n_size) + ulong(base + uint(r))] = T(value);
-        }
-    }
-}
-"""
-
-    private static let kernelHeader = """
-using namespace metal;
-\(useLaneSums ? Qwen4ExpLaneSums.header : "")
-template <typename T, int TC, int ROWS>
-inline void vf8_project_bank(
-    const device T* x,
-    const device uint* w,
-    const device T* scales,
-    const device T* biases,
-    device T* y,
-    uint n_size,
-    uint n_tile,
-    uint sg,
-    uint lane) {
-    static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2,
-                  "packed loads need only scalar alignment");
-    const uint start = (n_tile * 2u + sg) * uint(ROWS);
-    const uint base = min(start, n_size - uint(ROWS));
-    uint factors[ROWS];
-    _Pragma("clang loop unroll(full)")
-    for (int r = 0; r < ROWS; ++r) {
-        const uint gi = (base + uint(r)) * 32u + lane;
-        factors[r] = as_type<uint>(ushort2(
-            as_type<ushort>(scales[gi]), as_type<ushort>(biases[gi])));
-    }
-    float result[TC][ROWS] = {};
-    for (uint step = 0u; step < 8u; ++step) {
-        const uint col = step * 256u + lane * 8u;
-        const ushort owner = ushort(step * 4u + (lane >> 3));
-        uint2 pw[ROWS];
-        _Pragma("clang loop unroll(full)")
-        for (int r = 0; r < ROWS; ++r) {
-            const uint wi = (base + uint(r)) * 512u + (col >> 2);
-            pw[r] = uint2(*(const device packed_uint2*)(w + wi));
-        }
-        half4 bytes[ROWS][2];
-        float s[ROWS], b[ROWS];
-        _Pragma("clang loop unroll(full)")
-        for (int r = 0; r < ROWS; ++r) {
-            const half4 ev = as_type<half4>((pw[r] & 0x00ff00ffu) | 0x64006400u) - half(1024);
-            const half4 od = as_type<half4>(((pw[r] >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
-            bytes[r][0] = half4(ev.x, od.x, ev.y, od.y);
-            bytes[r][1] = half4(ev.z, od.z, ev.w, od.w);
-            const ushort2 sb = as_type<ushort2>(simd_shuffle(factors[r], owner));
-            s[r] = float(as_type<T>(sb.x));
-            b[r] = float(as_type<T>(sb.y));
-        }
-        _Pragma("clang loop unroll(full)")
-        for (int t = 0; t < TC; ++t) {
-            const device packed_ushort4* a =
-                (const device packed_ushort4*)(x + ulong(t) * 2048ul + col);
-            float sum = 0.0f;
-            float dots[ROWS] = {};
-            _Pragma("clang loop unroll(full)")
-            for (int h = 0; h < 2; ++h) {
-                const float4 v = float4(as_type<vec<T, 4>>(ushort4(a[h])));
+		? """
+            {
+                constexpr int NV = TC * ROWS;
+                static_assert(NV <= 32, "lane sums: at most 32 values");
+                constexpr int NA0 = NV < 16 ? NV : 16;
+                constexpr int NP = NA0 <= 2 ? 2 : (NA0 <= 4 ? 4 : (NA0 <= 8 ? 8 : 16));
+                constexpr int NR = NV > 16 ? NV - 16 : 0;
+                constexpr int NQ = NR <= 2 ? 2 : (NR <= 4 ? 4 : (NR <= 8 ? 8 : 16));
+                float flat[NP];
                 _Pragma("clang loop unroll(full)")
-                for (int j = 0; j < 4; ++j) {
-                    sum += v[j];
+                for (int i = 0; i < NP; ++i) {
+                    flat[i] = i < NA0 ? result[i / ROWS][i % ROWS] : 0.0f;
+                }
+                const float value = qwen4_lane_sum<NP>(flat, lane);
+                if (lane < uint(NA0)) {
+                    const uint t = lane / uint(ROWS);
+                    const uint r = lane % uint(ROWS);
+                    if (base + r >= start) {
+                        y[ulong(t) * ulong(n_size) + ulong(base + r)] = T(value);
+                    }
+                }
+                // Values 16 and up (more than 16 per SIMD group): a second
+                // closing sum, again simd_sum's bits for each value.
+                if (NR > 0) {
+                    float rest[NQ];
                     _Pragma("clang loop unroll(full)")
-                    for (int r = 0; r < ROWS; ++r) {
-                        dots[r] += v[j] * float(bytes[r][h][j]);
+                    for (int i = 0; i < NQ; ++i) {
+                        rest[i] = i < NR ? result[(16 + i) / ROWS][(16 + i) % ROWS] : 0.0f;
+                    }
+                    const float tail = qwen4_lane_sum<NQ>(rest, lane);
+                    if (lane < uint(NR)) {
+                        const uint t = (16u + lane) / uint(ROWS);
+                        const uint r = (16u + lane) % uint(ROWS);
+                        if (base + r >= start) {
+                            y[ulong(t) * ulong(n_size) + ulong(base + r)] = T(tail);
+                        }
                     }
                 }
             }
+            """
+		: """
+            _Pragma("clang loop unroll(full)")
+            for (int t = 0; t < TC; ++t) {
+                _Pragma("clang loop unroll(full)")
+                for (int r = 0; r < ROWS; ++r) {
+                    const float value = simd_sum(result[t][r]);
+                    if (lane == 0u && base + uint(r) >= start) {
+                        y[ulong(t) * ulong(n_size) + ulong(base + uint(r))] = T(value);
+                    }
+                }
+            }
+            """
+
+	private static let kernelHeader = """
+        using namespace metal;
+        \(useLaneSums ? Qwen4ExpLaneSums.header : "")
+        template <typename T, int TC, int ROWS>
+        inline void vf8_project_bank(
+            const device T* x,
+            const device uint* w,
+            const device T* scales,
+            const device T* biases,
+            device T* y,
+            uint n_size,
+            uint n_tile,
+            uint sg,
+            uint lane) {
+            static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2,
+                          "packed loads need only scalar alignment");
+            const uint start = (n_tile * 2u + sg) * uint(ROWS);
+            const uint base = min(start, n_size - uint(ROWS));
+            uint factors[ROWS];
             _Pragma("clang loop unroll(full)")
             for (int r = 0; r < ROWS; ++r) {
-                const float term = s[r] * dots[r] + sum * b[r];
-                result[t][r] += term;
+                const uint gi = (base + uint(r)) * 32u + lane;
+                factors[r] = as_type<uint>(ushort2(
+                    as_type<ushort>(scales[gi]), as_type<ushort>(biases[gi])));
             }
+            float result[TC][ROWS] = {};
+            for (uint step = 0u; step < 8u; ++step) {
+                const uint col = step * 256u + lane * 8u;
+                const ushort owner = ushort(step * 4u + (lane >> 3));
+                uint2 pw[ROWS];
+                _Pragma("clang loop unroll(full)")
+                for (int r = 0; r < ROWS; ++r) {
+                    const uint wi = (base + uint(r)) * 512u + (col >> 2);
+                    pw[r] = uint2(*(const device packed_uint2*)(w + wi));
+                }
+                half4 bytes[ROWS][2];
+                float s[ROWS], b[ROWS];
+                _Pragma("clang loop unroll(full)")
+                for (int r = 0; r < ROWS; ++r) {
+                    const half4 ev = as_type<half4>((pw[r] & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                    const half4 od = as_type<half4>(((pw[r] >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                    bytes[r][0] = half4(ev.x, od.x, ev.y, od.y);
+                    bytes[r][1] = half4(ev.z, od.z, ev.w, od.w);
+                    const ushort2 sb = as_type<ushort2>(simd_shuffle(factors[r], owner));
+                    s[r] = float(as_type<T>(sb.x));
+                    b[r] = float(as_type<T>(sb.y));
+                }
+                _Pragma("clang loop unroll(full)")
+                for (int t = 0; t < TC; ++t) {
+                    const device packed_ushort4* a =
+                        (const device packed_ushort4*)(x + ulong(t) * 2048ul + col);
+                    float sum = 0.0f;
+                    float dots[ROWS] = {};
+                    _Pragma("clang loop unroll(full)")
+                    for (int h = 0; h < 2; ++h) {
+                        const float4 v = float4(as_type<vec<T, 4>>(ushort4(a[h])));
+                        _Pragma("clang loop unroll(full)")
+                        for (int j = 0; j < 4; ++j) {
+                            sum += v[j];
+                            _Pragma("clang loop unroll(full)")
+                            for (int r = 0; r < ROWS; ++r) {
+                                dots[r] += v[j] * float(bytes[r][h][j]);
+                            }
+                        }
+                    }
+                    _Pragma("clang loop unroll(full)")
+                    for (int r = 0; r < ROWS; ++r) {
+                        const float term = s[r] * dots[r] + sum * b[r];
+                        result[t][r] += term;
+                    }
+                }
+            }
+            \(closingReduction)
         }
-    }
-    \(closingReduction)
-}
-"""
+        """
 
 	private static let pairKernel = MLXFast.metalKernel(
 		name: "qwen4_verify_fold8_pair",
 		inputNames: ["x", "w0", "scales0", "biases0", "w1", "scales1", "biases1", "meta"],
 		outputNames: ["y0", "y1"],
-        source: """
-const uint z = threadgroup_position_in_grid.z;
-const uint sg = simdgroup_index_in_threadgroup;
-const uint lane = thread_index_in_simdgroup;
-const uint t1 = meta[2];
-if (z < t1) {
-    vf8_project_bank<T, TC, ROWS>(x, w0, scales0, biases0, y0, meta[0], z, sg, lane);
-} else {
-    vf8_project_bank<T, TC, ROWS>(x, w1, scales1, biases1, y1, meta[1], z - t1, sg, lane);
-}
-""",
+		source: """
+            const uint z = threadgroup_position_in_grid.z;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint lane = thread_index_in_simdgroup;
+            const uint t1 = meta[2];
+            if (z < t1) {
+                vf8_project_bank<T, TC, ROWS>(x, w0, scales0, biases0, y0, meta[0], z, sg, lane);
+            } else {
+                vf8_project_bank<T, TC, ROWS>(x, w1, scales1, biases1, y1, meta[1], z - t1, sg, lane);
+            }
+            """,
 		header: kernelHeader,
 		ensureRowContiguous: true)
 
@@ -570,21 +569,21 @@ if (z < t1) {
 			"w2", "scales2", "biases2", "w3", "scales3", "biases3", "meta",
 		],
 		outputNames: ["y0", "y1", "y2", "y3"],
-        source: """
-const uint z = threadgroup_position_in_grid.z;
-const uint sg = simdgroup_index_in_threadgroup;
-const uint lane = thread_index_in_simdgroup;
-const uint t1 = meta[4], t2 = meta[5], t3 = meta[6];
-if (z < t1) {
-    vf8_project_bank<T, TC, ROWS>(x, w0, scales0, biases0, y0, meta[0], z, sg, lane);
-} else if (z < t2) {
-    vf8_project_bank<T, TC, ROWS>(x, w1, scales1, biases1, y1, meta[1], z - t1, sg, lane);
-} else if (z < t3) {
-    vf8_project_bank<T, TC, ROWS>(x, w2, scales2, biases2, y2, meta[2], z - t2, sg, lane);
-} else {
-    vf8_project_bank<T, TC, ROWS>(x, w3, scales3, biases3, y3, meta[3], z - t3, sg, lane);
-}
-""",
+		source: """
+            const uint z = threadgroup_position_in_grid.z;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint lane = thread_index_in_simdgroup;
+            const uint t1 = meta[4], t2 = meta[5], t3 = meta[6];
+            if (z < t1) {
+                vf8_project_bank<T, TC, ROWS>(x, w0, scales0, biases0, y0, meta[0], z, sg, lane);
+            } else if (z < t2) {
+                vf8_project_bank<T, TC, ROWS>(x, w1, scales1, biases1, y1, meta[1], z - t1, sg, lane);
+            } else if (z < t3) {
+                vf8_project_bank<T, TC, ROWS>(x, w2, scales2, biases2, y2, meta[2], z - t2, sg, lane);
+            } else {
+                vf8_project_bank<T, TC, ROWS>(x, w3, scales3, biases3, y3, meta[3], z - t3, sg, lane);
+            }
+            """,
 		header: kernelHeader,
 		ensureRowContiguous: true)
 }
