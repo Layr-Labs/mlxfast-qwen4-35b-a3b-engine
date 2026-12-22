@@ -35,9 +35,12 @@ enum Qwen4ExpSettledGateUp {
 	/// The units round to nearest, in this product's shape too.
 	static let nearest = Qwen4ExpAccelQ8.nearest32 && Qwen4ExpAccelQ8.checkNearest(16, 16, 32)
 	static let nearest24 = nearest && Qwen4ExpAccelQ8.checkNearest(24, 16, 32)
+	static let nearest32 = Qwen4ExpAccelQ8.nearest32 && Qwen4ExpAccelQ8.checkNearest(32, 16, 32)
+	static let tileRaceEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_GATE_UP_TILES")
 
 	struct Plan {
 		let w: Int
+		let label: String
 		fileprivate let rows: Launch, product: Launch
 		fileprivate let tables: Table
 
@@ -67,23 +70,25 @@ enum Qwen4ExpSettledGateUp {
 	}
 
 	/// `tile`: its rows.
-	static func makePlan(w: Int, tables: Table, tile: Int = 16, steps: Int = Qwen4ExpSettledQ8.roundingSteps()) -> Plan? {
-		guard w % 8 == 0, tile == 16 || tile == 24, let base = Qwen4ExpExpertFront.wideGroupedHeader() else { return nil }
+	static func makePlan(w: Int, tables: Table, tile: Int = 16, even: Bool = false, steps: Int = Qwen4ExpSettledQ8.roundingSteps()) -> Plan? {
+		guard w % 8 == 0, [16, 24, 32].contains(tile), let base = Qwen4ExpExpertFront.wideGroupedHeader() else { return nil }
 		let across = (w + tile - 1) / tile, padded = across * tile, packs = Qwen4ExpAffineQMV.packsPerThread(inputDim: k, outputDim: 1, bits: 8)
+		let tag = "t\(tile)" + (even ? "_even" : "")
 		return Plan(
 			w: w,
+			label: tag,
 			rows: MLXFast.metalKernel(
-				name: "qwen4_settled_gate_up_rows", inputNames: ["x"], outputNames: ["xp", "gx", "lim", "sp", "wild"], source: rowsSource,
+				name: "qwen4_settled_gate_up_rows_\(tile)", inputNames: ["x"], outputNames: ["xp", "gx", "lim", "sp", "wild"], source: rowsSource,
 				header: "using namespace metal;\n", ensureRowContiguous: true
 			).prepare(
 				template: [("K", k), ("W", w), ("R", tile), ("STEPS", steps)], grid: (k / 8, padded, 1), threadGroup: (k / 8, 1, 1),
 				outputShapes: [[padded * k], [padded * 32], [padded * 128], [padded * 256], [padded * 8]],
 				outputDTypes: [.bfloat16, .float32, .bfloat16, .float32, .uint8]),
 			product: MLXFast.metalKernel(
-				name: "qwen4_settled_gate_up_whole",
+				name: "qwen4_settled_gate_up_whole_\(tag)",
 				inputNames: ["xp0", "gx0", "lim0", "cs", "co", "caps", "sp0", "wild0", "x", "w_l", "s_l", "b_l"], outputNames: ["act", "yl"],
 				source: productSource,
-				header: base + "\n#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+				header: base + "\n#define EVEN \(even ? 1 : 0)\n#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
 					+ "using namespace metal;\nusing namespace mpp::tensor_ops;\n",
 				ensureRowContiguous: true
 			).prepare(
@@ -147,8 +152,8 @@ enum Qwen4ExpSettledGateUp {
 
 	/// The plan of one width if every layer gives the bits of the present pair on every kind of input; nil otherwise.
 	/// `fronts`: each layer's front inputs without `x`: gate, up and gate logit, weight, scales and biases of each.
-	static func plan(w: Int, fronts: [[MLXArray]], tables: Table, tile: Int = 16, present: ([MLXArray]) -> [MLXArray]?) throws -> Plan? {
-		guard let plan = makePlan(w: w, tables: tables, tile: tile) else { return nil }
+	static func plan(w: Int, fronts: [[MLXArray]], tables: Table, tile: Int = 16, even: Bool = false, present: ([MLXArray]) -> [MLXArray]?) throws -> Plan? {
+		guard let plan = makePlan(w: w, tables: tables, tile: tile, even: even) else { return nil }
 		let kinds = probes(w: w, k: k)
 		try checkedEval(kinds)
 		for bank in fronts {
@@ -389,21 +394,47 @@ for (uint i = 0; i < G / 4u; ++i) {
   }
 }
 // The first SIMD group adds the nodes as the engine does and marks the open outputs: bit 16 m + n of the tile.
+#if EVEN
+threadgroup float4 value[3 * C * 32];
+threadgroup bfloat4 size[3 * C * 32];
+#else
 threadgroup float4 value[4 * C * 32], size[4 * C * 32];
+#endif
 threadgroup uint marked[Words];
 threadgroup bfloat4 formed[4 * uint(W)];
+#if EVEN
+if (p != 0u) {
+  EACH {
+    const uint slot = ((p - 1u) * C + c) * 32u + lane;
+    value[slot] = tot[c];
+    const uint4 u = as_type<uint4>(run[c]);
+    size[slot] = bfloat4(
+      as_type<bfloat>(ushort((u.x + 0xffffu) >> 16)),
+      as_type<bfloat>(ushort((u.y + 0xffffu) >> 16)),
+      as_type<bfloat>(ushort((u.z + 0xffffu) >> 16)),
+      as_type<bfloat>(ushort((u.w + 0xffffu) >> 16)));
+  }
+}
+#else
 EACH {
   value[(p * C + c) * 32u + lane] = tot[c];
   size[(p * C + c) * 32u + lane] = run[c];
 }
+#endif
 threadgroup_barrier(mem_flags::mem_threadgroup);
 if (p == 0u) {
   uint bits[Words];
   ALL for (uint j = 0; j < Words; ++j) bits[j] = 0u;
   EACH {
+    #if EVEN
+    #define NODE(of, q) of[(((q) - 1u) * C + c) * 32u + lane]
+    const float4 l = tot[c] + NODE(value, 1u), h = NODE(value, 2u) + NODE(value, 3u), v = l + h;
+    const float4 all = run[c] + float4(NODE(size, 1u)) + float4(NODE(size, 2u)) + float4(NODE(size, 3u)) + 2.0f * (fabs(l) + fabs(h));
+    #else
     #define NODE(of, q) of[((q) * C + c) * 32u + lane]
     const float4 l = tot[c] + NODE(value, 1u), h = NODE(value, 2u) + NODE(value, 3u), v = l + h;
     const float4 all = run[c] + NODE(size, 1u) + NODE(size, 2u) + NODE(size, 3u) + 2.0f * (fabs(l) + fabs(h));
+    #endif
     formed[uint(mi[c]) * 4u + ni[c] / 4u] = bfloat4(v);
     const float4 D = (all + 3.0f * fabs(v)) * (0x1p-24f * (1.0f + 0x1p-6f));
     const bool4 same = (as_type<ushort4>(bfloat4(v - D)) == as_type<ushort4>(bfloat4(v + D))) && D > 0x1p-100f && D < INFINITY;
