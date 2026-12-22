@@ -130,7 +130,12 @@ enum Qwen4ExpWideGroupTail {
 
     // Feed each threadgroup a strided sequence of packets on dense routes.
     static let loopPackets = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_LOOP")
-    /// `DARKBLOOM_QWEN4_GT_DOWNFRAC_ROT`: row pairs R2 / S2 / NR16 on 256 jobs per strip, band 128,
+    /// Long-band packet schedule (256 jobs per strip, band 128) for the rotated tiles below.
+    /// `DARKBLOOM_QWEN4_GT_ORD_256`: rotated R4 / NR16 on ordinary weights (S4 at 104 rows, S2 at
+    /// 128). Off unless set: in the full concurrent chain it lost at 104 rows. `1` HELD (the
+    /// incumbent must be faster to stay), `race` a plain race, `force` after the bit check.
+    static let ordinary256: String = variantMode("DARKBLOOM_QWEN4_GT_ORD_256", unset: "off")
+    /// `DARKBLOOM_QWEN4_GT_DOWNFRAC_ROT`: row pairs R2 / S2 / NR16 on the same schedule,
     /// fractional where every bank allows the shift (plain pairs otherwise), rotated (unset or
     /// `1`, HELD), `unrot` (same tile without the lane rotation), `race`, `force` (also admits
     /// the 5.6 GiB pack below an 80 GiB memory cap), or `0` off.
@@ -525,12 +530,49 @@ enum Qwen4ExpWideGroupTail {
                 if won { best = alt }
                 notes.append(won ? "long rotated selected" : "long rotated kept incumbent")
             }
+            // Rotated R4 / NR16 on ordinary weights with the long-band schedule (256 jobs, band
+            // 128): S4 at 104 rows, S2 at 128. No packed copy. It races after the held long-rotation
+            // stage, so that stage cannot replace it; held, a failed sample keeps the incumbent.
+            if loopPackets, rows == 104 || rows == 128, ordinary256 != "off",
+                let alt = splitLaunches(
+                    rows: rows, form: form == 2 ? 0 : form, r: 4, s: rows == 104 ? 4 : 2, nr: 16,
+                    packetBand: true, rotated: true, schedule: (jobs: 256, band: 128))
+            {
+                let original = form == 2 ? picks.compactMap { bankInputs($0, form: 0) } : []
+                let incumbent = best
+                let won = (try? withError { fault -> Bool in
+                    guard form != 2 || original.count == 3,
+                        try matches(alt, stock, banks, rows: rows, original: original)
+                    else { return false }
+                    try fault.check()
+                    if ordinary256 == "force" { return true }
+                    let held = ordinary256 != "race"
+                    var failed = false
+                    let challengerWins = try Qwen4ExpKernelChoice.preferAlternative(
+                        held ? "held: wide grouped tuned rotated tail \(rows)" : "wide grouped tuned rotated tail \(rows)",
+                        outputs: 1, timeGraphConstruction: false, trials: 14, cutoff: 0.985
+                    ) { pick, i in
+                        let useAlt = held ? !pick : pick
+                        let dense = original.isEmpty ? nil : (original[i][4], original[i][5])
+                        let y = useAlt ? run(alt, timingCases[i], original: dense)
+                            : (incumbent.flatMap { run($0, timingCases[i], original: $0.form == 0 ? dense : nil) }
+                                ?? stock(timingCases[i]).first)
+                        if y == nil { failed = true }
+                        return y.map { [$0] } ?? []
+                    }
+                    if failed { return false }
+                    return held ? !challengerWins : challengerWins
+                }) ?? false
+                if won { best = alt }
+                notes.append(won ? "tuned rotated selected" : "tuned rotated kept incumbent")
+            }
         }
         // The shared projection can absorb the final reduction, but must then
         // wait for routed output. Compare the whole tail on the selected shape.
         let allowFolded = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_FOLDED_FINISH")
         for folded in allowFolded ? [false, true] : [false] {
-            if let incumbent = best, incumbent.sharedProj != nil, rows >= 64, rows % 8 == 0,
+            if let incumbent = best, incumbent.sharedProj != nil,
+                (rows == 24 || rows >= 64), rows % 8 == 0,
                 Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_SHARED_REDUCE")
             {
                 let name = folded ? "folded finish" : "shared reduction"
@@ -712,9 +754,11 @@ enum Qwen4ExpWideGroupTail {
                 notes.append("paired routed rows selected")
             }
         }
-        if !pairsServe, (rows == 104 || rows == 128), let current = best, let pair = current.pairs,
+        if !pairsServe, (rows == 24 || rows == 104 || rows == 128),
+            let current = best, let pair = current.pairs,
             pair.bank.canShift, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_FRACTION"),
-            let alt = splitLaunches(rows: rows, form: 1, r: 2, s: 4, nr: 32,
+            let alt = splitLaunches(rows: rows, form: 1, r: 2, s: 4,
+                nr: rows == 24 ? 16 : 32,
                 packetBand: true, rowPairs: true, fraction: true)
         {
             var trial = current
@@ -832,8 +876,38 @@ enum Qwen4ExpWideGroupTail {
                 }
                 try fault.check()
                 let shape = Qwen4ExpAccelFront.tailCut
-                note = "cut \(shape.least)/\(shape.split), bit-exact on \(all.count) layers, \(won ? "selected" : "slower")"
-                return won ? candidate : nil
+                var chosen = candidate
+                var orderNote = ""
+                if won, Qwen4ExpAccelTail.tilesFirst,
+                    let planTF = Qwen4ExpAccelTail.makePlan(rows: rows, tables: tables, tilesFirst: true)
+                {
+                    var candidateTF = chosen
+                    candidateTF.accel = planTF
+                    var exactTF = true
+                    for idx in [0, cases.count - 1] {
+                        let (a, r) = cases[idx]
+                        guard let want = run(chosen, a, packets: r.all, routed: r),
+                            let got = run(candidateTF, a, packets: r.all, routed: r),
+                            try Qwen4ExpExpertFront.matches([want], [got])
+                        else { exactTF = false; break }
+                    }
+                    try fault.check()
+                    if exactTF {
+                        let tfWon = try Qwen4ExpKernelChoice.preferAlternative(
+                            "routed down tiles-first \(rows)", outputs: 1, timeGraphConstruction: false, trials: 16, cutoff: 0.992
+                        ) { alt, i in
+                            let (a, r) = cases[i % cases.count]
+                            return run(alt ? candidateTF : chosen, a, packets: r.all, routed: r).map { [$0] } ?? []
+                        }
+                        try fault.check()
+                        if tfWon {
+                            chosen = candidateTF
+                            orderNote = ", tiles-first selected"
+                        }
+                    }
+                }
+                note = "cut \(shape.least)/\(shape.split), bit-exact on \(all.count) layers, \(won ? "selected" : "slower")\(orderNote)"
+                return won ? chosen : nil
             }
         } catch {
             note = "error: \(String(describing: error).prefix(300))"

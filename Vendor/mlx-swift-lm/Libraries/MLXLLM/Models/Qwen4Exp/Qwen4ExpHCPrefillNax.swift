@@ -738,7 +738,9 @@ enum Qwen4ExpHCPrefillNax {
                 ("T", act.dtype), ("BITS", up.bits), ("R", rows), ("H", hidden), ("INJECT", hasInject),
             ]
             let ordinary = sm >= 3 ? (stagedFMAKernel ?? stagedKernel) : stagedKernel
-            let stagedFor = sm == 5 ? (pairedFMAKernel ?? ordinary) : ordinary
+            let banded = sm == 3 && bandEnabled && tokens == 512 && hidden == 2048
+            let stagedFor = sm == 5 ? (pairedFMAKernel ?? ordinary)
+                : (banded ? (bandKernel ?? ordinary) : ordinary)
             let built = (sm != 0 ? stagedFor : (late ? lateKernel! : kernel)).prepare(
                 template: sm != 0 ? baseTpl + [("DB", sm == 1 || sm == 3 || sm == 5)] : baseTpl,
                 grid: ((hidden / 16) * 128, (tokens + 63) / 64, 1), threadGroup: (128, 1, 1),
@@ -959,7 +961,11 @@ if (tg_x == 0) {
     private static let stagedFMAKernel = makeStagedFMA(paired: false)
     private static let pairedFMAKernel = makeStagedFMA(paired: true)
 
-    private static func makeStagedFMA(paired: Bool) -> MLXFast.MLXFastKernel? {
+    private static let bandEnabled =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_UP_Q8_BAND"] == "1"
+    private static let bandKernel = makeStagedFMA(paired: false, banded: true)
+
+    private static func makeStagedFMA(paired: Bool, banded: Bool = false) -> MLXFast.MLXFastKernel? {
         let plain = """
                   v[0] = static_cast<T>(s * float(ev.x) + b); v[1] = static_cast<T>(s * float(od.x) + b);
                   v[2] = static_cast<T>(s * float(ev.y) + b); v[3] = static_cast<T>(s * float(od.y) + b);
@@ -973,21 +979,22 @@ if (tg_x == 0) {
                   v[6] = static_cast<T>(metal::fma(s, float(ev.w), b)); v[7] = static_cast<T>(metal::fma(s, float(od.w), b));
             """
         guard stagedHeader.components(separatedBy: plain).count == 2 else { return nil }
-        var source = stagedSource
+        var source = banded ? "#define QWEN4_UP_BAND 1\n" + stagedSource : stagedSource
         if paired {
             // Keep the four K=16 operations in order. Expose two of the
             // four staging rounds at a time, bounding code growth.
             let disabled = #"_Pragma("clang loop unroll(disable)")"#
-            let inner = disabled + "\n  for (short s"
+            let inner = disabled + "\n  #endif\n  for (short s"
             guard source.components(separatedBy: disabled).count == 3,
                 source.components(separatedBy: inner).count == 2
             else { return nil }
             source = source.replacingOccurrences(
-                of: inner, with: #"_Pragma("clang loop unroll(full)")"# + "\n  for (short s"
+                of: inner, with: #"_Pragma("clang loop unroll(full)")"# + "\n  #endif\n  for (short s"
             ).replacingOccurrences(of: disabled, with: #"_Pragma("clang loop unroll_count(2)")"#)
         }
         return MLXFast.metalKernel(
-            name: paired ? "qwen4_hc_up_tail_nax_pairs" : "qwen4_hc_up_tail_nax_staged_fma",
+            name: banded ? "qwen4_hc_up_q8_band"
+                : (paired ? "qwen4_hc_up_tail_nax_pairs" : "qwen4_hc_up_tail_nax_staged_fma"),
             inputNames: ["act", "w", "scales", "biases", "xn", "raw"],
             outputNames: ["mixed", "inj"],
             source: source,
@@ -1041,7 +1048,13 @@ threadgroup T Ws[(DB ? 2 : 1) * tile];
 const uint t = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup;
 const short2 fc = hcn_frag_coord(ushort(thread_index_in_simdgroup));
 const int lane_off = hcn_bcf_lane_off(fc);
+#ifdef QWEN4_UP_BAND
+const uint linear = threadgroup_position_in_grid.x + 128u * threadgroup_position_in_grid.y;
+const int h = (linear/64u*8u + linear%8u)*16;
+const int y = ((linear/8u)%8u)*64;
+#else
 const int y = int(threadgroup_position_in_grid.y)*64, h = int(threadgroup_position_in_grid.x)*16;
+#endif
 const int m = y + int(sg)*16;
 const device T* xa = act + size_t(m)*R;
 const int bi = int(t)>>1, bj = int(t)&1, row = (bi>>4)*H + h + (bi&15), g = row*(R/64);
@@ -1060,7 +1073,11 @@ for (int step = 0; step < R/64; step++) {
   const bool more = next < R/64;
   if (more) loader.fetch(src + next*16, float(scales[g+next]), float(biases[g+next]));
   const threadgroup T* wcur = Ws + (DB ? (step&1)*tile : 0) + lane_off;
+  #ifdef QWEN4_UP_BAND
+  _Pragma("clang loop unroll_count(2)")
+  #else
   _Pragma("clang loop unroll(disable)")
+  #endif
   for (short s = 0; s < 4; s++) {
     const vec<T, 8> av = hcn_load_a<T, true>(xa + step*64 + s*16, R, fc, 16);
     const threadgroup T* ps = wcur + s*1024;
@@ -1091,7 +1108,7 @@ for (short r = 0; r < 2; r++) {
   for (short c = 0; c < 4; c++) out[c] = total[c] * T(0.25f);
   *(device vec<T, 4>*)(mixed + size_t(outRow)*H + h + fc.x) = out;
 }
-if (threadgroup_position_in_grid.x == 0) {
+if (h == 0) {
   for (int i = int(t); i < 64*4; i += 128) {
     const size_t idx = size_t(y)*4 + i;
     inj[idx] = T(2.0f) * hcn_sigmoid(raw[idx] / T(4.0f));

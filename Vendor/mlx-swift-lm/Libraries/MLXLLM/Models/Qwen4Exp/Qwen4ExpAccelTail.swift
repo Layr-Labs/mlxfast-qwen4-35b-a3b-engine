@@ -19,10 +19,14 @@ enum Qwen4ExpAccelTail {
     typealias Launch = MLXFast.MLXFastKernel.Launch
 
     static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_TAIL_ACCEL")
+    static let tilesFirst = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_TAIL_TILES_FIRST")
 
     /// The rounding of the activations is held against centered codes (at most 8 instead of 15): 8 times its signed sum goes into the
     /// result. Fewer values have to be computed again. `DARKBLOOM_QWEN4_WIDE_TAIL_CENTER=0`: the codes as stored.
     static let center = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_TAIL_CENTER")
+
+    /// `DARKBLOOM_QWEN4_ACCEL_TAIL_OPT=0` (iwantaname21, cc4a68d3): the matrix-unit tail on two SIMD groups a threadgroup, packets
+    /// then tiles. Otherwise four SIMD groups a threadgroup, strips of packet and tile work interleaved.
     private static let interleave = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_ACCEL_TAIL_OPT"] != "0"
 
     // MARK: Tables
@@ -137,7 +141,7 @@ enum Qwen4ExpAccelTail {
         }
     }
 
-    static func makePlan(rows w: Int, tables: Tables) -> Plan? {
+    static func makePlan(rows w: Int, tables: Tables, tilesFirst: Bool = false) -> Plan? {
         guard enabled, Qwen4ExpAccelFront.widths.contains(w), let mainKernel else { return nil }
         let s = 8 * w
         let threads = interleave ? 128 : 64
@@ -149,7 +153,8 @@ enum Qwen4ExpAccelTail {
             // One threadgroup for each piece of work: at most (S + 3 * 256) / 4 packets of 16 pieces, and a tile has no more
             // than the packets of its rows would.
             main: mainKernel.prepare(
-                template: [("VEC", tables.columnsPerLane)], grid: (threads * 4 * (s + 768), 1, 1), threadGroup: (threads, 1, 1),
+                template: [("VEC", tables.columnsPerLane), ("TILES_FIRST", tilesFirst ? 1 : 0)],
+                grid: (threads * 4 * (s + 768), 1, 1), threadGroup: (threads, 1, 1),
                 outputShapes: [[s, 2048]], outputDTypes: [.bfloat16]),
             tables: tables)
     }
@@ -246,8 +251,19 @@ enum Qwen4ExpAccelTail {
             if (!placed || r >= own) continue;
             const Real d = ((1.0f + 0x1p-6f) * 0x1p-25f) * run[c];       // the norms in the table are in halves
             const Word a = Word(tot[c] - d), b = Word(tot[c] + d);
-            const Flags same = a == b && isfinite(d) && isfinite(a) && abs(tot[c]) > 0x1p-60f;
-            *(device Word*)(yp + uint(slot[r]) * 2048u + n0 + n) = Word(Real(a) * float(scores[slot[r]]));
+            // The routed down result is rounded once, multiplied by a fixed
+            // score and rounded again. Finite rounded multiplication is
+            // monotone for a fixed score (reversed for a negative score).
+            // Both ends must agree down to the sign bit of a zero.
+            const float score = float(scores[slot[r]]);
+            const Word values = Word(Real(a) * score);
+            const Word upper = Word(Real(b) * score);
+            using Raw = vec<ushort, VEC>;
+            const Flags same = (as_type<Raw>(values) == as_type<Raw>(upper))
+                && isfinite(d) && isfinite(a) && isfinite(b) && isfinite(values)
+                && abs(tot[c]) > 0x1p-60f;
+            device bfloat* dest = yp + uint(slot[r]) * 2048u + n0 + n;
+            *(device Word*)dest = values;
             _Pragma("clang loop unroll(full)")
             for (uint i = 0; i < uint(VEC); ++i)
               if (!same[i]) open[atomic_fetch_add_explicit(tally, 1u, memory_order_relaxed) & 1023u] = ushort(r * uint(NT) + n + i);
@@ -410,16 +426,32 @@ enum Qwen4ExpAccelTail {
         // idx is in dispatch order. at indexes the original packet-then-tile list.
         const uint blocks = min(P / 32u, items / 32u);
         const uint i = idx / 64u, j = idx % 64u;
-        const uint at = i < blocks ? (j < 32u ? i * 32u + j : P + i * 32u + j - 32u)
-          : (idx < P + blocks * 32u ? idx - blocks * 32u : idx);
+        uint at;
+        if (TILES_FIRST != 0) {
+          // Tile blocks first, then packet blocks, alternating; remaining tiles, then remaining packets.
+          if (i < blocks) {
+            at = j < 32u ? P + i * 32u + j : i * 32u + (j - 32u);
+          } else {
+            const uint rest = idx - 64u * blocks, remTiles = items - 32u * blocks;
+            at = rest < remTiles ? P + 32u * blocks + rest : 32u * blocks + (rest - remTiles);
+          }
+        } else {
+          at = i < blocks ? (j < 32u ? i * 32u + j : P + i * 32u + j - 32u)
+            : (idx < P + blocks * 32u ? idx - blocks * 32u : idx);
+        }
+        const bool is_pkt = at < P;
+        const uint tat = at - P;
         #else
-        const uint P = count2[0] * 16u, wide = 2u * tile_count[0], ALL = P + (wide + tile_count[1]) * 32u;
+        const uint P = count2[0] * 16u, wide = 2u * tile_count[0], TILES = (wide + tile_count[1]) * 32u, ALL = P + TILES;
         // One threadgroup an item. 4 (8 W + 768) threadgroups cover every route: 256 experts of up to R - 1 <= 15 slots beside the tiles make at most
         // (8 W + 3 * 256) / 4 packets, and a tile has no more items than the packets of its rows.
-        const uint at = threadgroup_position_in_grid.x;
-        if (at >= ALL) return;
+        const uint raw_at = threadgroup_position_in_grid.x;
+        if (raw_at >= ALL) return;
+        const bool is_pkt = (TILES_FIRST != 0) ? (raw_at >= TILES) : (raw_at < P);
+        const uint at = (TILES_FIRST != 0) ? (raw_at >= TILES ? raw_at - TILES : raw_at) : raw_at;
+        const uint tat = (TILES_FIRST != 0) ? raw_at : (raw_at - P);
         #endif
-        if (at < P) {
+        if (is_pkt) {
           // one strip of outputs over up to 64 packets, then the next strip
         #ifdef QWEN4_TAIL_INTERLEAVE
           const uint band = at / 512u, in = at % 512u, size = min(64u, count2[0] - 64u * band), job = 64u * band + in % size, part = in / size;
@@ -467,7 +499,7 @@ enum Qwen4ExpAccelTail {
           }
           return;
         }
-        const uint tile = (at - P) >> 5u, part = (at - P) & 31u, skip = tile < wide ? 16u * (tile & 1u) : 0u;
+        const uint tile = tat >> 5u, part = tat & 31u, skip = tile < wide ? 16u * (tile & 1u) : 0u;
         threadgroup ushort open[1024]; threadgroup atomic_uint tally;
         const device uint2* list = (const device uint2*)(tile < wide ? tiles32 : tiles16);
         const uint2 d = list[tile < wide ? tile >> 1u : tile - wide];           // expert | its first packet << 8, first place | rows << 16

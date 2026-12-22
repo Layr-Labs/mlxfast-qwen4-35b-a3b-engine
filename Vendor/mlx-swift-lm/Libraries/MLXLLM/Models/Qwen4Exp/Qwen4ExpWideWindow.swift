@@ -774,6 +774,11 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
                 #if defined(HC_DOWN_FRAGMENTS)
                     // Keep the four injection rows on their original four-column path.
                     // The remaining groups consume normalized input without transposing it.
+                    #if defined(HC_SPLIT_INJECTION)
+                    constexpr bool SPLIT_INJECT = true;
+                    #else
+                    constexpr bool SPLIT_INJECT = false;
+                    #endif
                     constexpr uint injectGroups = SPLIT_INJECT ? W/2 : (W+31)/32;
                     const uint group = threadgroup_position_in_grid.y;
                     if (group < injectGroups) {
@@ -1303,7 +1308,8 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
         }
         // Preserve the original reference and the winning fallback. Only
         // the order of the scale and bias reads differs from the striped tile.
-        if let table, let prior = best, w == 24 || w == 104 || w == 128,
+        if let table, let prior = best,
+            w == 24 || w == 64 || w == 96 || w == 104 || w == 128,
             let tiled = makeSumPair(
                 w: w, k: k, n: n, r: 8, t: 4, sg: rowGroups, striped: true,
                 tiled: table, fallback: prior),
@@ -1981,6 +1987,13 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
             let tables = site.tables
             let beside = Qwen4ExpAccelQ8.Beside(
                 first: { fragment.pack([$0]) }, second: { fragment.launch($0 + tables) })
+            if let pair = Qwen4ExpSettledQ8.apart(q, qb, x, k: k, n: n) {
+                let packed = beside.first(x)
+                guard packed.count == 2 else { return nil }
+                let keys = beside.second(packed)
+                guard keys.count == 3, pair.parts.count == 2 else { return nil }
+                return (pair.parts + keys, pair.late)
+            }
             guard let y = Qwen4ExpAccelQ8.queryApart(q, qb, x, k: k, n: n, beside: beside),
                 y.parts.count == 2, y.beside.count == 3 else { return nil }
             return (y.parts + y.beside, y.late)
@@ -2722,7 +2735,9 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
                 var table: AffineTable?
                 if flagOn("DARKBLOOM_QWEN4_WIDE_Q8_SUM8"), flagOn("DARKBLOOM_QWEN4_WIDE_Q8_STRIPE"),
                     flagOn("DARKBLOOM_QWEN4_WIDE_Q8_AFFINE_TILE"),
-                    CBv2CopiedWide.widths.contains(where: { $0 == 24 || $0 == 104 || $0 == 128 })
+                    CBv2CopiedWide.widths.contains(where: {
+                        $0 == 24 || $0 == 64 || $0 == 96 || $0 == 104 || $0 == 128
+                    })
                 {
                     table = try? withError { fault -> AffineTable? in
                         let bank = try AffineTable.packQ8(all, k: k, n: n)

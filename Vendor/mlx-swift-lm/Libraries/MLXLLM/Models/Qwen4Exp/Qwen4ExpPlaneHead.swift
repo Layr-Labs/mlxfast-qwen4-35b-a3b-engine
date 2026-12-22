@@ -483,7 +483,10 @@ builtPlanes = fb
 guard let planes = builtPlanes else { return nil }
 var routes: [Int: Route] = [:]
 var verifiedRoute4: Route? = nil
-for rows in 2 ... 4 {
+// Rows 1 ... 4. Rows 1 is isolated in its own do/catch so a TC=1 prepare
+// failure can only skip row 1, never null the whole plane-head bank.
+for rows in 1 ... 4 {
+do {
 var route = split
 ? Self.route3(rows: rows, limit: limit)
 : (v3
@@ -496,7 +499,7 @@ let probes = Self.probes(rows: rows, limit: limit, sources: sources)
 // on every probe; any difference keeps today's route. Two and three
 // rows only. Four rows keep the original seed and have a separate scorer choice.
 var useK2 = false
-if v3, rows < 4, Self.k2SeedWide || Self.k2RescueSplit {
+if v3, rows > 1, rows < 4, Self.k2SeedWide || Self.k2RescueSplit {
 let k2 = Self.routeV3(
 rows: rows, limit: limit, k2: true, f16Factors: useF16Bank)
 try error.check()
@@ -630,6 +633,10 @@ return [picked.tokens, picked.nonFinite]
 }
 try error.check()
 if faster { routes[rows] = route }
+} catch {
+if rows == 1 { continue }
+throw error
+}
 }
 guard !routes.isEmpty else { return nil }
 var pair8: Pair8? = nil
@@ -660,11 +667,22 @@ if let pair8, !CBv2CopiedWide.widths.isEmpty {
 made.wide = Self.prepareWide(pair8, sources: sources, limit: limit)
 }
 if let s = made.split {
-let extraWidths = CBv2CopiedWide.widths.contains(32) ? [32] : []
+// With the merge fix the extras are raced against these same routes (W2-4 and W32).
+let fix = Qwen4ExpSplitHead.mergeFix
+let smallWidths = fix ? made.routes.keys.filter { (2 ... 4).contains($0) }.sorted() : []
+let extraWidths = smallWidths + (CBv2CopiedWide.widths.contains(32) ? [32] : [])
+let routes = made.routes, planes = made.planes, wide32 = made.wide[32]
+let incumbent: ((Int, MLXArray) -> [MLXArray])? = fix ? { tc, x in
+if tc == 32 {
+guard let w = wide32, let screen = w.screen(x, launch: w.runScan) else { return [] }
+return w.run(screen, sources, seedTokens: nil)
+}
+return routes[tc]?.run(x, planes, sources, seedTokens: nil) ?? []
+} : nil
 made.split = s.withExtra(
 widths: extraWidths, wide32: made.wide[32] != nil, limit: limit,
 sources: sources, probes8: Self.probes(rows: 8, limit: limit, sources: sources),
-full: full)
+full: full, incumbent: incumbent)
 }
 if Self.wideExtEnabled, made.wide.keys.contains(where: { $0 > 32 }) {
 made.wide = Self.raceWideDirect(made, probes8: Self.probes(rows: 8, limit: limit, sources: sources))

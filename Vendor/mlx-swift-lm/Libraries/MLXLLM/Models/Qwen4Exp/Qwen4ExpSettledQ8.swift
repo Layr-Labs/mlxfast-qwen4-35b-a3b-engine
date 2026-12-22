@@ -57,6 +57,17 @@ enum Qwen4ExpSettledQ8 {
         passes: [0 ..< 258, 258 ..< 386], together: 1, lists: [shared ? 1024 : 0, 0],
         enabled: Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_GDN_IN"))
 
+    // Head-major pairs become two contiguous banks. COLUMN maps each
+    // destination back to the corresponding unchanged checkpoint column.
+    static let query = Shape(
+        name: "query", k: 2048, n: 8192, sets: 4,
+        column: "((((o) & 4095u) >> 8u) * 512u + ((o) & 255u) + (((o) >> 12u) * 256u))",
+        passes: [0 ..< 128, 128 ..< 256], together: 4, lists: [shared ? 512 : 0, shared ? 512 : 0],
+        enabled: Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_QUERY"))
+    static let attentionOut = Shape(
+        name: "attention out", k: 4096, n: 2048, sets: 3, column: "(o)", passes: [0 ..< 64], together: 8, lists: [shared ? 512 : 0],
+        enabled: output.enabled && attention)
+
     // MARK: Launches of one width
 
     /// Rows, product with its bound, open outputs again. `again` empty: the product's launch does that too.
@@ -96,7 +107,7 @@ enum Qwen4ExpSettledQ8 {
             guard again.count == 2, let p = start(x, bank, tables), let front = pass(0, p, x, bank),
                 let z = pass(1, depends(inputs: p, dependencies: [front]), x, bank) else { return nil }
             return (
-                [front[0..., 0..., 0 ..< 4160], front[0..., 0..., 4160...], z],
+                shape.n == 8192 ? [front, z] : [front[0..., 0..., 0 ..< 4160], front[0..., 0..., 4160...], z],
                 { launches in
                     // `depends` runs on the stream of its first input's maker, and the product may have been submitted by now.
                     guard !launches.isEmpty else { return nil }
@@ -116,7 +127,7 @@ enum Qwen4ExpSettledQ8 {
         let (k, n, groups, sets) = (shape.k, shape.n, shape.groups, shape.sets)
         let one = w == small, block = one ? w : 16, blocks = (w + block - 1) / block, rows = blocks * block
         let plain = "using namespace metal;\n", columns = "#define COLUMN(o) \(shape.column)\n"
-        let template = [("K", k), ("N", n), ("W", w)], label = shape.passes.count == 1 ? "" : "_in"
+        let template = [("K", k), ("N", n), ("W", w)], label = shape.passes.count == 1 ? "" : (shape.n == 8192 ? "_query" : "_in")
         return Plan(
             shape: shape, w: w, tiles: tiles,
             rows: MLXFast.metalKernel(
@@ -156,7 +167,7 @@ enum Qwen4ExpSettledQ8 {
     static func makeTables(_ shape: Shape) -> Launch {
         let (k, n, groups) = (shape.k, shape.n, shape.groups)
         return MLXFast.metalKernel(
-            name: "qwen4_settled_tables" + (shape.passes.count == 1 ? "" : "_in"), inputNames: ["w", "sc", "bi"], outputNames: ["cs", "co", "caps"],
+            name: "qwen4_settled_tables" + (shape.passes.count == 1 ? "" : (shape.n == 8192 ? "_query" : "_in")), inputNames: ["w", "sc", "bi"], outputNames: ["cs", "co", "caps"],
             source: tableSource, header: "using namespace metal;\n#define COLUMN(o) \(shape.column)\n", ensureRowContiguous: true
         ).prepare(
             template: [("K", k), ("N", n), ("SETS", shape.sets)], grid: (groups, n, 1), threadGroup: (groups, 4, 1),
@@ -193,7 +204,16 @@ enum Qwen4ExpSettledQ8 {
 
     /// An output projection, or the input at 24 rows. nil: the caller's present kernel serves.
     static func serve(_ q: QuantizedLinear, _ biases: MLXArray, _ x: MLXArray, k: Int, n: Int) -> MLXArray? {
-        guard let shape = [output, input].first(where: { $0.k == k && $0.n == n }), let (layer, plan) = find(shape, q, biases, x.dim(1)),
+        let w = x.dim(1)
+        let matched: (Layer, Plan)?
+        if k == output.k && n == output.n {
+            matched = find(output, q, biases, w) ?? find(attentionOut, q, biases, w)
+        } else if w == small && k == input.k && n == input.n {
+            matched = find(input, q, biases, w)
+        } else {
+            return nil
+        }
+        guard let (layer, plan) = matched,
             !plan.inParts, let y = plan(x, [q.weight, q.scales, biases], layer.tables) else { return nil }
         Qwen4ExpServedLog.note(.q8, "settled", (k, n, x.dim(1)))
         return y
@@ -203,7 +223,8 @@ enum Qwen4ExpSettledQ8 {
     static func apart(
         _ q: QuantizedLinear, _ biases: MLXArray, _ x: MLXArray, k: Int, n: Int
     ) -> (parts: [MLXArray], late: Qwen4ExpAccelQ8.Late)? {
-        guard k == input.k, n == input.n, let (layer, plan) = find(input, q, biases, x.dim(1)),
+        let shape = n == query.n ? query : input
+        guard k == shape.k, n == shape.n, let (layer, plan) = find(shape, q, biases, x.dim(1)),
             let y = plan.apart(x, [q.weight, q.scales, biases], layer.tables) else { return nil }
         Qwen4ExpServedLog.note(.q8, "settled, z apart", (k, n, x.dim(1)))
         return y
@@ -236,7 +257,9 @@ enum Qwen4ExpSettledQ8 {
     /// against what `applyWideQ8` serves now, then the time: the product's two forms against each other, the faster one against what
     /// serves now, each time with the passes behind it. All layers or none.
     static func prepare(_ all: [Qwen4ExpDecoderLayer]) {
-        prepare(output, all.compactMap { $0.linearAttn?.outProj ?? (attention ? $0.selfAttn?.oProj : nil) })
+        prepare(output, all.compactMap { $0.linearAttn?.outProj })
+        prepare(attentionOut, all.compactMap { $0.selfAttn?.oProj })
+        prepare(query, all.compactMap { $0.selfAttn?.qProj })
     }
 
     /// The same for the fused input projections against the parts of `Qwen4ExpAccelQ8.apart`. `prepareParts` calls it before it compares
@@ -257,7 +280,7 @@ enum Qwen4ExpSettledQ8 {
         let widths = ((shape.n == input.n && smallEnabled ? [small] : []) + widths).filter { CBv2CopiedWide.widths.contains($0) }
         guard shape.enabled, !widths.isEmpty, Device.defaultDevice().deviceType == .gpu else { return }
         func say(_ text: String) {
-            FileHandle.standardError.write(Data("[qwen4-settled-q8] \(shape.k)x\(shape.n) \(text)\n".utf8))
+            FileHandle.standardError.write(Data("[qwen4-settled-q8] \(shape.name) \(shape.k)x\(shape.n) \(text)\n".utf8))
         }
         let banks = linears.compactMap { linear in (linear as? QuantizedLinear).flatMap { q in checked(shape, q).map { (q, $0) } } }
         guard !banks.isEmpty, banks.count == linears.count else { return say("a layer has another shape or range") }
@@ -318,7 +341,11 @@ enum Qwen4ExpSettledQ8 {
     private static func present(_ plan: Plan, _ layer: Layer, _ x: MLXArray, _ sums: MLXArray) -> [MLXArray] {
         let shape = plan.shape
         guard plan.inParts else {
-            return Qwen4ExpWideWindow.applyWideQ8(layer.linear, x, plain: true, sums: shape.n == output.n ? sums : nil).map { [$0] } ?? []
+            return Qwen4ExpWideWindow.applyWideQ8(layer.linear, x, plain: true, sums: shape.name == output.name ? sums : nil).map { [$0] } ?? []
+        }
+        if shape.n == query.n {
+            let none = Qwen4ExpAccelQ8.Beside(first: { _ in [] }, second: { _ in [] })
+            return Qwen4ExpAccelQ8.queryApart(layer.linear, layer.bank[2], x, k: shape.k, n: shape.n, beside: none)?.parts ?? []
         }
         return Qwen4ExpAccelQ8.apart(layer.linear, layer.bank[2], x, k: shape.k, n: shape.n, checking: true)?.parts ?? []
     }
