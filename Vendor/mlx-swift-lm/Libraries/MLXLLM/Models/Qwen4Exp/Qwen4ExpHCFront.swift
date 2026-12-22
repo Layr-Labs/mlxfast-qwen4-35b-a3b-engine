@@ -65,6 +65,18 @@ enum Qwen4ExpHCFront {
         var name: String { self == .pieces ? "\(Qwen4ExpHCFront.pieces) pieces" : "\(Qwen4ExpHCFront.runs) runs" }
     }
 
+    /// Forms of one launch that take the place of the winner's once every mixer gives the same bits with them, without a race: measured by
+    /// alternating requests. From `133958f7` (akki).
+    enum Detail: String, CaseIterable {
+        /// The two SIMD groups that make a row's activations fill a half of the list of open outputs each, without waiting for the other's
+        /// count; six groups instead of eight close a row at 104 rows. `DARKBLOOM_QWEN4_HC_CLOSE_HALVES=0`: no.
+        case halves
+        var enabled: Bool { Detail.on.contains(self) }
+        private static let on = Set([
+            Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_CLOSE_HALVES") ? Detail.halves : nil,
+        ].compactMap { $0 })
+    }
+
     private static let k = 8192, n = 256, groups = 128
     private static let tile = (rows: 16, columns: 32), pieces = 16
     /// Multi-SG lockstep tile groups (TM row-tiles x TN col-tiles of 16x32 per threadgroup) to share L1 weight/activation loads.
@@ -80,11 +92,11 @@ enum Qwen4ExpHCFront {
             ? [TileGroup(tm: 1, tn: 1), TileGroup(tm: 2, tn: 1), TileGroup(tm: 4, tn: 1), TileGroup(tm: 2, tn: 2), TileGroup(tm: 4, tn: 2)]
             : [TileGroup(tm: 1, tn: 1)]
     }
-    /// The groups of form `runs`: four tiles below each other, and from `82ec2509` (Mahmoud) two of 2 x 2 and 4 x 2 tiles
+    /// The groups of form `runs`: four tiles below each other, and from `82ec2509` (Mahmoud) 2 x 2 tiles
     /// (`DARKBLOOM_QWEN4_HC_FRONT_2D=0`: the first alone).
     private static let runsGroup = TileGroup(tm: 4, tn: 1)
     static let runsGroups: [TileGroup] =
-        [runsGroup] + (Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_2D") ? [TileGroup(tm: 2, tn: 2), TileGroup(tm: 4, tn: 2)] : [])
+        [runsGroup] + (Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_2D") ? [TileGroup(tm: 2, tn: 2)] : [])
     /// Four factors a group: the norm of w, a zero (the product takes whole sixteens), |b| and |b + 128 s|.
     private static let factors = 4 * groups
     /// From `fe3935ed` (akki-rock05): form `pieces` loads two groups at a time at 104 rows (`DARKBLOOM_QWEN4_HC_FRONT_PAIR_STEPS=0`: one), and
@@ -92,7 +104,6 @@ enum Qwen4ExpHCFront {
     /// 1.3 us a mixer faster there.
     private static let pairSteps = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_PAIR_STEPS")
     private static let closeFour = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_CLOSE_FOUR")
-    private static let injectColumns = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_INJECT_COLUMNS")
     /// From `aae7e4d9` (spariev): the norm of form `runs` with one owner for every octet of the bound. 256 threads do two of the old norm's groups
     /// each; with 512, both lanes of a pair build the same octet. It races with every tile group of the form.
     /// `DARKBLOOM_QWEN4_HC_RUNS_PAIRED_NORM=0` leaves it out.
@@ -155,30 +166,19 @@ enum Qwen4ExpHCFront {
         let width: Int
         let group: TileGroup
         fileprivate let norm: Launch, plain: Launch  // with and without a pending branch
-        fileprivate let product: Launch, probe: Launch?, close: Launch
-        fileprivate var inject: Launch
+        fileprivate let product: Launch, probe: Launch?, inject: Launch, close: Launch
         fileprivate let tables: Tables
-        fileprivate let pairedNorm: Bool
+        fileprivate let pairedNorm: Bool, details: Set<Detail>
         var form: Form { tables.form }
+
+        /// The same plan with one more of the forms below, nil where it has no place.
+        func refined(_ detail: Detail) -> Plan? {
+            guard detail.enabled else { return nil }
+            return makePlan(rows: width, tables: tables, group: group, pairedNorm: pairedNorm, details: details.union([detail]))
+        }
         var label: String {
             form == .pieces ? "\(group.label) in \(form.name)"
                 : form.name + (group == runsGroup ? "" : " in \(group.label)") + (pairedNorm ? ", paired norm" : "")
-        }
-
-        /// From `15b2940f` (akki-rock05): a SIMD group for each of the injection's four columns, its loop unrolled by eight.
-        /// `DARKBLOOM_QWEN4_HC_FRONT_INJECT_COLUMNS=0`: no.
-        func injectingByColumn() -> Plan? {
-            guard injectColumns else { return nil }
-            var plan = self
-            plan.inject = MLXFast.metalKernel(
-                name: "qwen4_hc_front_inject_columns", inputNames: ["x", "inject_w", "inject_s", "inject_b"], outputNames: ["combined"],
-                source: "const uint job = thread_position_in_grid.y; hc_lane_project<T, 4, 256, 1, 1>(x, inject_w, inject_s, inject_b, combined, combined, job & 3u, job >> 2u, thread_index_in_simdgroup);",
-                header: "#include <metal_simdgroup_matrix>\n" + Qwen4ExpHCFused.frontLaneHeader.replacingOccurrences(of: "unroll_count(4)", with: "unroll_count(8)"),
-                ensureRowContiguous: true
-            ).prepare(
-                template: [("T", DType.bfloat16)], grid: (32, 4 * width, 1), threadGroup: (32, width == 128 ? 4 : 2, 1), outputShapes: [[1, width, 260]],
-                outputDTypes: [.bfloat16])
-            return plan
         }
 
         /// `a`: hyper, branch, inject, gains, eps, inv, as the mixers' norm launch takes them. `down`, `injection`: weight, scales, biases.
@@ -260,11 +260,12 @@ enum Qwen4ExpHCFront {
     }
 
     /// `group`: the tiles a threadgroup, of `candidateGroups` for form `pieces` and of `runsGroups` for form `runs`.
-    static func makePlan(rows w: Int, tables: Tables, group: TileGroup = TileGroup(tm: 1, tn: 1), pairedNorm: Bool = false) -> Plan? {
+    static func makePlan(rows w: Int, tables: Tables, group: TileGroup = TileGroup(tm: 1, tn: 1), pairedNorm: Bool = false, details: Set<Detail> = []) -> Plan? {
         guard enabled, widths.contains(w), group.tm >= 1, group.tn >= 1, (n / tile.columns) % group.tn == 0,
             let text = Qwen4ExpHCFused.frontNormSource else { return nil }
         let split = tables.form == .pieces, blocks = (w + tile.rows - 1) / tile.rows, suffix = split ? "" : "_runs", sgs = group.sgs
-        let paired = pairSteps && w == 104, strips = split && closeFour && w == 128 ? 4 : 8
+        let paired = pairSteps && w == 104, halves = details.contains(.halves)
+        let strips = split && closeFour && w == 128 ? 4 : (halves && w == 104 ? 6 : 8)
         let one = pairedNorm && !split, threads = one ? 256 : 512
         let normKernel = MLXFast.metalKernel(
             name: "qwen4_hc_front_norm" + suffix + (one ? "_pair" : ""), inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv"],
@@ -307,15 +308,16 @@ enum Qwen4ExpHCFront {
         ).prepare(
             template: [("T", DType.bfloat16)], grid: (32, w, 1), threadGroup: (32, 1, 1), outputShapes: [[1, w, 260]], outputDTypes: [.bfloat16])
         let close = MLXFast.metalKernel(
-            name: "qwen4_hc_front_close" + suffix, inputNames: ["x", "w", "sc", "bi"] + (split ? ["parts"] : ["sums", "sizes", "bounds"]) + ["octets"],
+            name: "qwen4_hc_front_close" + suffix + (halves ? "_halves" : ""), inputNames: ["x", "w", "sc", "bi"] + (split ? ["parts"] : ["sums", "sizes", "bounds"]) + ["octets"],
             outputNames: ["rest", "up_grp", "up_lim", "up_oct"], source: closeSource,
-            header: "using namespace metal;\n" + Qwen4ExpAccelQ8.upLoss + (split ? "" : "#define HC_FRONT_RUNS \(runs)\n") + layout + qwen4HCActHeader, ensureRowContiguous: true
+            header: "using namespace metal;\n" + Qwen4ExpAccelQ8.upLoss + (halves ? "#define LIST_HALVES 1\n" : "") + (split ? "" : "#define HC_FRONT_RUNS \(runs)\n") + layout + qwen4HCActHeader,
+            ensureRowContiguous: true
         ).prepare(
             template: [("K", k), ("N", n), ("W", w), ("STRIPS", strips)], grid: (32 * strips * w, 1, 1), threadGroup: (32 * strips, 1, 1),
             outputShapes: [[1, w, n], [w, 4, 2], [w, 16], [w, 36]], outputDTypes: [.bfloat16, .float32, .bfloat16, .float32])
         return Plan(
             width: w, group: group, norm: norm(true), plain: norm(false), product: product(probe: false), probe: split ? product(probe: true) : nil,
-            close: close, inject: inject, tables: tables, pairedNorm: one)
+            inject: inject, close: close, tables: tables, pairedNorm: one, details: details)
     }
 
     // MARK: Inputs for the checks and the race, at load
@@ -812,18 +814,35 @@ enum Qwen4ExpHCFront {
           acts[me] = lo;
         }
         #endif
+        #ifdef LIST_HALVES
+        static_assert(FOURS == 64u && SGS >= 2u, "two groups with activations");
+        if (sid < 2u) {
+          const uint mine = popcount(own), before = simd_prefix_exclusive_sum(mine), all4 = simd_sum(mine);
+          if (lane == 0u) counts[sid] = all4;
+          for (uint at = sid * 128u + before; own != 0u; own &= own - 1u) list[at++] = ushort(me * 4u + ctz(own));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint left = counts[0], total = left + counts[1];
+        #define OPEN(j) list[(j) < left ? (j) : (j) + 128u - left]
+        #else
+        #define OPEN(j) list[j]
         const uint mine = popcount(own), before = simd_prefix_exclusive_sum(mine), all4 = simd_sum(mine);
         if (lane == 0u) counts[sid] = all4;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         uint base = 0u, total = 0u;
         _Pragma("clang loop unroll(full)")
         for (uint s = 0; s < SGS; ++s) { base += s < sid ? counts[s] : 0u; total += counts[s]; }
+        #endif
         if (total != 0u) {
+          #ifndef LIST_HALVES
           for (uint at = base + before; own != 0u; own &= own - 1u) list[at++] = ushort(me * 4u + ctz(own));
+          #endif
           bool allowed = true;
           for (uint i = lane; i < G; i += 32u) allowed = allowed && octet[uint(K / 8) + i] >= 0x1p-93f;
           const bool fits = simd_all(allowed);
+          #ifndef LIST_HALVES
           threadgroup_barrier(mem_flags::mem_threadgroup);
+          #endif
           threadgroup bfloat* act = (threadgroup bfloat*)acts;
           if (fits) {
             // As `Qwen4ExpAccelQ8.strideSource`: a code c is the half c 2^-24, exact, and the scale takes 2^24 back. No value here is subnormal.
@@ -831,7 +850,7 @@ enum Qwen4ExpHCFront {
             for (uint b0 = sid * TAKE; b0 < total; b0 += TAKE * SGS) {
               uint to[TAKE]; float sum[TAKE];
               _Pragma("clang loop unroll(full)")
-              for (uint r = 0; r < TAKE; ++r) { to[r] = uint(list[b0 + r < total ? b0 + r : b0]); sum[r] = 0.0f; }
+              for (uint r = 0; r < TAKE; ++r) { to[r] = uint(OPEN((b0 + r < total ? b0 + r : b0))); sum[r] = 0.0f; }
               _Pragma("clang loop unroll_count(4)")
               for (uint i = 0; i < P; ++i) {
                 const uint4 xw = xr[i * 32u + lane]; const bfloat4 a = as_type<bfloat4>(xw.xy), b = as_type<bfloat4>(xw.zw);
@@ -856,7 +875,7 @@ enum Qwen4ExpHCFront {
             }
           } else {
             for (uint b0 = sid; b0 < total; b0 += SGS) {
-              const uint to = uint(list[b0]); float sum = 0.0f;
+              const uint to = uint(OPEN(b0)); float sum = 0.0f;
               for (uint i = 0; i < P; ++i) {
                 const uint4 xw = xr[i * 32u + lane]; const float4 a = float4(as_type<bfloat4>(xw.xy)), b = float4(as_type<bfloat4>(xw.zw));
                 const uint2 ww = CODES(to * uint(K) + i * 256u + lane * 8u);

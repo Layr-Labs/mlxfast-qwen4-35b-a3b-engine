@@ -17,12 +17,16 @@
 // Measured, not proved: that the units round to nearest, which half a spacing a loss needs. `Qwen4ExpAccelQ8.nearest32` measures it at load;
 // without it nothing here serves.
 //
-// At 104 and 128 rows an output y is read only by the next mixer, as h + y j on its four streams. An output whose two ends v - D and v + D give
-// the same bits there needs no second pass either (`Reader`): about 60 % of the open ones. y itself may then be any value between the two
-// ends, far from the engine's where all four gains are near 0; h + y j has the engine's bits. That h + y j follows y in one direction is
-// proved; that nothing else reads y was seen in a trace of real rounds, and `Qwen4ExpDecoderLayer` hands h and j over only where its code
-// has no other reader. `DARKBLOOM_QWEN4_SETTLED_READER_GDN=0`, `DARKBLOOM_QWEN4_SETTLED_READER_ATTENTION=0`: off.
+// A layer's branch goes into `hyper + branch * injection` and nowhere else. Where both ends of an open output's interval give the same
+// residual in all four streams, that output is not formed again (`Sink`): 38 to 76 % of the open ones on real inputs, 65 % at the median.
 //
+// At 24 rows an output can be served in the input's one launch (`DARKBLOOM_QWEN4_OUT_ABSORB_24=1`). As built it is not: the present kernel serves.
+//
+// The gate half of a query goes through the output gate's sigmoid and nowhere else. On bf16 that sigmoid never falls (checked at load, for every
+// number), so where both ends of an open gate's interval have the same one, the exact gate has it too and is not formed again.
+//
+// `DARKBLOOM_QWEN4_OUT_ABSORB=0` keeps every branch exact, `DARKBLOOM_QWEN4_GATE_ABSORB=0`
+// every gate.
 // `DARKBLOOM_QWEN4_SETTLED_GDN_OUT=0` turns the outputs off, `DARKBLOOM_QWEN4_SETTLED_ATTENTION_OUT=0` only the attention's, and
 // `DARKBLOOM_QWEN4_SETTLED_GDN_IN=0` the input, `DARKBLOOM_QWEN4_SETTLED_GDN_IN_24=0` only its 24 rows, `DARKBLOOM_QWEN4_SETTLED_QUERY=0`
 // the query, `DARKBLOOM_QWEN4_SETTLED_QUERY_24=0` only its 24 rows. Load log: `[qwen4-settled-q8]`.
@@ -37,8 +41,12 @@ enum Qwen4ExpSettledQ8 {
     typealias Beside = Qwen4ExpAccelQ8.Beside
 
     static let widths = [104, 128]
-    /// The input only, in one launch. An output has twice the columns, few tiles and 10 % open: there the present kernels are faster.
+    /// In one launch: the input and the query. An output has twice the columns, few tiles and 10 % open: the present kernels serve it, unless
+    /// `smallAbsorbEnabled` is set.
     static let small = 24
+    /// The open values of a tile at 24 rows are cut into four equal runs, output after output, and the first SIMD group keeps its node in registers.
+    /// Same values, same order of additions. `DARKBLOOM_QWEN4_SETTLED_EVEN_24=0`: one after the other in turn, all nodes in threadgroup memory.
+    private static let even = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_EVEN_24")
     private static let smallEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_GDN_IN_24")
     /// The query at 24 rows in that one launch too, in the checkpoint's order (from `fe3935ed`, akki-rock05).
     private static let smallQueryEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_QUERY_24")
@@ -66,18 +74,27 @@ enum Qwen4ExpSettledQ8 {
         /// Factors of a row or an output: four for every `join` groups, a multiple of 16.
         var factors: Int { 4 * groups / join }
         /// Codes less 128 in blocks, scales and biases by block, the column factors: 9.0 MiB for the output, 26.4 for the input, 17.5 for the query.
-        var tableBytes: Int { n * k + n * groups * 2 * 2 + n * factors * 2 }
+        var tableBytes: Int { n * k + coefficients * 2 + n * factors * 2 }
+        /// The lists read scale and bias as one word a group, four groups at a time: a second copy behind the first, in the checkpoint's order.
+        var pairs: Bool { Qwen4ExpSettledQ8.pairs && lists.contains { $0 > 0 } }
+        var coefficients: Int { n * groups * (pairs ? 4 : 2) }
     }
+    /// `DARKBLOOM_QWEN4_SETTLED_PAIRS=0`: the lists read scales and biases from the checkpoint's two arrays, one value at a time.
+    private static let pairs = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_PAIRS")
+    /// From `32cabb39` (akki-rock05): the same words in the input's second pass, which has no list. `DARKBLOOM_QWEN4_SETTLED_LATE_PAIRS=0`: no.
+    private static let latePairs = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_LATE_PAIRS")
     private static let shared = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_LISTS")
     /// From `fe3935ed` (akki-rock05): the SIMD groups of a list take its entries in turn instead of by a shared counter, and fewer outputs share
     /// a list. `DARKBLOOM_QWEN4_SETTLED_LIST_TURNS=0`: the counter.
     private static let turns = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_LIST_TURNS")
-    /// From `d7ebf452` (obra): other groups of tiles for the product, rows x columns of 16x32 tiles, one SIMD group each. They race at load against
-    /// a shape's own `tiles`. `DARKBLOOM_QWEN4_SETTLED_EXTRA_TILES=0`: no.
-    private static let extraTiles: [(rows: Int, side: Int)] = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_EXTRA_TILES") ? [(4, 1), (2, 2)] : []
-    /// From `15b2940f` (akki-rock05): the product keeps finished nodes in registers instead of threadgroup memory. Races on the tiles that won
-    /// (there: the outputs at 104 rows, the query at 128). `DARKBLOOM_QWEN4_SETTLED_REGISTERS=0`: no.
-    private static let registers = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_REGISTERS")
+    /// From `133958f7` (akki): the list of open outputs from prefix counts of the mask's words instead of counts shared by the SIMD groups.
+    /// Serves once every layer gives the same bits with it. `DARKBLOOM_QWEN4_SETTLED_LIST_COUNTS=0`: no.
+    private static let prefixCounts = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_LIST_COUNTS")
+    /// From `aae7e4d9` (spariev): the product's sums in registers instead of threadgroup memory, for the output at 104 rows with one SIMD group a
+    /// threadgroup and for the query at 128 with four. Serves after the same check. `DARKBLOOM_QWEN4_SETTLED_REGISTERS=0`: no;
+    /// `out` or `query`: that one alone.
+    private static let registers =
+        (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SETTLED_REGISTERS"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     static let output = Shape(
         name: "out", k: 4096, n: 2048, join: 2, tiles: [104: 2, 128: 2], column: "(o)", passes: [0 ..< 64], together: 8,
         lists: [shared ? (turns ? 256 : 512) : 0], enabled: Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_GDN_OUT"))
@@ -94,56 +111,62 @@ enum Qwen4ExpSettledQ8 {
         name: "query", k: 2048, n: 8192, label: "_query", join: 4, tiles: [104: 7, 128: 2],
         column: "(((o) & 4095u) * 2u - ((o) & 255u) + ((o) >> 12u) * 256u)", passes: [0 ..< 256], together: 1, lists: [shared ? (turns ? 256 : 1024) : 0],
         enabled: Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_QUERY"))
-    /// The query's outputs, then the attention's keys, values and index keys as more columns of its product, in place of the launch beside it.
-    /// Its second pass reads four banks and fills four arrays. The tables follow each other, so the query's plans take the first part of them.
-    /// Races against the query's plan at 104 and 128 rows. `DARKBLOOM_QWEN4_SETTLED_QUERY_KEYS=0`: no.
-    static let joint = Shape(
-        name: "query with keys", k: 2048, n: query.n + keyColumns.reduce(0, +), label: "_joint", join: query.join, tiles: query.tiles, column: query.column,
-        passes: [0 ..< 292], together: 1, lists: [256], enabled: Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_QUERY_KEYS"))
-    private static let keyColumns = [512, 512, 128]
+    /// From `3519697f` (joshuaswarren): the attention's keys (512), values (512) and index (128) as one product on the query's rows pass.
+    /// `DARKBLOOM_QWEN4_SETTLED_KVI=0`: the launches beside the query, as before.
+    static let kvi = Shape(
+        name: "QSA kvi", k: 2048, n: 1152, label: "_kvi", join: 4, tiles: [104: 7, 128: 2], column: "(o)", passes: [0 ..< 36], together: 1,
+        lists: [shared ? (turns ? 128 : 256) : 0], enabled: Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_KVI"))
 
-    // MARK: The reader of an output
+    // MARK: What the residual absorbs
 
-    /// What the next mixer makes of an output projection's y: h + y j on four streams. Only the decoder layer sets it, for its one projection,
-    /// and only where that mixer is y's one reader.
-    struct Reader: @unchecked Sendable {
-        let linear: ObjectIdentifier
-        let hyper: MLXArray, gains: MLXArray  // h [1, W, 4 x 2048] and j [1, W, 4], the very arrays the mixer gets
+    // From `5cb72574` (akki-rock05), there with a race; here it serves once every layer's residuals have the engine's bits.
+    private static let absorbEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_OUT_ABSORB")
+    private static let smallAbsorbEnabled = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_OUT_ABSORB_24"] == "1"
+    /// How many outputs share a list when most of the open ones are absorbed (`DARKBLOOM_QWEN4_OUT_ABSORB_SPAN=256`: twice as many lists).
+    private static let absorbSpan = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_OUT_ABSORB_SPAN"] == "256" ? 256 : 512
 
-        /// nil: the switch is off, or not the shapes of a wide window.
-        init?(_ linear: Linear?, recurrent: Bool, hyper: MLXArray, gains: MLXArray) {
-            guard recurrent ? Self.recurrent : Self.attention, let linear, hyper.ndim == 3, widths.contains(hyper.dim(1)), hyper.dim(0) == 1,
-                hyper.dim(2) == 4 * output.n, gains.shape == [1, hyper.dim(1), 4], hyper.dtype == .bfloat16, gains.dtype == .bfloat16 else { return nil }
-            (self.linear, self.hyper, self.gains) = (ObjectIdentifier(linear), hyper, gains)
+    /// Where a branch goes next, and nowhere else: `hyper + branch * injection`, a residual of four streams.
+    struct Sink: @unchecked Sendable {
+        let hyper: MLXArray, injection: MLXArray
+        func fits(_ w: Int) -> Bool {
+            hyper.shape == [1, w, 4 * output.n] && injection.shape == [1, w, 4] && hyper.dtype == .bfloat16 && injection.dtype == .bfloat16
         }
-        static let recurrent = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_READER_GDN")
-        static let attention = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_READER_ATTENTION")
     }
-    @TaskLocal static var reader: Reader?
+    /// Set by a decoder layer while it builds the branch that goes there.
+    @TaskLocal static var sink: Sink?
+
+    /// Whether a branch of `w` rows is served with the sink its layer sets.
+    static func absorbs(_ w: Int) -> Bool { lock.withLock { states[output.name]?.absorbing[w] != nil } }
+
+    // MARK: What the output gate absorbs
+
+    private static let gateEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GATE_ABSORB")
+    /// Set by a decoder layer around its attention: the gate half of the query is read through a sigmoid and in no other way.
+    @TaskLocal static var gateOnly = false
 
     // MARK: Launches of one width
 
     /// Rows, product with its bound, open outputs again. `again` empty: the product's launch does that too.
     struct Plan {
         let shape: Shape, w: Int
-        let tiles: String
-        fileprivate let group: (rows: Int, side: Int)?, registers: Bool
-        /// Its product takes h and j as well and settles by them.
-        let reads: Bool
-        fileprivate let rows: Launch, product: Launch, again: [Launch]
+        /// For a `Sink` alone: the residual is exact, the branch is not.
+        let absorbing: Bool
+        /// For a caller under `gateOnly` alone: the query and the gate's sigmoid are exact, the gate is not.
+        let gates: Bool
+        let rows: Launch, product: Launch
+        fileprivate let again: [Launch]
         var inParts: Bool { again.count == 2 }
 
         /// What the passes read: v and the open outputs, rows out of range, octet sums. `beside`: as in `Qwen4ExpAccelQ8.Plan.together`.
         private func start(
-            _ x: MLXArray, _ bank: [MLXArray], _ tables: [MLXArray], _ beside: Beside? = nil, reader: Reader? = nil
+            _ x: MLXArray, _ bank: [MLXArray], _ tables: [MLXArray], _ beside: Beside? = nil, sink: Sink? = nil
         ) -> (read: [MLXArray], beside: [MLXArray])? {
-            guard x.dtype == .bfloat16, x.shape == [1, w, shape.k], bank.count == 3, tables.count == 3, reads == (reader != nil),
-                reader.map({ $0.hyper.dim(1) == w }) ?? true else { return nil }
+            guard absorbing == (sink != nil), sink?.fits(w) ?? true, x.dtype == .bfloat16, x.shape == [1, w, shape.k], bank.count == 3, tables.count == 3 else { return nil }
             var r = rows([x])  // blocks, group sums, row factors, octet sums, rows out of range
             guard r.count == 5 else { return nil }
             let first = beside?.first(x) ?? []
             if !first.isEmpty { r = depends(inputs: r, dependencies: first) }
-            var p = product([r[0], r[1], r[2]] + tables + (reader.map { [$0.hyper, $0.gains] } ?? [])), second = [MLXArray]()
+            var p = product([r[0], r[1], r[2]] + tables + (sink.map { [$0.hyper, $0.injection] } ?? [])), second = [MLXArray]()
             guard p.count == 2 else { return nil }
             if let beside {
                 second = first.isEmpty ? [] : beside.second(depends(inputs: first, dependencies: p))
@@ -152,73 +175,66 @@ enum Qwen4ExpSettledQ8 {
             }
             return ([p[0], p[1], r[4], r[3]], second)
         }
-        private func pass(_ i: Int, _ p: [MLXArray], _ x: MLXArray, _ bank: [MLXArray]) -> MLXArray? {
-            let y = again[i](p + [x, bank[1], bank[2], bank[0]])
+        fileprivate func pass(_ i: Int, _ p: [MLXArray], _ x: MLXArray, _ bank: [MLXArray], _ tables: [MLXArray]) -> MLXArray? {
+            let paired = shape.pairs && (shape.lists[i] > 0 || (latePairs && shape.name == input.name && i == 1))
+            let read: [MLXArray] = paired ? [x, tables[1], bank[0]] : [x, bank[1], bank[2], bank[0]]
+            let y = again[i](p + read)
             return y.count == 1 ? y[0] : nil
         }
 
         /// The whole projection in one array. `bank`: weight, scales, biases. `tables`: as `makeTables` returns them.
-        func callAsFunction(_ x: MLXArray, _ bank: [MLXArray], _ tables: [MLXArray], reader: Reader? = nil) -> MLXArray? {
-            if again.isEmpty { return whole(x, tables)?.y }
-            guard again.count == 1, let p = start(x, bank, tables, reader: reader)?.read else { return nil }
-            return pass(0, p, x, bank)
-        }
-
-        /// How many outputs the product leaves open.
-        func open(_ x: MLXArray, _ bank: [MLXArray], _ tables: [MLXArray], reader: Reader? = nil) -> MLXArray? {
-            guard let marks = start(x, bank, tables, reader: reader)?.read[1] else { return nil }
-            let bits: MLXArray = (marks.expandedDimensions(axis: 2) >> MLXArray((0 ..< 32).map { UInt32($0) })) & MLXArray(UInt32(1))
-            return bits.sum()
+        func callAsFunction(_ x: MLXArray, _ bank: [MLXArray], _ tables: [MLXArray], _ sink: Sink? = nil) -> MLXArray? {
+            if again.isEmpty { return whole(x, tables, sink: sink)?.y }
+            guard again.count == 1, let p = start(x, bank, tables, sink: sink)?.read else { return nil }
+            return pass(0, p, x, bank, tables)
         }
 
         /// The one launch of 24 rows behind its rows pass, with others beside the two.
-        func whole(_ x: MLXArray, _ tables: [MLXArray], _ beside: Beside? = nil) -> (y: MLXArray, beside: [MLXArray])? {
-            guard again.isEmpty, x.dtype == .bfloat16, x.shape == [1, w, shape.k], tables.count == 3 else { return nil }
+        func whole(_ x: MLXArray, _ tables: [MLXArray], _ beside: Beside? = nil, sink: Sink? = nil) -> (y: MLXArray, beside: [MLXArray])? {
+            guard absorbing == (sink != nil), sink?.fits(w) ?? true, again.isEmpty, x.dtype == .bfloat16, x.shape == [1, w, shape.k], tables.count == 3 else { return nil }
             var r = rows([x])
             guard r.count == 5 else { return nil }
             let first = beside?.first(x) ?? []
             if !first.isEmpty { r = depends(inputs: r, dependencies: first) }
-            guard let y = product([r[0], r[1], r[2]] + tables + [r[3], r[4]]).first else { return nil }
+            guard let y = product([r[0], r[1], r[2]] + tables + [r[3], r[4]] + (sink.map { [$0.hyper, $0.injection] } ?? [])).first else { return nil }
             guard let beside else { return (y, []) }
             guard !first.isEmpty else { return nil }
             let second = beside.second(depends(inputs: first, dependencies: [y]))
             return second.isEmpty ? nil : (y, second)
         }
 
-        /// The attention query, its gate, then what `beside` makes, or the same three from this product. `keys`: their banks, for `joint`.
-        func query(_ x: MLXArray, _ bank: [MLXArray], _ tables: [MLXArray], _ beside: Beside, keys: [MLXArray]) -> [MLXArray]? {
-            let half = Qwen4ExpSettledQ8.query.n / 2
-            if shape.n == joint.n {
-                guard again.count == 1, keys.count == 9, let p = start(x, bank, tables)?.read else { return nil }
-                let y = again[0](p + [x, bank[1], bank[2], bank[0]] + keys)
-                return y.count == 4 ? [y[0][0..., 0..., 0 ..< half], y[0][0..., 0..., half...]] + y[1...] : nil
-            }
-            guard again.count == 1, let p = start(x, bank, tables, beside), let y = pass(0, p.read, x, bank) else { return nil }
-            return [y[0..., 0..., 0 ..< half], y[0..., 0..., half...]] + p.beside
+        /// The attention query, its gate, then what `beside` makes.
+        func query(_ x: MLXArray, _ bank: [MLXArray], _ tables: [MLXArray], _ beside: Beside) -> [MLXArray]? {
+            guard again.count == 1, let p = start(x, bank, tables, beside), let y = pass(0, p.read, x, bank, tables) else { return nil }
+            return [y[0..., 0..., 0 ..< shape.n / 2], y[0..., 0..., (shape.n / 2)...]] + p.beside
         }
 
         /// The input projection as [q, k, gates], [v], [z]. `late`: z again, its pass right behind the launches that made the given arrays.
         func apart(_ x: MLXArray, _ bank: [MLXArray], _ tables: [MLXArray]) -> (parts: [MLXArray], late: Qwen4ExpAccelQ8.Late)? {
-            guard again.count == 2, let p = start(x, bank, tables)?.read, let front = pass(0, p, x, bank),
-                let z = pass(1, depends(inputs: p, dependencies: [front]), x, bank) else { return nil }
+            guard again.count == 2, let p = start(x, bank, tables)?.read, let front = pass(0, p, x, bank, tables),
+                let z = pass(1, depends(inputs: p, dependencies: [front]), x, bank, tables) else { return nil }
             return (
                 [front[0..., 0..., 0 ..< 4160], front[0..., 0..., 4160...], z],
                 { launches in
                     // `depends` runs on the stream of its first input's maker, and the product may have been submitted by now.
                     guard !launches.isEmpty else { return nil }
-                    return pass(1, Array(depends(inputs: launches + p, dependencies: [front])[launches.count...]), x, bank)
+                    return pass(1, Array(depends(inputs: launches + p, dependencies: [front])[launches.count...]), x, bank, tables)
                 }
             )
         }
     }
 
-    static func makePlan(_ shape: Shape, w: Int, group: (rows: Int, side: Int)? = nil, registers: Bool = false, reads: Bool = false) -> Plan {
-        let (k, n, groups) = (shape.k, shape.n, shape.groups), bound = [("JOIN", shape.join)], tiles = group?.rows ?? shape.tiles[w] ?? 2, side = group?.side ?? 1
+    /// `absorb`: the outputs that share a list, for a plan that serves a `Sink`. At 24 rows there are no lists. `gates`: as in `Plan`.
+    /// `ends`: the product returns both ends of every open output, for a caller that forms again what it needs (`Qwen4ExpSettledDown`).
+    static func makePlan(_ shape: Shape, w: Int, counts: Bool = false, local: Int? = nil, absorb: Int? = nil, gates: Bool = false, ends: Bool = false) -> Plan {
+        let (k, n, groups) = (shape.k, shape.n, shape.groups), bound = [("JOIN", shape.join)], tiles = local ?? shape.tiles[w] ?? 2
         let one = w == small, block = one ? w : 16, blocks = (w + block - 1) / block, rows = blocks * block
         let plain = "using namespace metal;\n", columns = "#define COLUMN(o) \(shape.column)\n"
-        let template = [("K", k), ("N", n), ("W", w)], joined = n == joint.n
+        let template = [("K", k), ("N", n), ("W", w)], how = k == 4096 && w == 104 ? 1 : 2  // `LISTS` in `againListSource`
+        let form = absorb != nil ? "_absorb" : (gates ? "_gates" : (ends ? "_ends" : "")), test = absorb != nil ? absorbedSource : (gates ? gateSource : "")
+        let tests = "#define ABSORB \(absorb == nil ? 0 : 1)\n#define GATES \(absorb == nil && gates ? 1 : 0)\n#define ENDS \(ends ? 1 : 0)\n"
         return Plan(
-            shape: shape, w: w, tiles: "\(16 * tiles)x\(32 * side)" + (registers ? " in registers" : ""), group: group, registers: registers, reads: reads,
+            shape: shape, w: w, absorbing: absorb != nil, gates: gates,
             rows: MLXFast.metalKernel(
                 name: "qwen4_settled_rows", inputNames: ["x"], outputNames: ["xp", "gx", "lim", "sp", "wild"], source: rowsSource,
                 header: plain, ensureRowContiguous: true
@@ -227,47 +243,49 @@ enum Qwen4ExpSettledQ8 {
                 outputShapes: [[rows * k], [rows * groups], [rows * shape.factors], [w, k / 8], [rows, k / 256]],
                 outputDTypes: [.bfloat16, .float32, .bfloat16, .float32, .uint8]),
             product: one ? MLXFast.metalKernel(
-                name: "qwen4_settled_whole", inputNames: ["xp", "gx", "lim", "cs", "co", "caps", "sp", "wild"], outputNames: ["y"],
-                source: wholeSource, header: matrixHeader + columns, ensureRowContiguous: true
+                name: "qwen4_settled_whole" + form + (even ? "_even" : ""),
+                inputNames: ["xp", "gx", "lim", "cs", "co", "caps", "sp", "wild"] + (absorb == nil ? [] : ["hyper", "inject"]), outputNames: ["y"],
+                source: wholeSource, header: matrixHeader + test + columns + tests + "#define EVEN \(even ? 1 : 0)\n", ensureRowContiguous: true
             ).prepare(
                 template: template + bound, grid: (128, n / 16, 1), threadGroup: (128, 1, 1),
                 outputShapes: [[1, w, n]], outputDTypes: [.bfloat16]) : MLXFast.metalKernel(
-                name: "qwen4_settled_product" + (registers ? "_registers" : "") + (reads ? "_read" : ""),
-                inputNames: ["xp", "gx", "lim", "cs", "co", "caps"] + (reads ? ["hyper", "gains"] : []), outputNames: ["y", "opened"],
-                source: productSource, header: matrixHeader + "#define REGISTERS \(registers ? 1 : 0)\n#define READS \(reads ? 1 : 0)\n",
-                ensureRowContiguous: true
+                name: "qwen4_settled_product" + form + (local == nil ? "" : "_registers"),
+                inputNames: ["xp", "gx", "lim", "cs", "co", "caps"] + (absorb == nil ? [] : ["hyper", "inject"]), outputNames: ["y", "opened"] + (ends ? ["high"] : []),
+                source: productSource(local != nil), header: matrixHeader + test + tests, ensureRowContiguous: true
             ).prepare(
-                template: template + bound + [("TILES", tiles), ("SIDE", side), ("BLOCKS", blocks)],
-                grid: (side == 1 ? 32 * blocks : 32 * tiles * side * ((blocks + tiles - 1) / tiles), n / 32 / side, 1), threadGroup: (32 * tiles * side, 1, 1),
-                outputShapes: [[1, w, n], [w, n / 32]], outputDTypes: [.bfloat16, .uint32]),
-            again: (one ? [] : Array(zip(shape.passes, shape.lists))).map { words, span in
+                template: template + bound + [("TILES", tiles)], grid: (32 * blocks, n / 32, 1), threadGroup: (32 * tiles, 1, 1),
+                outputShapes: [[1, w, n], [w, n / 32]] + (ends ? [[w, n]] : []), outputDTypes: [.bfloat16, .uint32] + (ends ? [.bfloat16] : [])),
+            again: (one ? [] : Array(zip(shape.passes, absorb.map { [$0] } ?? shape.lists))).map { words, span in
                 let part = template + [("FIRST", words.lowerBound), ("WORDS", words.count)], listed = span > 0
+                var listLines: String = "#define TURNS \(turns ? 1 : 0)\n"
+                if listed && counts { listLines += "#define LISTS \(how)\n" }
+                let paired: Bool = shape.pairs && (listed || (latePairs && shape.name == input.name && words.lowerBound == input.passes[1].lowerBound))
+                if paired { listLines += "#define PAIRS 1\n" }
+                let coefficients: [String] = paired ? ["co"] : ["sc", "bi"]
+                let inputs: [String] = ["y1", "open", "wild", "sp", "x"] + coefficients + ["codes"]
+                let form: String = paired ? (listed ? "_pairs" : "_late_pairs") : (listed ? "_list" : "")
                 return MLXFast.metalKernel(
-                    name: "qwen4_settled_again" + (listed ? "_list" : "") + shape.label,
-                    inputNames: ["y1", "open", "wild", "sp", "x"] + (joined ? ["qs", "qb", "qw", "ks", "kb", "kw", "vs", "vb", "vw", "is", "ib", "iw"] : ["sc", "bi", "codes"]),
-                    outputNames: joined ? ["query", "keys", "values", "index_keys"] : ["y"],
-                    source: joined ? jointSource + againListSource : listed ? againListSource : againSource,
-                    header: plain + columns + "#define TURNS \(turns ? 1 : 0)\n" + (joined ? jointPlaces : onePlace), ensureRowContiguous: true
+                    name: "qwen4_settled_again" + form + shape.label + (listed && counts ? "_counts\(how)" : ""),
+                    inputNames: inputs, outputNames: ["y"],
+                    source: listed ? againListSource : againSource, header: plain + columns + listLines, ensureRowContiguous: true
                 ).prepare(
                     template: listed ? part + [("SPAN", span)] : part,
                     grid: listed ? (128 * w * ((words.count * 32 + span - 1) / span), 1, 1) : (16 * words.count, w, 1),
-                    threadGroup: listed ? (128, 1, 1) : (32, shape.together, 1),
-                    outputShapes: joined ? ([query.n] + keyColumns).map { [1, w, $0] } : [[1, w, words.count * 32]],
-                    outputDTypes: Array(repeating: .bfloat16, count: joined ? 4 : 1))
+                    threadGroup: listed ? (128, 1, 1) : (32, shape.together, 1), outputShapes: [[1, w, words.count * 32]], outputDTypes: [.bfloat16])
             })
     }
 
     // MARK: Tables, once a layer
 
-    /// `columns`: of a bank with that many outputs in their own order, for `joint`.
-    static func makeTables(_ shape: Shape, columns: Int? = nil) -> Launch {
-        let (k, n, groups) = (shape.k, columns ?? shape.n, shape.groups)
+    static func makeTables(_ shape: Shape) -> Launch {
+        let (k, n, groups) = (shape.k, shape.n, shape.groups)
+        let header: String = "using namespace metal;\n#define COLUMN(o) \(shape.column)\n" + (shape.pairs ? "#define PAIRS 1\n" : "")
         return MLXFast.metalKernel(
-            name: "qwen4_settled_tables" + (columns == nil ? shape.label : joint.label), inputNames: ["w", "sc", "bi"], outputNames: ["cs", "co", "caps"],
-            source: tableSource, header: "using namespace metal;\n#define COLUMN(o) \(columns == nil ? shape.column : "(o)")\n", ensureRowContiguous: true
+            name: "qwen4_settled_tables" + shape.label + (shape.pairs ? "_pairs" : ""), inputNames: ["w", "sc", "bi"], outputNames: ["cs", "co", "caps"],
+            source: tableSource, header: header, ensureRowContiguous: true
         ).prepare(
             template: [("K", k), ("N", n), ("JOIN", shape.join)], grid: (groups, n, 1), threadGroup: (groups, 4, 1),
-            outputShapes: [[n * k], [n * groups * 2], [n * shape.factors]], outputDTypes: [.int8, .bfloat16, .bfloat16])
+            outputShapes: [[n * k], [shape.coefficients], [n * shape.factors]], outputDTypes: [.int8, .bfloat16, .bfloat16])
     }
 
     // MARK: Serving
@@ -279,22 +297,25 @@ enum Qwen4ExpSettledQ8 {
         let summed: Bool  // its caller has the octet sums and hands them to the present kernel: only the recurrence does
         /// By width, for a query: the launches beside it.
         let beside: [Int: Beside]
-        var keys = [MLXArray]()  // for `joint`: scales, biases and weight of the keys, the values and the index keys
     }
     private struct State {
         var layers = [ObjectIdentifier: Layer]()
         var plans = [Int: Plan]()  // by width; absent: the present kernel serves
-        var reading = [Int: Plan]()  // the outputs' with their reader; absent: `plans` serves
+        var absorbing = [Int: Plan]()  // by width, for a branch with a sink; absent: every branch exact
+        var gates = [Int: Plan]()  // by width, for a query under `gateOnly`; absent: every gate exact
         var stream: StreamOrDevice?
     }
     private static let lock = NSLock()
     nonisolated(unsafe) private static var states = [String: State]()  // by shape
 
-    static func reset() { lock.withLock { states.removeAll() } }
+    static func reset() { lock.withLock { states.removeAll(); kviLayers.removeAll(); kviPlans.removeAll() } }
 
-    private static func find(_ shape: Shape, _ q: QuantizedLinear, _ biases: MLXArray, _ w: Int, reads: Bool = false) -> (Layer, Plan)? {
+    private static func find(
+        _ shape: Shape, _ q: QuantizedLinear, _ biases: MLXArray, _ w: Int, absorbing: Bool = false, gates: Bool = false
+    ) -> (Layer, Plan)? {
         guard let (layer, plan) = lock.withLock({ () -> (Layer, Plan)? in
-            guard let state = states[shape.name], let plan = (reads ? state.reading : state.plans)[w], let layer = state.layers[ObjectIdentifier(q)],
+            guard let state = states[shape.name], let plan = (absorbing ? state.absorbing : gates ? state.gates : state.plans)[w],
+                let layer = state.layers[ObjectIdentifier(q)],
                 state.stream == .default else { return nil }
             return (layer, plan)
         }) else { return nil }
@@ -303,25 +324,32 @@ enum Qwen4ExpSettledQ8 {
         return (layer, plan)
     }
 
+    /// The plan for a query: with exact gates only where the caller needs them or the other one did not hold.
+    private static func findQuery(_ q: QuantizedLinear, _ biases: MLXArray, _ w: Int) -> (Layer, Plan)? {
+        if gateOnly, let found = find(query, q, biases, w, gates: true) { return found }
+        return find(query, q, biases, w)
+    }
+
     /// An output projection, or the input or the query at 24 rows. nil: the caller's present kernel serves.
     static func serve(_ q: QuantizedLinear, _ biases: MLXArray, _ x: MLXArray, k: Int, n: Int) -> MLXArray? {
-        if let reader, reader.linear == ObjectIdentifier(q), k == output.k, n == output.n, let (layer, plan) = find(output, q, biases, x.dim(1), reads: true),
-            let y = plan(x, [q.weight, q.scales, biases], layer.tables, reader: reader)
+        guard let shape = [output, input, query].first(where: { $0.k == k && $0.n == n }),
+            shape.name != query.name || x.dim(1) == small else { return nil }
+        if shape.name == output.name, let sink, let (layer, plan) = find(shape, q, biases, x.dim(1), absorbing: true),
+            let y = plan(x, [q.weight, q.scales, biases], layer.tables, sink)
         {
-            Qwen4ExpServedLog.note(.q8, layer.summed ? "settled by its reader, GDN" : "settled by its reader, attention", (k, n, x.dim(1)))
+            Qwen4ExpServedLog.note(.q8, "settled, absorbed", (k, n, x.dim(1)))
             return y
         }
-        guard let shape = [output, input, query].first(where: { $0.k == k && $0.n == n }),
-            shape.name != query.name || x.dim(1) == small, let (layer, plan) = find(shape, q, biases, x.dim(1)),
-            !plan.inParts, let y = plan(x, [q.weight, q.scales, biases], layer.tables) else { return nil }
-        Qwen4ExpServedLog.note(.q8, "settled", (k, n, x.dim(1)))
+        let found = shape.name == query.name ? findQuery(q, biases, x.dim(1)) : find(shape, q, biases, x.dim(1))
+        guard let (layer, plan) = found, !plan.inParts, let y = plan(x, [q.weight, q.scales, biases], layer.tables) else { return nil }
+        Qwen4ExpServedLog.note(.q8, plan.gates ? "settled, gates absorbed" : "settled", (k, n, x.dim(1)))
         return y
     }
 
     /// The query at 24 rows with the launches for the keys beside it, or nil: `Qwen4ExpAccelQ8.serve` goes on.
     static func smallQuery(_ q: QuantizedLinear, _ biases: MLXArray, _ x: MLXArray, beside: Beside) -> (MLXArray, [MLXArray])? {
-        guard smallQueryBeside, x.dim(1) == small, let (layer, plan) = find(query, q, biases, small), let y = plan.whole(x, layer.tables, beside) else { return nil }
-        Qwen4ExpServedLog.note(.q8, "settled, keys beside", (query.k, query.n, small))
+        guard smallQueryBeside, x.dim(1) == small, let (layer, plan) = findQuery(q, biases, small), let y = plan.whole(x, layer.tables, beside) else { return nil }
+        Qwen4ExpServedLog.note(.q8, plan.gates ? "settled, keys beside, gates absorbed" : "settled, keys beside", (query.k, query.n, small))
         return y
     }
 
@@ -339,21 +367,31 @@ enum Qwen4ExpSettledQ8 {
     static func queryApart(
         _ q: QuantizedLinear, _ biases: MLXArray, _ x: MLXArray, beside: Beside
     ) -> (parts: [MLXArray], beside: [MLXArray])? {
-        guard let (layer, plan) = find(query, q, biases, x.dim(1)),
-            let y = plan.query(x, [q.weight, q.scales, biases], layer.tables, beside, keys: layer.keys) else { return nil }
-        Qwen4ExpServedLog.note(.q8, plan.shape.n == joint.n ? "settled, query, gate and keys" : "settled, query and gate", (query.k, plan.shape.n, x.dim(1)))
+        guard let (layer, plan) = findQuery(q, biases, x.dim(1)) else { return nil }
+        if let (keys, joined) = findKVI(q, plan.w), let y = queryWithKVI(plan, layer, joined, keys, x, [q.weight, q.scales, biases]) {
+            Qwen4ExpServedLog.note(
+                .q8, "settled, query, keys, values and index" + (plan.gates ? ", gates absorbed" : ""), (query.k, query.n + kvi.n, plan.w))
+            return (Array(y[..<2]), Array(y[2...]))
+        }
+        guard let y = plan.query(x, [q.weight, q.scales, biases], layer.tables, beside) else { return nil }
+        Qwen4ExpServedLog.note(.q8, plan.gates ? "settled, query and gate, gates absorbed" : "settled, query and gate", (query.k, query.n, x.dim(1)))
         return (Array(y[..<2]), Array(y[2...]))
     }
 
     /// For `Qwen4ExpFirstUse`: every launch that serves, once on every layer, so that a request is not the first to read a layer's tables
     /// since the load checks. One layer at a time, so that the next one takes its buffers. Returns the last layer's results.
     static func firstUse() -> [MLXArray] {
-        lock.withLock { states }.values.flatMap { now in
-            now.reading.values.compactMap { plan -> MLXArray? in  // the tables' pages follow below
-                guard let layer = now.layers.values.first else { return nil }
-                let x = MLXArray.zeros([1, plan.w, plan.shape.k], dtype: .bfloat16), h = MLXArray.zeros([1, plan.w, 4 * plan.shape.n], dtype: .bfloat16)
-                return Reader(layer.linear, recurrent: Reader.recurrent, hyper: h, gains: h[0..., 0..., 0 ..< 4]).flatMap { plan(x, layer.bank, layer.tables, reader: $0) }
-            } + now.plans.values.flatMap { plan -> [MLXArray] in
+        let (keys, joined, queries) = lock.withLock { (kviLayers, kviPlans, states[query.name]) }
+        for (w, plan) in joined {
+            guard let queries, let first = queries.plans[w] else { continue }
+            let x = MLXRandom.normal([1, w, query.k], key: MLXRandom.key(UInt64(0x5351_4800 + w))).asType(.bfloat16)
+            for (id, layer) in keys {
+                guard let own = queries.layers[id], let y = queryWithKVI(first, own, plan, layer, x, own.bank) else { continue }
+                eval(y)
+            }
+        }
+        return lock.withLock { states }.values.flatMap { now in
+            (Array(now.plans.values) + Array(now.absorbing.values) + Array(now.gates.values)).flatMap { plan -> [MLXArray] in
                 let x = MLXRandom.normal([1, plan.w, plan.shape.k], key: MLXRandom.key(UInt64(0x5351_4000 + plan.w))).asType(.bfloat16)
                 var last = [MLXArray]()
                 for layer in now.layers.values {
@@ -367,8 +405,141 @@ enum Qwen4ExpSettledQ8 {
 
     /// The projection as it serves, in one array or in its parts, and what runs beside it; empty: a launch failed.
     private static func outputs(_ plan: Plan, _ x: MLXArray, _ layer: Layer) -> [MLXArray] {
-        if let beside = layer.beside[plan.w] { return plan.query(x, layer.bank, layer.tables, beside, keys: layer.keys) ?? [] }
+        if plan.absorbing {
+            func zeros(_ size: Int) -> MLXArray { MLXArray.zeros([1, plan.w, size], dtype: .bfloat16) }
+            return plan(x, layer.bank, layer.tables, Sink(hyper: zeros(4 * output.n), injection: zeros(4))).map { [$0] } ?? []
+        }
+        if let beside = layer.beside[plan.w] { return plan.query(x, layer.bank, layer.tables, beside) ?? [] }
         return plan.inParts ? plan.apart(x, layer.bank, layer.tables)?.parts ?? [] : plan(x, layer.bank, layer.tables).map { [$0] } ?? []
+    }
+
+    // MARK: Keys, values and index on the query's rows, from `3519697f` (joshuaswarren)
+
+    private struct KVILayer {
+        let query: QuantizedLinear  // held, so that its identity stays its own
+        let bank: [MLXArray], tables: [MLXArray]
+    }
+    nonisolated(unsafe) private static var kviLayers = [ObjectIdentifier: KVILayer]()  // by query
+    nonisolated(unsafe) private static var kviPlans = [Int: Plan]()  // by width; absent: the launches beside the query
+
+    private static func findKVI(_ q: QuantizedLinear, _ w: Int) -> (KVILayer, Plan)? {
+        lock.withLock {
+            guard let plan = kviPlans[w], let layer = kviLayers[ObjectIdentifier(q)] else { return nil }
+            return (layer, plan)
+        }
+    }
+
+    /// The query, its gate, keys, values, index. One rows pass for both products, the smaller one behind the other; then the open outputs.
+    private static func queryWithKVI(
+        _ plan: Plan, _ layer: Layer, _ joined: Plan, _ keys: KVILayer, _ x: MLXArray, _ bank: [MLXArray]
+    ) -> [MLXArray]? {
+        guard plan.again.count == 1, joined.again.count == 1, x.dtype == .bfloat16, x.shape == [1, plan.w, query.k] else { return nil }
+        let r = plan.rows([x])
+        guard r.count == 5 else { return nil }
+        let first = plan.product([r[0], r[1], r[2]] + layer.tables)
+        guard first.count == 2 else { return nil }
+        let second = joined.product([depends(input: r[0], dependencies: first), r[1], r[2]] + keys.tables)
+        guard second.count == 2, let y = joined.pass(0, [second[0], second[1], r[4], r[3]], x, keys.bank, keys.tables) else { return nil }
+        let waiting = depends(inputs: first, dependencies: [y])
+        guard let q = plan.pass(0, [waiting[0], waiting[1], r[4], r[3]], x, bank, layer.tables) else { return nil }
+        let whole: [MLXArray] = [q[0..., 0..., 0 ..< 4096], q[0..., 0..., 4096...]]
+        let beside: [MLXArray] = [y[0..., 0..., 0 ..< 512], y[0..., 0..., 512 ..< 1024], y[0..., 0..., 1024...]]
+        return whole + beside
+    }
+
+    /// Behind `prepareQueries`: the joined product against the launches that run beside the query now, on every layer, then the time.
+    static func prepareKVI(_ all: [(query: Linear, keys: Linear, values: Linear, index: Linear)]) {
+        lock.withLock { kviLayers.removeAll(); kviPlans.removeAll() }
+        guard kvi.enabled, !all.isEmpty, let now = lock.withLock({ states[query.name] }) else { return }
+        func say(_ text: String) { FileHandle.standardError.write(Data("[qwen4-settled-q8] keys, values and index \(text)\n".utf8)) }
+        func fits(_ p: QuantizedLinear, _ n: Int) -> Bool {
+            guard ObjectIdentifier(type(of: p)) == ObjectIdentifier(QuantizedLinear.self), p.bits == 8, p.groupSize == 64, p.mode == .affine,
+                p.bias == nil, let b = p.biases else { return false }
+            guard p.weight.shape == [n, 512], p.weight.dtype == .uint32, p.scales.shape == [n, 32], p.scales.dtype == .bfloat16 else { return false }
+            return b.shape == [n, 32] && b.dtype == .bfloat16
+        }
+        let make = makeTables(kvi)
+        var built = [(own: Layer, keys: KVILayer)]()
+        for a in all {
+            let linears: [Linear] = [a.keys, a.values, a.index]
+            let parts: [QuantizedLinear] = linears.compactMap { $0 as? QuantizedLinear }
+            guard let q = a.query as? QuantizedLinear, let own = now.layers[ObjectIdentifier(q)], parts.count == 3,
+                fits(parts[0], 512), fits(parts[1], 512), fits(parts[2], 128) else { return say("off: another shape") }
+            let weights: [MLXArray] = parts.map { $0.weight }, scales: [MLXArray] = parts.map { $0.scales }
+            let biases: [MLXArray] = parts.compactMap { $0.biases }
+            let bank: [MLXArray] = [weights, scales, biases].map { contiguous(concatenated($0, axis: 0)) }
+            // The bound rests on it, as in `checked`.
+            let inside: [MLXArray] = [bank[1], bank[2]].map { v -> MLXArray in
+                let size: MLXArray = abs(v.asType(.float32))
+                let zero: MLXArray = size .== Float(0), low: MLXArray = size .>= Float(0x1p-40), high: MLXArray = size .<= Float(256)
+                let ranged: MLXArray = low .&& high
+                return (zero .|| ranged).all()
+            }
+            let tables = make(bank)
+            guard tables.count == 3, (try? checkedEval(bank + tables + inside)) != nil, inside.allSatisfy({ $0.item(Bool.self) }) else {
+                return say("off: no tables")
+            }
+            built.append((own, KVILayer(query: q, bank: bank, tables: tables)))
+        }
+        var won = [Int: Plan]()
+        for (w, plan) in now.plans.sorted(by: { $0.key < $1.key }) where w != small && !plan.again.isEmpty {
+            let joined = makePlan(kvi, w: w), kinds = probes(w: w, kvi)
+            func old(_ i: Int, _ x: MLXArray) -> [MLXArray] {
+                guard let beside = built[i].own.beside[w] else { return [] }
+                return plan.query(x, built[i].own.bank, built[i].own.tables, beside) ?? []
+            }
+            func new(_ i: Int, _ x: MLXArray) -> [MLXArray] { queryWithKVI(plan, built[i].own, joined, built[i].keys, x, built[i].own.bank) ?? [] }
+            let fault: String? = (try? withError { error -> String in
+                try checkedEval(kinds.map(\.x))
+                for i in built.indices {
+                    var same = [MLXArray]()
+                    for kind in kinds {
+                        let a = old(i, kind.x), b = new(i, kind.x)
+                        guard a.count == 5, b.count == 5 else { return "no output" }
+                        for (one, other) in zip(a, b) {
+                            guard one.shape == other.shape else { return "another shape" }
+                            same.append(alike(one, other))
+                        }
+                    }
+                    try checkedEval(same)
+                    try error.check()
+                    if !same.allSatisfy({ $0.item(Bool.self) }) { return "layer \(i) differs" }
+                }
+                return ""
+            }) ?? "a launch failed"
+            guard fault == "" else { say("W=\(w): \(fault), off"); continue }
+            let xs = (0 ..< 2).map { i -> MLXArray in
+                let x: MLXArray = MLXRandom.normal([1, w, kvi.k], key: MLXRandom.key(UInt64(0x5351_7000 + w * 4 + i))) * Float(0.25)
+                return contiguous(x.asType(.bfloat16))
+            }
+            let zero = MLXArray(Float(0)).asType(.bfloat16)
+            let faster = (try? withError { error -> Bool in
+                try checkedEval(xs + [zero])
+                let wins = try Qwen4ExpKernelChoice.preferAlternative("settled QSA kvi \(w)", outputs: 10, trials: 12, cutoff: 0.985) { alt, t in
+                    var out = [MLXArray](), last: MLXArray?
+                    for j in 0 ..< 5 {
+                        let i = (5 * t + j) % built.count
+                        var x: MLXArray = xs[j % 2]
+                        if let last { x = x + last[0, 0, 0] * zero }
+                        let y = alt ? new(i, x) : old(i, x)
+                        guard let end = y.last else { return [] }
+                        let link = depends(input: end, dependencies: Array(y.dropLast()))
+                        last = link
+                        out += [y[0], link]
+                    }
+                    return out
+                }
+                try error.check()
+                return wins
+            }) ?? false
+            if faster { won[w] = joined }
+            say("W=\(w): bit-exact on \(built.count) layers, " + (faster ? "serves" : "slower, off"))
+        }
+        guard !won.isEmpty else { return }
+        lock.withLock {
+            kviLayers = Dictionary(uniqueKeysWithValues: built.map { (ObjectIdentifier($0.keys.query), $0.keys) })
+            kviPlans = won
+        }
     }
 
     // MARK: Checks and choice, at load
@@ -381,9 +552,6 @@ enum Qwen4ExpSettledQ8 {
             return attention ? layer.selfAttn.map { ($0.oProj, false) } : nil
         }
         prepare(output, linears.map(\.0), summed: linears.map(\.summed))
-        if Reader.recurrent || Reader.attention {
-            prepareReading(all.compactMap { ($0.linearAttn?.outProj ?? $0.selfAttn?.oProj) as? QuantizedLinear }, all.map(\.mlpHyperConnection))
-        }
         if smallQueryEnabled { prepare(query, all.compactMap { $0.selfAttn?.qProj }, only: small) }
     }
 
@@ -392,10 +560,7 @@ enum Qwen4ExpSettledQ8 {
     static func prepareInputs(_ linears: [Linear]) { prepare(input, linears) }
 
     /// The same for the attention queries, each with the launches beside it by width, against `Qwen4ExpAccelQ8.queryApart`.
-    /// `keys`: the projections those launches serve, for `joint`.
-    static func prepareQueries(_ all: [(linear: Linear, beside: [Int: Beside], keys: [Linear])]) {
-        prepare(query, all.map(\.linear), besides: all.map(\.beside), keys: all.map(\.keys))
-    }
+    static func prepareQueries(_ all: [(linear: Linear, beside: [Int: Beside])]) { prepare(query, all.map(\.linear), besides: all.map(\.beside)) }
 
     /// The input projection at one width back to `Qwen4ExpAccelQ8.apart`. True if that changed anything.
     static func dropInput(_ w: Int) -> Bool {
@@ -407,7 +572,7 @@ enum Qwen4ExpSettledQ8 {
     }
 
     /// `only`: that width beside those that serve already, on their tables where there are any.
-    private static func prepare(_ shape: Shape, _ linears: [Linear], summed: [Bool]? = nil, besides: [[Int: Beside]] = [], keys: [[Linear]] = [], only: Int? = nil) {
+    private static func prepare(_ shape: Shape, _ linears: [Linear], summed: [Bool]? = nil, besides: [[Int: Beside]] = [], only: Int? = nil) {
         let before = lock.withLock { () -> State? in
             if only == nil { states[shape.name] = nil }
             return states[shape.name]
@@ -423,200 +588,90 @@ enum Qwen4ExpSettledQ8 {
         let banks = linears.compactMap { linear in (linear as? QuantizedLinear).flatMap { q in checked(shape, q).map { (q, $0) } } }
         guard !banks.isEmpty, banks.count == linears.count else { return say("a layer has another shape or range") }
         let cap = min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory))
-        func fits(_ shape: Shape) -> Bool { Memory.activeMemory + (banks.count + 4) * shape.tableBytes <= cap / 10 * 8 }
-        // The banks for `joint`, by layer; empty: off, no room, or one of them has another shape or range.
-        var others = !joint.enabled ? [] : keys.compactMap { three -> [[MLXArray]]? in
-            let made = zip(three, keyColumns).compactMap { linear, n in (linear as? QuantizedLinear).flatMap { checked(shape, $0, columns: n) } }
-            return made.count == keyColumns.count ? made : nil
-        }
-        if others.count != banks.count || !fits(joint) { others = [] }
         let held = before.map { state in banks.compactMap { state.layers[ObjectIdentifier($0.0)] } } ?? []
         guard before == nil || held.count == banks.count else { return say("other layers serve") }
-        guard before != nil || fits(shape) else { return say("no room") }
+        guard before != nil || Memory.activeMemory + (banks.count + 4) * shape.tableBytes <= cap / 10 * 8 else { return say("no room") }
 
         let made: [Layer]? = before != nil ? held : (try? withError { fault -> [Layer] in
-            let launch = makeTables(shape), more = others.isEmpty ? [] : keyColumns.map { makeTables(shape, columns: $0) }
+            let launch = makeTables(shape)
             var layers = [Layer]()
             for (i, (q, bank)) in banks.enumerated() {
-                var tables = launch(bank)
-                if !others.isEmpty {
-                    let parts = [tables] + zip(more, others[i]).map { $0($1) }
-                    guard parts.allSatisfy({ $0.count == 3 }) else { return [] }
-                    tables = (0 ..< 3).map { j in contiguous(concatenated(parts.map { $0[j] }, axis: 0)) }
-                }
+                let tables = launch(bank)
                 guard tables.count == 3, let key = Bank.key(bank[0], bank[1], bank[2]) else { return [] }
                 try checkedEval(tables)
                 layers.append(Layer(
-                    linear: q, key: key, bank: bank, tables: tables, summed: summed?[i] ?? false, beside: besides.isEmpty ? [:] : besides[i],
-                    keys: others.isEmpty ? [] : others[i].flatMap { [$0[1], $0[2], $0[0]] }))
+                    linear: q, key: key, bank: bank, tables: tables, summed: summed?[i] ?? false, beside: besides.isEmpty ? [:] : besides[i]))
             }
             try fault.check()
             return layers
         })
         guard let layers = made, layers.count == banks.count else { return say("no tables") }
 
-        var plans = [Int: Plan]()
-        for w in widths {
-            func attempt<T>(_ body: () throws -> T) -> T? {
-                try? withError { fault -> T in
-                    let value = try body()
-                    try fault.check()
-                    return value
-                }
+        var plans = [Int: Plan](), absorbing = [Int: Plan](), gates = [Int: Plan]()
+        func attempt<T>(_ body: () throws -> T) -> T? {
+            try? withError { fault -> T in
+                let value = try body()
+                try fault.check()
+                return value
             }
-            var plan = makePlan(shape, w: w), tiles: (rows: Int, side: Int)?
+        }
+        for w in widths {
+            let plan = makePlan(shape, w: w)
             // What differs, "" if nothing; nil: a launch failed.
             let differs = attempt { try difference(plan, layers) ?? "" }
-            // Other groups of tiles: two layers' check, the race, then the check on all of them.
-            func serves(_ other: Plan) -> Bool {
-                guard attempt({ try difference(other, Array(layers.prefix(2))) ?? "" }) == "", attempt({ try race(other, layers, against: plan) }) == true else { return false }
-                let wrong = attempt { try difference(other, layers) ?? "" }
-                if wrong == "" { plan = other } else { say("W=\(w), \(other.tiles): " + (wrong ?? "a launch failed")) }
-                return wrong == ""
-            }
-            if differs == "", w != small {
-                for group in extraTiles where shape.n / 32 % group.side == 0 && (group.rows, group.side) != (shape.tiles[w] ?? 2, 1) {
-                    if serves(makePlan(shape, w: w, group: group)) { tiles = group }
-                }
-                // Then the winner's tiles with the nodes in registers.
-                if registers { _ = serves(makePlan(shape, w: w, group: tiles, registers: true)) }
-            }
             let faster = differs == "" ? attempt { try race(plan, layers) } : nil
             if faster == true { plans[w] = plan }
-            if faster == true, !others.isEmpty {
-                let one = makePlan(joint, w: w), wrong = attempt { try difference(one, layers) ?? "" }
-                let wins = wrong == "" ? attempt { try race(one, layers, against: plan) } : nil
-                if wins == true { plans[w] = one }
-                say("W=\(w), the keys in the product: " + (wrong == "" ? "bit-exact on \(layers.count) layers" : wrong ?? "a launch failed")
-                    + (wins == true ? ", serves" : ", they stay beside it"))
+            // Each form of a launch by itself, on top of those that held.
+            let listed = turns && shape.lists.contains { $0 > 0 && $0 <= 1024 }
+            let groups: Int? = w == 104 && shape.n == output.n && registers != "query" ? 1 : (w == 128 && shape.n == query.n && registers != "out" ? 4 : nil)
+            var counts = false, local: Int?
+            for (name, wanted) in [("lists from prefix counts", prefixCounts && listed), ("sums in registers", !["0", "false", "off", "no"].contains(registers) && groups != nil)]
+            where wanted && faster == true && !plan.again.isEmpty {
+                let last = name == "sums in registers", next = makePlan(shape, w: w, counts: last ? counts : true, local: last ? groups : nil)
+                let wrong = attempt { try difference(next, layers) ?? "" }
+                if wrong == "" { (plans[w], counts, local) = (next, last ? counts : true, last ? groups : local) }
+                say("W=\(w), \(name): " + (wrong == "" ? "bit-exact on \(layers.count) layers, serves" : wrong ?? "a launch failed"))
             }
             say("W=\(w): " + (differs == "" ? "bit-exact on \(layers.count) layers" : differs ?? "a launch failed")
-                + (faster == true ? ", serves" + (w == small ? "" : " in \(plan.tiles)") : ", present kernel stays"))
+                + (faster == true ? ", serves" : ", present kernel stays"))
+            // The same product, and less of it formed again.
+            if faster == true, shape.name == query.name, gateEnabled {
+                let next = makePlan(shape, w: w, counts: counts, local: local, gates: true), wrong = attempt { try gatesDiffer(next, plan, layers) ?? "" }
+                if wrong == "" { gates[w] = next }
+                say("W=\(w), absorbing gates: " + (wrong == "" ? "query and sigmoid of the gate bit-exact on \(layers.count) layers, serves" : wrong ?? "a launch failed"))
+            }
+            guard faster == true, shape.name == output.name, absorbEnabled, shape.lists[0] > 0 else { continue }
+            let next = makePlan(shape, w: w, counts: counts, local: local, absorb: absorbSpan), wrong = attempt { try residualDiffers(next, plan, layers) ?? "" }
+            if wrong == "" { absorbing[w] = next }
+            say("W=\(w), absorbing in lists of \(absorbSpan): " + (wrong == "" ? "residuals bit-exact on \(layers.count) layers, serves" : wrong ?? "a launch failed"))
         }
-        guard !plans.isEmpty else { return }
+        if shape.name == output.name, absorbEnabled, smallAbsorbEnabled, CBv2CopiedWide.widths.contains(small) {
+            // Here the present kernel is the exact one.
+            let next = makePlan(shape, w: small, absorb: shape.n), wrong = attempt { try residualDiffers(next, nil, layers) ?? "" }
+            if wrong == "" { absorbing[small] = next }
+            say("W=\(small), absorbing: " + (wrong == "" ? "residuals bit-exact on \(layers.count) layers, serves" : wrong ?? "a launch failed"))
+        }
+        guard !plans.isEmpty || !absorbing.isEmpty else { return }
         if before != nil {
-            lock.withLock { for (w, plan) in plans { states[shape.name]?.plans[w] = plan } }
+            lock.withLock {
+                for (w, plan) in plans { states[shape.name]?.plans[w] = plan }
+                for (w, plan) in gates { states[shape.name]?.gates[w] = plan }
+            }
             return
         }
         lock.withLock {
             states[shape.name] = State(
-                layers: Dictionary(uniqueKeysWithValues: layers.map { (ObjectIdentifier($0.linear), $0) }), plans: plans, stream: .default)
+                layers: Dictionary(uniqueKeysWithValues: layers.map { (ObjectIdentifier($0.linear), $0) }), plans: plans, absorbing: absorbing,
+                gates: gates, stream: .default)
         }
-        say("tables \((layers.count * (others.isEmpty ? shape : joint).tableBytes) >> 20) MiB")
-    }
-
-    /// The outputs settled by their reader, on the tiles that serve: every layer whose switch is on, then the time. `mixers`: the readers.
-    private static func prepareReading(_ linears: [QuantizedLinear], _ mixers: [Qwen4ExpGatedResidual]) {
-        guard linears.count == mixers.count, let state = lock.withLock({ states[output.name] }) else { return }
-        let all = zip(linears, mixers).compactMap { q, mixer -> (layer: Layer, mixer: Qwen4ExpGatedResidual)? in
-            state.layers[ObjectIdentifier(q)].flatMap { ($0.summed ? Reader.recurrent : Reader.attention) ? ($0, mixer) : nil }
-        }
-        guard !all.isEmpty else { return }
-        for (w, plan) in state.plans.sorted(by: { $0.key < $1.key }) where widths.contains(w) {
-            let next = makePlan(output, w: w, group: plan.group, registers: plan.registers, reads: true)
-            let found = try? withError { fault -> (differs: String?, left: Double, faster: Bool) in
-                var (differs, left) = try readDifference(next, plan, all)
-                if differs == nil, left > 0.95 { differs = "settles nothing" }
-                let faster = differs == nil ? try readRace(next, plan, all) : false
-                try fault.check()
-                return (differs, left, faster)
-            }
-            if found?.faster == true { lock.withLock { states[output.name]?.reading[w] = next } }
-            FileHandle.standardError.write(Data((
-                "[qwen4-settled-q8] \(output.k)x\(output.n) W=\(w) by its reader: "
-                    + (found.map { f in
-                        (f.differs ?? "h + y j bit-exact on \(all.count) layers, \(Int((100 * f.left).rounded())) % of the open outputs left")
-                            + (f.faster ? ", serves" : ", stays off")
-                    } ?? "a launch failed") + "\n").utf8))
-        }
-    }
-
-    /// Streams and gains for a check of y: |y j| from an eightieth of |h| to half of it, and in one row of eight each, for a value in fifty,
-    /// h = -y j, zeros of both signs, subnormals, infinities and NaN. Gains between 0 and 2, in some rows 0, subnormal, 2 or negative.
-    private static func streams(_ y: MLXArray, seed: Int, plain: Bool = false) -> (h: MLXArray, j: MLXArray) {
-        let w = y.dim(1), n = y.dim(2)
-        func pick(_ i: Int, _ shape: [Int]) -> MLXArray { MLXRandom.uniform(0.0 ..< 1.0, shape, key: MLXRandom.key(UInt64(0x5352_0000 + seed * 16 + i))) }
-        let v = y.asType(.float32).reshaped([1, w, 1, n]), rows = MLXArray(0 ..< Int32(w)).reshaped([1, w, 1]) % 8
-        var size: MLXArray = abs(v).mean(axis: 3, keepDims: true)
-        size = which(size .< Float(1e30), size, Float(1))  // NaN and infinity as well
-        var j: MLXArray = pick(0, [1, w, 4]) * Float(2)
-        if !plain {
-            for (i, value) in ([0, 1e-39, 2, -0.75] as [Float]).enumerated() { j = which((rows .== Int32(2 * i)) .&& (pick(1, [1, w, 4]) .< Float(0.5)), value, j) }
-        }
-        let gains = j.asType(.bfloat16)
-        let ratio = MLXArray([2, 20, 40, 80] as [Float]).reshaped([1, 1, 4, 1])
-        var h = (MLXRandom.normal([1, w, 4, n], key: MLXRandom.key(UInt64(0x5352_8000 + seed))) * size * ratio).asType(.bfloat16)
-        if !plain {
-            let here: MLXArray = pick(2, [1, w, 4, n]) .< Float(0.02), row = rows.reshaped([1, w, 1, 1])
-            h = which(here .&& (row .== Int32(0)), -(y.reshaped([1, w, 1, n]) * gains.reshaped([1, w, 4, 1])), h)
-            for (i, bits) in ([0x0000, 0x8000, 0x0001, 0x8001, 0x7F80, 0xFF80, 0x7FC0] as [UInt16]).enumerated() {
-                h = which(here .&& (row .== Int32(i + 1)), MLXArray([bits]).view(dtype: .bfloat16), h)
-            }
-        }
-        return (contiguous(h.reshaped([1, w, 4 * n])), contiguous(gains))
-    }
-
-    /// What the serving mixer makes of the new y and of the engine's, for the same h and j: nil if all bits agree, and the share of the outputs
-    /// open today that stays open on plain values. `today` has just been checked on these inputs, so it gives the engine's y.
-    /// y itself has to differ somewhere, or the test was never at work.
-    private static func readDifference(_ plan: Plan, _ today: Plan, _ all: [(layer: Layer, mixer: Qwen4ExpGatedResidual)]) throws -> (String?, Double) {
-        let kinds = probes(w: plan.w, output)
-        try checkedEval(kinds.map(\.x))
-        var (open, left, moved) = (0, 0, 0)
-        for (i, (layer, mixer)) in all.enumerated() {
-            var equal = [MLXArray](), counts = [MLXArray]()
-            for (c, kind) in kinds.enumerated() {
-                guard let now = today(kind.x, layer.bank, layer.tables) else { return ("no output", 1) }
-                let (h, j) = streams(now, seed: 8 * i + c)
-                guard let reader = Reader(layer.linear, recurrent: layer.summed, hyper: h, gains: j),
-                    let next = plan(kind.x, layer.bank, layer.tables, reader: reader) else { return ("no output", 1) }
-                // The launches of a wide round, and no others: without them the outputs keep today's plan.
-                guard Qwen4ExpWideWindow.hcChunks, let a = Qwen4ExpHCFused.applyWide(mixer, hyper: h, pending: (now, j)),
-                    let b = Qwen4ExpHCFused.applyWide(mixer, hyper: h, pending: (next, j)) else { return ("the wide mixer does not serve", 1) }
-                let same: MLXArray = alike(a.0, b.0) .&& alike(a.1, b.1) .&& alike(a.2, b.2)
-                equal.append(same)
-                if c == 0 {
-                    guard let n = today.open(kind.x, layer.bank, layer.tables), let m = plan.open(kind.x, layer.bank, layer.tables, reader: reader) else { return ("no output", 1) }
-                    counts = [n, m, (now.view(dtype: .uint16) .!= next.view(dtype: .uint16)).sum()]
-                }
-            }
-            try checkedEval(equal + counts)
-            if let c = equal.firstIndex(where: { !$0.item(Bool.self) }) { return ("what the mixer makes of projection \(i) differs on \(kinds[c].name)", 1) }
-            open += counts[0].item(Int.self)
-            left += counts[1].item(Int.self)
-            moved += counts[2].item(Int.self)
-        }
-        return (moved > 0 ? nil : "no y differs", Double(left) / Double(max(open, 1)))
-    }
-
-    /// As `race`, for the plan with the reader against the same one without, |y j| from an eightieth of |h| to half of it.
-    private static func readRace(_ plan: Plan, _ today: Plan, _ all: [(layer: Layer, mixer: Qwen4ExpGatedResidual)]) throws -> Bool {
-        let v: MLXArray = MLXRandom.normal([1, plan.w, output.k], key: MLXRandom.key(UInt64(0x5353_0000 + plan.w))) * Float(0.25)
-        let x = contiguous(v.asType(.bfloat16)), zero = MLXArray(Float(0)).asType(.bfloat16)
-        let readers = all.enumerated().compactMap { i, one -> Reader? in
-            today(x, one.layer.bank, one.layer.tables).flatMap { y in
-                let (h, j) = streams(y, seed: i, plain: true)
-                return Reader(one.layer.linear, recurrent: one.layer.summed, hyper: h, gains: j)
-            }
-        }
-        guard readers.count == all.count else { return false }
-        try checkedEval([x, zero] + readers.flatMap { [$0.hyper, $0.gains] })
-        return try Qwen4ExpKernelChoice.preferAlternative("settled \(output.name) \(plan.w) by its reader", outputs: 5, trials: 12, cutoff: 0.97) { reads, t in
-            var out = [MLXArray]()
-            for i in 0 ..< 5 {
-                let at = (5 * t + i) % all.count, layer = all[at].layer, input = out.last.map { x + $0[0, 0, 0] * zero } ?? x
-                guard let y = reads ? plan(input, layer.bank, layer.tables, reader: readers[at]) : today(input, layer.bank, layer.tables) else { return [] }
-                out.append(y)
-            }
-            return out
-        }
+        say("tables \((layers.count * shape.tableBytes) >> 20) MiB")
     }
 
     /// What serves now, in the arrays of `outputs`. `sums`: the octet sums, for the layers whose caller has them.
     private static func present(_ plan: Plan, _ layer: Layer, _ x: MLXArray, _ sums: MLXArray) -> [MLXArray] {
         let shape = plan.shape
         if let beside = layer.beside[plan.w] {
-            let y = Qwen4ExpAccelQ8.queryApart(layer.linear, layer.bank[2], x, k: shape.k, n: query.n, beside: beside)
+            let y = Qwen4ExpAccelQ8.queryApart(layer.linear, layer.bank[2], x, k: shape.k, n: shape.n, beside: beside)
             return y.map { $0.parts + $0.beside } ?? []
         }
         guard plan.inParts else {
@@ -645,7 +700,7 @@ enum Qwen4ExpSettledQ8 {
 
     /// Whether `plan` is faster than what serves now. Each projection reads the output of the one before, as in a
     /// round, where it is alone between barriers. Plain normal values leave 8 % of an output's values open, real inputs somewhat more (above).
-    private static func race(_ plan: Plan, _ layers: [Layer], against other: Plan? = nil) throws -> Bool {
+    private static func race(_ plan: Plan, _ layers: [Layer]) throws -> Bool {
         let shape = plan.shape, apart = plan.inParts || layers[0].beside[plan.w] != nil
         let xs = (0 ..< 2).map { i -> MLXArray in
             let v: MLXArray = MLXRandom.normal([1, plan.w, shape.k], key: MLXRandom.key(UInt64(0x5351_0000 + plan.w * 4 + i))) * Float(0.25)
@@ -654,13 +709,12 @@ enum Qwen4ExpSettledQ8 {
         let sums = xs.map(octetSums), zero = MLXArray(Float(0)).asType(.bfloat16)
         try checkedEval(xs + sums + [zero])
         return try Qwen4ExpKernelChoice.preferAlternative(
-            "settled \(shape.name) \(plan.w)" + (other.map { " \(plan.tiles) vs \($0.tiles)" } ?? ""), outputs: 5 * (apart ? 2 : 1), trials: 12,
-            cutoff: other == nil ? 0.97 : 0.985
+            "settled \(shape.name) \(plan.w)", outputs: 5 * (apart ? 2 : 1), trials: 12, cutoff: 0.97
         ) { settled, t in
             var out = [MLXArray](), last: MLXArray?
             for j in 0 ..< 5 {
                 let layer = layers[(5 * t + j) % layers.count], x = last.map { xs[j % 2] + $0[0, 0, 0] * zero } ?? xs[j % 2]
-                let y = settled ? outputs(plan, x, layer) : other.map { outputs($0, x, layer) } ?? present(plan, layer, x, sums[j % 2])
+                let y = settled ? outputs(plan, x, layer) : present(plan, layer, x, sums[j % 2])
                 guard let end = y.last else { return [] }
                 last = y.count == 1 ? end : depends(input: end, dependencies: Array(y.dropLast()))
                 // [q, k, gates] and v are one array here and two in the present form: one of each part's kind, so that both arms count alike.
@@ -670,11 +724,99 @@ enum Qwen4ExpSettledQ8 {
         }
     }
 
+    /// A residual for `branch`: `size` times as large, row by row. `one`: a single stream of a row takes the branch, as in the model, where
+    /// the other three get next to nothing. Else all four do.
+    static func sink(for branch: MLXArray, size: MLXArray, one: Bool, _ seed: Int) -> Sink {
+        func normal(_ width: Int, _ i: Int) -> MLXArray {
+            MLXRandom.normal([1, branch.dim(1), width], key: MLXRandom.key(UInt64(0x5351_A000 + seed * 2 + i)))
+        }
+        let finite = which(isFinite(branch), branch, MLXArray(Float(0)).asType(.bfloat16)).asType(.float32)
+        let level: MLXArray = minimum(sqrt(finite.square().mean(axis: -1, keepDims: true)), Float(0x1p40)) * size
+        let hyper: MLXArray = normal(4 * output.n, 0) * level
+        let own = normal(4, 1)
+        let gates: MLXArray = one ? which(own .== own.max(axis: -1, keepDims: true), Float(1), Float(0.02)) : sigmoid(own) * Float(2)
+        return Sink(hyper: contiguous(hyper.asType(.bfloat16)), injection: contiguous(gates.asType(.bfloat16)))
+    }
+
+    /// The branch as `exact` makes it; nil: as the present kernel at the width of `plan` does.
+    private static func branch(_ exact: Plan?, _ plan: Plan, _ layer: Layer, _ x: MLXArray, _ sums: MLXArray) -> MLXArray? {
+        exact.map { $0(x, layer.bank, layer.tables) } ?? present(plan, layer, x, sums).first
+    }
+
+    /// What differs in the residual that the serving injection makes from `plan`'s branch and from `exact`'s, on every layer and every kind
+    /// of `probes`; nil: nothing. The branches have to differ somewhere, or nothing was tested.
+    private static func residualDiffers(_ plan: Plan, _ exact: Plan?, _ layers: [Layer]) throws -> String? {
+        let kinds = probes(w: plan.w, plan.shape), sums = kinds.map { octetSums($0.x) }
+        try checkedEval(kinds.map(\.x) + sums)
+        var skipped = false
+        for (i, layer) in layers.enumerated() {
+            var equal = [MLXArray](), moved = [MLXArray]()
+            for (j, kind) in kinds.enumerated() {
+                guard let y = branch(exact, plan, layer, kind.x, sums[j]) else { return "no output" }
+                // From far below the branch to far above it.
+                let spread: MLXArray = exp(MLXRandom.normal([1, plan.w, 1], key: MLXRandom.key(UInt64(0x5351_B000 + i * 8 + j))) * Float(2))
+                let sink = sink(for: y, size: spread, one: j % 2 == 1, i * 8 + j)
+                guard let a = plan(kind.x, layer.bank, layer.tables, sink),
+                    let want = Qwen4ExpHCFused.wideInjected(hyper: sink.hyper, branch: y, injection: sink.injection),
+                    let got = Qwen4ExpHCFused.wideInjected(hyper: sink.hyper, branch: a, injection: sink.injection) else { return "no residual" }
+                equal.append(alike(want, got))
+                moved.append((a.view(dtype: .uint16) .!= y.view(dtype: .uint16)).any())
+            }
+            try checkedEval(equal + moved)
+            if let j = equal.firstIndex(where: { !$0.item(Bool.self) }) { return "the residual of projection \(i) differs on \(kinds[j].name)" }
+            skipped = skipped || moved.contains { $0.item(Bool.self) }
+        }
+        return skipped ? nil : "nothing absorbed"
+    }
+
+    /// What differs in the query, the keys beside it and the gate's sigmoid between `plan`, which leaves gates open, and `exact`, on every
+    /// layer and every kind of `probes`; nil: nothing. Some gate has to differ, or nothing was tested. Before that, for every bf16 number:
+    /// the kernel's sigmoid has to be the engine's, and must not fall from one finite number to the next larger one.
+    private static func gatesDiffer(_ plan: Plan, _ exact: Plan, _ layers: [Layer]) throws -> String? {
+        let w = plan.w, kinds = probes(w: w, plan.shape)
+        let every = MLXArray(Array(UInt16.min ... UInt16.max)).view(dtype: .bfloat16)
+        let numbers = gateKernel.prepare(grid: (65536, 1, 1), threadGroup: (256, 1, 1), outputShapes: [[65536]], outputDTypes: [.bfloat16])
+        guard let own = numbers([every]).first else { return "no sigmoid" }
+        let holds = alike(sigmoid(every), own)
+        try checkedEval(kinds.map(\.x) + [holds, own])
+        guard holds.item(Bool.self) else { return "another sigmoid" }
+        // From the lowest finite number to -0, then from 0 to the largest. The values lie in 0 ... 1, where bf16 bits rise with the value.
+        let bits = own.view(dtype: .uint16).asArray(UInt16.self)
+        var last: UInt16 = 0
+        for i in Array(stride(from: 0xFF7F, through: 0x8000, by: -1)) + Array(0 ... 0x7F7F) {
+            guard bits.count == 65536, bits[i] >= last, bits[i] <= 0x3F80 else { return "the sigmoid falls" }
+            last = bits[i]
+        }
+        /// The query, the gate, what runs beside them.
+        func parts(_ plan: Plan, _ x: MLXArray, _ layer: Layer) -> [MLXArray] {
+            let y = outputs(plan, x, layer)
+            guard y.count == 1 else { return y }
+            // One array, in the checkpoint's order: 256 of the query and 256 of the gate, head after head.
+            return y[0].reshaped([w, y[0].dim(2) / 512, 2, 256]).split(parts: 2, axis: 2).map { contiguous($0) }
+        }
+        var skipped = false
+        for (i, layer) in layers.enumerated() {
+            var equal = [MLXArray](), names = [String](), moved = [MLXArray]()
+            for kind in kinds {
+                let now = parts(exact, kind.x, layer), next = parts(plan, kind.x, layer)
+                guard now.count >= 2, now.count == next.count else { return "no output" }
+                for (j, (a, b)) in zip(now, next).enumerated() {
+                    equal.append(j == 1 ? alike(sigmoid(a), sigmoid(b)) : alike(a, b))
+                    names.append((j == 0 ? "the query" : j == 1 ? "the gate's sigmoid" : "a key") + " of projection \(i) differs on \(kind.name)")
+                }
+                moved.append((now[1].view(dtype: .uint16) .!= next[1].view(dtype: .uint16)).any())
+            }
+            try checkedEval(equal + moved)
+            if let j = equal.firstIndex(where: { !$0.item(Bool.self) }) { return names[j] }
+            skipped = skipped || moved.contains { $0.item(Bool.self) }
+        }
+        return skipped ? nil : "nothing absorbed"
+    }
+
     /// Weight, scales and biases, if the shape is right and every scale and bias is 0 or in the range the bound was proved for.
-    private static func checked(_ shape: Shape, _ q: QuantizedLinear, columns: Int? = nil) -> [MLXArray]? {
-        let n = columns ?? shape.n
+    private static func checked(_ shape: Shape, _ q: QuantizedLinear) -> [MLXArray]? {
         guard ObjectIdentifier(type(of: q)) == ObjectIdentifier(QuantizedLinear.self), q.bits == 8, q.groupSize == 64, q.mode == .affine, q.bias == nil,
-            q.weight.shape == [n, shape.k / 4], q.weight.dtype == .uint32, q.scales.shape == [n, shape.groups], q.scales.dtype == .bfloat16,
+            q.weight.shape == [shape.n, shape.k / 4], q.weight.dtype == .uint32, q.scales.shape == [shape.n, shape.groups], q.scales.dtype == .bfloat16,
             let b = q.biases, b.shape == q.scales.shape, b.dtype == .bfloat16 else { return nil }
         let inside = [q.scales, b].map { v -> MLXArray in
             let size: MLXArray = abs(v.asType(.float32))
@@ -685,7 +827,7 @@ enum Qwen4ExpSettledQ8 {
     }
 
     /// Equal bits; any NaN equals any other.
-    private static func alike(_ a: MLXArray, _ b: MLXArray) -> MLXArray {
+    static func alike(_ a: MLXArray, _ b: MLXArray) -> MLXArray {
         guard a.shape == b.shape, a.dtype == .bfloat16, b.dtype == .bfloat16 else { return MLXArray(false) }
         return ((a.view(dtype: .uint16) .== b.view(dtype: .uint16)) .|| (isNaN(a) .&& isNaN(b))).all()
     }
@@ -700,7 +842,7 @@ enum Qwen4ExpSettledQ8 {
 
     /// Plain values, sizes spread over 2^24, sums that cancel, zeros of both signs with empty groups, one value for a whole row, and
     /// values from the ends of the range, infinities and NaN in some rows.
-    private static func probes(w: Int, _ shape: Shape) -> [(name: String, x: MLXArray)] {
+    static func probes(w: Int, _ shape: Shape) -> [(name: String, x: MLXArray)] {
         let k = shape.k, groups = shape.groups
         func normal(_ i: Int) -> MLXArray { MLXRandom.normal([1, w, k], key: MLXRandom.key(UInt64(0x5351_8000 + w * 16 + i))) }
         func pick(_ i: Int, _ shape: [Int]) -> MLXArray { MLXRandom.uniform(0.0 ..< 1.0, shape, key: MLXRandom.key(UInt64(0x5351_C000 + w * 16 + i))) }
@@ -755,6 +897,12 @@ enum Qwen4ExpSettledQ8 {
         }
         co[block * 64u + j] = s16;
         co[block * 64u + 32u + j] = b16;
+        #if PAIRS
+        // The second copy: scale and bias side by side, outputs in the checkpoint's order. In every 16 groups the four steps and the four
+        // groups of a step change places, so that a lane of a list reads its four pairs as one uint4.
+        const uint to16 = (uint(N) + from) * G + (g & ~15u) + (g & 3u) * 4u + ((g >> 2u) & 3u);
+        ((device bfloat2*)co)[to16] = bfloat2(s16, b16);
+        #endif
         // up to the next bf16, after a margin for the FP32 steps above
         #define UP16(v) as_type<bfloat>(ushort((as_type<uint>((v) * (1.0f + 0x1p-10f)) + 0xffffu) >> 16))
         float scale = fabs(s), plain = fabs(b), shifted = fabs(fma(s, 128.0f, b));
@@ -845,6 +993,48 @@ enum Qwen4ExpSettledQ8 {
         if (lane == 0u) wild[m * uint(K / 256) + i] = odd ? 1 : 0;
         """
 
+    /// Which of four outputs with the bounds `lo` and `hi` leave the residual alone: both ends give the same bits in all four streams. Every step
+    /// of the injection is monotone, so the exact value gives those bits too. `h`, `g`: the row's residual at these outputs, its gates.
+    static let absorbedSource = """
+        inline bool4 absorbed(bfloat4 lo, bfloat4 hi, const device bfloat* h, const device bfloat* g) {
+          bool4 same = isfinite(lo) && isfinite(hi);
+          _Pragma("clang loop unroll(full)")
+          for (uint s = 0; s < 4u; ++s) {
+            const bfloat4 r = *(const device bfloat4*)(h + s * 2048u), pa = lo * g[s], pb = hi * g[s];
+            const ushort4 a = as_type<ushort4>(bfloat4(r + pa)), b = as_type<ushort4>(bfloat4(r + pb)), size = a & ushort(0x7fff);
+            same = same && a == b && size != ushort4(0) && size < ushort4(0x7f80);
+          }
+          return same;
+        }
+
+        """
+
+    /// Which of four gates with the bounds `lo` and `hi` go through the output gate as the exact one would: those with one sigmoid at both ends,
+    /// which never falls in between. `same`: the settled ones, `bounded`: D is a bound.
+    private static let gateSource = """
+        // MLX's Sigmoid on bf16, as every reader of the gate has it: exp in FP32, each result rounded to bf16.
+        inline bfloat gate_sigmoid(bfloat x) {
+          const bfloat e = bfloat(metal::precise::exp(metal::abs(float(x)))); const bfloat y = bfloat(1) / (bfloat(1) + e);
+          return (x < bfloat(0)) ? y : bfloat(1) - y;
+        }
+        inline bool4 gate_absorbed(bfloat4 lo, bfloat4 hi, bool4 same, bool4 bounded) {
+          const bool4 open = !same && bounded && isfinite(lo) && isfinite(hi);
+          // One after the other: rarely are two of four open.
+          const uint4 bit = select(uint4(0u), uint4(1u, 2u, 4u, 8u), open);
+          for (uint left = bit.x | bit.y | bit.z | bit.w; left != 0u; left &= left - 1u) {
+            const uint j = ctz(left);
+            const bfloat l = j < 2u ? (j == 0u ? lo.x : lo.y) : (j == 2u ? lo.z : lo.w), h = j < 2u ? (j == 0u ? hi.x : hi.y) : (j == 2u ? hi.z : hi.w);
+            if (as_type<ushort>(gate_sigmoid(l)) == as_type<ushort>(gate_sigmoid(h))) same = same || uint4(j) == uint4(0u, 1u, 2u, 3u);
+          }
+          return same;
+        }
+
+        """
+
+    private static let gateKernel = MLXFast.metalKernel(
+        name: "qwen4_settled_gate", inputNames: ["x"], outputNames: ["y"],
+        source: "const uint i = thread_position_in_grid.x; y[i] = gate_sigmoid(x[i]);", header: "using namespace metal;\n" + gateSource, ensureRowContiguous: true)
+
     private static let matrixHeader = """
         #include <metal_tensor>
         #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -859,10 +1049,9 @@ enum Qwen4ExpSettledQ8 {
     /// units' dots of 32 columns. The sum is measured after the first step and twice after the last: the second one's result is that less the
     /// third's term, which the row factors have.
     /// The last factor of D covers the FP32 roundings of the bound itself and the terms of second order, together below 2^-15 of it.
-    private static let productSource = """
+    private static func productSource(_ local: Bool) -> String { """
         const uint lane = thread_index_in_simdgroup, own = simdgroup_index_in_threadgroup;
-        const uint mt = threadgroup_position_in_grid.x * uint(TILES) + own % uint(TILES), nt = threadgroup_position_in_grid.y * uint(SIDE) + own / uint(TILES);
-        if (SIDE > 1 && mt >= uint(BLOCKS)) return;
+        const uint mt = threadgroup_position_in_grid.x * uint(TILES) + own, nt = threadgroup_position_in_grid.y;
         constexpr uint C = 4u, G = uint(K / 64);      // a lane holds C vectors of four outputs
         constexpr int Factors = K / 16 / JOIN;
         constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
@@ -875,17 +1064,8 @@ enum Qwen4ExpSettledQ8 {
         #define LARGEST(v) max(max(fabs(v.x), fabs(v.y)), max(fabs(v.z), fabs(v.w)))
         ushort ni[C], mi[C];
         float size[C];      // sizes of the running sums, added up: the largest of a vector's four each time
-        // Where finished nodes wait for vector c: the even one of pair p / 2, and the pairs' sum.
-        #if REGISTERS
-        float4 even[C], both[C];
-        #define EVEN(c) even[c]
-        #define BOTH(c) both[c]
-        #else
-        threadgroup float4 hold_[2 * C * 32 * TILES * SIDE];
-        threadgroup float4* hold = hold_ + own * (2u * C * 32u) + lane;
-        #define EVEN(c) hold[(p / 2u * C + (c)) * 32u]
-        #define BOTH(c) hold[(c) * 32u]
-        #endif
+        // Finished nodes wait in threadgroup memory, or in registers (`local`).
+        \(local ? "float4 ev[C], first[C];" : "threadgroup float4 hold_[2 * C * 32 * TILES]; threadgroup float4* hold = hold_ + own * (2u * C * 32u) + lane;")
         EACH {
           const auto at = d.get_multidimensional_index(uint16_t(4 * c));
           ni[c] = ushort(at[0]);
@@ -927,12 +1107,12 @@ enum Qwen4ExpSettledQ8 {
           EACH size[c] += LARGEST(tot[c]);
           // Levels 4 and 5 of the tree: nodes 0 + 1, nodes 2 + 3, then both.
           if ((p & 1u) == 0u) {
-            EACH EVEN(c) = tot[c];
+            \(local ? "EACH ev[c] = tot[c];" : "EACH hold[(p / 2u * C + c) * 32u] = tot[c];")
           } else {
             EACH {
-              const float4 l = EVEN(c) + tot[c];
+              \(local ? "const float4 l = ev[c] + tot[c];" : "const float4 l = hold[(p / 2u * C + c) * 32u] + tot[c];")
               size[c] += 2.0f * LARGEST(l);      // this level of the tree, in both orders
-              if (p == 1u) BOTH(c) = l; else BOTH(c) += l;
+              \(local ? "if (p == 1u) first[c] = l; else first[c] += l;" : "if (p == 1u) hold[c * 32u] = l; else hold[c * 32u] += l;")
             }
           }
         }
@@ -957,35 +1137,41 @@ enum Qwen4ExpSettledQ8 {
             const auto to = e.get_multidimensional_index(uint16_t(4 * c + j)), at = d.get_multidimensional_index(uint16_t(4 * c + j));
             alike = alike && uint(to[0]) == ni[c] + j && uint(to[1]) == mi[c] && uint(at[0]) == ni[c] + j && uint(at[1]) == mi[c];
           }
-          const float4 v = BOTH(c);
+          \(local ? "const float4 v = first[c];" : "const float4 v = hold[c * 32u];")
           const uint row = mt * 16u + mi[c], n0 = nt * 32u + ni[c];
-          if (row < uint(W)) *(device bfloat4*)(y + row * uint(N) + n0) = bfloat4(v);
           const float4 D = (size[c] + FOUR(e) + 3.0f * fabs(v)) * (0x1p-24f * (1.0f + 0x1p-10f));
-          bool4 same = (as_type<ushort4>(bfloat4(v - D)) == as_type<ushort4>(bfloat4(v + D))) && D > 0x1p-100f && D < INFINITY;
-          #if READS
-          // The engine's y and the one stored above both lie between the ends. For a fixed h and j neither y j nor its sum with h ever turns
-          // back as y rises, rounded or not, so equal bits at the ends leave one result. Rounded twice, as the mixer does. A zero (its
-          // sign could change), an infinity or NaN stays open.
-          if (row < uint(W) && !all(same)) {
-            const bfloat4 low = bfloat4(v - D), high = bfloat4(v + D);
-            bool4 fixed = D > 0x1p-100f && D < INFINITY;
-            _Pragma("clang loop unroll(full)")
-            for (uint stream = 0u; stream < 4u; ++stream) {
-              const bfloat4 h = *(const device bfloat4*)(hyper + (row * 4u + stream) * uint(N) + n0);
-              const bfloat j = gains[row * 4u + stream];
-              const bfloat4 yl = low * j, yh = high * j;
-              const bfloat4 a = h + yl, b = h + yh;
-              const ushort4 u = as_type<ushort4>(a);
-              fixed = fixed && u == as_type<ushort4>(b) && ushort4((u & ushort4(0x7fff)) - ushort4(1)) < ushort4(0x7f7f);
-            }
-            same = same || fixed;
+          const bool4 bounded = D > 0x1p-100f && D < INFINITY;
+          const bfloat4 lo = bfloat4(v - D), hi = bfloat4(v + D);
+          bool4 same = as_type<ushort4>(lo) == as_type<ushort4>(hi) && bounded;
+          #if ABSORB
+          // The lower end stays where the residual absorbs the rest.
+          const uint in = min(row, uint(W) - 1u);
+          if (!all(same)) same = same || (bounded && absorbed(lo, hi, hyper + in * uint(4 * N) + n0, inject + in * 4u));
+          if (row < uint(W)) *(device bfloat4*)(y + row * uint(N) + n0) = lo;
+          #elif GATES
+          // The query's outputs, then the gates. The lower end stays where the sigmoid does not tell them apart.
+          if (n0 >= uint(N / 2) && !all(same)) same = gate_absorbed(lo, hi, same, bounded);
+          if (row < uint(W)) *(device bfloat4*)(y + row * uint(N) + n0) = lo;
+          #elif ENDS
+          // Ends without a bound may be finite all the same. As NaN no reader takes them for ends.
+          const bfloat4 low = select(bfloat4(bfloat(NAN)), lo, bounded), top = select(bfloat4(bfloat(NAN)), hi, bounded);
+          if (row < uint(W)) {
+            *(device bfloat4*)(y + row * uint(N) + n0) = low;
+            if (!all(same)) *(device bfloat4*)(high + row * uint(N) + n0) = top;
           }
+          #else
+          if (row < uint(W)) *(device bfloat4*)(y + row * uint(N) + n0) = bfloat4(v);
           #endif
           const uint4 bit = select(uint4(1u, 2u, 4u, 8u), uint4(0u), same);
           bits |= (bit.x | bit.y | bit.z | bit.w) << (8u * c + (ni[c] & 4u));
         }
         bits |= simd_shuffle_xor(bits, ushort(1));
         if (!simd_all(alike)) {
+          #if ENDS
+          // No end is known.
+          simdgroup_barrier(mem_flags::mem_device);
+          for (uint t = mt * 16u; t < min(mt * 16u + 16u, uint(W)); ++t) y[t * uint(N) + nt * 32u + lane] = bfloat(NAN);
+          #endif
           if (lane < 16u && mt * 16u + lane < uint(W)) opened[(mt * 16u + lane) * uint(N / 32) + nt] = ~0u;
         } else if ((ni[0] & 4u) == 0u) {
           EACH {
@@ -994,6 +1180,7 @@ enum Qwen4ExpSettledQ8 {
           }
         }
         """
+    }
 
     /// An octet of the engine: eight fused steps from the first column on, then the scale, and the bias times the octet sum.
     private static let octetSteps = """
@@ -1021,7 +1208,7 @@ enum Qwen4ExpSettledQ8 {
         constexpr uint C = uint(W) / 8u, G = uint(K / 64), P = uint(K / 256), Words = uint(W) / 2u;
         const uint block = nt >> 1u, j0 = (nt & 1u) * 16u, first = COLUMN(nt * 16u);
         constexpr int Factors = K / 16 / JOIN;
-        static_assert(Factors % 16 == 0 && Factors <= 64, "factors");
+        static_assert(Factors % 16 == 0, "factors");
         constexpr auto desc = matmul2d_descriptor(W, 16, 32, false, true, false, matmul2d_descriptor::mode::multiply);
         matmul2d<desc, execution_simdgroup> op;
         using AT = tensor<device bfloat, extents<int32_t, 32, W>, tensor_inline>;
@@ -1071,13 +1258,9 @@ enum Qwen4ExpSettledQ8 {
           // row factors x column factors, 16 of them a SIMD group: the sizes of all four are added below
           using LT = tensor<device bfloat, extents<int32_t, 16, W>, tensor_inline>;
           using ZT = tensor<device bfloat, extents<int32_t, 16, 16>, tensor_inline>;
-          LT l0(const_cast<device bfloat*>(lim) + p * 16u, extents<int32_t, 16, W>(), array<int32_t, 2>{1, Factors});
-          ZT z0(const_cast<device bfloat*>(caps) + nt * uint(16 * Factors) + p * 16u, extents<int32_t, 16, 16>(), array<int32_t, 2>{1, Factors});
           constexpr auto small = matmul2d_descriptor(W, 16, 16, false, true, false, matmul2d_descriptor::mode::multiply);
           matmul2d<small, execution_simdgroup> bop;
           auto e = bop.template get_destination_cooperative_tensor<LT, ZT, float>();
-          const bool part = p < uint(Factors / 16);
-          if (part) bop.run(l0, z0, e);
           EACH {
             // Both products must place their results alike and four outputs of a row together; if not, everything is open.
             bool alike = true;
@@ -1086,27 +1269,58 @@ enum Qwen4ExpSettledQ8 {
               alike = alike && uint(to[0]) == ni[c] + j && uint(to[1]) == mi[c] && uint(at[0]) == ni[c] + j && uint(at[1]) == mi[c];
             }
             run[c] = most[c] + (alike ? 0.0f : INFINITY) + fabs(tot[c]);
-            if (part) run[c] += FOUR(e);
+          }
+          ALL for (uint q = 0; q < uint(Factors + 63) / 64u; ++q) {
+            const uint from = (4u * q + p) * 16u;
+            if (from < uint(Factors)) {
+              LT l0(const_cast<device bfloat*>(lim) + from, extents<int32_t, 16, W>(), array<int32_t, 2>{1, Factors});
+              ZT z0(const_cast<device bfloat*>(caps) + nt * uint(16 * Factors) + from, extents<int32_t, 16, 16>(), array<int32_t, 2>{1, Factors});
+              bop.run(l0, z0, e);
+              EACH run[c] += FOUR(e);
+            }
           }
         }
         // The first SIMD group adds the nodes as the engine does and marks the open outputs: bit 16 m + n of the tile.
+        #if EVEN
+        // It keeps its own node in registers. A size is stored as the next bf16 above it, so that the bound only grows.
+        threadgroup float4 value[3 * C * 32];
+        threadgroup bfloat4 size[3 * C * 32];
+        if (p != 0u) EACH {
+          value[((p - 1u) * C + c) * 32u + lane] = tot[c];
+          size[((p - 1u) * C + c) * 32u + lane] = as_type<bfloat4>(ushort4((as_type<uint4>(run[c]) + 0xffffu) >> 16u));
+        }
+        #define NODE(of, q) float4(of[((q - 1u) * C + c) * 32u + lane])
+        #else
         threadgroup float4 value[4 * C * 32], size[4 * C * 32];
-        threadgroup uint marked[Words];
         EACH {
           value[(p * C + c) * 32u + lane] = tot[c];
           size[(p * C + c) * 32u + lane] = run[c];
         }
+        #define NODE(of, q) of[((q) * C + c) * 32u + lane]
+        #endif
+        threadgroup uint marked[Words];
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (p == 0u) {
           uint bits[Words];
           ALL for (uint j = 0; j < Words; ++j) bits[j] = 0u;
           EACH {
-            #define NODE(of, q) of[((q) * C + c) * 32u + lane]
             const float4 l = tot[c] + NODE(value, 1u), h = NODE(value, 2u) + NODE(value, 3u), v = l + h;
             const float4 all = run[c] + NODE(size, 1u) + NODE(size, 2u) + NODE(size, 3u) + 2.0f * (fabs(l) + fabs(h));
-            *(device bfloat4*)(y + uint(mi[c]) * uint(N) + first + ni[c]) = bfloat4(v);
             const float4 D = (all + 3.0f * fabs(v)) * (0x1p-24f * (1.0f + 0x1p-10f));
+            #if ABSORB || GATES
+            const bfloat4 lo = bfloat4(v - D), hi = bfloat4(v + D);
+            const bool4 bounded = D > 0x1p-100f && D < INFINITY;
+            bool4 same = as_type<ushort4>(lo) == as_type<ushort4>(hi) && bounded;
+            #if GATES
+            if (nt * 16u >= uint(N / 2) && !metal::all(same)) same = gate_absorbed(lo, hi, same, bounded);
+            #else
+            if (!metal::all(same)) same = same || (bounded && absorbed(lo, hi, hyper + uint(mi[c]) * uint(4 * N) + first + ni[c], inject + uint(mi[c]) * 4u));
+            #endif
+            *(device bfloat4*)(y + uint(mi[c]) * uint(N) + first + ni[c]) = lo;
+            #else
+            *(device bfloat4*)(y + uint(mi[c]) * uint(N) + first + ni[c]) = bfloat4(v);
             const bool4 same = (as_type<ushort4>(bfloat4(v - D)) == as_type<ushort4>(bfloat4(v + D))) && D > 0x1p-100f && D < INFINITY;
+            #endif
             const uint4 bit = select(uint4(1u, 2u, 4u, 8u), uint4(0u), same);
             const uint at = uint(mi[c]) * 16u + ni[c], four = (bit.x | bit.y | bit.z | bit.w) << (at & 31u);
             ALL for (uint j = 0; j < Words; ++j) bits[j] |= j == (at >> 5u) ? four : 0u;
@@ -1117,9 +1331,29 @@ enum Qwen4ExpSettledQ8 {
           }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-        uint open[Words], word = 0u, turn = 0u;
+        uint open[Words], turn = 0u;
         ALL for (uint j = 0; j < Words; ++j) open[j] = simd_broadcast_first(marked[j]);
         const uint half_block = ((lane >> 2u) & 1u) * 32u, column = (lane & 3u) * 8u;
+        #if EVEN
+        // Lane n < 16 holds the open rows of output n. The open values, output after output, are cut into four equal runs, one a SIMD group,
+        // so that a group reads an output's codes for its rows in succession.
+        static_assert(W <= 32, "rows in a word");
+        uint few = 0u;
+        ALL for (uint j = 0; j < Words; ++j) {
+          const uint o = lane < 16u ? open[j] >> lane : 0u;
+          few |= ((o & 1u) | ((o >> 15u) & 2u)) << (2u * j);
+        }
+        const uint count = simd_sum(popcount(few)), from = p * count / 4u, upto = (p + 1u) * count / 4u;
+        uint n = 0u, rows = simd_shuffle(few, ushort(0));
+        _Pragma("clang loop unroll(disable)")
+        while (turn < upto) {
+          while (rows == 0u && n < 15u) rows = simd_shuffle(few, ushort(++n));
+          if (rows == 0u) return;
+          const uint m = ctz(rows);
+          rows &= rows - 1u;
+          if (turn++ < from) continue;
+        #else
+        uint word = 0u;
         _Pragma("clang loop unroll(disable)")
         while (true) {
           while (open[word] == 0u && word + 1u < Words) ++word;
@@ -1127,26 +1361,31 @@ enum Qwen4ExpSettledQ8 {
           const uint at = word * 32u + ctz(open[word]), m = at >> 4u, n = at & 15u;
           open[word] &= open[word] - 1u;
           if ((turn++ & 3u) != p) continue;
+        #endif
           // a value outside 2^-93 ... 2^60: codes are then read as they are
           const bool odd = simd_any(lane < P && wild[m * P + (lane < P ? lane : 0u)] != 0);
-          uint2 ww[P];
-          uint4 xw[P];
-          float s1[P], b1[P], sm[P], sum = 0.0f;
-          ALL for (uint i = 0; i < P; ++i) {
-            const uint g = 4u * i + (lane >> 3u), wb = block * G + g;
+          float sum = 0.0f;
+          // Eight steps of a lane at a time.
+          ALL for (uint from = 0; from < P; from += 8u) {
+          uint2 ww[8];
+          uint4 xw[8];
+          float s1[8], b1[8], sm[8];
+          ALL for (uint i = 0; i < 8u; ++i) {
+            const uint step = from + i, g = 4u * step + (lane >> 3u), wb = block * G + g;
             ww[i] = *(const device uint2*)(cs + (wb * 64u + half_block + j0 + n) * 32u + column) ^ 0x80808080u;
             xw[i] = *(const device uint4*)(xp + (g * uint(2 * W) + (half_block >> 5u) * uint(W) + m) * 32u + column);
             s1[i] = float(co[wb * 64u + j0 + n]);
             b1[i] = float(co[wb * 64u + 32u + j0 + n]);
-            sm[i] = sp[m * uint(K / 8) + i * 32u + lane];
+            sm[i] = sp[m * uint(K / 8) + step * 32u + lane];
           }
-          #define FORM(STEP) ALL for (uint i = 0; i < P; ++i) { \\
+          #define FORM(STEP) ALL for (uint i = 0; i < 8u; ++i) { \\
             const uint a = i; \\
             const uint2 wv = ww[i]; \\
             const float4 e = float4(as_type<bfloat4>(xw[i].xy)), f = float4(as_type<bfloat4>(xw[i].zw)); \\
             STEP }
         """ + octetSteps + """
           if (!odd) FORM(SMALL) else FORM(PLAIN)
+          }
           ALL for (ushort j = 1; j < 32; j *= 2) sum += simd_shuffle_xor(sum, j);
           if (lane == 0u) y[m * uint(N) + first + n] = bfloat(sum);
         }
@@ -1175,20 +1414,34 @@ enum Qwen4ExpSettledQ8 {
           xw[i] = *(const device uint4*)(x + m * uint(K) + i * 256u + 8u * lane);
           sm[i] = sp[m * uint(K / 8) + i * 32u + lane];
         }
+        #if PAIRS
+        // Scale and bias as one word a group: a lane's eight are two loads of four neighbours.
+        #define READ_EIGHT \\
+          const device uint4* pairs = (const device uint4*)co + (uint(N) + from) * uint(K / 256) + i0 + (lane >> 3u); \\
+          const uint4 low = pairs[0], high = pairs[4];
+        #define PAIR_AT \\
+          const bfloat2 pair = as_type<bfloat2>(a < 4u ? low[a & 3u] : high[a & 3u]); \\
+          s1[a] = float(pair.x); b1[a] = float(pair.y);
+        #else
+        #define READ_EIGHT
+        #define PAIR_AT \\
+          s1[a] = float(sc[at + 4u * i]); \\
+          b1[a] = float(bi[at + 4u * i]);
+        #endif
         // One output: 32 lanes, K / 256 fused octets each, then the lanes in pairs. Eight steps of codes and coefficients are read ahead.
         #define FORM(STEP) { \\
           float sum = 0.0f; \\
           const uint from = COLUMN(From + n), at = from * uint(K / 64) + (lane >> 3u); \\
           _Pragma("clang loop unroll(full)") \\
           for (uint i0 = 0; i0 < P; i0 += 8u) { \\
+            READ_EIGHT \\
             uint2 ww[8]; \\
             float s1[8], b1[8]; \\
             _Pragma("clang loop unroll(full)") \\
             for (uint a = 0; a < 8u; ++a) { \\
               const uint i = i0 + a; \\
               ww[a] = *(const device uint2*)((const device uchar*)codes + from * uint(K) + i * 256u + 8u * lane); \\
-              s1[a] = float(sc[at + 4u * i]); \\
-              b1[a] = float(bi[at + 4u * i]); \\
+              PAIR_AT \\
             } \\
             _Pragma("clang loop unroll(full)") \\
             for (uint a = 0; a < 8u; ++a) { \\
@@ -1216,21 +1469,6 @@ enum Qwen4ExpSettledQ8 {
         }
         """
 
-    /// Where the list's pass puts output o of its row, and the row of the bank it is formed from.
-    private static let onePlace = "#define SLOT(o) (m * Wide + (o))\n#define SOURCE(o) COLUMN(From + (o))\n"
-    private static let jointPlaces = "#define SLOT(o) (m * size + (o) - start)\n#define SOURCE(o) (start == 0u ? COLUMN(o) : (o) - start)\n"
-    /// For `joint`: a threadgroup's outputs belong to one projection, with its own bank and array.
-    private static let jointSource = """
-        static_assert(FIRST == 0 && 512 % SPAN == 0, "one projection a list");
-        const uint begin = threadgroup_position_in_grid.x / uint(W) * uint(SPAN);
-        const uint start = begin < 8192u ? 0u : begin < 8704u ? 8192u : begin < 9216u ? 8704u : 9216u;
-        const uint size = start == 0u ? 8192u : start == 9216u ? 128u : 512u;
-        device bfloat* y = start == 0u ? query : start == 8192u ? keys : start == 8704u ? values : index_keys;
-        const device uint* codes = start == 0u ? qw : start == 8192u ? kw : start == 8704u ? vw : iw;
-        const device bfloat* sc = start == 0u ? qs : start == 8192u ? ks : start == 8704u ? vs : is;
-        const device bfloat* bi = start == 0u ? qb : start == 8192u ? kb : start == 8704u ? vb : ib;
-
-        """
     /// The same with a list, as in `Qwen4ExpAccelQ8.listSource`: four SIMD groups share a row, SPAN of its outputs and the list of those that
     /// are open, and take four at a time from it. x and the octet sums lie in threadgroup memory. `againSource` reads 10 KB of them for every
     /// 64 outputs of a row, which was 28 of its 69 us (4096x2048, 128 rows).
@@ -1243,7 +1481,9 @@ enum Qwen4ExpSettledQ8 {
         threadgroup uint4 xt[K / 8];
         threadgroup float st[K / 8];
         threadgroup ushort list[SPAN];
+        #if !defined(LISTS)
         threadgroup uint counts[4];
+        #endif
         #if !TURNS
         threadgroup atomic_uint next;
         #endif
@@ -1251,11 +1491,45 @@ enum Qwen4ExpSettledQ8 {
           xt[i] = ((const device uint4*)(x + m * uint(K)))[i];
           st[i] = sp[m * uint(K / 8) + i];
         }
+        // From 133958f7 (akki). 1: every SIMD group reads the mask words of the span and counts the open outputs before its own by itself.
+        // 2: one SIMD group makes the list while all copy the row, open outputs too; the barrier then covers the row as well.
+        #if defined(LISTS)
+        static_assert(SPAN <= 1024, "a word a lane");
+        #if LISTS == 1
+        const uint word = first / 32u + lane;
+        const uint raw = lane < uint(SPAN / 32) && word < uint(WORDS) ? open[m * uint(N / 32) + uint(FIRST) + word] : 0u;
+        const uint n = popcount(raw), offset = simd_prefix_exclusive_sum(n), total = simd_sum(n);
+        const uint c0 = first + me * Own, bit = c0 & 31u;
+        const ushort from_ = ushort((me * Own) >> 5u);
+        const uint data = simd_shuffle(raw, from_);
+        uint mine = (data >> bit) & ((1u << Own) - 1u);
+        const uint start = simd_shuffle(offset, from_) + popcount(data & ((1u << bit) - 1u));
+        if (c0 < Wide) {
+          ALL for (uint j = 0; j < Own; ++j) if (((mine >> j) & 1u) == 0u) y[m * Wide + c0 + j] = y1[m * uint(N) + From + c0 + j];
+        }
+        for (uint at = start; mine != 0u; mine &= mine - 1u) list[at++] = ushort(c0 + ctz(mine));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #else
+        threadgroup uint opened;
+        if (sid == 0u) {
+          const uint word = first / 32u + lane;
+          const uint raw = lane < uint(SPAN / 32) && word < uint(WORDS) ? open[m * uint(N / 32) + uint(FIRST) + word] : 0u;
+          const uint n = popcount(raw), offset = simd_prefix_exclusive_sum(n), all = simd_sum(n);
+          if (lane == 0u) opened = all;
+          uint left = raw;
+          for (uint at = offset; left != 0u; left &= left - 1u) list[at++] = ushort(32u * word + ctz(left));
+        }
+        const uint c0 = first + me * Own;
+        if (c0 < Wide) { ALL for (uint j = 0; j < Own; ++j) y[m * Wide + c0 + j] = y1[m * uint(N) + From + c0 + j]; }
+        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+        const uint total = opened;
+        #endif
+        #else
         const uint c0 = first + me * Own;
         uint mine = 0u;
         if (c0 < Wide) {
           mine = (open[m * uint(N / 32) + uint(FIRST) + (c0 >> 5u)] >> (c0 & 31u)) & ((1u << Own) - 1u);
-          ALL for (uint j = 0; j < Own; ++j) if (((mine >> j) & 1u) == 0u) y[SLOT(c0 + j)] = y1[m * uint(N) + From + c0 + j];
+          ALL for (uint j = 0; j < Own; ++j) if (((mine >> j) & 1u) == 0u) y[m * Wide + c0 + j] = y1[m * uint(N) + From + c0 + j];
         }
         const uint count = popcount(mine), before = simd_prefix_exclusive_sum(count), all = simd_sum(count);
         if (lane == 0u) counts[sid] = all;
@@ -1270,24 +1544,42 @@ enum Qwen4ExpSettledQ8 {
         }
         for (uint at = base + before; mine != 0u; mine &= mine - 1u) list[at++] = ushort(c0 + ctz(mine));
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        #endif
         if (total == 0u) return;
         // a value outside 2^-93 ... 2^60: codes are then read as they are
         const bool odd = simd_any(lane < P && wild[m * P + (lane < P ? lane : 0u)] != 0);
         // Four outputs: 32 lanes, K / 256 fused octets each. Four steps of codes and coefficients are read ahead.
+        #if PAIRS
+        #define FETCH \\
+          uint4 sb[4]; \\
+          ALL for (uint b = 0; b < 4u; ++b) sb[b] = ((const device uint4*)co)[(uint(N) + from[b]) * uint(K / 256) + i0 + (lane >> 3u)];
+        #define READ
+        #define USE \\
+          const bfloat2 both = as_type<bfloat2>(sb[b][i]); \\
+          const float4 s1 = float4(float(both.x)), b1 = float4(float(both.y));
+        #else
+        #define FETCH float scale[4][4], bias[4][4];
+        #define READ \\
+          const uint at = from[b] * uint(K / 64) + 4u * (i0 + i) + (lane >> 3u); \\
+          scale[b][i] = float(sc[at]); \\
+          bias[b][i] = float(bi[at]);
+        #define USE \\
+          const thread float* s1 = scale[b]; \\
+          const thread float* b1 = bias[b];
+        #endif
         #define FORM(STEP) \\
           _Pragma("clang loop unroll(disable)") \\
           for (uint i0 = 0; i0 < P; i0 += 4u) { \\
             uint4 xw[4]; \\
             uint2 ww[4][4]; \\
-            float sm[4], scale[4][4], bias[4][4]; \\
+            float sm[4]; \\
+            FETCH \\
             ALL for (uint i = 0; i < 4u; ++i) { \\
               xw[i] = xt[(i0 + i) * 32u + lane]; \\
               sm[i] = st[(i0 + i) * 32u + lane]; \\
               ALL for (uint b = 0; b < 4u; ++b) { \\
-                const uint at = from[b] * uint(K / 64) + 4u * (i0 + i) + (lane >> 3u); \\
                 ww[b][i] = *(const device uint2*)((const device uchar*)codes + from[b] * uint(K) + (i0 + i) * 256u + 8u * lane); \\
-                scale[b][i] = float(sc[at]); \\
-                bias[b][i] = float(bi[at]); \\
+                READ \\
               } \\
             } \\
             ALL for (uint i = 0; i < 4u; ++i) { \\
@@ -1295,8 +1587,7 @@ enum Qwen4ExpSettledQ8 {
               const float4 e = float4(as_type<bfloat4>(xw[i].xy)), f = float4(as_type<bfloat4>(xw[i].zw)); \\
               ALL for (uint b = 0; b < 4u; ++b) { \\
                 const uint2 wv = ww[b][i]; \\
-                const thread float* s1 = scale[b]; \\
-                const thread float* b1 = bias[b]; \\
+                USE \\
                 float sum = four[b]; \\
                 STEP \\
                 four[b] = sum; \\
@@ -1318,7 +1609,7 @@ enum Qwen4ExpSettledQ8 {
           float four[4];
           ALL for (uint b = 0; b < 4u; ++b) {
             to[b] = uint(list[b0 + b < total ? b0 + b : b0]);
-            from[b] = SOURCE(to[b]);
+            from[b] = COLUMN(From + to[b]);
             four[b] = 0.0f;
           }
           if (!odd) { FORM(SMALL) } else { FORM(PLAIN) }
@@ -1332,7 +1623,7 @@ enum Qwen4ExpSettledQ8 {
           }
           float v = four[0];
           ALL for (uint b = 4; b < 32u; b *= 2u) v += simd_shuffle_xor(v, ushort(b));
-          if (lane < 4u && b0 + lane < total) y[SLOT(to[lane])] = bfloat(v);
+          if (lane < 4u && b0 + lane < total) y[m * Wide + to[lane]] = bfloat(v);
         }
         """
 }

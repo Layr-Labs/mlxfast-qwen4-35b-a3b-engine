@@ -1299,7 +1299,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
         // choices for groups sharing only weights or only activations.
         // Keep a mixed layout only after the normal exact device race.
         if flagOn("DARKBLOOM_QWEN4_WIDE_Q8_MIXED"), k == 2048,
-            (w == 104 && n >= 8192) || (w == 24 && n == 8192),
+            [24, 32, 64, 96, 104].contains(w),
             let p = makeSumPair(
                 w: w, k: k, n: n, r: 8, t: 4, sg: w == 24 ? 4 : 8, mixed: true),
             improves(p, over: best, label: label + " mixed stripe")
@@ -2194,9 +2194,11 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
         }
         // Both from one settled product instead, where that is faster with the keys beside it.
         Qwen4ExpSettledQ8.prepareQueries(all.map { a in
-            (a.qProj, Dictionary(uniqueKeysWithValues: parts.compactMap { w in kept[w]?.keysBeside(a).map { (w, $0) } }),
-                [a.kProj, a.vProj, a.indexer.denseKeyOnlyLinear()].compactMap { $0 })
+            (a.qProj, Dictionary(uniqueKeysWithValues: parts.compactMap { w in kept[w]?.keysBeside(a).map { (w, $0) } }))
         })
+        // Then the keys, values and index beside it from one settled product too, on the same rows pass.
+        let joined = all.compactMap { a in a.indexer.denseKeyOnlyLinear().map { (query: a.qProj, keys: a.kProj, values: a.vProj, index: $0) } }
+        Qwen4ExpSettledQ8.prepareKVI(joined.count == all.count ? joined : [])
         stateLock.withLock { splitQSA = kept; splitParts = parts }
     }
 
@@ -3497,57 +3499,41 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
             }
         }
         for w in [8] + eligible { _ = timeWidth(w) }
-        // A width counts with its fastest pass, so one disturbed pass cannot
-        // change which widths open.
-        let passCount = 6, passStart = DispatchTime.now().uptimeNanoseconds
-        var passes = [Int: [Double]]()
-        for it in 0 ..< passCount {
-            for w in (it % 2 == 0 ? [8] + eligible : eligible + [8]) { passes[w, default: []].append(timeWidth(w)) }
+        var tot = [Int: Double]()
+        for it in 0 ..< 2 {
+            for w in (it % 2 == 0 ? [8] + eligible : eligible + [8]) { tot[w, default: 0] += timeWidth(w) }
         }
-        let passMs = Double(DispatchTime.now().uptimeNanoseconds - passStart) / 1e6
-        func cost(_ w: Int) -> Double { (passes[w]?.min() ?? 0) + (sdpaAdd[w] ?? 0) }
-        let spread = ([8] + eligible).map { w -> String in
-            let t = (passes[w] ?? []).sorted()
-            return String(format: "W=%d %.3f/%.3f", w, t.first ?? 0, t.isEmpty ? 0 : t[t.count / 2])
-        }.joined(separator: ", ")
-        FileHandle.standardError.write(Data((String(format: "[qwen4-wide-race] %d passes, fastest/median ms without attention: ", passCount)
-            + spread + String(format: "; %.0f ms\n", passMs)).utf8))
-        let w8PerTok = cost(8) / 8.0
+        let w8PerTok = ((tot[8] ?? 0) * 0.5 + (sdpaAdd[8] ?? 0)) / 8.0
         var passed = Set<Int>()
         for w in eligible {
-            let wPerTok = cost(w) / Double(w)
+            let wPerTok = ((tot[w] ?? 0) * 0.5 + (sdpaAdd[w] ?? 0)) / Double(w)
             let ratio = w8PerTok > 0 ? wPerTok / w8PerTok : 9.9
             let ok = ratio < raceCutoff
             if ok { passed.insert(w) }
             FileHandle.standardError.write(Data(String(format: "[qwen4-wide-race] W=%d: %.3f vs w8 %.3f ms/tok (ratio=%.3f, cut=%.2f) -> %@\n", w, wPerTok, w8PerTok, ratio, raceCutoff, ok ? "ENABLED" : "REJECTED").utf8))
         }
-        // The short opening against the 32-row one. The paired race is from `5beb5660` (bellum19).
-        // `DARKBLOOM_QWEN4_OPENING_RACE_PAIRED=0`: the fastest passes above decide, cutoff 1.
+        // The short opening must save most of its eight rows, else the 32-row one is better.
         if let short = CBv2CopiedWide.opening, passed.contains(short), passed.contains(32) {
-            var ratio: Double = cost(32) > 0 ? cost(short) / cost(32) : 9.9
-            var cutoff = 1.0
-            if Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_OPENING_RACE_PAIRED") {
-                // The two broad sweeps tested these widths in the same order.
-                // Alternate them directly and amortize the per-layer device waits.
-                func trial(_ w: Int) -> Double { timeWidth(w, batch: 4) + (sdpaAdd[w] ?? 0) }
-                var ratios = [Double]()
-                for i in 0 ..< 6 {
-                    let a = trial(i.isMultiple(of: 2) ? short : 32)
-                    let b = trial(i.isMultiple(of: 2) ? 32 : short)
-                    let (small, large) = i.isMultiple(of: 2) ? (a, b) : (b, a)
-                    ratios.append(large > 0 ? small / large : 9.9)
-                }
-                ratio = ratios.sorted()[ratios.count / 2]
-                // A short opening leaves room for the accelerated 104-row continuation.
-                // The larger opening can only fit 96 rows at the same boundary. The
-                // broad timing sweep omits preparation shared by the 24/104 pair.
-                let fastContinuation = short == 24 && CBv2CopiedWide.alignBlock == 128
-                    && passed.contains(104)
-                    && Qwen4ExpWideGroupFront.served(rows: 104)?.accel != nil
-                    && Qwen4ExpWideGroupTail.served(rows: 104)?.accel != nil
-                    && Qwen4ExpAccelQ8.plans(104, k: 2048, n: 12_352)
-                cutoff = fastContinuation ? 1.0 : 0.90
+            // From `f205f1dc` (bellum19). The two broad sweeps tested these widths in the same order.
+            // Alternate them directly and amortize the per-layer device waits.
+            func trial(_ w: Int) -> Double { timeWidth(w, batch: 4) + (sdpaAdd[w] ?? 0) }
+            var ratios = [Double]()
+            for i in 0 ..< 6 {
+                let a = trial(i.isMultiple(of: 2) ? short : 32)
+                let b = trial(i.isMultiple(of: 2) ? 32 : short)
+                let (small, large) = i.isMultiple(of: 2) ? (a, b) : (b, a)
+                ratios.append(large > 0 ? small / large : 9.9)
             }
+            let ratio = ratios.sorted()[ratios.count / 2]
+            // A short opening leaves room for the accelerated 104-row continuation.
+            // The larger opening can only fit 96 rows at the same boundary. The
+            // broad timing sweep omits preparation shared by the 24/104 pair.
+            let fastContinuation = short == 24 && CBv2CopiedWide.alignBlock == 128
+                && passed.contains(104)
+                && Qwen4ExpWideGroupFront.served(rows: 104)?.accel != nil
+                && Qwen4ExpWideGroupTail.served(rows: 104)?.accel != nil
+                && Qwen4ExpAccelQ8.plans(104, k: 2048, n: 12_352)
+            let cutoff = fastContinuation ? 1.0 : 0.90
             if ratio > cutoff { passed.remove(short) }
             FileHandle.standardError.write(Data(String(format: "[qwen4-wide-race] opening %d vs 32 rows: ratio=%.3f -> %@ (cut=%.2f)\n", short, ratio, ratio > cutoff ? "32" : "used", cutoff).utf8))
         }
@@ -3555,6 +3541,7 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
         // device. Compare at the same total row count, including SDPA.
         if passed.contains(128) {
             let split = passed.contains(24) && passed.contains(104) ? [24, 104] : [32, 96]
+            func cost(_ w: Int) -> Double { (tot[w] ?? 0) * 0.5 + (sdpaAdd[w] ?? 0) }
             let base = split.reduce(0.0) { $0 + cost($1) }
             let ratio = base > 0 ? cost(128) / base : 9.9
             if !split.allSatisfy({ passed.contains($0) }) || !(ratio > 0 && ratio < 0.955) {
@@ -3587,9 +3574,9 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
         return w
     }
 
-    static func experts(_ layer: Qwen4ExpDecoderLayer, _ x: MLXArray) -> MLXArray? {
+    static func experts(_ layer: Qwen4ExpDecoderLayer, _ x: MLXArray, sink: Qwen4ExpSettledQ8.Sink? = nil) -> MLXArray? {
         guard CBv2CopiedWide.widths.contains(rows), x.shape == [1, rows, 2048] else { return nil }
-        return layer.wideExperts.run(layer.mlp, contiguous(x))?.first
+        return layer.wideExperts.run(layer.mlp, contiguous(x), sink: sink)?.first
     }
 }
 
@@ -3621,6 +3608,16 @@ enum Qwen4ExpWidePrewarm {
         (49152, 0, 1), (32768, 0, 1), (24704, 0, 1), (24576, 0, 1), (16384, 9, 1), (16384, 0, 7),
         (8192, 0, 1), (4096, 0, 4), (1024, 0, 3),
     ]
+    /// What the first 5 ms of a round of 128 rows allocated all the same, in the order of need: 1.5 ms of the host's time. The sizes follow from
+    /// the row count. They come before the others and have room of their own. (At 104 rows, behind an opening, the same cost more than it saved.)
+    /// `DARKBLOOM_QWEN4_WIDE_PREWARM_FIRST=0`: without them.
+    private static let firstNeeded = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_PREWARM_FIRST")
+    static let first: [Int: [(bytes: Int, count: Int)]] = [
+        128: [
+            (98304, 7), (589_824, 6), (65536, 19), (81920, 6), (4_325_376, 3), (278_528, 3), (212_992, 5), (131_072, 19), (1_081_344, 3),
+            (147_456, 7), (2_113_536, 4), (3_162_112, 2), (3_145_728, 3), (1_179_648, 1), (32768, 12), (49152, 1), (262_144, 1),
+        ],
+    ]
     /// `DARKBLOOM_QWEN4_WIDE_PREWARM_MB` (default 50, covers layer 0+1 at W=104/128; at most 64).
     static let capBytes: Int = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_PREWARM_MB"]?
@@ -3633,12 +3630,13 @@ enum Qwen4ExpWidePrewarm {
             configuration.linearNumKeyHeads * configuration.linearKeyHeadDim == 2048,
             configuration.linearNumValueHeads * configuration.linearValueHeadDim == 4096
         else { return }
-        var sizes: [Int] = []
-        var total = 0
+        var sizes: [Int] = firstNeeded ? (first[width] ?? []).flatMap { Array(repeating: $0.bytes, count: $0.count) } : []
+        let early = sizes.reduce(0, +)
+        var total = early
         fill: for entry in layers {
             for _ in 0 ..< entry.count {
                 let bytes = (width + entry.extraRows) * entry.bytes
-                guard total + bytes <= capBytes else { break fill }
+                guard total - early + bytes <= capBytes else { break fill }
                 sizes.append(bytes)
                 total += bytes
             }

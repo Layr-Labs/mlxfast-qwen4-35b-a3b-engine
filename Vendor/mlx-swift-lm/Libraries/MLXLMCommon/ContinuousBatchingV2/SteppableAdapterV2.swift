@@ -134,12 +134,8 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
         }
         let kvCaches = asKVCaches(caches)
         guard let pool = standalonePromptSubmissionPool(tokens: tokens, caches: caches) else {
-            Self.fillPendingStepperSegments(caches)
             return recurrent.cbv2Forward(tokens, caches: kvCaches, recurrentState: recurrentState)
         }
-        let fill: (after: Int, run: () -> Void)? =
-            PagedKVPool.stepperFillAfter > 0 && pool.lazyStepperPrefillPending
-            ? (after: PagedKVPool.stepperFillAfter, run: { pool.flushLazyStepperPrefill() }) : nil
         // A whole-prompt forward outside any engine step (the teacher-forced
         // stepper's timed prompt): submit at every attention layer boundary,
         // as the engine does for its own prompt steps
@@ -149,29 +145,27 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
         if Self.standalonePromptUnlimitedCBMegabytes {
             return GPU.withCommandBufferLimits(.init(operations: 50, megabytes: 1 << 20)) {
                 CBv2LayerSubmission.withScope(
-                    stride: 1, shortLaunches: CBv2LayerSubmission.promptShortLaunches,
-                    followUp: fill,
+                    stride: 1,
                     mayEvaluate: { !pool.writeValidation.isFaulted },
                     afterFailedSubmission: { Stream.gpu.synchronize() }
                 ) {
-                    recurrent.cbv2Forward(tokens, caches: kvCaches, recurrentState: recurrentState)
+                    let logits = recurrent.cbv2Forward(
+                        tokens, caches: kvCaches, recurrentState: recurrentState)
+                    if Self.standalonePromptTailInside {
+                        CBv2LayerSubmission.modelBoundary(
+                            [logits] + kvCaches.flatMap { $0.innerState() })
+                    }
+                    return logits
                 }
             }
         }
         return CBv2LayerSubmission.withScope(
-            stride: 1, shortLaunches: CBv2LayerSubmission.promptShortLaunches, followUp: fill,
+            stride: 1,
             mayEvaluate: { !pool.writeValidation.isFaulted },
             afterFailedSubmission: { Stream.gpu.synchronize() }
         ) {
             recurrent.cbv2Forward(tokens, caches: kvCaches, recurrentState: recurrentState)
         }
-    }
-
-    /// With `PagedKVPool.stepperFillAfter`, a forward that submits nothing early
-    /// encodes a deferred segment fill ahead of its graph.
-    private static func fillPendingStepperSegments(_ caches: [CBv2AttendingLayerCache]) {
-        guard PagedKVPool.stepperFillAfter > 0 else { return }
-        for case let cache as PagedLayerCache in caches { cache.pool.flushLazyStepperPrefill() }
     }
 
     /// Prompt-width (more than `standalonePromptSubmissionMinimumTokens`
@@ -202,6 +196,15 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
 
     static let standalonePromptSubmissionEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_STANDALONE_PROMPT_SUBMIT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
+    /// `DARKBLOOM_QWEN4_PREFILL_TAIL_INSIDE`: such a prompt also submits the layers behind its last attention boundary, the
+    /// head and the cache writes here. The caller's evaluation has the default byte limit and cut them into 16 buffers, four
+    /// times between launches that run side by side. Evaluation order only. Default on, `0`: as before. Read once.
+    static let standalonePromptTailInside: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PREFILL_TAIL_INSIDE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return !["0", "false", "no", "off"].contains(raw ?? "")
     }()
@@ -705,6 +708,24 @@ extension CBv2SteppableLanguageModelAdapter: CBv2MTPCopyPrefixTargetProviding {
     ) -> (any CBv2MTPSpeculativeVerifyPrefix)? {
         (model as? any CBv2MTPCopyPrefixTargetProviding)?.cbv2BuildMTPWideLead(
             requestID: requestID, tokens: tokens, expectedPosition: expectedPosition,
+            detachedEvaluation: detachedEvaluation,
+            sortMinimumAssignments: sortMinimumAssignments, after: after)
+    }
+
+    package var cbv2MTPOpeningLeadChoices: Int {
+        (model as? any CBv2MTPCopyPrefixTargetProviding)?.cbv2MTPOpeningLeadChoices ?? 0
+    }
+
+    package func cbv2BuildMTPOpeningLead(
+        requestID: CBv2RequestID,
+        windows: [[Int]],
+        expectedPosition: Int,
+        detachedEvaluation: CBv2RecurrentStateEvaluation,
+        sortMinimumAssignments: Int?,
+        after: MLXArray
+    ) -> (any CBv2MTPSpeculativeVerifyPrefix)? {
+        (model as? any CBv2MTPCopyPrefixTargetProviding)?.cbv2BuildMTPOpeningLead(
+            requestID: requestID, windows: windows, expectedPosition: expectedPosition,
             detachedEvaluation: detachedEvaluation,
             sortMinimumAssignments: sortMinimumAssignments, after: after)
     }

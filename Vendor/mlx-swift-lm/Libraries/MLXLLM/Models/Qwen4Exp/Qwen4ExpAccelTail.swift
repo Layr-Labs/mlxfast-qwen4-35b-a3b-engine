@@ -5,6 +5,9 @@
 // the packets and the tiles, optionally interleaved. A sum of the matrix units carries an allowance for
 // their order of addition; where that could change the bf16 value, the same launch adds it again in the packets' order.
 //
+// The slot sum rounds to bf16 at every step, so most of those values change nothing in it (91 % on real inputs). `Later` leaves them to the
+// sum, which takes both ends of each and forms again only what its own bits depend on. `DARKBLOOM_QWEN4_WIDE_TAIL_LATER=0`: never.
+//
 // `DARKBLOOM_QWEN4_WIDE_TAIL_ACCEL=0` turns it off.
 //
 //   rows:  xr bf16 [S, 512], place -> rounded bf16 [S + 32, 512], grp f32 [S + 32, 8, 4], by place
@@ -134,6 +137,19 @@ enum Qwen4ExpAccelTail {
         let rows: Int
         let prep, main: Launch
         let tables: Tables
+        /// Set where the open values are left to the slot sum.
+        var later: Later?
+        var tilesFirst = false
+
+        /// `later`'s products: the values by slot, and two bits for each: how many bf16 steps further from zero its other end lies.
+        func marked(_ xr: MLXArray, _ w: MLXArray, _ sb: MLXArray, scores: MLXArray, _ r: Qwen4ExpAccelFront.Routed) -> [MLXArray]? {
+            guard let later, let code = tables.lookup(w, sb) else { return nil }
+            let v = prep([xr, r.place])
+            guard v.count == 3 else { return nil }
+            Qwen4ExpServedLog.note(.tail, "matrix units and packets, open values in the slot sum", (512, 2048, rows))
+            let out = later.main(v + [w, sb, code, scores, xr, r.all[1]] + r.left + [r.tiles32, r.tiles16, r.count])
+            return out.count == 2 ? out : nil
+        }
 
         func callAsFunction(_ xr: MLXArray, _ w: MLXArray, _ sb: MLXArray, scores: MLXArray, _ r: Qwen4ExpAccelFront.Routed) -> MLXArray? {
             guard let code = tables.lookup(w, sb) else { return nil }
@@ -142,6 +158,31 @@ enum Qwen4ExpAccelTail {
             Qwen4ExpServedLog.note(.tail, "matrix units and packets", (512, 2048, rows))
             return main(v + [w, sb, code, scores, xr, r.all[1]] + r.left + [r.tiles32, r.tiles16, r.count]).first
         }
+    }
+
+    /// The tail's launch without most of its recomputes, and the slot sum that makes up for them.
+    struct Later {
+        let main: Launch
+        /// The sum where nothing is known of its reader; nil: it lost its race.
+        var sum: Launch?
+        /// The sum for a residual that alone reads it, with the shared expert as two ends; nil: not checked.
+        var closing: Launch?
+        static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_TAIL_LATER")
+    }
+
+    /// `plan` with its open values left to the slot sum. Nil where a lane has fewer than four neighbouring outputs, which share a byte of marks.
+    static func leaving(_ plan: Plan) -> Plan? {
+        guard Later.enabled, plan.tables.columnsPerLane == 4, plan.rows % 4 == 0, let laterKernel, let sumKernel else { return nil }
+        let w = plan.rows, s = 8 * w, threads = interleave ? 128 : 64
+        var out = plan
+        out.later = Later(
+            main: laterKernel.prepare(
+                template: [("VEC", 4), ("TILES_FIRST", plan.tilesFirst ? 1 : 0)],
+                grid: (threads * 4 * (s + 768), 1, 1), threadGroup: (threads, 1, 1),
+                outputShapes: [[s, 2048], [s, 512]], outputDTypes: [.bfloat16, .uint8]),
+            sum: sumKernel.prepare(
+                template: [], grid: (512, w, 1), threadGroup: (32, 4, 1), outputShapes: [[w, 2048]], outputDTypes: [.bfloat16]))
+        return out
     }
 
     static func makePlan(rows w: Int, tables: Tables, tilesFirst: Bool = false) -> Plan? {
@@ -159,7 +200,7 @@ enum Qwen4ExpAccelTail {
                 template: [("VEC", tables.columnsPerLane), ("TILES_FIRST", tilesFirst ? 1 : 0)],
                 grid: (threads * 4 * (s + 768), 1, 1), threadGroup: (threads, 1, 1),
                 outputShapes: [[s, 2048]], outputDTypes: [.bfloat16]),
-            tables: tables)
+            tables: tables, tilesFirst: tilesFirst)
     }
 
     // MARK: Kernels
@@ -183,7 +224,11 @@ enum Qwen4ExpAccelTail {
         inline void tail_tile(
             const device bfloat* rounded, const device float4* grp, const device uint* w_r, const device uint* sb_r, const device uint* code,
             const device bfloat* scores, const device bfloat* xr, const device ushort* slot, device bfloat* yp, uint e, uint p0, uint own, uint n0,
-            uint lane, uint sid, threadgroup ushort* open, threadgroup atomic_uint* tally) {
+            uint lane, uint sid, threadgroup ushort* open, threadgroup atomic_uint* tally
+        #if TAIL_LATER
+            , device uint8_t* marks
+        #endif
+            ) {
         #ifdef QWEN4_TAIL_INTERLEAVE
           constexpr int MT = 16, NT = 64; constexpr uint C = 8u;
         #else
@@ -262,11 +307,25 @@ enum Qwen4ExpAccelTail {
             const Word values = Word(Real(a) * score);
             const Word upper = Word(Real(b) * score);
             using Raw = vec<ushort, VEC>;
+        #if TAIL_LATER
+            // Two ends of one sign lie as their bits do. The one nearer zero is kept, the other is told by the steps between them.
+            const Raw va = as_type<Raw>(values), vb = as_type<Raw>(upper), near = min(va, vb), steps = max(va, vb) - near;
+            const Flags sound = isfinite(d) && isfinite(a) && isfinite(b) && isfinite(values) && isfinite(upper) && abs(tot[c]) > 0x1p-60f;
+            const Flags late = sound && steps != Raw(0) && steps < Raw(4) && (near & Raw(0x7fff)) != Raw(0);
+            const Flags same = (sound && steps == Raw(0)) || late;
+            uint mark = 0u;
+            _Pragma("clang loop unroll(full)")
+            for (uint i = 0; i < uint(VEC); ++i) mark |= late[i] ? uint(steps[i]) << (2u * i) : 0u;
+            marks[uint(slot[r]) * 512u + (n0 + n) / 4u] = uint8_t(mark);
+            device bfloat* dest = yp + uint(slot[r]) * 2048u + n0 + n;
+            *(device Word*)dest = as_type<Word>(near);
+        #else
             const Flags same = (as_type<Raw>(values) == as_type<Raw>(upper))
                 && isfinite(d) && isfinite(a) && isfinite(b) && isfinite(values)
                 && abs(tot[c]) > 0x1p-60f;
             device bfloat* dest = yp + uint(slot[r]) * 2048u + n0 + n;
             *(device Word*)dest = values;
+        #endif
             _Pragma("clang loop unroll(full)")
             for (uint i = 0; i < uint(VEC); ++i)
               if (!same[i]) open[atomic_fetch_add_explicit(tally, 1u, memory_order_relaxed) & 1023u] = ushort(r * uint(NT) + n + i);
@@ -276,6 +335,10 @@ enum Qwen4ExpAccelTail {
           const uint seen = atomic_load_explicit(tally, memory_order_relaxed);
           const bool every = (seen >> 31) != 0u;
           const uint total = every ? own * uint(NT) : seen;
+        #if TAIL_LATER
+          if (every && sid == 0u && lane < 4u)
+            for (uint r = 0; r < own; ++r) *(device uint*)(marks + uint(slot[r]) * 512u + n0 / 4u + 4u * lane) = 0u;
+        #endif
           _Pragma("clang loop unroll(disable)")
         #ifdef QWEN4_TAIL_INTERLEAVE
           for (uint k = sid * 4u; k < total; k += 16u) {
@@ -495,6 +558,10 @@ enum Qwen4ExpAccelTail {
           }
           odd = simd_any(any(largest >= ushort4(202u << 7)));
           #endif
+          #if TAIL_LATER
+          // A packet's values are exact: no marks on its 64 outputs.
+          if (lane < 4u) for (uint j = 0; j < cnt; ++j) *(device uint*)(marks + sl[j] * 512u + nb / 4u + 4u * lane) = 0u;
+          #endif
           if (!odd) {
         #ifdef QWEN4_TAIL_INTERLEAVE
             if (cnt == 4u) gt_routed_packet<bfloat, 4, 2, 32, true>(xr, w_r, sb_r, scores, sl, cnt, ebase, nb, lane, yp);
@@ -527,15 +594,304 @@ enum Qwen4ExpAccelTail {
         const device uint2* list = (const device uint2*)(tile < wide ? tiles32 : tiles16);
         const uint2 d = list[tile < wide ? tile >> 1u : tile - wide];           // expert | its first packet << 8, first place | rows << 16
         tail_tile<VEC>(rounded, (const device float4*)grp, w_r, sb_r, code, scores, xr, (const device ushort*)slots + 4u * (d.x >> 8u) + skip, yp,
-          d.x & 255u, (d.y & 0xffffu) + skip, min(16u, (d.y >> 16u) - skip), part * 64u, lane, sid, open, &tally);
+          d.x & 255u, (d.y & 0xffffu) + skip, min(16u, (d.y >> 16u) - skip), part * 64u, lane, sid, open, &tally
+        #if TAIL_LATER
+          , marks
+        #endif
+          );
         """
+    private static let mainNames = [
+        "rounded", "grp", "unsafeSlot", "w_r", "sb_r", "code", "scores", "xr", "slots", "jobs2", "slots2", "count2", "tiles32", "tiles16", "tile_count",
+    ]
     private static let mainKernel = header.map {
         MLXFast.metalKernel(
-            name: interleave ? "qwen4_accel_tail_interleave" : "qwen4_accel_tail_main",
-            inputNames: [
-                "rounded", "grp", "unsafeSlot", "w_r", "sb_r", "code", "scores", "xr", "slots", "jobs2", "slots2", "count2",
-                "tiles32", "tiles16", "tile_count",
-            ],
+            name: interleave ? "qwen4_accel_tail_interleave" : "qwen4_accel_tail_main", inputNames: mainNames,
             outputNames: ["yp"], source: mainSource, header: $0, ensureRowContiguous: true)
+    }
+    private static let laterKernel = header.map {
+        MLXFast.metalKernel(
+            name: interleave ? "qwen4_accel_tail_later_interleave" : "qwen4_accel_tail_later", inputNames: mainNames,
+            outputNames: ["yp", "marks"], source: mainSource, header: "#define TAIL_LATER 1\n" + $0, ensureRowContiguous: true)
+    }
+
+    /// The slot sum of `MatrixFinish.sum` over values with marks, 4 rows and 128 outputs a threadgroup. Every step, the last addition too, is
+    /// monotone in each value: where the sums of the lower and of the upper ends have the same bits, the exact values give them as well. For
+    /// the other outputs the open values are formed in the packets' order, four a SIMD group, and the slots are summed again.
+    static let sumSource = """
+        const uint row = thread_position_in_grid.y, col = thread_position_in_grid.x * 4u, lane = thread_index_in_simdgroup, sid = simdgroup_index_in_threadgroup, tid = sid * 32u + lane;
+        constexpr uint ROOM = 1024u;   // at most 4096 are open; recorded inputs leave about 7
+        threadgroup ushort open[ROOM]; threadgroup bfloat fixed[ROOM]; threadgroup atomic_uint tally;
+        if (tid == 0u) atomic_store_explicit(&tally, 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        {
+          const bfloat4 weighted = bfloat4(DedupSharedSigmoid()(gate[row])) * *(const device bfloat4*)(shared + row * 2048u + col);
+          bfloat4 low = bfloat4(bfloat(0.0f)), high = low; uint4 marked = uint4(0u);
+          _Pragma("clang loop unroll(full)")
+          for (uint slot = 0; slot < 8u; ++slot) {
+            const uint at = row * 8u + slot;
+            const ushort4 near = *(const device ushort4*)(yp + at * 2048u + col), steps = (ushort4(marks[at * 512u + col / 4u]) >> ushort4(0, 2, 4, 6)) & 3;
+            const float4 a = float4(as_type<bfloat4>(near)), b = float4(as_type<bfloat4>(ushort4(near + steps)));
+            const bool4 up = b > a, none = steps == ushort4(0);
+            low = bfloat4(float4(low) + select(b, a, up || none));
+            high = bfloat4(float4(high) + select(a, b, up));
+            marked |= select(uint4(1u << slot), uint4(0u), none);
+          }
+          low = low + weighted; high = high + weighted;
+          *(device bfloat4*)(y + row * 2048u + col) = low;
+          const ushort4 bits = as_type<ushort4>(low), size = bits & 0x7fff;
+          const bool4 settled = marked == uint4(0u) || (bits == as_type<ushort4>(high) && size != ushort4(0) && size < ushort4(0x7f80));
+          if (!all(settled))
+            _Pragma("clang loop unroll(full)")
+            for (uint i = 0; i < 4u; ++i)
+              if (!settled[i]) {
+                // The open values of an output lie together in the list.
+                uint left = marked[i], to = atomic_fetch_add_explicit(&tally, popcount(left), memory_order_relaxed);
+                for (; left != 0u; left &= left - 1u, ++to) if (to < ROOM) open[to] = ushort((row & 3u) << 14 | (col + i) << 3 | ctz(left));
+              }
+        }
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+        const uint total = atomic_load_explicit(&tally, memory_order_relaxed), first = threadgroup_position_in_grid.y * 4u;
+        if (total <= ROOM) {
+          _Pragma("clang loop unroll(disable)")
+          for (uint k = sid * 4u; k < total; k += simdgroups_per_threadgroup * 4u) {
+            float acc[4]; float score[4];
+            _Pragma("clang loop unroll(full)")
+            for (uint i = 0; i < 4u; ++i) {
+              const uint id = open[min(k + i, total - 1u)], slot = (first + (id >> 14)) * 8u + (id & 7u);
+              score[i] = float(scores[slot]);
+              acc[i] = tail_again(xr, w_r, sb_r, slot, uint(ids[slot]) * 2048u + ((id >> 3) & 2047u), lane);
+            }
+            const bfloat value = bfloat(qwen4_lane_sum<4>(acc, lane));
+            if (lane < 4u && k + lane < total) fixed[k + lane] = bfloat(float(value) * score[lane]);
+          }
+          if (total != 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+          _Pragma("clang loop unroll(disable)")
+          for (uint k = tid; k < total; k += simdgroups_per_threadgroup * 32u) {
+            const uint id = open[k] >> 3;
+            if (k != 0u && uint(open[k - 1u] >> 3) == id) continue;
+            const uint r = first + (id >> 11), n = id & 2047u; uint next = k;
+            bfloat mixed = bfloat(0.0f);
+            _Pragma("clang loop unroll(full)")
+            for (uint slot = 0; slot < 8u; ++slot) {
+              const bool here = next < total && uint(open[next]) == (id << 3 | slot);
+              mixed = bfloat(float(mixed) + float(here ? fixed[next] : yp[(r * 8u + slot) * 2048u + n]));
+              next += here ? 1u : 0u;
+            }
+            const bfloat weighted = DedupSharedSigmoid()(gate[r]) * shared[r * 2048u + n];
+            y[r * 2048u + n] = mixed + weighted;
+          }
+          return;
+        }
+        // More than the list holds: every output with an open value by itself.
+        _Pragma("clang loop unroll(disable)")
+        for (uint k = sid; k < 512u; k += simdgroups_per_threadgroup) {
+          const uint r = first + (k >> 7), n = threadgroup_position_in_grid.x * 128u + (k & 127u);
+          bfloat v[8]; uint left = 0u;
+          _Pragma("clang loop unroll(full)")
+          for (uint slot = 0; slot < 8u; ++slot) {
+            const uint at = r * 8u + slot;
+            v[slot] = yp[at * 2048u + n];
+            left |= ((uint(marks[at * 512u + n / 4u]) >> (2u * (n & 3u))) & 3u) != 0u ? 1u << slot : 0u;
+          }
+          if (left == 0u) continue;
+          while (left != 0u) {
+            uint which[4]; float acc[4];
+            _Pragma("clang loop unroll(full)")
+            for (uint i = 0; i < 4u; ++i) {
+              which[i] = left != 0u ? ctz(left) : which[i == 0u ? 0u : i - 1u];
+              left &= left - (left != 0u ? 1u : 0u);
+              acc[i] = tail_again(xr, w_r, sb_r, r * 8u + which[i], uint(ids[r * 8u + which[i]]) * 2048u + n, lane);
+            }
+            const float value = float(bfloat(qwen4_lane_sum<4>(acc, lane)));
+            _Pragma("clang loop unroll(full)")
+            for (ushort i = 0; i < 4u; ++i) {
+              const float one = simd_broadcast(value, i);
+              v[which[i]] = bfloat(one * float(scores[r * 8u + which[i]]));
+            }
+          }
+          if (lane == 0u) {
+            bfloat mixed = bfloat(0.0f);
+            _Pragma("clang loop unroll(full)")
+            for (uint slot = 0; slot < 8u; ++slot) mixed = bfloat(float(mixed) + float(v[slot]));
+            const bfloat weighted = DedupSharedSigmoid()(gate[r]) * shared[r * 2048u + n];
+            y[r * 2048u + n] = mixed + weighted;
+          }
+        }
+        """
+    /// `sumSource` for a sum that only a residual reads (`Qwen4ExpWideGroupTail.MatrixFinish.closingSum`), with the shared expert's product as two
+    /// ends as well. Both ends of all nine values go up to the residual; where they arrive at the same bits in all four streams, nothing is formed again.
+    static let closingSource = """
+        const uint row = thread_position_in_grid.y, col = thread_position_in_grid.x * 4u, lane = thread_index_in_simdgroup, sid = simdgroup_index_in_threadgroup, tid = sid * 32u + lane;
+        constexpr uint ROOM = 1024u;
+        threadgroup ushort open[ROOM]; threadgroup bfloat fixed[ROOM];                          // routed values, those of an output together
+        threadgroup ushort ask[512]; threadgroup bfloat again[512];                             // values of the shared expert
+        threadgroup uint outs[512]; threadgroup ushort start[512];                              // outputs: slots, place in `ask`, row and column; place in `open`
+        threadgroup atomic_uint tally[3];
+        if (tid < 3u) atomic_store_explicit(&tally[tid], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        {
+          const bfloat scale = DedupSharedSigmoid()(gate[row]);
+          const uint4 lanes = uint4(1u, 2u, 4u, 8u);
+          const uint4 wide = uint4(opened[row * 64u + (col >> 5u)] >> (col & 31u)) & lanes;
+          const bfloat4 part = *(const device bfloat4*)(lower + row * 2048u + col);
+          const bfloat4 top = select(part, *(const device bfloat4*)(upper + row * 2048u + col), wide != uint4(0u));
+          const bfloat4 weighted = bfloat4(scale) * part, above = bfloat4(scale) * top;
+          bfloat4 low = bfloat4(bfloat(0.0f)), high = low; uint4 marked = uint4(0u);
+          _Pragma("clang loop unroll(full)")
+          for (uint slot = 0; slot < 8u; ++slot) {
+            const uint at = row * 8u + slot;
+            const ushort4 near = *(const device ushort4*)(yp + at * 2048u + col), steps = (ushort4(marks[at * 512u + col / 4u]) >> ushort4(0, 2, 4, 6)) & 3;
+            const float4 a = float4(as_type<bfloat4>(near)), b = float4(as_type<bfloat4>(ushort4(near + steps)));
+            const bool4 up = b > a, none = steps == ushort4(0);
+            low = bfloat4(float4(low) + select(b, a, up || none));
+            high = bfloat4(float4(high) + select(a, b, up));
+            marked |= select(uint4(1u << slot), uint4(0u), none);
+          }
+          low = low + weighted; high = high + above;
+          *(device bfloat4*)(y + row * 2048u + col) = low;
+          const bool4 exact = (marked | wide) == uint4(0u);
+          if (!all(exact)) {
+            const bool4 settled = exact || absorbed(low, high, hyper + row * 8192u + col, inject + row * 4u);
+            _Pragma("clang loop unroll(full)")
+            for (uint i = 0; i < 4u; ++i)
+              if (!settled[i]) {
+                const uint id = (row & 3u) << 11 | (col + i);
+                uint left = marked[i], to = left != 0u ? atomic_fetch_add_explicit(&tally[0], popcount(left), memory_order_relaxed) : 0u, place = 512u;
+                if (wide[i] != 0u) { place = atomic_fetch_add_explicit(&tally[1], 1u, memory_order_relaxed); ask[place] = ushort(id); }
+                const uint k = atomic_fetch_add_explicit(&tally[2], 1u, memory_order_relaxed);
+                outs[k] = left << 23 | place << 13 | id; start[k] = ushort(to);
+                for (; left != 0u; left &= left - 1u, ++to) if (to < ROOM) open[to] = ushort(id << 3 | ctz(left));
+              }
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+        const uint total = atomic_load_explicit(&tally[0], memory_order_relaxed), asked = atomic_load_explicit(&tally[1], memory_order_relaxed);
+        const uint outputs = atomic_load_explicit(&tally[2], memory_order_relaxed), first = threadgroup_position_in_grid.y * 4u;
+        if (outputs == 0u) return;
+        _Pragma("clang loop unroll(disable)")
+        for (uint k = sid * 4u; k < asked; k += simdgroups_per_threadgroup * 4u) {
+          float acc[4];
+          _Pragma("clang loop unroll(full)")
+          for (uint i = 0; i < 4u; ++i) {
+            const uint id = ask[min(k + i, asked - 1u)];
+            acc[i] = shared_again<G>(x, (const device uchar*)w, sc, bi, first + (id >> 11), id & 2047u, lane);
+          }
+          const bfloat value = bfloat(qwen4_lane_sum<4>(acc, lane));
+          if (lane < 4u && k + lane < asked) again[k + lane] = value;
+        }
+        if (total <= ROOM) {
+          _Pragma("clang loop unroll(disable)")
+          for (uint k = sid * 4u; k < total; k += simdgroups_per_threadgroup * 4u) {
+            float acc[4]; float score[4];
+            _Pragma("clang loop unroll(full)")
+            for (uint i = 0; i < 4u; ++i) {
+              const uint id = open[min(k + i, total - 1u)], slot = (first + (id >> 14)) * 8u + (id & 7u);
+              score[i] = float(scores[slot]);
+              acc[i] = tail_again(xr, w_r, sb_r, slot, uint(ids[slot]) * 2048u + ((id >> 3) & 2047u), lane);
+            }
+            const bfloat value = bfloat(qwen4_lane_sum<4>(acc, lane));
+            if (lane < 4u && k + lane < total) fixed[k + lane] = bfloat(float(value) * score[lane]);
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          _Pragma("clang loop unroll(disable)")
+          for (uint k = tid; k < outputs; k += simdgroups_per_threadgroup * 32u) {
+            const uint o = outs[k], r = first + ((o >> 11) & 3u), n = o & 2047u, place = (o >> 13) & 1023u; uint next = start[k];
+            bfloat mixed = bfloat(0.0f);
+            _Pragma("clang loop unroll(full)")
+            for (uint slot = 0; slot < 8u; ++slot) {
+              const bool here = ((o >> (23u + slot)) & 1u) != 0u;
+              mixed = bfloat(float(mixed) + float(here ? fixed[next] : yp[(r * 8u + slot) * 2048u + n]));
+              next += here ? 1u : 0u;
+            }
+            const bfloat weighted = DedupSharedSigmoid()(gate[r]) * (place < 512u ? again[place] : lower[r * 2048u + n]);
+            y[r * 2048u + n] = mixed + weighted;
+          }
+          return;
+        }
+        // More than the list holds: every output by itself.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        _Pragma("clang loop unroll(disable)")
+        for (uint k = sid; k < outputs; k += simdgroups_per_threadgroup) {
+          const uint o = outs[k], r = first + ((o >> 11) & 3u), n = o & 2047u, place = (o >> 13) & 1023u;
+          bfloat v[8]; uint left = o >> 23;
+          _Pragma("clang loop unroll(full)")
+          for (uint slot = 0; slot < 8u; ++slot) v[slot] = yp[(r * 8u + slot) * 2048u + n];
+          while (left != 0u) {
+            uint which[4]; float acc[4];
+            _Pragma("clang loop unroll(full)")
+            for (uint i = 0; i < 4u; ++i) {
+              which[i] = left != 0u ? ctz(left) : which[i == 0u ? 0u : i - 1u];
+              left &= left - (left != 0u ? 1u : 0u);
+              acc[i] = tail_again(xr, w_r, sb_r, r * 8u + which[i], uint(ids[r * 8u + which[i]]) * 2048u + n, lane);
+            }
+            const float value = float(bfloat(qwen4_lane_sum<4>(acc, lane)));
+            _Pragma("clang loop unroll(full)")
+            for (ushort i = 0; i < 4u; ++i) v[which[i]] = bfloat(simd_broadcast(value, i) * float(scores[r * 8u + which[i]]));
+          }
+          if (lane == 0u) {
+            bfloat mixed = bfloat(0.0f);
+            _Pragma("clang loop unroll(full)")
+            for (uint slot = 0; slot < 8u; ++slot) mixed = bfloat(float(mixed) + float(v[slot]));
+            const bfloat weighted = DedupSharedSigmoid()(gate[r]) * (place < 512u ? again[place] : lower[r * 2048u + n]);
+            y[r * 2048u + n] = mixed + weighted;
+          }
+        }
+        """
+    /// A lane's part of one value of the shared expert's down projection, as `closingSum` forms it. G scales for the 512 columns.
+    private static let sharedAgainSource = """
+        template <uint G>
+        inline float shared_again(const device bfloat* x, const device uchar* codes, const device bfloat* sc, const device bfloat* bi, uint row, uint n, uint lane) {
+          float2 r = 0.0f, xsum = 0.0f;
+          const uint2 o = uint2(lane, lane + 32u) * 8u;
+          _Pragma("clang loop unroll(full)")
+          for (uint h = 0; h < 2u; ++h) {
+            const float4 a = float4(*(const device bfloat4*)(x + row * 512u + o.x + 4u * h)), b = float4(*(const device bfloat4*)(x + row * 512u + o.y + 4u * h));
+            const float4 c = float4(*(const device uchar4*)(codes + n * 512u + o.x + 4u * h)), d = float4(*(const device uchar4*)(codes + n * 512u + o.y + 4u * h));
+            _Pragma("clang loop unroll(full)")
+            for (uint q = 0; q < 4u; ++q) { const float2 v = float2(a[q], b[q]); r = fma(v, float2(c[q], d[q]), r); xsum += v; }
+          }
+          const uint g = n * G + lane * G / 64u, far = G / 2u;
+          const float2 shift = xsum * float2(float(bi[g]), float(bi[g + far])), term = fma(float2(float(sc[g]), float(sc[g + far])), r, shift);
+          return term.x + term.y;
+        }
+
+        """
+    /// A lane's part of one down value, as the packets and `tail_tile` form it.
+    private static let againSource = """
+        inline float tail_again(const device bfloat* xr, const device uint* w_r, const device uint* sb_r, uint slot, uint row, uint lane) {
+          const device bfloat4* src = (const device bfloat4*)(xr + slot * 512u + lane * 16u);
+          const uint2 pw = uint2(*(const device packed_uint2*)(w_r + row * 64u + lane * 2u));
+          const ushort2 pr = as_type<ushort2>(sb_r[row * 8u + (lane >> 2)]);
+          float xsum = 0.0f, q = 0.0f;
+          _Pragma("clang loop unroll(full)")
+          for (uint h = 0u; h < 2u; ++h) {
+            const uint v = pw[h];
+            const half2 da = as_type<half2>((v & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), db = as_type<half2>(((v >> 4) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+            const half2 dc = as_type<half2>(((v >> 8) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), dd = as_type<half2>(((v >> 12) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+            const bfloat4 b0 = src[2u * h], b1 = src[2u * h + 1u];
+            const bfloat s0 = ((b0[0] + b0[1]) + b0[2]) + b0[3], s1 = ((b1[0] + b1[1]) + b1[2]) + b1[3];
+            xsum += float(s0); xsum += float(s1);
+            q += (float(b0[0]) * float(da.x) + float(b0[1]) * float(db.x) + float(b0[2]) * float(dc.x) + float(b0[3]) * float(dd.x));
+            q += (float(b1[0]) * float(da.y) + float(b1[1]) * float(db.y) + float(b1[2]) * float(dc.y) + float(b1[3]) * float(dd.y));
+          }
+          return float(as_type<bfloat>(pr.x)) * q + xsum * float(as_type<bfloat>(pr.y));
+        }
+
+        """
+    private static let sumKernel = Qwen4ExpExpertTail.wideGroupedHeader(sb20i: false).map {
+        MLXFast.metalKernel(
+            name: "qwen4_accel_tail_settled_sum", inputNames: ["yp", "marks", "gate", "shared", "ids", "xr", "w_r", "sb_r", "scores"],
+            outputNames: ["y"], source: sumSource, header: $0 + "\n" + againSource, ensureRowContiguous: true)
+    }
+    private static let closingKernel = Qwen4ExpExpertTail.wideGroupedHeader(sb20i: false).map {
+        MLXFast.metalKernel(
+            name: "qwen4_accel_tail_closing_sum",
+            inputNames: ["yp", "marks", "gate", "lower", "opened", "upper", "hyper", "inject", "x", "w", "sc", "bi", "ids", "xr", "w_r", "sb_r", "scores"],
+            outputNames: ["y"], source: closingSource, header: $0 + "\n" + againSource + sharedAgainSource + Qwen4ExpSettledQ8.absorbedSource,
+            ensureRowContiguous: true)
+    }
+    static func closingSum(rows w: Int, groups: Int) -> Launch? {
+        closingKernel?.prepare(
+            template: [("G", groups)], grid: (512, w, 1), threadGroup: (32, 4, 1), outputShapes: [[w, 2048]], outputDTypes: [.bfloat16])
     }
 }

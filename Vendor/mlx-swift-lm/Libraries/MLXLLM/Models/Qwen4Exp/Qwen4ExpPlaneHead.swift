@@ -488,7 +488,10 @@ builtPlanes = fb
 guard let planes = builtPlanes else { return nil }
 var routes: [Int: Route] = [:]
 var verifiedRoute4: Route? = nil
-for rows in 2 ... 4 {
+// Rows 1 ... 4. Rows 1 is isolated in its own do/catch so a TC=1 prepare
+// failure can only skip row 1, never null the whole plane-head bank.
+for rows in 1 ... 4 {
+do {
 var route = split
 ? Self.route3(rows: rows, limit: limit)
 : (v3
@@ -501,7 +504,7 @@ let probes = Self.probes(rows: rows, limit: limit, sources: sources)
 // on every probe; any difference keeps today's route. Two and three
 // rows only. Four rows keep the original seed and have a separate scorer choice.
 var useK2 = false
-if v3, rows < 4, Self.k2SeedWide || Self.k2RescueSplit {
+if v3, rows > 1, rows < 4, Self.k2SeedWide || Self.k2RescueSplit {
 let k2 = Self.routeV3(
 rows: rows, limit: limit, k2: true, f16Factors: useF16Bank)
 try error.check()
@@ -635,6 +638,10 @@ return [picked.tokens, picked.nonFinite]
 }
 try error.check()
 if faster { routes[rows] = route }
+} catch {
+if rows == 1 { continue }
+throw error
+}
 }
 guard !routes.isEmpty else { return nil }
 var pair8: Pair8? = nil
@@ -3442,13 +3449,13 @@ options = [
 if wide.rows == 128 && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PLANE_HEAD_COLUMNS_8") {
     options.append(("n32_s8_four", 32, 8, columnScan(8)))
 }
-if (wide.rows == 104 || wide.rows == 128),
+if (wide.rows == 64 || wide.rows == 96 || wide.rows == 104 || wide.rows == 128),
     Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PLANE_HEAD_COLUMNS_16") {
     let smallGroups = wide.rows == 128 ? 2 : 1
     if let scan = smallColumnScan(smallGroups) {
         options.append(("n16_s\(smallGroups)_four", 16, smallGroups, scan))
     }
-    if wide.rows == 104, let scan = smallColumnScan(1, compact: true) {
+    if wide.rows != 128, let scan = smallColumnScan(1, compact: true) {
         options.append(("n16_s1_u8_four", 16, 1, scan))
     }
 }
@@ -3704,8 +3711,8 @@ inline uint v4_key_up(float v) { const uint u = as_type<uint>(v); return plane_k
 inline float v4_value(uint key) { return float(as_type<bfloat>(ushort((key & 0x8000u) ? key ^ 0x8000u : ~key))); }
 
 """
-/// From `15b2940f` (akki-rock05): four SIMD groups form a part at 104 and 128 rows too, the loop over the blocks unrolled. Races against the
-/// eight. `DARKBLOOM_QWEN4_HEAD_INT8_SCREEN_FOUR=0`: no.
+/// From `15b2940f` (akki-rock05): four SIMD groups form a part at 128 rows too, the loop over the blocks unrolled. Races against the eight.
+/// Not at 104 rows, where it takes 1.39 of their time. `DARKBLOOM_QWEN4_HEAD_INT8_SCREEN_FOUR=0`: no.
 private static let i8FourEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HEAD_INT8_SCREEN_FOUR")
 private static let i8ScanKernel = i8Scan(unrolled: false), i8ScanUnrolledKernel = i8Scan(unrolled: true)
 private static func i8Scan(unrolled: Bool) -> MLXFast.MLXFastKernel {
@@ -3917,7 +3924,7 @@ concatenated(probes8[(g * planes) ..< ((g + 1) * planes)], axis: 1)
 if probes8.count % planes != 0, probes8.count >= planes {
 inputs.append(concatenated(probes8[(probes8.count - planes)...], axis: 1))
 }
-let candidateSGs = rows <= 32 ? [4, 8] : (i8FourEnabled ? [8, 4] : [8])
+let candidateSGs = rows <= 32 ? [4, 8] : (i8FourEnabled && rows == 128 ? [8, 4] : [8])
 var exactScreens = [(sg: Int, screen: WideI8)]()
 if !inputs.isEmpty {
     for sg in candidateSGs {
