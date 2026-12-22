@@ -2,7 +2,7 @@
 //
 // The routed experts' down projection for 104 and 128 rows, with the busy experts on the GPU's matrix units. It takes the
 // slots as `Qwen4ExpAccelFront` cut them and gives the same bf16 values as the present packets. One launch does it all:
-// the packets of the experts with few slots first, then the tiles. A sum of the matrix units carries an allowance for
+// the packets and the tiles, optionally interleaved. A sum of the matrix units carries an allowance for
 // their order of addition; where that could change the bf16 value, the same launch adds it again in the packets' order.
 //
 // `DARKBLOOM_QWEN4_WIDE_TAIL_ACCEL=0` turns it off.
@@ -23,6 +23,10 @@ enum Qwen4ExpAccelTail {
     /// The rounding of the activations is held against centered codes (at most 8 instead of 15): 8 times its signed sum goes into the
     /// result. Fewer values have to be computed again. `DARKBLOOM_QWEN4_WIDE_TAIL_CENTER=0`: the codes as stored.
     static let center = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_TAIL_CENTER")
+
+    /// `DARKBLOOM_QWEN4_ACCEL_TAIL_OPT=0` (iwantaname21, cc4a68d3): the matrix-unit tail on two SIMD groups a threadgroup, packets
+    /// then tiles. Otherwise four SIMD groups a threadgroup, strips of packet and tile work interleaved.
+    private static let interleave = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_ACCEL_TAIL_OPT"] != "0"
 
     // MARK: Tables
 
@@ -64,18 +68,18 @@ enum Qwen4ExpAccelTail {
     // integer dot. Check the tail descriptor independently from the front.
     private static func vectorWidth() throws -> Int? {
         let probe = MLXFast.metalKernel(
-            name: "qwen4_accel_tail_layout", inputNames: ["x", "w"], outputNames: ["places"],
+            name: interleave ? "qwen4_accel_tail_layout_4" : "qwen4_accel_tail_layout", inputNames: ["x", "w"], outputNames: ["places"],
             source: """
                 tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> X(const_cast<device bfloat*>(x), dextents<int32_t, 2>(512, 16));
                 tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> Y((device uchar*)const_cast<device uint*>(w), dextents<int32_t, 2>(512, 64));
                 constexpr auto a = matmul2d_descriptor(16, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply);
-                matmul2d<a, execution_simdgroups<2>> op;
+                matmul2d<a, execution_simdgroups<TAIL_PROBE_SG>> op;
                 auto u = X.template slice<64, 16>(0, 0); auto v = Y.template slice<64, 64>(0, 0);
                 auto y = op.template get_destination_cooperative_tensor<decltype(u), decltype(v), float>();
                 op.run(u, v, y);
-                for (uint16_t i = 0; i < 16; ++i) {
+                for (uint16_t i = 0; i < 32 / TAIL_PROBE_SG; ++i) {
                   uint index = 0xffffffffu;
-                  if (uint(y.get_capacity()) == 16u && y.is_valid_element(i)) {
+                  if (uint(y.get_capacity()) == 32u / TAIL_PROBE_SG && y.is_valid_element(i)) {
                     const auto dest = y.get_multidimensional_index(i);
                     const uint n = uint(dest[0]), m = uint(dest[1]);
                     if (n < 64u && m < 16u) {
@@ -87,9 +91,9 @@ enum Qwen4ExpAccelTail {
                       if (float(y[i]) == float(dot)) index = m * 64u + n;
                     }
                   }
-                  places[thread_position_in_grid.x * 16u + i] = index;
+                  places[thread_position_in_grid.x * (32u / TAIL_PROBE_SG) + i] = index;
                 }
-                """, header: Qwen4ExpAccelFront.header, ensureRowContiguous: true)
+                """, header: Qwen4ExpAccelFront.header + "#define TAIL_PROBE_SG \(interleave ? 4 : 2)\n", ensureRowContiguous: true)
         var x = [Float](repeating: 0, count: 16 * 512)
         var w = [UInt32](repeating: 0, count: 64 * 64)
         for i in 0 ..< 64 {
@@ -103,7 +107,7 @@ enum Qwen4ExpAccelTail {
             }
         }
         let inputs = [MLXArray(x, [16, 512]).asType(.bfloat16), MLXArray(w, [64, 64])]
-        let out = probe(inputs, grid: (64, 1, 1), threadGroup: (64, 1, 1),
+        let out = probe(inputs, grid: (interleave ? 128 : 64, 1, 1), threadGroup: (interleave ? 128 : 64, 1, 1),
                         outputShapes: [[1024]], outputDTypes: [.uint32])
         guard out.count == 1 else { return nil }
         try checkedEval(out)
@@ -139,6 +143,7 @@ enum Qwen4ExpAccelTail {
     static func makePlan(rows w: Int, tables: Tables) -> Plan? {
         guard enabled, Qwen4ExpAccelFront.widths.contains(w), let mainKernel else { return nil }
         let s = 8 * w
+        let threads = interleave ? 128 : 64
         return Plan(
             rows: w,
             prep: rowsKernel.prepare(
@@ -147,7 +152,7 @@ enum Qwen4ExpAccelTail {
             // One threadgroup for each piece of work: at most (S + 3 * 256) / 4 packets of 16 pieces, and a tile has no more
             // than the packets of its rows would.
             main: mainKernel.prepare(
-                template: [("VEC", tables.columnsPerLane)], grid: (64 * 4 * (s + 768), 1, 1), threadGroup: (64, 1, 1),
+                template: [("VEC", tables.columnsPerLane)], grid: (threads * 4 * (s + 768), 1, 1), threadGroup: (threads, 1, 1),
                 outputShapes: [[s, 2048]], outputDTypes: [.bfloat16]),
             tables: tables)
     }
@@ -157,7 +162,7 @@ enum Qwen4ExpAccelTail {
     /// The packets' own header first: the redo and the packets use its functions.
     private static let header: String? = Qwen4ExpExpertTail.wideGroupedHeader(sb20i: false).map {
         $0 + "\n#define GT_FORM 1\n" + Qwen4ExpWideGroupTail.groupHeader + "\n#define GT_ROTATE 1\n"
-            + Qwen4ExpWideGroupTail.splitPacketHeader + "\n" + own + "\n"
+            + Qwen4ExpWideGroupTail.splitPacketHeader + "\n" + (interleave ? "#define QWEN4_TAIL_INTERLEAVE 1\n" : "") + own + "\n"
     }
     static let own = """
         #include <metal_tensor>
@@ -174,12 +179,20 @@ enum Qwen4ExpAccelTail {
             const device bfloat* rounded, const device float4* grp, const device uint* w_r, const device uint* sb_r, const device uint* code,
             const device bfloat* scores, const device bfloat* xr, const device ushort* slot, device bfloat* yp, uint e, uint p0, uint own, uint n0,
             uint lane, uint sid, threadgroup ushort* open, threadgroup atomic_uint* tally) {
+        #ifdef QWEN4_TAIL_INTERLEAVE
+          constexpr int MT = 16, NT = 64; constexpr uint C = 8u;
+        #else
           constexpr int MT = 16, NT = 64; constexpr uint C = 16u;
+        #endif
           const uint row0 = e * 2048u + n0;
           tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> L(const_cast<device bfloat*>(rounded) + p0 * 512u, dextents<int32_t, 2>(512, MT));
           tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> Y((device uchar*)const_cast<device uint*>(w_r + row0 * 64u), dextents<int32_t, 2>(512, NT));
           constexpr auto desc = matmul2d_descriptor(MT, NT, 64, false, true, false, matmul2d_descriptor::mode::multiply);
+        #ifdef QWEN4_TAIL_INTERLEAVE
+          matmul2d<desc, execution_simdgroups<4>> op;
+        #else
           matmul2d<desc, execution_simdgroups<2>> op;
+        #endif
           auto l0 = L.template slice<64, MT>(0, 0); auto y0 = Y.template slice<64, NT>(0, 0);
           auto il = op.template get_destination_cooperative_tensor<decltype(l0), decltype(y0), float>();
           // Require contiguous aligned columns within each vector.
@@ -236,8 +249,19 @@ enum Qwen4ExpAccelTail {
             if (!placed || r >= own) continue;
             const Real d = ((1.0f + 0x1p-6f) * 0x1p-25f) * run[c];       // the norms in the table are in halves
             const Word a = Word(tot[c] - d), b = Word(tot[c] + d);
-            const Flags same = a == b && isfinite(d) && isfinite(a) && abs(tot[c]) > 0x1p-60f;
-            *(device Word*)(yp + uint(slot[r]) * 2048u + n0 + n) = Word(Real(a) * float(scores[slot[r]]));
+            // The routed down result is rounded once, multiplied by a fixed
+            // score and rounded again. Finite rounded multiplication is
+            // monotone for a fixed score (reversed for a negative score).
+            // Both ends must agree down to the sign bit of a zero.
+            const float score = float(scores[slot[r]]);
+            const Word values = Word(Real(a) * score);
+            const Word upper = Word(Real(b) * score);
+            using Raw = vec<ushort, VEC>;
+            const Flags same = (as_type<Raw>(values) == as_type<Raw>(upper))
+                && isfinite(d) && isfinite(a) && isfinite(b) && isfinite(values)
+                && abs(tot[c]) > 0x1p-60f;
+            device bfloat* dest = yp + uint(slot[r]) * 2048u + n0 + n;
+            *(device Word*)dest = values;
             _Pragma("clang loop unroll(full)")
             for (uint i = 0; i < uint(VEC); ++i)
               if (!same[i]) open[atomic_fetch_add_explicit(tally, 1u, memory_order_relaxed) & 1023u] = ushort(r * uint(NT) + n + i);
@@ -248,7 +272,11 @@ enum Qwen4ExpAccelTail {
           const bool every = (seen >> 31) != 0u;
           const uint total = every ? own * uint(NT) : seen;
           _Pragma("clang loop unroll(disable)")
+        #ifdef QWEN4_TAIL_INTERLEAVE
+          for (uint k = sid * 4u; k < total; k += 16u) {
+        #else
           for (uint k = sid * 4u; k < total; k += 8u) {
+        #endif
             float acc[4]; uint to[4]; float score[4];
             _Pragma("clang loop unroll(full)")
             for (uint i = 0; i < 4u; ++i) {
@@ -381,18 +409,39 @@ enum Qwen4ExpAccelTail {
         """ + "\n#define SIDES \(Qwen4ExpAccelFront.sides)\n#define CENTER \(center)\n"
 
     static let mainSource = """
+        #ifdef QWEN4_TAIL_INTERLEAVE
+        // Alternate complete strips of packet and matrix work. The remaining packet items
+        // follow the last complete pair, then the remaining matrix items.
+        #else
         // The routed down projection: the packets of the experts with few slots, then the tiles of the busy ones, in one list of work items.
         // A packet has 16 items of 128 outputs (64 for each SIMD group), a tile of 16 rows 32 items of 64 outputs; a tile of 32 rows is two of 16.
+        #endif
         const uint lane = thread_index_in_simdgroup, sid = simdgroup_index_in_threadgroup;
+        #ifdef QWEN4_TAIL_INTERLEAVE
+        const uint P = count2[0] * 8u, wide = 2u * tile_count[0], totalTiles = wide + tile_count[1], items = totalTiles * 32u;
+        const uint idx = threadgroup_position_in_grid.x;
+        if (idx >= P + items) return;
+        // idx is in dispatch order. at indexes the original packet-then-tile list.
+        const uint blocks = min(P / 32u, items / 32u);
+        const uint i = idx / 64u, j = idx % 64u;
+        const uint at = i < blocks ? (j < 32u ? i * 32u + j : P + i * 32u + j - 32u)
+          : (idx < P + blocks * 32u ? idx - blocks * 32u : idx);
+        #else
         const uint P = count2[0] * 16u, wide = 2u * tile_count[0], ALL = P + (wide + tile_count[1]) * 32u;
         // One threadgroup an item. 4 (8 W + 768) threadgroups cover every route: 256 experts of up to R - 1 <= 15 slots beside the tiles make at most
         // (8 W + 3 * 256) / 4 packets, and a tile has no more items than the packets of its rows.
         const uint at = threadgroup_position_in_grid.x;
         if (at >= ALL) return;
+        #endif
         if (at < P) {
           // one strip of outputs over up to 64 packets, then the next strip
+        #ifdef QWEN4_TAIL_INTERLEAVE
+          const uint band = at / 512u, in = at % 512u, size = min(64u, count2[0] - 64u * band), job = 64u * band + in % size, part = in / size;
+          const uint info = jobs2[job], cnt = info & 255u, ebase = (info >> 8) * 2048u, nb = (part * 4u + sid) * 64u;
+        #else
           const uint band = at / 1024u, in = at % 1024u, size = min(64u, count2[0] - 64u * band), job = 64u * band + in % size, part = in / size;
           const uint info = jobs2[job], cnt = info & 255u, ebase = (info >> 8) * 2048u, nb = (part * 2u + sid) * 64u;
+        #endif
           const uint2 ps(slots2[2u * job], slots2[2u * job + 1u]);
           const uint sl[4] = {ps.x & 65535u, ps.x >> 16u, ps.y & 65535u, ps.y >> 16u};
           // Codes as FP16 fractions (code * 2^-24, the scale takes 2^24) where the exponents of all activations of the SIMD group allow it, see `splitRoutedSource`.
@@ -406,15 +455,29 @@ enum Qwen4ExpAccelTail {
             }
           }
           if (!simd_any(any(largest >= ushort4(202u << 7)))) {
+        #ifdef QWEN4_TAIL_INTERLEAVE
+            if (cnt == 4u) gt_routed_packet<bfloat, 4, 2, 32, true>(xr, w_r, sb_r, scores, sl, cnt, ebase, nb, lane, yp);
+            else if (cnt == 3u) gt_routed_packet<bfloat, 3, 2, 32, true>(xr, w_r, sb_r, scores, sl, cnt, ebase, nb, lane, yp);
+            else if (cnt == 2u) gt_routed_packet<bfloat, 2, 2, 32, true>(xr, w_r, sb_r, scores, sl, cnt, ebase, nb, lane, yp);
+            else gt_routed_packet<bfloat, 1, 2, 32, true>(xr, w_r, sb_r, scores, sl, cnt, ebase, nb, lane, yp);
+        #else
             if (cnt == 4u) gt_routed_packet<bfloat, 4, 4, 16, true>(xr, w_r, sb_r, scores, sl, cnt, ebase, nb, lane, yp);
             else if (cnt == 3u) gt_routed_packet<bfloat, 3, 4, 16, true>(xr, w_r, sb_r, scores, sl, cnt, ebase, nb, lane, yp);
             else if (cnt == 2u) gt_routed_packet<bfloat, 2, 4, 16, true>(xr, w_r, sb_r, scores, sl, cnt, ebase, nb, lane, yp);
             else gt_routed_packet<bfloat, 1, 4, 16, true>(xr, w_r, sb_r, scores, sl, cnt, ebase, nb, lane, yp);
+        #endif
           } else {
+        #ifdef QWEN4_TAIL_INTERLEAVE
+            if (cnt == 4u) gt_routed_packet<bfloat, 4, 2, 32, false>(xr, w_r, sb_r, scores, sl, cnt, ebase, nb, lane, yp);
+            else if (cnt == 3u) gt_routed_packet<bfloat, 3, 2, 32, false>(xr, w_r, sb_r, scores, sl, cnt, ebase, nb, lane, yp);
+            else if (cnt == 2u) gt_routed_packet<bfloat, 2, 2, 32, false>(xr, w_r, sb_r, scores, sl, cnt, ebase, nb, lane, yp);
+            else gt_routed_packet<bfloat, 1, 2, 32, false>(xr, w_r, sb_r, scores, sl, cnt, ebase, nb, lane, yp);
+        #else
             if (cnt == 4u) gt_routed_packet<bfloat, 4, 4, 16, false>(xr, w_r, sb_r, scores, sl, cnt, ebase, nb, lane, yp);
             else if (cnt == 3u) gt_routed_packet<bfloat, 3, 4, 16, false>(xr, w_r, sb_r, scores, sl, cnt, ebase, nb, lane, yp);
             else if (cnt == 2u) gt_routed_packet<bfloat, 2, 4, 16, false>(xr, w_r, sb_r, scores, sl, cnt, ebase, nb, lane, yp);
             else gt_routed_packet<bfloat, 1, 4, 16, false>(xr, w_r, sb_r, scores, sl, cnt, ebase, nb, lane, yp);
+        #endif
           }
           return;
         }
@@ -427,7 +490,7 @@ enum Qwen4ExpAccelTail {
         """
     private static let mainKernel = header.map {
         MLXFast.metalKernel(
-            name: "qwen4_accel_tail_main",
+            name: interleave ? "qwen4_accel_tail_interleave" : "qwen4_accel_tail_main",
             inputNames: [
                 "rounded", "grp", "w_r", "sb_r", "code", "scores", "xr", "slots", "jobs2", "slots2", "count2",
                 "tiles32", "tiles16", "tile_count",

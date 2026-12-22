@@ -10,8 +10,10 @@
 //
 // The activations for each group of 64 are rounded onto a common binary grid. On
 // this grid every partial sum against the original 4-bit codes fits in FP32.
-// The error interval includes the discarded activation tails. Values near a
-// BF16 boundary are still computed again by finish in the original order.
+// The error interval includes the discarded tails. If only one operand
+// of the final product can take two adjacent BF16 values, the finish pass
+// tests both and keeps a common finite result. Otherwise any unresolved
+// operand is recomputed in the original order.
 //
 // `DARKBLOOM_QWEN4_WIDE_FRONT_ACCEL=0` turns it off.
 //
@@ -189,7 +191,7 @@ enum Qwen4ExpAccelFront {
                 outputDTypes: [.bfloat16, .float32, .bfloat16]),
             tile32: tile(32), tile16: tile(16),
             finish: finishKernel.prepare(
-                template: [("VEC", tables.columnsPerLane)], grid: (32, s, 16), threadGroup: (32, 1, 1),
+                template: [("VEC", tables.columnsPerLane)], grid: (32, 16, s), threadGroup: (32, 1, 1),
                 outputShapes: [[s, 512]], outputDTypes: [.bfloat16]),
             tables: tables)
     }
@@ -551,7 +553,15 @@ enum Qwen4ExpAccelFront {
           const Flags same = a == b && isfinite(d) && isfinite(a) && abs(tot[c]) > 0x1p-60f;
           uint bits = 0;
           _Pragma("clang loop unroll(full)")
-          for (uint16_t j = 0; j < VEC; ++j) bits |= same[j] ? 0u : 1u << j;
+          for (uint16_t j = 0; j < VEC; ++j) {
+            // Low nibble means unresolved. High nibble means just two
+            // adjacent possibilities for this input. Negative BF16 numbers
+            // are ordered by decreasing bit pattern within the sign.
+            const ushort u = as_type<ushort>(a[j]), v = as_type<ushort>(b[j]);
+            const bool next = uint(v) == (u >= 32768u ? uint(u) - 1u : uint(u) + 1u)
+                && isfinite(d[j]) && isfinite(a[j]) && isfinite(b[j]) && abs(tot[c][j]) > 0x1p-60f;
+            bits |= same[j] ? 0u : ((next ? 17u : 1u) << j);
+          }
           mask[q * uint(1024 / VEC) + n / uint(VEC)] = uchar(bits);
         }
         for (uint i = C; i < uint(il.get_capacity()); ++i) if (HOLDS(il, i)) REOPEN(i)
@@ -563,7 +573,7 @@ enum Qwen4ExpAccelFront {
     static let finishSource = """
         // One routed slot, 32 of its 512 outputs. A packet's slot is copied. A tile's slot has its marked gate and up values computed again in the
         // present kernel's order (four products, the fours, the steps, 32 lanes), then the gate applied.
-        const uint slot = threadgroup_position_in_grid.y, block = threadgroup_position_in_grid.z, lane = thread_index_in_simdgroup;
+        const uint slot = thread_position_in_grid.z, block = thread_position_in_grid.y, lane = thread_index_in_simdgroup;
         const uint pl = place[slot], out = slot * 512u + block * 32u + lane;
         if ((pl >> 31) == 0u) { y[out] = yr[out]; return; }
         const uint q = pl & 0xffffu, first = ((pl >> 16) & 255u) * 1024u + block * 32u;
@@ -571,11 +581,29 @@ enum Qwen4ExpAccelFront {
         const device bfloat* y1 = small ? y16 : y32;
         const device uint8_t* mk = small ? m16 : m32;
         const uint at = q * 1024u + block * 32u + lane;
-        const uint bytes = (q * 1024u + block * 32u) / uint(VEC) + lane;
         bfloat val[2] = {y1[at], y1[at + 512u]};
+        // One uncertain operand and two representable outcomes. Evaluate
+        // both using the actual rounded sigmoid and multiplies below. This
+        // needs no monotonicity assumption on SiLU. Neither a wider interval
+        // nor two unresolved factors can take this shortcut.
+        const uint code0 = uint(mk[at / uint(VEC)]) >> (lane % uint(VEC));
+        const uint code1 = uint(mk[(at + 512u) / uint(VEC)]) >> (lane % uint(VEC));
+        const uint change = ((code0 & 1u) | ((code1 & 1u) << 1));
+        const uint bit = 1u << lane;
+        bool skip = false;
+        if ((change == 1u && (code0 & 16u) != 0u) || (change == 2u && (code1 & 16u) != 0u)) {
+          ushort g = as_type<ushort>(val[0]), u = as_type<ushort>(val[1]);
+          const bfloat g1 = as_type<bfloat>(ushort(g >= 32768u ? g - 1u : g + 1u));
+          const bfloat u1 = as_type<bfloat>(ushort(u >= 32768u ? u - 1u : u + 1u));
+          const bfloat base = val[0] * accel_front_sigmoid(val[0]);
+          const bfloat next = change == 1u ? g1 * accel_front_sigmoid(g1) : base;
+          const bfloat lo = base * val[1];
+          const bfloat hi = next * (change == 2u ? u1 : val[1]);
+          skip = isfinite(lo) && as_type<ushort>(lo) == as_type<ushort>(hi);
+        }
         const uint open[2] = {
-          simd_or(lane < uint(32 / VEC) ? uint(mk[bytes]) << (lane * uint(VEC)) : 0u),
-          simd_or(lane < uint(32 / VEC) ? uint(mk[bytes + uint(512 / VEC)]) << (lane * uint(VEC)) : 0u)
+          simd_or((change & 1u) != 0u && !skip ? bit : 0u),
+          simd_or((change & 2u) != 0u && !skip ? bit : 0u)
         };
         if ((open[0] | open[1]) != 0u) {
           const uint token = slot >> 3u;
@@ -598,8 +626,11 @@ enum Qwen4ExpAccelFront {
                 float fours = 0.0f;
                 _Pragma("clang loop unroll(full)")
                 for (uint j = 0; j < 2u; ++j) {
-                  const uint4 lo = uint4(pw[j]) & uint4(0xfu, 0xf0u, 0xf00u, 0xf000u), hi = uint4(pw[j] >> 16) & uint4(0xfu, 0xf0u, 0xf00u, 0xf000u);
-                  const float4 c0 = float4(lo), c1 = float4(hi), x0 = float4(xv[k * 4u + j * 2u]), x1 = float4(xv[k * 4u + j * 2u + 1u]);
+                  // Each nibble shifted by 0, 4, 8 or 12 has four
+                  // significant bits, and 15 << 12 fits in finite half.
+                  const ushort2 pair=as_type<ushort2>(pw[j]);
+                  const ushort4 lo=ushort4(pair.x)&ushort4(15,240,3840,61440), hi=ushort4(pair.y)&ushort4(15,240,3840,61440);
+                  const float4 c0 = float4(half4(lo)), c1 = float4(half4(hi)), x0 = float4(xv[k * 4u + j * 2u]), x1 = float4(xv[k * 4u + j * 2u + 1u]);
                   fours += (x0.x * c0.x + x0.y * c0.y + x0.z * c0.z + x0.w * c0.w);
                   fours += (x1.x * c1.x + x1.y * c1.y + x1.z * c1.z + x1.w * c1.w);
                 }
