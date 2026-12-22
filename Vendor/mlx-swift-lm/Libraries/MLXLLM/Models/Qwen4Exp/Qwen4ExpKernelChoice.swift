@@ -279,6 +279,11 @@ enum Qwen4ExpKernelChoice {
         "draft Q4 rescore fused t8 tail=false confidence=true k=16": true,
         "draft Q4 rescore fused t8 tail=true confidence=false k=16": true,
         "draft Q4 rescore fused t8 tail=true confidence=true k=16": true,
+        // One tile a group hands the rescore a finer candidate set than eight, so the two draft
+        // differently: about one narrow prompt in four then takes a round more or less. The race
+        // kept eight tiles in 12 % of loads, in 32 % of loads without a pipeline cache.
+        "draft Q4 rescore fused t1 vs t8 tail=true confidence=false k=16": true,
+        "draft Q4 rescore fused t1 vs t8 tail=true confidence=true k=16": true,
         "draft Q4 rescore fused panel_t1 vs t8 tail=false confidence=false k=16": false,
         "draft Q4 rescore fused panel_t1 vs t8 tail=false confidence=true k=16": false,
         "draft Q4 rescore fused panel_t1 vs t8 tail=true confidence=false k=16": false,
@@ -425,8 +430,9 @@ enum Qwen4ExpKernelChoice {
         // rows, 199 -> 193 at 104, against the packets with fractional codes.
         "routed down on the matrix units 104": true,
         "routed down on the matrix units 128": true,
-        // Gate, up and activation of all routed experts in one launch: every check still runs, only the race is skipped.
-        "routed front replay 104": true, "routed front replay 128": true,
+        // From `28eeea71`: gate, up and activation of all routed experts in one launch. Every check still runs, only the race is skipped.
+        "routed front replay 104": true,
+        "routed front replay 128": true,
         // Dense Q8 and KVI fragments: the default tile.
         "wide KVI fragments 104 p1q4": true,
         "wide KVI fragments 128 p2q2": true,
@@ -478,8 +484,6 @@ enum Qwen4ExpKernelChoice {
         "gdn rolling rows=24 chunk=8 final=true": false,
         "gdn rotated pair rows=104": true,
         "gdn rotated pair rows=128": false,
-        // The pair on eight SIMD groups doesn't serve at 128 rows, the form before it stays; at 24 and 104 rows they race.
-        "gdn rotated sg8 pair rows=128": false,
         "plane head wide 104 direct vs chunks": false,
         "plane head wide 104 scan n32_s4_four vs sg8": true,
         "plane head wide 104 scan n64_s4_four vs n32_s4_four": false,
@@ -671,9 +675,47 @@ enum Qwen4ExpKernelChoice {
         "wide grouped pkt_r4s4n8 vs incumbent tail 24": false,
         "wide grouped rotated tail 104": false,
         "wide grouped rotated tail 128": true,
+        // Medians over 299 to 310 loads on two machines, whose race noise alone turned the choice in 7 to 45 % of loads: 0.973, 0.984, 0.993;
+        // the two orders of tiles and packets 1.004 and 1.007 over 132, won by noise in one load of four.
+        "rotated fractional tail on uneven routes 104": true,
+        "gdn paired store rows=128": true,
+        "gdn paired store rows=24": true,
+        "routed down tiles-first 104": false,
+        "routed down tiles-first 128": false,
+        // Of 300 loads the first won in 37 and the second in 20 of 213, at medians of 1.01 and 1.00 of the launches beside the older query. Then the
+        // settled query of 24 rows, chosen after them, did not serve, or its keys did not. The third lost in 16, and without it there are no fragments.
+        "wide QSA fragments 24": false,
+        "wide QSA accel 24 key fragments": false,
+        "wide QSA accel 24 keys": false,
+        "wide KVI fragments 24 p3q1": true,
+        // 0.980 and 0.982 over 155 loads, lost in 2 and 15. The tiles that close their own values need it; against it, 32 columns never won.
+        "routed front unified nt64 104": true,
+        "routed front unified nt64 128": true,
+        "routed front unified nt32 104": false,
+        "routed front unified nt32 128": false,
+        // 0.982 and 0.972, faster in 20 loads of 20, the nearest to its cutoff of 0.993 at 0.988.
+        "settled shared gate and up 104": true,
+        "settled shared gate and up 128": true,
         "wide shared stream 104": false,
         "wide shared stream 128": false,
         "wide shared stream 24": false,
+        // The recurrence's folds, after `e682b63a` (bellum19), who saw one of them lose a load at 2.2. Here they won 99 loads of 99, medians 0.931, 0.918,
+        // 0.899, 0.910 and 0.795.
+        "gdn fold split k1-3/s4": true,
+        "gdn fold split k4-8/s2": true,
+        "gdn fold split k9-16/s2": true,
+        "gdn quad fold 6": true,
+        "gdn quad fold 12": true,
+        // Races whose noise turned the choice in 2 to 10 % of 99 loads: 0.898, 0.899, 0.932, 0.971, 0.971 and 1.030.
+        "draft Q4 staged tail=true confidence=false vs stock": true,
+        "draft Q4 staged tail=true confidence=true vs stock": true,
+        "GDN prompt XOR T=512 lanes=ilp-k0-tg8 vs 8": true,
+        "plane head v3 fp16+f16 rows=3": true,
+        "rotated fractional tail on uneven routes 128": true,
+        "expert tail cold parallelR2+sb20i vs parallelR2 rows=2": false,
+        // 0.900 and 0.826, faster in 10 loads of 10.
+        "settled router 104": true,
+        "settled router 128": true,
     ]
 
     static func preferAlternative(

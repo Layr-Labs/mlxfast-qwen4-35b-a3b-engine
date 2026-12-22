@@ -2480,9 +2480,11 @@ final class Qwen4ExpAttention: Module {
             keys = qk.keys
         }
         guard cache.qwen4ValidateProjectedKV(keys: keys, values: v),
-            let res = cache.qwen4AttendDenseGatedPair8(
-                queries: queries, keys: keys, values: v, gate: gate, scale: scale,
-                prework: prework)
+            let res = CBv2LateGate.$prefetchWeight.withValue((oProj as? QuantizedLinear).map { CBv2LateGate.PrefetchWeight($0.weight) }, operation: {
+                cache.qwen4AttendDenseGatedPair8(
+                    queries: queries, keys: keys, values: v, gate: gate, scale: scale,
+                    prework: prework)
+            })
         else { return nil }
         _ = updateIndexer(
             hidden: left, cache: cache, offset: frontier, positionIds: nil, textPositions: nil,
@@ -3833,7 +3835,6 @@ final class Qwen4ExpTextModelInner: Module {
             if staged.wideRows > 0 {
                 Qwen4ExpCopyPrefix.recordWideLead(
                     adopted: true, layers: staged.layerCount, position: staged.expectedPosition)
-                if staged.settled { Qwen4ExpCopyPrefix.recordOpeningLead(.taken) }
             }
             if let lead = staged.lead {
                 Qwen4ExpCopyPrefix.recordPairLead(staged.requestID, held: true)
@@ -5941,6 +5942,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         prepareRouterGEMVSelfChecks()
         Qwen4ExpRouterGEMV.prepareFoldedRouter(
             model.layers.map { $0.mlp.gate }, widths: Array(CBv2CopiedWide.widths))
+        Qwen4ExpSettledRouter.prepare(model.layers.map { $0.mlp.gate })
         if configuration.modelType.hasPrefix("qwen4_moe") {
             CBv2ParallelArgMax.prepareGreedyWindows()
         }
@@ -7150,11 +7152,18 @@ enum Qwen4ExpCopyPrefix {
         ids + root.reshaped([-1])[0 ..< 1].asType(.int32) * Int32(0)
     }
 
-    /// Of the rows of `windows` (Int32, no two with the same first token), the one whose first token is the last one of `tokens`, as
-    /// one row; zeros if none is. Ready only once `tokens` is. Three small kernels, however many rows there are.
-    static func ids(_ windows: MLXArray, startingWithLastOf tokens: MLXArray) -> MLXArray {
+    /// Of `windows` (Int32, one shape), the one whose first token is the last one of `tokens`; any of them if none is. Ready only
+    /// once `tokens` is.
+    static func ids(_ windows: [MLXArray], startingWithLastOf tokens: MLXArray) -> MLXArray {
         let last = tokens.reshaped([-1])[(tokens.size - 1) ..< tokens.size].asType(.int32)
-        return which(windows[0..., 0 ..< 1] .== last, windows, MLXArray(Int32(0))).sum(axis: 0, keepDims: true)
+        if windows.count > 4 {
+            // Their first tokens differ, so one row at most is kept; with none it is row 0.
+            let rows = concatenated(windows, axis: 0)
+            return take(rows, argMax(rows[0..., 0] .== last, axis: 0, keepDims: true), axis: 0)
+        }
+        return windows.dropLast().reversed().reduce(windows[windows.count - 1]) { others, window in
+            which(last .== window[0..., 0 ..< 1], window, others)
+        }
     }
 
     /// Run `ids(_:behind:)` once at load: with the default twenty early layers
@@ -7165,9 +7174,9 @@ enum Qwen4ExpCopyPrefix {
         if enabledByEnvironment, openingLeadAhead >= 3 {
             // The choice of a window by the bonus: its small kernels.
             try? withError { fault in
-                let windows = MLXArray((0 ..< Int32(openingLeadChoices * 104)).map { $0 }).reshaped([openingLeadChoices, 104])
+                let windows = (Int32(1) ... (openingLeadAnyBonus ? 9 : 2)).map { MLXArray([$0, 3, 4, 5]).reshaped([1, 4]) }
                 for type in [DType.int32, .uint32] {
-                    let tokens = MLXArray([Int32(7), 104]).asType(type)
+                    let tokens = MLXArray([Int32(7), 1]).asType(type)
                     eval(tokens)
                     eval(ids(windows, startingWithLastOf: tokens))
                 }
@@ -7220,13 +7229,14 @@ enum Qwen4ExpCopyPrefix {
     /// How much of the first of those layers runs right behind the opening, before the bonus is known. The GPU waits about 0.6 ms
     /// for the host there. 1: up to its DeltaNet output, which is shorter than that wait, so a wrong guess costs nothing but the
     /// work; 2: all of it, 1.1 ms; 3: all of it, and also where the copy's sources name different windows behind the opening: the GPU
-    /// then takes the window that starts with the bonus it found itself; 4: as 3, and also for a copy that leaves out some of its source's
-    /// tokens right there or goes back a few (`openingWindowsNearby`); 0: nothing (`DARKBLOOM_QWEN4_MTP_OPENING_LEAD_AHEAD`, default 4).
-    /// 3 and 4 pay only where the bonus is among the windows' first tokens: with 3 a decode then took 0.3 ms less, and one where the
-    /// lead was dropped 0.6 ms more.
-    static let openingLeadAhead = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_OPENING_LEAD_AHEAD"].flatMap { Int($0) } ?? 4
+    /// then takes the window that starts with the bonus it found itself; 0: nothing
+    /// (`DARKBLOOM_QWEN4_MTP_OPENING_LEAD_AHEAD`, default 0). 3 pays only where the bonus is among the windows' first tokens: a decode
+    /// then took 0.3 ms less, and one where the lead was dropped 0.6 ms more. 4: as 3, with a window for
+    /// every bonus the planner can go on with at this width (`windowsBehindOpening`), a run of the source left out included.
+    static let openingLeadAhead = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_OPENING_LEAD_AHEAD"].flatMap { Int($0) } ?? 0
     /// The most windows such a lead is built for.
-    static let openingLeadChoices = openingLeadAhead == 4 ? 12 : 4
+    static var openingLeadChoices: Int { openingLeadAnyBonus ? 16 : 4 }
+    static var openingLeadAnyBonus: Bool { openingLeadAhead == 4 }
 
     /// The first mixer of that lead in a command buffer of its own. Alternating inside one load, the first decode of a copy with an
     /// edit is 0.24 ms shorter (38 pairs, standard error 0.026). `DARKBLOOM_QWEN4_MTP_OPENING_LEAD_SPLIT=0`: the layer in one piece.
@@ -7637,26 +7647,8 @@ enum Qwen4ExpCopyPrefix {
         }
     }
 
-    /// What became of a lead behind an opening: no window laid out for it; its bonus among the windows' first tokens, or not; taken
-    /// by the round behind (a held one the planner had no use for is not).
-    enum OpeningLeadEvent: Int { case notLaid, held, dropped, taken }
-    nonisolated(unsafe) private static var openingLeads = [0, 0, 0, 0]
-
-    /// One line under `..._COPY_PREFIX_LOG=1`.
-    static func recordOpeningLead(_ event: OpeningLeadEvent) {
-        let n = statsLock.withLock { () -> [Int] in
-            openingLeads[event.rawValue] += 1
-            return openingLeads
-        }
-        if logEnabled {
-            FileHandle.standardError.write(
-                Data("[qwen4-wide-lead] opening: taken=\(n[3]) dropped=\(n[2]) not laid=\(n[0]) held=\(n[1])\n".utf8))
-        }
-    }
-
     static func resetCounters() {
         statsLock.withLock {
-            openingLeads = [0, 0, 0, 0]
             builtCount = 0
             adoptedCount = 0
             missedCount = 0
@@ -7799,14 +7791,13 @@ final class Qwen4ExpSpeculativeVerifyPrefix: CBv2MTPSpeculativeVerifyPrefix {
     var awaitsLateLayers: Bool { lead?.late != nil }
     var pairLead: (any CBv2MTPSpeculativeVerifyPrefix)?
     var layerCount: Int { layerIndices.count }
-    /// A lead behind an opening whose bonus it begins with.
-    private(set) var settled = false
     func settle(bonus: Int) -> Bool {
-        if let window = windows.first(where: { $0.first == bonus }) { expectedTokens = window }
-        windows = []
-        settled = expectedTokens.first == bonus
-        Qwen4ExpCopyPrefix.recordOpeningLead(settled ? .held : .dropped)
-        return settled
+        if windows.count > 1 {
+            guard let window = windows.first(where: { $0.first == bonus }) else { return false }
+            expectedTokens = window
+            windows = []
+        }
+        return expectedTokens.first == bonus
     }
     static let fillerMissHolds = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_FILL_HOLDS"] == "1"
     var isFiller: Bool {
@@ -8144,7 +8135,7 @@ extension Qwen4ExpTextModel: CBv2MTPCopyPrefixTargetProviding {
     }
 
     package var cbv2MTPOpeningLeadChoices: Int {
-        (3 ... 4).contains(Qwen4ExpCopyPrefix.openingLeadAhead) ? Qwen4ExpCopyPrefix.openingLeadChoices : 0
+        Qwen4ExpCopyPrefix.openingLeadAhead >= 3 ? Qwen4ExpCopyPrefix.openingLeadChoices : 0
     }
 
     package func cbv2BuildMTPOpeningLead(
@@ -8172,18 +8163,18 @@ extension Qwen4ExpTextModel: CBv2MTPCopyPrefixTargetProviding {
         after: MLXArray
     ) -> (any CBv2MTPSpeculativeVerifyPrefix)? {
         let layers = model.wideLeadLayerIndices()
-        guard !layers.isEmpty, !mmapPLE, let tokens = windows.first, Set(windows.map(\.first)).count == windows.count,
+        guard !layers.isEmpty, !mmapPLE, let tokens = windows.first,
             windows.allSatisfy({ window in
                 window.count == tokens.count
                     && window.allSatisfy { (0 ..< configuration.vocabularySize).contains($0) }
             })
         else { return nil }
-        let plain = MLXArray(windows.joined().map { Int32($0) }).reshaped([windows.count, tokens.count])
-        let inputIds = windows.count == 1
-            ? Qwen4ExpCopyPrefix.ids(plain, behind: after)
-            : Qwen4ExpCopyPrefix.ids(plain, startingWithLastOf: after)
-        let wide = Qwen4ExpWideWindow.width(of: inputIds)
+        let plain = windows.map { MLXArray($0.map { Int32($0) }).reshaped([1, tokens.count]) }
+        let wide = Qwen4ExpWideWindow.width(of: plain[0])
         guard wide == tokens.count else { return nil }
+        let inputIds = plain.count == 1
+            ? Qwen4ExpCopyPrefix.ids(plain[0], behind: after)
+            : Qwen4ExpCopyPrefix.ids(plain, startingWithLastOf: after)
         return withWideWindowScopes(inputIds, width: wide) {
             let prefix = model.buildSpeculativeCopyVerifyPrefix(
                 requestID: requestID, tokens: tokens, inputIds: inputIds,

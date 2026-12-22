@@ -2054,6 +2054,61 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
         return pair(queryArgs) + current.launch(args)
     }
 
+    private static func splitSites(_ all: [Qwen4ExpAttention], kv: MatrixBank, index: MatrixBank) -> [ObjectIdentifier: SplitQSA.Site]? {
+        var sites = [ObjectIdentifier: SplitQSA.Site]()
+        for a in all {
+            guard let input = keyInputs(a, MLXArray(0)),
+                let k = MatrixBank.key(input[1], input[2], input[3]), let kt = kv.entries[k],
+                let v = MatrixBank.key(input[4], input[5], input[6]), let vt = kv.entries[v],
+                let i = MatrixBank.key(input[7], input[8], input[9]), let it = index.entries[i]
+            else { return nil }
+            sites[ObjectIdentifier(a)] = SplitQSA.Site(attention: a, ids: [k, v, i], tables: kt + vt + it)
+        }
+        return sites
+    }
+
+    /// The query and the keys at 24 rows as the settled query (`Qwen4ExpSettledQ8`) serves them, which is there only now: `prepareSplit` raced
+    /// the keys beside the query it replaced, and there they mostly lost. Here the keys too are a settled product, on the query's rows, so the
+    /// launch that packs the input a second time and its barrier fall away. Serves once every layer has the bits of the separate launches on
+    /// every kind of `Qwen4ExpSettledQ8.probes`, with exact gates and with absorbed ones.
+    /// `DARKBLOOM_QWEN4_SETTLED_KVI_24=0`: the separate launches.
+    static func prepareSmallSplit(_ all: [Qwen4ExpAttention]) {
+        let w = Qwen4ExpSettledQ8.small
+        guard flagOn("DARKBLOOM_QWEN4_SETTLED_KVI_24"), flagOn("DARKBLOOM_QWEN4_WIDE_QSA_ACCEL"), besideProduct, !all.isEmpty else { return }
+        func say(_ text: String) { FileHandle.standardError.write(Data("[qwen4-split-qsa] W=\(w) settled query and keys: \(text)\n".utf8)) }
+        let (fragment, split, joint) = stateLock.withLock { (keyFragments[w], splitQSA[w] != nil, qsaSet[w] != nil) }
+        guard let fragment, !split, !joint, let sites = splitSites(all, kv: fragment.kv, index: fragment.index) else {
+            return say("not tried, " + (joint ? "one launch serves them all" : split ? "the keys beside the older query serve" : "no key fragments"))
+        }
+        let candidate = SplitQSA(w: w, name: "keys beside the settled query", sites: sites, stream: .default, fragment: fragment, separate: nil)
+        Qwen4ExpSettledQ8.prepareKeys(all, only: w) { a, _ in candidate.keysBeside(a) }
+        guard all.allSatisfy({ Qwen4ExpSettledQ8.hasKeys($0.qProj, w) }) else { return say("one of them does not serve, separate launches stay") }
+        let kinds = Qwen4ExpSettledQ8.probes(w: w, Qwen4ExpSettledQ8.query).map(\.x)
+        let differs: String? = try? withError { fault -> String in
+            try checkedEval(kinds)
+            for (i, a) in all.enumerated() {
+                for gateOnly in [false, true] {
+                    var equal = [MLXArray]()
+                    let made = Qwen4ExpSettledQ8.$gateOnly.withValue(gateOnly) { () -> Bool in
+                        for x in kinds {
+                            guard let args = keyInputs(a, x), let query = applyWideQ8(a.qProj, x, plain: true), let keys = fragment(args),
+                                let y = candidate.apply(a, x), y.count == 4 else { return false }
+                            equal += zip([query] + keys, y).map(Qwen4ExpSettledQ8.alike)
+                        }
+                        return true
+                    }
+                    guard made else { return "no output" }
+                    try checkedEval(equal)
+                    try fault.check()
+                    if equal.contains(where: { !$0.item(Bool.self) }) { return "layer \(i) differs" }
+                }
+            }
+            return ""
+        }
+        if differs == "" { stateLock.withLock { splitQSA[w] = candidate } }
+        say(differs == "" ? "bit-exact on \(all.count) layers, serve" : "\(differs ?? "a launch failed"), separate launches stay")
+    }
+
     /// Checks every layer at every width against the launches that serve it now, bit for bit,
     /// and keeps a pair that is also faster than those as a whole.
     private static func prepareSplit(
@@ -2064,15 +2119,7 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
         func say(_ text: String) {
             FileHandle.standardError.write(Data("[qwen4-split-qsa] \(text)\n".utf8))
         }
-        var sites = [ObjectIdentifier: SplitQSA.Site]()
-        for a in all {
-            guard let input = keyInputs(a, MLXArray(0)),
-                let k = MatrixBank.key(input[1], input[2], input[3]), let kt = banks.kv.entries[k],
-                let v = MatrixBank.key(input[4], input[5], input[6]), let vt = banks.kv.entries[v],
-                let i = MatrixBank.key(input[7], input[8], input[9]), let it = banks.index.entries[i]
-            else { return say("no key tables, off") }
-            sites[ObjectIdentifier(a)] = SplitQSA.Site(attention: a, ids: [k, v, i], tables: kt + vt + it)
-        }
+        guard let sites = splitSites(all, kv: banks.kv, index: banks.index) else { return say("no key tables, off") }
         var kept = [Int: SplitQSA]()
         for w in Qwen4ExpAccelQ8.widths.sorted() where CBv2CopiedWide.widths.contains(w) {
             guard Qwen4ExpAccelQ8.plans(w, k: 2048, n: 8192) else {
@@ -2194,9 +2241,9 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
         }
         // Both from one settled product instead, where that is faster with the keys beside it.
         Qwen4ExpSettledQ8.prepareQueries(all.map { a in
-            (a.qProj, Dictionary(uniqueKeysWithValues: parts.compactMap { w in kept[w]?.keysBeside(a).map { (w, $0) } }),
-                [a.kProj, a.vProj, a.indexer.denseKeyOnlyLinear()].compactMap { $0 })
+            (a.qProj, Dictionary(uniqueKeysWithValues: parts.compactMap { w in kept[w]?.keysBeside(a).map { (w, $0) } }))
         })
+        Qwen4ExpSettledQ8.prepareKeys(all) { a, w in kept[w]?.keysBeside(a) }
         stateLock.withLock { splitQSA = kept; splitParts = parts }
     }
 

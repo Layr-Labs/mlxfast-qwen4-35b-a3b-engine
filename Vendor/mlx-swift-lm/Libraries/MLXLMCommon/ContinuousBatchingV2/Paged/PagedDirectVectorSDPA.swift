@@ -54,6 +54,12 @@ import MLXRandom
 /// given ones. Set only while that one graph is built, on the thread that builds it, and used for that very array.
 public struct CBv2LateGate: @unchecked Sendable {
     @TaskLocal public static var current: CBv2LateGate?
+    public struct PrefetchWeight: @unchecked Sendable {
+        public let weight: MLXArray
+        public init(_ weight: MLXArray) { self.weight = weight }
+    }
+    /// Optional 8.4 MB output-projection weight to stream into SLC on the 8 idle M5 Max GPU cores during 32-TG pair8 SDPA.
+    @TaskLocal public static var prefetchWeight: PrefetchWeight?
     let gate: MLXArray
     let make: ([MLXArray]) -> MLXArray?
     public init(gate: MLXArray, make: @escaping ([MLXArray]) -> MLXArray?) {
@@ -476,6 +482,18 @@ enum PagedDirectVectorSDPA {
         }
         guard let outputs = try? withError({ () -> [MLXArray] in
             if let folded {
+                if pair8PrefetchEnabled,
+                    let pfW = CBv2LateGate.prefetchWeight?.weight, pfW.nbytes == 8_388_608,
+                    cacheLock.withLock({ pair8PrefetchVerified[queries.dtype] == true })
+                {
+                    let raw = pair8QKPrefetchLaunch(dtype: queries.dtype)([
+                        folded.rawQueries, folded.rawKeys, values, gate, segment.storage,
+                        plan.table, offsets, meta, vbase, group.writeFence, scaleArray,
+                        folded.queryNorm, folded.keyNorm, cachedScale(folded.eps),
+                        cachedScale(folded.logBase), pfW,
+                    ])
+                    return raw.count == 6 ? Array(raw[0 ..< 5]) : []
+                }
                 return pair8QKLaunch(dtype: queries.dtype)([
                     folded.rawQueries, folded.rawKeys, values, gate, segment.storage,
                     plan.table, offsets, meta, vbase, group.writeFence, scaleArray,
@@ -1597,19 +1615,22 @@ enum PagedDirectVectorSDPA {
     // maximum, o + f v where it is not, f the step's exp. It scales the 32 sums, adds them in a tree and divides by S, the same chain
     // over ones. Written out, the numerator is a sum of w(key) v(key), each w a product of the factors behind its key.
     //
+    // The layout, the weights over S and the test behind the gate's factor are from `ed83fcf2` (ercumentyildirim).
     // Here one launch forms the same factors, the same S and each w; the matrix units add up w v in their own order; and an output
-    // counts only if everything the two orders can lose leaves its bf16 the same. The last launch repeats the original chain for the rest.
+    // counts only if everything the two orders can lose leaves its bf16, times the gate, the same. The last launch repeats the original chain
+    // for the rest.
     //
-    // What the two can lose, in units of 2^-24 of w |v| (at most 174 of them to first order; the factors 1.01 cover the rest):
+    // What the two can lose, in units of 2^-24 of w |v| (at most 177 of them to first order; the factors 1.01 cover the rest):
     //   the chain      2 for a key that enters as f v, 1 as v; 2 for each later new maximum, 1 for each later other key; 1 for the class's
     //                  scale, 5 for the tree
     //   the units      32 within a block of 32 keys, in any order; 1 for each block from the key's own on
-    //   the weights    1 for each multiplication; 4 for the split into two halves, w = 2^-15 hi + 2^-27 lo
+    //   the weights    1 for each multiplication; 3 for 1 / S, its product and one to spare; 4 for the split, w / S = 2^-15 hi + 2^-27 lo
     //   the test       1 for joining hi and lo, 1 for t - e and t + e, 1 for what the sums of lo lose, 1 to spare
     // Where hi would be subnormal it is 0. lo then loses up to 2^-40, and 2^-41 where it is subnormal itself: 2^-15 of a unit for each key.
     // The bound takes the charges of eight keys together, times the largest |v| among them. A half times a bf16 is exact in FP32; the
-    // units add in FP32 and round to nearest, which `unitsRoundToNearest` measures at load: without it none of this serves. Division by
-    // S >= 1 and the rounding to bf16 are monotone. A value of 2^64 or more leaves what it reaches open, so neither chain can overflow unseen.
+    // units add in FP32 and round to nearest, which `unitsRoundToNearest` measures at load: without it none of this serves. t - e and
+    // t + e are FP32 numbers around the original sum over S >= 1, so its rounded quotient lies between them, and rounding to bf16 is
+    // monotone. A value of 2^64 or more leaves what it reaches open, so neither chain can overflow unseen.
     private struct SettledValues {
         struct Size { let steps: Int, turn, weights, product, finish: MLXFast.MLXFastKernel.Launch }
         let store: MLXFast.MLXFastKernel.Launch
@@ -1624,10 +1645,10 @@ enum PagedDirectVectorSDPA {
             let stored = store([a[1], a[2], a[4], a[5], a[7], a[8], a[9]])
             guard turned.count == 2, stored.count == 1 else { return [] }
             let w = z.weights([depends(input: scores, dependencies: [a[3]] + turned + stored), a[7]])
-            guard w.count == 4 else { return [] }
-            let first = z.product(w + turned + [a[7], a[3]])
+            guard w.count == 3 else { return [] }
+            let first = z.product([w[0], w[1]] + turned + [a[7], a[3]])
             guard first.count == 2 else { return [] }
-            return z.finish(first + [scores, w[3], turned[0], a[7], a[3], stored[0], a[6]])
+            return z.finish(first + [scores, w[2], turned[0], a[7], a[3], stored[0], a[6]])
         }
     }
 
@@ -1637,6 +1658,11 @@ enum PagedDirectVectorSDPA {
         (ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_SDPA_SETTLED_VALUES"] ?? "")
         .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     private static let settledWidths: Set<Int> = ["0", "false", "off", "no"].contains(settledMode) ? [] : [104, 128]
+    private static let settledProductTilesEnabled: Bool = {
+        let r = (ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_SDPA_SETTLED_PRODUCT_TILES"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(r)
+    }()
 
     /// Load only: whether the units round each addition of the value product to nearest. The bound charges 2^-24 of the sum for each of a
     /// block's 32 additions, which holds then in any order; units that cut off could lose twice that. This measures it, on the same tile and types.
@@ -1722,25 +1748,35 @@ enum PagedDirectVectorSDPA {
     }) ?? false
 
     /// `allOpen`, for the load check: the last launch makes every output.
-    private static func settledPlan(width: Int, allOpen: Bool = false) -> WidePlan {
+    private static func settledPlan(width: Int, allOpen: Bool = false, sgM: Int = 1, tiles: Int = 1) -> WidePlan {
         let plan = fragmentPlan(width: width), rows = 16 * width
         let store = settledStore.prepare(
             template: [("T", DType.bfloat16)], grid: (64 * width, 1, 1), threadGroup: (64, 1, 1),
             outputShapes: [[1]], outputDTypes: [.int32])
         let sizes = [20, 24, 32].map { steps -> SettledValues.Size in
             let keys = 32 * steps, common: [(String, any KernelTemplateArg)] = [("W", width), ("ST", steps)]
+            let prodLaunch: MLXFast.MLXFastKernel.Launch
+            if sgM == 1 && tiles == 1 {
+                prodLaunch = settledProduct.prepare(
+                    template: common + [("ALL_OPEN", allOpen)], grid: (64 * (width / 2), 4, 2), threadGroup: (64, 1, 1),
+                    outputShapes: [[1, width, 16 * headDim], [rows, headDim / 4]], outputDTypes: [.bfloat16, .uint8])
+            } else {
+                let pairs = width / 2, stepM = sgM * tiles, groupsM = (pairs + stepM - 1) / stepM, tg = 64 * sgM
+                prodLaunch = settledProductMulti.prepare(
+                    template: common + [("ALL_OPEN", allOpen), ("SG_M", sgM), ("TILES", tiles)],
+                    grid: (tg * groupsM, 4, 2), threadGroup: (tg, 1, 1),
+                    outputShapes: [[1, width, 16 * headDim], [rows, headDim / 4]], outputDTypes: [.bfloat16, .uint8])
+            }
             return SettledValues.Size(
                 steps: steps,
                 turn: settledTurn.prepare(
                     template: [("T", DType.bfloat16)] + common, grid: (keys, 8, 2), threadGroup: (32, 1, 1),
-                    outputShapes: [[512, keys], [512, 4 * steps]], outputDTypes: [.bfloat16, .bfloat16]),
+                    outputShapes: [[16, steps, 32, 32], [512, 4 * steps]], outputDTypes: [.bfloat16, .bfloat16]),
                 weights: settledWeights.prepare(
                     template: common, grid: (32 * width, 16, 1), threadGroup: (128, 1, 1),
-                    outputShapes: [[rows, keys], [rows, keys], [rows, 4 * steps], [rows]],
-                    outputDTypes: [.float16, .float16, .bfloat16, .float32]),
-                product: settledProduct.prepare(
-                    template: common + [("ALL_OPEN", allOpen)], grid: (32 * (width / 2), 8, 2), threadGroup: (32, 1, 1),
-                    outputShapes: [[1, width, 16 * headDim], [rows, headDim / 4]], outputDTypes: [.bfloat16, .uint8]),
+                    outputShapes: [[rows / 16, steps, 2, 16, 32], [rows, 4 * steps], [rows]],
+                    outputDTypes: [.float16, .bfloat16, .float32]),
+                product: prodLaunch,
                 finish: settledFinish.prepare(
                     template: [("T", DType.bfloat16)] + common, grid: (128 * width, 16, 1), threadGroup: (128, 1, 1),
                     outputShapes: [[1, width, 16 * headDim], [1], [1]], outputDTypes: [.bfloat16, .int32, .int32]))
@@ -1763,7 +1799,8 @@ enum PagedDirectVectorSDPA {
             if (thread_position_in_grid.x == 0) stored[0] = previous[0] + 1;
             """, header: kernelHeader)
 
-    /// The values of all keys, one component after the other, and the largest size among eight neighbouring keys.
+    /// The values of all keys as the product reads them: for each 32 components the blocks of 32 keys, one behind the other, in a block
+    /// component after component. And the largest size among eight neighbouring keys.
     private static let settledTurn = MLXFast.metalKernel(
         name: "cbv2_sdpa_settled_turn", inputNames: ["v", "segment", "table", "meta", "vbase", "previous"],
         outputNames: ["vt", "vmax"],
@@ -1793,7 +1830,7 @@ enum PagedDirectVectorSDPA {
               for (uint c = 0; c < 8u; ++c) {
                 const T y = x[c / 4u][c & 3u];
                 const uint to = kvh * 256u + d0 + 8u * i + c;
-                vt[to * uint(ST * 32) + key] = y;
+                vt[((to >> 5u) * uint(ST) + key / 32u) * 1024u + (to & 31u) * 32u + g] = y;
                 // From 2^64 on, and for NaN, the outputs it reaches stay open: neither chain can overflow below that.
                 float m = fabs(float(y));
                 m = m < 0x1p64f ? m : INFINITY;
@@ -1806,7 +1843,7 @@ enum PagedDirectVectorSDPA {
 
     /// A SIMD group for each token and head, a lane for each class: `finish`'s factors and S, then each key's weight from the last key back.
     private static let settledWeights = MLXFast.metalKernel(
-        name: "cbv2_sdpa_settled_weights", inputNames: ["scores", "meta"], outputNames: ["hi", "lo", "charge", "sums"],
+        name: "cbv2_sdpa_settled_weights", inputNames: ["scores", "meta"], outputNames: ["parts", "charge", "sums"],
         source: """
             const uint g = thread_index_in_simdgroup, head = threadgroup_position_in_grid.y;
             const uint tok = threadgroup_position_in_grid.x * 4u + simdgroup_index_in_threadgroup;
@@ -1829,7 +1866,8 @@ enum PagedDirectVectorSDPA {
             const float fac = metal::fast::exp(ms - simd_max(ms));
             const float all = simd_sum(ses * fac);
             if (g == 0u) sums[row] = all;
-            float p = fac, chain = 6.0f, own = 41.0f;      // what stands behind the key, and the charges: 6 = 1 + 5, 41 = 32 + 1 + 4 + 4
+            // What stands behind the key, over S, and the charges: 6 = 1 + 5, 44 = 32 + 1 + 4 + 4 + 3.
+            float p = fac * metal::precise::divide(1.0f, all), chain = 6.0f, own = 44.0f;
             _Pragma("clang loop unroll(full)")
             for (int j = ST - 1; j >= 0; --j) {
               const bool live = uint(j) < n, higher = signbit(f[j]);
@@ -1842,37 +1880,35 @@ enum PagedDirectVectorSDPA {
               const float big = w * 0x1p15f;
               half h = half(big);
               h = select(h, 0.0h, h < 0x1p-14h);
-              const uint at = row * uint(ST * 32) + uint(j) * 32u + g;
-              hi[at] = h;
-              lo[at] = half((big - float(h)) * 0x1p12f);
+              const uint at = ((row >> 4u) * uint(ST) + uint(j)) * 1024u + (row & 15u) * 32u + g;
+              parts[at] = h;
+              parts[at + 512u] = half((big - float(h)) * 0x1p12f);
               _Pragma("clang loop unroll(full)")
               for (ushort bit = 1; bit < 8; bit *= 2) c += simd_shuffle_xor(c, bit);
-              if ((g & 7u) == 0u) charge[at / 8u] = bfloat(c * 1.01f);
+              if ((g & 7u) == 0u) charge[row * uint(ST * 4) + uint(j) * 4u + g / 8u] = bfloat(c * 1.01f);
             }
             """, header: "using namespace metal;\n")
 
     /// 2 tokens x 8 heads by 32 components for each SIMD group: the sums, the bound, and a bit for each output that stays open.
     private static let settledProduct = MLXFast.metalKernel(
-        name: "cbv2_sdpa_settled_product", inputNames: ["hi", "lo", "charge", "sums", "vt", "vmax", "meta", "gate"],
+        name: "cbv2_sdpa_settled_product", inputNames: ["parts", "charge", "vt", "vmax", "meta", "gate"],
         outputNames: ["first", "open"],
         source: """
-            constexpr int KEYS = ST * 32, PARTS = ST * 4;
-            const uint m0 = threadgroup_position_in_grid.x * 16u, d0 = threadgroup_position_in_grid.y * 32u;
+            constexpr int PARTS = ST * 4;
+            const uint m0 = threadgroup_position_in_grid.x * 16u, d0 = (threadgroup_position_in_grid.y * 2u + simdgroup_index_in_threadgroup) * 32u;
             const uint kvh = threadgroup_position_in_grid.z, r0 = kvh * uint(W * 8) + m0, c0 = kvh * 256u + d0;
             using E = dextents<int32_t, 2>;
-            tensor<device half, E, tensor_inline> H(const_cast<device half*>(hi) + r0 * uint(KEYS), E(KEYS, 16));
-            tensor<device half, E, tensor_inline> L(const_cast<device half*>(lo) + r0 * uint(KEYS), E(KEYS, 16));
-            tensor<device bfloat, E, tensor_inline> V(const_cast<device bfloat*>(vt) + c0 * uint(KEYS), E(KEYS, 32));
+            using Rows = tensor<device half, extents<int32_t, 32, 16>, tensor_inline>;
+            using Values = tensor<device bfloat, extents<int32_t, 32, 32>, tensor_inline>;
+            device half* rows = const_cast<device half*>(parts) + (r0 >> 4u) * uint(ST) * 1024u;
+            device bfloat* cols = const_cast<device bfloat*>(vt) + (c0 >> 5u) * uint(ST) * 1024u;
             tensor<device bfloat, E, tensor_inline> C(const_cast<device bfloat*>(charge) + r0 * uint(PARTS), E(PARTS, 16));
             tensor<device bfloat, E, tensor_inline> M(const_cast<device bfloat*>(vmax) + c0 * uint(PARTS), E(PARTS, 32));
             constexpr auto values = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
             constexpr auto bounds = matmul2d_descriptor(16, 32, PARTS, false, true, false, matmul2d_descriptor::mode::multiply);
             matmul2d<values, execution_simdgroup> op;
             matmul2d<bounds, execution_simdgroup> bop;
-            auto h0 = H.template slice<32, 16>(0, 0);
-            auto v0 = V.template slice<32, 32>(0, 0);
-            auto ph = op.template get_destination_cooperative_tensor<decltype(h0), decltype(v0), float>();
-            auto pl = op.template get_destination_cooperative_tensor<decltype(h0), decltype(v0), float>();
+            auto p = op.template get_destination_cooperative_tensor<Rows, Values, float>();
             float a[16], b[16];
             #define EACH _Pragma("clang loop unroll(full)") for (uint16_t i = 0; i < 16; ++i)
             EACH { a[i] = 0.0f; b[i] = 0.0f; }
@@ -1880,37 +1916,124 @@ enum PagedDirectVectorSDPA {
             const uint blocks = min((uint(meta[1]) + m0 / 8u + 33u) / 32u, uint(ST));
             _Pragma("clang loop unroll(disable)")
             for (uint k = 0; k < blocks; ++k) {
-              auto hs = H.template slice<32, 16>(int(k) * 32, 0);
-              auto ls = L.template slice<32, 16>(int(k) * 32, 0);
-              auto vs = V.template slice<32, 32>(int(k) * 32, 0);
-              op.run(hs, vs, ph);
-              op.run(ls, vs, pl);
-              EACH { a[i] += ph[i]; b[i] += pl[i]; }
+              Rows high(rows + k * 1024u, extents<int32_t, 32, 16>()), low(rows + k * 1024u + 512u, extents<int32_t, 32, 16>());
+              Values v(cols + k * 1024u, extents<int32_t, 32, 32>());
+              op.run(high, v, p);
+              EACH a[i] += p[i];
+              op.run(low, v, p);
+              EACH b[i] += p[i];
             }
             auto q0 = C.template slice<PARTS, 16>(0, 0);
             auto x0 = M.template slice<PARTS, 32>(0, 0);
             auto pb = bop.template get_destination_cooperative_tensor<decltype(q0), decltype(x0), float>();
             bop.run(q0, x0, pb);
-            const bool fits = ph.get_capacity() == 16 && pl.get_capacity() == 16 && pb.get_capacity() == 16;
+            const bool fits = p.get_capacity() == 16 && pb.get_capacity() == 16;
             _Pragma("clang loop unroll(full)")
             for (uint16_t c = 0; c < 4; ++c) {
-              const auto at = ph.get_multidimensional_index(uint16_t(4 * c));
+              const auto at = p.get_multidimensional_index(uint16_t(4 * c));
               const uint d = d0 + uint(at[0]), row = m0 + uint(at[1]), tok = row / 8u, head = kvh * 8u + (row & 7u);
-              const float all = sums[kvh * uint(W * 8) + row];
               uint marks = 0u;
               _Pragma("clang loop unroll(full)")
               for (uint16_t j = 0, i = 4 * c; j < 4; ++j, ++i) {
-                const auto x = ph.get_multidimensional_index(i), y = pl.get_multidimensional_index(i), z = pb.get_multidimensional_index(i);
-                // The three products must place their results alike; if not, everything is open.
-                const bool alike = fits && x[0] == at[0] + j && x[1] == at[1] && y[0] == x[0] && y[1] == x[1] && z[0] == x[0] && z[1] == x[1];
+                const auto x = p.get_multidimensional_index(i), z = pb.get_multidimensional_index(i);
+                // The two products must place their results alike; if not, everything is open.
+                const bool alike = fits && x[0] == at[0] + j && x[1] == at[1] && z[0] == x[0] && z[1] == x[1];
                 const float t = a[i] * 0x1p-15f + b[i] * 0x1p-27f, e = pb[i] * (0x1p-24f * 1.01f) + 0x1p-100f;
-                const bfloat from = bfloat(metal::precise::divide(t - e, all)), to = bfloat(metal::precise::divide(t + e, all));
-                if (ALL_OPEN || !alike || as_type<ushort>(from) != as_type<ushort>(to) || !(e < INFINITY)) marks |= 1u << j;
+                // Rounding to bf16 and the gate's factor, which is not negative, are monotone: what is the same at both ends is so between them.
                 PagedDirectSigmoid sig;
-                first[(tok * 16u + head) * 256u + d + j] = from
-                    * sig(gate[int64_t(tok) * gate_strides[1] + int64_t(head) * gate_strides[2] + int64_t(d + j) * gate_strides[3]]);
+                const bfloat g = sig(gate[int64_t(tok) * gate_strides[1] + int64_t(head) * gate_strides[2] + int64_t(d + j) * gate_strides[3]]);
+                const bfloat from = bfloat(t - e) * g, to = bfloat(t + e) * g;
+                if (ALL_OPEN || !alike || as_type<ushort>(from) != as_type<ushort>(to) || !(e < INFINITY)) marks |= 1u << j;
+                first[(tok * 16u + head) * 256u + d + j] = from;
               }
               open[(tok * 16u + head) * 64u + d / 4u] = uchar(marks);
+            }
+            """, header: """
+            #include <metal_tensor>
+            #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+            using namespace metal;
+            using namespace mpp::tensor_ops;
+
+            """ + kernelHeader, ensureRowContiguous: false)
+
+    /// 2D SG_M x 2 threadgroup sharing + TILES in-register V reuse: reads vt once across TILES token pairs and shares vt across SG_M SIMD groups in L1.
+    private static let settledProductMulti = MLXFast.metalKernel(
+        name: "cbv2_sdpa_settled_product_multi", inputNames: ["parts", "charge", "vt", "vmax", "meta", "gate"],
+        outputNames: ["first", "open"],
+        source: """
+            constexpr int PARTS = ST * 4;
+            const uint sid = simdgroup_index_in_threadgroup, sid_d = sid & 1u, sid_m = sid >> 1u;
+            const uint mPair0 = (threadgroup_position_in_grid.x * uint(SG_M) + sid_m) * uint(TILES);
+            const uint pairs = uint(W / 2);
+            if (mPair0 >= pairs) return;
+            const uint d0 = (threadgroup_position_in_grid.y * 2u + sid_d) * 32u;
+            const uint kvh = threadgroup_position_in_grid.z, c0 = kvh * 256u + d0;
+            using E = dextents<int32_t, 2>;
+            using Rows = tensor<device half, extents<int32_t, 32, 16>, tensor_inline>;
+            using Values = tensor<device bfloat, extents<int32_t, 32, 32>, tensor_inline>;
+            device bfloat* cols = const_cast<device bfloat*>(vt) + (c0 >> 5u) * uint(ST) * 1024u;
+            tensor<device bfloat, E, tensor_inline> M(const_cast<device bfloat*>(vmax) + c0 * uint(PARTS), E(PARTS, 32));
+            constexpr auto values = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
+            constexpr auto bounds = matmul2d_descriptor(16, 32, PARTS, false, true, false, matmul2d_descriptor::mode::multiply);
+            matmul2d<values, execution_simdgroup> op;
+            matmul2d<bounds, execution_simdgroup> bop;
+            auto p = op.template get_destination_cooperative_tensor<Rows, Values, float>();
+            float a[TILES][16], b[TILES][16];
+            uint blocks_t[TILES], maxBlocks = 0u;
+            #define EACH _Pragma("clang loop unroll(full)") for (uint16_t i = 0; i < 16; ++i)
+            _Pragma("clang loop unroll(full)")
+            for (uint t = 0; t < uint(TILES); ++t) {
+              EACH { a[t][i] = 0.0f; b[t][i] = 0.0f; }
+              const uint mp = mPair0 + t;
+              const uint bt = mp < pairs ? min((uint(meta[1]) + mp * 2u + 33u) / 32u, uint(ST)) : 0u;
+              blocks_t[t] = bt;
+              maxBlocks = max(maxBlocks, bt);
+            }
+            _Pragma("clang loop unroll(disable)")
+            for (uint k = 0; k < maxBlocks; ++k) {
+              Values v(cols + k * 1024u, extents<int32_t, 32, 32>());
+              _Pragma("clang loop unroll(full)")
+              for (uint t = 0; t < uint(TILES); ++t) {
+                if (k < blocks_t[t]) {
+                  const uint r0 = kvh * uint(W * 8) + (mPair0 + t) * 16u;
+                  device half* rows = const_cast<device half*>(parts) + (r0 >> 4u) * uint(ST) * 1024u;
+                  Rows high(rows + k * 1024u, extents<int32_t, 32, 16>()), low(rows + k * 1024u + 512u, extents<int32_t, 32, 16>());
+                  op.run(high, v, p);
+                  EACH a[t][i] += p[i];
+                  op.run(low, v, p);
+                  EACH b[t][i] += p[i];
+                }
+              }
+            }
+            auto x0 = M.template slice<PARTS, 32>(0, 0);
+            _Pragma("clang loop unroll(full)")
+            for (uint t = 0; t < uint(TILES); ++t) {
+              const uint mp = mPair0 + t;
+              if (mp >= pairs) continue;
+              const uint m0 = mp * 16u, r0 = kvh * uint(W * 8) + m0;
+              tensor<device bfloat, E, tensor_inline> C(const_cast<device bfloat*>(charge) + r0 * uint(PARTS), E(PARTS, 16));
+              auto q0 = C.template slice<PARTS, 16>(0, 0);
+              auto pb = bop.template get_destination_cooperative_tensor<decltype(q0), decltype(x0), float>();
+              bop.run(q0, x0, pb);
+              const bool fits = p.get_capacity() == 16 && pb.get_capacity() == 16;
+              _Pragma("clang loop unroll(full)")
+              for (uint16_t c = 0; c < 4; ++c) {
+                const auto at = p.get_multidimensional_index(uint16_t(4 * c));
+                const uint d = d0 + uint(at[0]), row = m0 + uint(at[1]), tok = row / 8u, head = kvh * 8u + (row & 7u);
+                uint marks = 0u;
+                _Pragma("clang loop unroll(full)")
+                for (uint16_t j = 0, i = 4 * c; j < 4; ++j, ++i) {
+                  const auto x = p.get_multidimensional_index(i), z = pb.get_multidimensional_index(i);
+                  const bool alike = fits && x[0] == at[0] + j && x[1] == at[1] && z[0] == x[0] && z[1] == x[1];
+                  const float val = a[t][i] * 0x1p-15f + b[t][i] * 0x1p-27f, e = pb[i] * (0x1p-24f * 1.01f) + 0x1p-100f;
+                  PagedDirectSigmoid sig;
+                  const bfloat g = sig(gate[int64_t(tok) * gate_strides[1] + int64_t(head) * gate_strides[2] + int64_t(d + j) * gate_strides[3]]);
+                  const bfloat from = bfloat(val - e) * g, to = bfloat(val + e) * g;
+                  if (ALL_OPEN || !alike || as_type<ushort>(from) != as_type<ushort>(to) || !(e < INFINITY)) marks |= 1u << j;
+                  first[(tok * 16u + head) * 256u + d + j] = from;
+                }
+                open[(tok * 16u + head) * 64u + d / 4u] = uchar(marks);
+              }
             }
             """, header: """
             #include <metal_tensor>
@@ -1957,10 +2080,10 @@ enum PagedDirectVectorSDPA {
               while (m != 0u) {
                 const uint t = ctz(m), d = (w0 + i) * 16u + (t >> 3u) * 4u + (t & 7u);
                 m &= m - 1u;
-                const device T* vp = vt + (kvh * 256u + d) * uint(ST * 32) + g;
+                const device T* vp = vt + (kvh * 8u + (d >> 5u)) * uint(ST) * 1024u + (d & 31u) * 32u + g;
                 T v[ST];
                 _Pragma("clang loop unroll(full)")
-                for (uint j = 0; j < uint(ST); ++j) v[j] = vp[32u * j];
+                for (uint j = 0; j < uint(ST); ++j) v[j] = vp[1024u * j];
                 float o = 0.0f;
                 _Pragma("clang loop unroll(full)")
                 for (uint j = 0; j < uint(ST); ++j) {
@@ -2454,6 +2577,83 @@ enum PagedDirectVectorSDPA {
         }
         return made
     }()
+
+    private static let pair8PrefetchEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_SDPA_PAIR8_PREFETCH"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+    nonisolated(unsafe) private static var pair8PrefetchVerified = [DType: Bool]()
+
+    private static let pair8PrefetchPrologue = """
+        if (threadgroup_position_in_grid.y >= 4u) {
+          const uint pftg = threadgroup_position_in_grid.x;
+          const uint tid = thread_index_in_threadgroup;
+          const device uint4* pf = (const device uint4*)pf_w;
+          uint acc = 0u;
+          for (uint i = pftg * 1024u + tid; i < 524288u; i += 8192u) {
+            const uint4 v = pf[i];
+            acc ^= v.x ^ v.y ^ v.z ^ v.w;
+          }
+          if (acc == 0x9E3779B9u && tid == 0x7F4A7C15u) { pf_sink[0] = acc; }
+          return;
+        }
+        """
+
+    private static func makePair8QKPrefetch(_ name: String, _ source: String) -> MLXFast.MLXFastKernel {
+        pageKernel(
+            name: name,
+            inputNames: [
+                "xq", "xk", "v", "gate", "segment",
+                "table", "offsets", "meta", "vbase",
+                "previous", "scale", "wq", "wk", "eps", "log_base", "pf_w",
+            ],
+            outputNames: ["out", "fence", "next_offsets_a", "next_offsets_b", "out_sums", "pf_sink"],
+            source: pair8PrefetchPrologue + source,
+            header: fastHeader)
+    }
+
+    private static let pair8QKKernelPrefetch = makePair8QKPrefetch(
+        "cbv2_paged_verify_sdpa_pair8_qk_tg_pf", pair8QKKernelSource)
+
+    private static let pair8RegQPrefetch: [Int: MLXFast.MLXFastKernel] = {
+        var made = [Int: MLXFast.MLXFastKernel]()
+        for (form, type) in [(1, "float"), (2, "T")] {
+            guard let source = pair8QKRegSource(type) else { continue }
+            let name = form == 1 ? "f32" : "bf"
+            made[form] = makePair8QKPrefetch("cbv2_paged_verify_sdpa_pair8_qk_reg_\(name)_pf", source)
+        }
+        if ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PAIR8_FOLD"] != "0",
+            let bf = pair8QKRegSource("T")
+        {
+            for mode in 1 ... 2 {
+                let source = "#define CBV2_PAIR8_FOLD \(mode)\n" + bf
+                made[2 + mode] = makePair8QKPrefetch(
+                    "cbv2_paged_verify_sdpa_pair8_qk_reg_bf_fold\(mode)_pf", source)
+            }
+        }
+        return made
+    }()
+
+    private static func pair8QKPrefetchLaunch(dtype: DType, form: Int? = nil) -> MLXFast.MLXFastKernel.Launch {
+        let form = form ?? cacheLock.withLock { pair8QKForm[dtype] ?? 0 }
+        return cachedLaunch(
+            for: LaunchKey(
+                dtype: dtype, kvH: 2, qH: 16, qL: 8, verifyPlan: true, fast: true, rotaryDim: 64,
+                variant: 100 + form)
+        ) {
+            (pair8RegQPrefetch[form] ?? pair8QKKernelPrefetch).prepare(
+                template: [
+                    ("T", dtype), ("KVH", 2), ("HQ", 16), ("GQA", 8), ("HPT", 2), ("ROT", 64),
+                ],
+                grid: (1024 * 8, 5, 1),
+                threadGroup: (1024, 1, 1),
+                outputShapes: [
+                    [1, 8, 16 * headDim], [1], [1], [1], [8 * 16 * (headDim / 8)], [1],
+                ],
+                outputDTypes: [dtype, .int32, .int32, .int32, .float32, .uint32])
+        }
+    }
 
     private static let pair8KernelSource = """
         constexpr int BN = 32, BD = 32, BDP = BD + 1, D = 256, S = 16, NQ = 2 * HPT, RB = 3;
@@ -4076,6 +4276,44 @@ enum PagedDirectVectorSDPA {
             FileHandle.standardError.write(Data(
                 "[qwen4-sdpa-pair8-regq] \(dtype) bit-exact \(forms.count)/\(pair8RegQ.count): \(note) -> \(pair8RegQ[best]?.name ?? "threadgroup")\n".utf8))
         }
+        if same, pair8PrefetchEnabled {
+            let chosen = cacheLock.withLock { pair8QKForm[dtype] ?? 0 }
+            let pfSame = (try? withError { error -> Bool in
+                let pfBuf = MLXArray.zeros([2048, 1024], dtype: .uint32)
+                let frontier = 33
+                let pages = (frontier + 8 + pageSize - 1) / pageSize + 2
+                let table = MLXArray((0 ..< pages).map { Int32($0 + 1) }, [pages])
+                let segA = MLXArray.zeros([pages + 1, 2, 2, pageSize, headDim], dtype: dtype)
+                let segB = segA + 0
+                let vbase = MLXArray([Int64(segA.size / 2), 0, 0, 0, 0, 0, 0, 0])
+                let qRaw = MLXRandom.normal([1, 8, 16, headDim], key: MLXRandom.key(0x5344_5001)).asType(dtype)
+                let kRaw = MLXRandom.normal([1, 8, 2, headDim], key: MLXRandom.key(0x5344_5002)).asType(dtype)
+                let v = MLXRandom.normal([1, 2, 8, headDim], key: MLXRandom.key(0x5344_5003)).asType(dtype)
+                let gate = MLXRandom.normal([1, 8, 16, headDim], key: MLXRandom.key(0x5344_5004)).asType(dtype)
+                let offsets = MLXArray([Int32(frontier)])
+                let meta8 = MLXArray([Int32(frontier + 8), Int32(frontier), Int32(8), Int32(0)])
+                let fence = MLXArray([Int32(3)])
+                let sc = cachedScale(1.0 / sqrt(Float(headDim)))
+                let inputsA = [qRaw, kRaw, v, gate, segA, table, offsets, meta8, vbase, fence, sc, queryNorm, keyNorm, cachedScale(eps), cachedScale(logBase)]
+                let inputsB = [qRaw, kRaw, v, gate, segB, table, offsets, meta8, vbase, fence, sc, queryNorm, keyNorm, cachedScale(eps), cachedScale(logBase), pfBuf]
+                let refOut = pair8QKLaunch(dtype: dtype, form: chosen)(inputsA)
+                let pfOut = pair8QKPrefetchLaunch(dtype: dtype, form: chosen)(inputsB)
+                guard refOut.count == 5, pfOut.count == 6 else { return false }
+                try checkedEval(refOut + pfOut + [segA, segB])
+                try error.check()
+                func bits(_ x: MLXArray) -> [UInt16] { x.view(dtype: .uint16).asArray(UInt16.self) }
+                func words(_ x: MLXArray) -> [UInt32] { x.view(dtype: .uint32).asArray(UInt32.self) }
+                return bits(refOut[0]) == bits(pfOut[0])
+                    && refOut[1].asArray(Int32.self) == pfOut[1].asArray(Int32.self)
+                    && refOut[2].asArray(Int32.self) == pfOut[2].asArray(Int32.self)
+                    && refOut[3].asArray(Int32.self) == pfOut[3].asArray(Int32.self)
+                    && words(refOut[4]) == words(pfOut[4])
+                    && bits(segA) == bits(segB)
+            }) ?? false
+            cacheLock.withLock { pair8PrefetchVerified[dtype] = pfSame }
+            FileHandle.standardError.write(Data(
+                "[qwen4-sdpa-pair8-prefetch] \(dtype) form \(chosen) 8-core SLC prefetch: \(pfSame ? "bit-exact, served" : "MISMATCH, off")\n".utf8))
+        }
         return same
     }
 
@@ -4411,7 +4649,25 @@ enum PagedDirectVectorSDPA {
                                     return i % 2 == 0 ? b / max(a, 1) : a / max(b, 1)
                                 }.sorted()[3]
                                 raceNotes.append(String(format: "qk_settled bit-exact, chained %.4f of qk_fragments", ratio))
-                                if settledMode == "force" || ratio < 0.97 { picked = plan; pickName = "qk_settled" }
+                                if settledMode == "force" || ratio < 0.97 {
+                                    picked = plan; pickName = "qk_settled"
+                                    if settledProductTilesEnabled {
+                                        for (sgM, tiles) in [(2, 1), (4, 1), (2, 2)] {
+                                            let alt = settledPlan(width: width, sgM: sgM, tiles: tiles)
+                                            guard verifyAll(alt), vastRight(alt) else {
+                                                raceNotes.append("sp_m\(sgM)t\(tiles)=MISMATCH")
+                                                continue
+                                            }
+                                            _ = timeChain(picked); _ = timeChain(alt)
+                                            let rAlt = (0 ..< 7).map { i -> Double in
+                                                let a = timeChain(i % 2 == 0 ? picked : alt), b = timeChain(i % 2 == 0 ? alt : picked)
+                                                return i % 2 == 0 ? b / max(a, 1) : a / max(b, 1)
+                                            }.sorted()[3]
+                                            raceNotes.append(String(format: "sp_m%dt%d=%.4f", sgM, tiles, rAlt))
+                                            if rAlt < 0.99 { picked = alt }
+                                        }
+                                    }
+                                }
                             } else {
                                 raceNotes.append("qk_settled MISMATCH, off")
                             }

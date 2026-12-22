@@ -177,6 +177,8 @@ final class Qwen4ExpMTPContextCopy {
     static let localResume = !off("DARKBLOOM_QWEN4_MTP_LOCAL_RESUME")
     private var lastConfirmedResumeStart = Int.min / 2
 
+    static let repeatEditExt = !off("DARKBLOOM_QWEN4_MTP_REPEAT_EDIT_EXT")
+
     /// Infer a repeated deletion only from the prefix already committed
     /// in this request. Two separated omissions of the very same sequence
     /// must be bracketed by verbatim matches. No token is committed here.
@@ -202,8 +204,9 @@ final class Qwen4ExpMTPContextCopy {
             if q == span.end || q >= tail || q + 1 < Self.maximumMatch { continue }
             if tokens[(q + 1 - Self.maximumMatch)...q].elementsEqual(tokens[(tail + 1 - Self.maximumMatch)...tail]) { return nil }
         }
+        let minD = Self.repeatEditExt ? 1 : 2
         var distance = 0
-        for d in 2 ... min(16, source - side) {
+        for d in minD ... min(16, source - side) {
             guard tokens[(source - d - side)..<(source - d)].elementsEqual(tokens[(destination - side)..<destination]) else { continue }
             if distance != 0 { return nil }
             distance = d
@@ -234,19 +237,111 @@ final class Qwen4ExpMTPContextCopy {
         var cursor = start
         var out = [Int]()
         out.reserveCapacity(depth)
-        var skipped = false
+        var skipped = 0
+        var lastEditOut = -side
         while out.count < depth {
             guard cursor < limit else { return nil }
             if cursor <= limit - distance, begins(cursor) {
-                guard !skipped, out.count >= side, out.count + side <= depth else { return nil }
-                skipped = true
+                if !Self.repeatEditExt {
+                    guard skipped == 0, out.count >= side, out.count + side <= depth else { return nil }
+                } else {
+                    guard out.count >= side, out.count - lastEditOut >= side, out.count + side <= depth else { return nil }
+                }
+                skipped += 1
+                lastEditOut = out.count
                 cursor += distance
             } else {
                 out.append(Int(tokens[cursor]))
                 cursor += 1
             }
         }
-        return skipped ? out : nil
+        return skipped > 0 ? out : nil
+    }
+
+    /// Infer a repeated fixed substitution (`oldMark -> newMark`, lengths 1..12)
+    /// strictly from the prefix already committed in this request: two separated
+    /// identical replacements each bracketed by `side = 8` exact matches, with zero
+    /// intact `oldMark` counterexamples in the intervening runs. Target verifies all drafts.
+    func repeatedSubstitution(depth: Int, margin: Int) -> [Int]? {
+        guard Self.repeatEditExt else { return nil }
+        let tail = tokens.count - 1
+        guard depth > 0, margin >= 0, quiet == 0, tail >= Self.maximumMatch,
+            let span = seam(), span.left >= depth + margin,
+            let hits = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])],
+            hits.count <= Self.candidates
+        else { return nil }
+        var source = span.end + 1, destination = tail + 1
+        let start = source
+        while source > 0 && tokens[source - 1] == tokens[destination - 1] {
+            source -= 1
+            destination -= 1
+        }
+        let run = start - source
+        let side = 8
+        guard run >= Self.maximumMatch, source >= 2 * (side + 2), destination >= 2 * (side + 2) else { return nil }
+        for h in hits {
+            let q = Int(h)
+            if q == span.end || q >= tail || q + 1 < Self.maximumMatch { continue }
+            if tokens[(q + 1 - Self.maximumMatch)...q].elementsEqual(tokens[(tail + 1 - Self.maximumMatch)...tail]) { return nil }
+        }
+        var oldLen = 0, newLen = 0
+        for dOld in 1 ... min(12, source - side) {
+            for dNew in 1 ... min(12, destination - side) {
+                guard tokens[(source - dOld - side)..<(source - dOld)].elementsEqual(tokens[(destination - dNew - side)..<(destination - dNew)]) else { continue }
+                if tokens[(source - dOld)..<source].elementsEqual(tokens[(destination - dNew)..<destination]) { continue }
+                if oldLen != 0 { return nil }
+                oldLen = dOld
+                newLen = dNew
+            }
+        }
+        guard oldLen > 0, newLen > 0 else { return nil }
+        let oldMark = tokens[(source - oldLen)..<source]
+        let newMark = tokens[(destination - newLen)..<destination]
+        for n in 1 ..< oldLen where oldMark.prefix(n).elementsEqual(oldMark.suffix(n)) {
+            if n > 1 { return nil }
+        }
+        func beginsOld(_ i: Int) -> Bool {
+            tokens[i] == oldMark.first && tokens[i..<(i + oldLen)].elementsEqual(oldMark)
+        }
+        func beginsNew(_ i: Int) -> Bool {
+            tokens[i] == newMark.first && tokens[i..<(i + newLen)].elementsEqual(newMark)
+        }
+        var left = source - oldLen, right = destination - newLen
+        while left > 0 && right > 0 && tokens[left - 1] == tokens[right - 1] {
+            left -= 1
+            right -= 1
+        }
+        guard left >= oldLen + side, right >= newLen + side,
+            beginsOld(left - oldLen), beginsNew(right - newLen),
+            tokens[(left - oldLen - side)..<(left - oldLen)].elementsEqual(tokens[(right - newLen - side)..<(right - newLen)])
+        else { return nil }
+        for i in left ..< source - oldLen where beginsOld(i) { return nil }
+        for i in source ..< start where beginsOld(i) { return nil }
+        let limit = min(span.end + 1 + span.left - margin, right - newLen - side - margin)
+        guard limit > start + oldLen else { return nil }
+        var cursor = start
+        var out = [Int]()
+        out.reserveCapacity(depth)
+        var replaced = 0
+        var lastEditOut = -side
+        while out.count < depth {
+            guard cursor < limit else { return nil }
+            if cursor <= limit - oldLen, beginsOld(cursor) {
+                guard out.count >= side, out.count - lastEditOut >= side, out.count + newLen + side <= depth else { return nil }
+                for tok in newMark { out.append(Int(tok)) }
+                replaced += 1
+                lastEditOut = out.count
+                cursor += oldLen
+            } else {
+                out.append(Int(tokens[cursor]))
+                cursor += 1
+            }
+        }
+        return replaced > 0 ? out : nil
+    }
+
+    func repeatedEdit(depth: Int, margin: Int) -> [Int]? {
+        repeatedOmission(depth: depth, margin: margin) ?? repeatedSubstitution(depth: depth, margin: margin)
     }
 
     /// After a long verbatim copy, an edit can skip a short run in
@@ -433,13 +528,7 @@ final class Qwen4ExpMTPContextCopy {
             let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])]
         else { return [] }
         // As `openingWindow`: a common start in repeated rows is weak evidence.
-        if let matches = index[Self.key(Int32(drafts[0]), Int32(drafts[1]), Int32(drafts[2]))], matches.count >= 3 {
-            if matches.count > Self.candidates { return [] }
-            let common = matches.lazy.map(Int.init).filter { end in
-                end + 3 < self.tokens.count && (1 ... 3).allSatisfy { Int(self.tokens[end + $0]) == drafts[2 + $0] }
-            }.count
-            if common >= 3 { return [] }
-        }
+        if startsOften(drafts) { return [] }
         var windows = [[Int]](), seen = 0, bonuses = Set<Int32>()
         for raw in ends.reversed() where Int(raw) < tail {
             let end = Int(raw)
@@ -457,62 +546,70 @@ final class Qwen4ExpMTPContextCopy {
         return windows
     }
 
-    /// `openingWindows`, and those with which the copy can go on where the bonus is not its source's next token but stands near it:
-    /// up to `realignWindow` tokens further on (`continuationAfterOmission`, `realignedProposal`), or as far back as a realigned copy
-    /// still counts as a long one at once (`noteRealigned`). Each has the room `openingWindows` asks for.
-    /// One window for each first token, the likeliest first: the source's next token; a token that stands only once nearby and ahead,
-    /// which the omission rule takes without the head; the other sources' next tokens; then a token with several places, where the
-    /// head decides, at the nearest place ahead, or else the nearest one behind. Of places that the same token follows too the head
-    /// can only mean the nearest one, so the others are none.
-    func openingWindowsNearby(drafts: [Int], width: Int, minLength: Int, margin: Int, most: Int) -> [[Int]] {
-        let straight = openingWindows(drafts: drafts, width: width, minLength: minLength, margin: margin, most: most)
-        guard !straight.isEmpty, Self.realignEnabled, Self.realignLongEnabled, Self.resumeEnabled, Self.generalResumeEnabled,
-            let source = openingSource(drafts: drafts, minLength: minLength)
-        else { return straight }
-        let tail = tokens.count - 1
-        let next = source.end + 1 + drafts.count
-        // How far on a window may start before it comes too close to the start of the repeat.
-        let room = (tail - source.end) - source.length - 2 - margin - drafts.count - width
-        guard room > 0, next + Self.realignWindow < tail else { return straight }
-        let ahead = (next + 1) ... (next + Self.realignWindow)
-        let behind = max(0, next - Self.realignWindow) ..< next
-        let back = max(0, next + Self.generalResumeTightSourceRange.lowerBound - 1) ..< next
-        let single = ahead.filter { place in
-            let token = tokens[place]
-            return token != tokens[next] && !tokens[behind].contains(token)
-                && tokens[ahead].reduce(0, { $0 + ($1 == token ? 1 : 0) }) == 1
-        }
-        func window(_ place: Int) -> [Int]? {
-            let nearer = (behind.lowerBound ... ahead.upperBound).contains { other in
-                tokens[other] == tokens[place] && tokens[other + 1] == tokens[place + 1]
-                    && (abs(other - next), other) < (abs(place - next), place)
-            }
-            return !nearer && place - next <= room ? tokens[place ..< place + width].map(Int.init) : nil
-        }
-        var candidates = [straight[0]]
-        candidates += single.compactMap(window)
-        candidates += straight.dropFirst()
-        candidates += ahead.compactMap(window)
-        candidates += back.reversed().compactMap(window)
-        var bonuses = Set<Int>()
-        return Array(candidates.filter { bonuses.insert($0[0]).inserted }.prefix(most))
+    /// Whether three or more earlier stretches begin as `drafts` does.
+    private func startsOften(_ drafts: [Int]) -> Bool {
+        guard drafts.count >= 6,
+            let matches = index[Self.key(Int32(drafts[0]), Int32(drafts[1]), Int32(drafts[2]))], matches.count >= 3
+        else { return false }
+        return matches.count > Self.candidates || matches.lazy.map(Int.init).filter { end in
+            end + 3 < self.tokens.count && (1 ... 3).allSatisfy { Int(self.tokens[end + $0]) == drafts[2 + $0] }
+        }.count >= 3
     }
 
-    /// The newest source of `minLength` tokens or more that continues with `drafts`: its last matched token, and the match's length.
-    private func openingSource(drafts: [Int], minLength: Int) -> (end: Int, length: Int)? {
-        let tail = tokens.count - 1
-        guard tail >= 2, let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])] else { return nil }
-        for raw in ends.reversed().lazy.filter({ Int($0) < tail }).prefix(Self.candidates) {
-            let end = Int(raw)
+    /// Every window of `width` tokens the planner can go on with behind an opening whose `drafts` all hold, one for each bonus that
+    /// leads to one. With the bonus as its only new token `wideCopySpan` takes a source in three ways, each fixed by that token:
+    /// the longest match that ends with it (`proposalWithLength`, from `enterMatch` tokens on; a bonus the copy's own source has next
+    /// is the plain case), a run of one to eight source tokens left out before it (`continuationAfterOmission`, which `omissionFirst`
+    /// puts before the match), and a tight realignment that finds it just before the resume point (`realignedProposal`; only there the
+    /// head has a say too). A bonus in none of them opens no wide round. At most `most`, the likelier ones first.
+    func windowsBehindOpening(drafts: [Int], width: Int, margin: Int, most: Int, omissionFirst: Bool) -> [[Int]] {
+        let known = tokens.count, bonusAt = known + drafts.count
+        guard quiet == 0, drafts.count >= Self.enterMatch, width > drafts.count, known > Self.maximumMatch, !startsOften(drafts)
+        else { return [] }
+        let held = drafts.suffix(3).map { Int32($0) }
+        guard let ends = index[Self.key(held[0], held[1], held[2])] else { return [] }
+        func token(_ i: Int) -> Int32 { i < known ? tokens[i] : Int32(drafts[i - known]) }
+        // Matches that end with the last draft, newest first. The longest one is the copy's own.
+        var matches = [(end: Int, length: Int)]()
+        for raw in ends.reversed().prefix(4 * Self.candidates) where Int(raw) + 1 < known {
             var length = 3
-            while end >= length && tokens[end - length] == tokens[tail - length] { length += 1 }
-            if length >= minLength, end + drafts.count < tail,
-                drafts.indices.allSatisfy({ Int(tokens[end + 1 + $0]) == drafts[$0] })
-            {
-                return (end, length)
-            }
+            let end = Int(raw)
+            while length < Self.maximumMatch, end >= length, tokens[end - length] == token(bonusAt - 1 - length) { length += 1 }
+            matches.append((end, length))
         }
-        return nil
+        guard let longest = matches.map(\.length).max(), longest >= Self.resumeMinimum,
+            let own = matches.first(where: { $0.length == longest })?.end
+        else { return [] }
+        var starts = [Int](), seen = Set<Int32>()
+        func add(_ start: Int) {
+            guard start >= 0, start + width <= bonusAt, seen.insert(token(start)).inserted else { return }
+            starts.append(start)
+        }
+        let next = own + 1
+        add(next)
+        // As `continuationAfterOmission`: the bonus once within the realignment window and not in the one before it.
+        if omissionFirst, longest == Self.maximumMatch, Self.resumeEnabled, Self.generalResumeEnabled, Self.realignEnabled,
+            Self.realignLongEnabled
+        {
+            var run = longest
+            while own >= run, tokens[own - run] == token(bonusAt - 1 - run) { run += 1 }
+            let last = min(next + Self.realignWindow, bonusAt - 1)
+            let before = (max(0, next - Self.realignWindow) ... next).map(token)
+            let ahead = next < last ? ((next + 1) ... last).map(token) : []
+            for (i, bonus) in ahead.enumerated()
+            where !before.contains(bonus) && ahead.lazy.filter({ $0 == bonus }).count == 1
+                && width - 1 <= (bonusAt - 1 - run) - (next + 1 + i) - 2 - margin
+            { add(next + 1 + i) }
+        }
+        // The longest match with the bonus, the newest of equal ones. With the bonus it is one token longer.
+        for match in matches.enumerated().sorted(by: { ($1.element.length, $0.offset) < ($0.element.length, $1.offset) }).map(\.element)
+        where match.length + 1 >= Self.enterMatch { add(match.end + 1) }
+        // `realignedProposal` ranks the places that hold the bonus by their distance; `noteRealigned` takes them as a long copy from
+        // three tokens back to the end of its window.
+        if Self.realignEnabled, Self.realignLongEnabled, Self.generalResumeEnabled {
+            for skip in [-1, 1, -2, 2, -3, 3] + Array(4 ... Self.realignWindow) { add(next + skip) }
+        }
+        return starts.prefix(most).map { start in (start ..< start + width).map { Int(token($0)) } }
     }
 
     /// Pre-carry mirror of `unambiguousOpening`: called at the end of prompt

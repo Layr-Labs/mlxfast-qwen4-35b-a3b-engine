@@ -40,6 +40,11 @@ enum Qwen4ExpReplayFront {
 
     static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_FRONT_REPLAY")
     static let widths = [104, 128]
+    /// Layers that keep the front beside it. Layer 0's activations span so many powers of two that 6 % of its sums of sixteen fail `prep`'s test (0.05 to
+    /// 0.3 % in the next eleven layers), and the shader forms those itself: its `tiles` took 1.12 ms at 128 rows where the other layers' took 0.36.
+    /// `DARKBLOOM_QWEN4_REPLAY_SKIPS`: their numbers, "0" by default; "": none.
+    static let skips = Set((Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_REPLAY_SKIPS"] ?? "0").split(separator: ",")
+        .compactMap { Int($0.trimmingCharacters(in: .whitespaces)) })
 
     // MARK: Banks
 
@@ -93,6 +98,8 @@ enum Qwen4ExpReplayFront {
         let banks: Banks
         /// Resolved before a trace, where arrays have no identity.
         var bound: Bank?
+        /// The blocks of `skips`.
+        var without = Set<ObjectIdentifier>()
 
         func bank(_ w: MLXArray, _ s: MLXArray, _ b: MLXArray) -> Bank? { bound ?? banks.lookup(w, s, b) }
     }

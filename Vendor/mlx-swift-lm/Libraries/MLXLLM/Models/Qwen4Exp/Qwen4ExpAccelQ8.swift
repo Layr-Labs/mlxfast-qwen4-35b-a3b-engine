@@ -881,6 +881,8 @@ enum Qwen4ExpAccelQ8 {
     /// Proved: if every addition rounds to nearest, no order of them loses more than the half count. Measured, by this check: that they do.
     static let nearest64 = checkNearest(16, 32, 64)
     static let nearest32 = checkNearest(16, 32, 32) && checkNearest(24, 16, 32)
+    /// The same for bf16 with bf16.
+    static let nearestHalves = checkNearest(16, 32, 32, halves: true)
     /// What the rows pass of the mixers' up projection charges for each loss: half a spacing, or a whole one where the units fail the check
     /// or with `DARKBLOOM_QWEN4_HC_UP_HALF_LOSS=0`. `upLoss`: the same for Metal.
     static let halfUpLoss = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_HALF_LOSS") && nearest64
@@ -889,13 +891,18 @@ enum Qwen4ExpAccelQ8 {
     /// Half of the tiles have rows of two inputs other than 0. Those leave one rounding in any order, so the result must be the exact sum
     /// rounded to nearest; cutting off would give another number in half of the cases. The others have one large input and many at or beside half
     /// a spacing of the sum, all pulling one way: they must stay within the half count.
-    static func checkNearest(_ mt: Int, _ nt: Int, _ columns: Int, _ groups: Int = 1) -> Bool {
+    /// `halves`: the codes as bf16, which holds them, in place of int8. `nibbles`: codes of four bits.
+    static func checkNearest(_ mt: Int, _ nt: Int, _ columns: Int, _ groups: Int = 1, halves: Bool = false, nibbles: Bool = false) -> Bool {
         (try? withError { fault -> Bool in
             let test = MLXFast.metalKernel(
-                name: "qwen4_accel_nearest_check", inputNames: ["x", "w"], outputNames: ["values"], source: """
+                name: "qwen4_accel_nearest_check" + (halves ? "_halves" : "") + (nibbles ? "_4" : ""), inputNames: ["x", "w"], outputNames: ["values"], source: """
                 const uint r = threadgroup_position_in_grid.x, m = r * uint(MT), n = r * uint(NT);
                 tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> L(const_cast<device bfloat*>(x) + m * uint(D), dextents<int32_t, 2>(D, MT));
-                tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> Y(const_cast<device int8_t*>(w) + n * uint(D), dextents<int32_t, 2>(D, NT));
+                #if NIBBLES
+                tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> Y((device uchar*)const_cast<device uint8_t*>(w) + n * uint(D) / 2u, dextents<int32_t, 2>(D, NT));
+                #else
+                tensor<device CODE, dextents<int32_t, 2>, tensor_inline> Y(const_cast<device CODE*>(w) + n * uint(D), dextents<int32_t, 2>(D, NT));
+                #endif
                 constexpr auto d = matmul2d_descriptor(MT, NT, D, false, true, false, matmul2d_descriptor::mode::multiply);
                 matmul2d<d, execution_simdgroups<SG>> op;
                 auto a = L.template slice<D, MT>(0, 0); auto b = Y.template slice<D, NT>(0, 0);
@@ -905,12 +912,12 @@ enum Qwen4ExpAccelQ8 {
                   const auto at = y.get_multidimensional_index(j);
                   values[(m + uint(at[1])) * uint(NT) + uint(at[0])] = y[j];
                 }
-                """, header: header(false), ensureRowContiguous: true)
+                """, header: header(false) + "\n#define CODE \(halves ? "bfloat" : "int8_t")\n#define NIBBLES \(nibbles ? 1 : 0)\n", ensureRowContiguous: true)
             let tiles = 64, rows = tiles * mt
             var seed: UInt32 = 79
             func next(_ n: Int) -> Int { seed = seed &* 1_664_525 &+ 1_013_904_223; return Int(seed >> 8) % n }
             func signed(_ v: Double) -> Double { next(2) == 0 ? v : -v }
-            let spacing = 0x1p-16  // of sums in 128 ..< 256
+            let spacing = nibbles ? 0x1p-19 : 0x1p-16  // of sums in 16 ..< 32, 128 ..< 256
             let parts: [Double] = [1, 129.0 / 128, 255.0 / 256, 1.5]  // of half a spacing
             var x = [Double](repeating: 0, count: rows * columns), limit = [Double](repeating: 0, count: rows)
             var code = [Int8](repeating: 0, count: tiles * nt * columns)
@@ -927,12 +934,14 @@ enum Qwen4ExpAccelQ8 {
                     x[m * columns + large] = size
                 }
                 for n in t * nt ..< (t + 1) * nt {
-                    let sign = next(2) == 0 ? 1 : -1
-                    for c in 0 ..< columns { code[n * columns + c] = Int8(sign * (c == large ? 64 + next(64) : (pairs ? next(128) : 1))) }
+                    let sign = nibbles || next(2) == 0 ? 1 : -1, half = nibbles ? 8 : 64
+                    for c in 0 ..< columns { code[n * columns + c] = Int8(sign * (c == large ? half + next(half) : (pairs ? next(2 * half) : 1))) }
                 }
             }
             let out = test(
-                [MLXArray(x.map { Float($0) }, [rows, columns]).asType(.bfloat16), MLXArray(code, [tiles * nt, columns])],
+                [MLXArray(x.map { Float($0) }, [rows, columns]).asType(.bfloat16), nibbles
+                    ? MLXArray(stride(from: 0, to: code.count, by: 2).map { UInt8(code[$0]) | UInt8(code[$0 + 1]) << 4 }, [tiles * nt, columns / 2])
+                    : MLXArray(code, [tiles * nt, columns]).asType(halves ? .bfloat16 : .int8)],
                 template: [("MT", mt), ("NT", nt), ("D", columns), ("SG", groups)], grid: (32 * groups * tiles, 1, 1), threadGroup: (32 * groups, 1, 1),
                 outputShapes: [[rows * nt]], outputDTypes: [.float32])
             guard out.count == 1 else { return false }
