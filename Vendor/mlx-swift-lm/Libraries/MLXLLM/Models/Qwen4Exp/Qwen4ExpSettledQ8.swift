@@ -19,6 +19,11 @@ enum Qwen4ExpSettledQ8 {
     static let k = 4096, n = 2048, groups = 64  // groups of 64 columns
     static let widths = [104, 128]  // at 24 rows the present kernel is faster
     static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_GDN_OUT")
+    /// The attention output projection has the same shape and takes the same launches, as a family with its own checks and its own race.
+    /// `DARKBLOOM_QWEN4_SETTLED_QSA_OUT=0` leaves it to the present kernel.
+    static let attention = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_QSA_OUT")
+
+    enum Family: String { case gdn = "GDN out", qsa = "QSA out" }
 
     // MARK: Launches of one width
 
@@ -84,10 +89,11 @@ enum Qwen4ExpSettledQ8 {
         let linear: QuantizedLinear  // held, so that its identity stays its own
         let key: Bank.Key
         let bank: [MLXArray], tables: [MLXArray]
+        let family: Family
     }
     private struct State {
         var layers = [ObjectIdentifier: Layer]()
-        var plans = [Int: Plan]()  // by width; absent: the present kernel serves
+        var plans = [Family: [Int: Plan]]()  // by width; absent: the present kernel serves
         var stream: StreamOrDevice?
     }
     private static let lock = NSLock()
@@ -100,7 +106,7 @@ enum Qwen4ExpSettledQ8 {
         guard k == Self.k, n == Self.n else { return nil }
         let w = x.dim(1)
         guard let (layer, plan) = lock.withLock({ () -> (Layer, Plan)? in
-            guard let plan = state.plans[w], let layer = state.layers[ObjectIdentifier(q)], state.stream == .default else { return nil }
+            guard let layer = state.layers[ObjectIdentifier(q)], let plan = state.plans[layer.family]?[w], state.stream == .default else { return nil }
             return (layer, plan)
         }) else { return nil }
         // As in `Qwen4ExpAccelQ8.find`: inside a compiled trace the parameters have no identity and the layer alone is trusted.
@@ -113,19 +119,27 @@ enum Qwen4ExpSettledQ8 {
     /// For `Qwen4ExpFirstUse`: every launch that serves, once.
     static func firstUse() -> [MLXArray] {
         let now = lock.withLock { state }
-        guard let layer = now.layers.values.first else { return [] }
-        return now.plans.values.compactMap { $0(MLXArray.zeros([1, $0.w, k], dtype: .bfloat16), layer.bank, layer.tables) }
+        return now.plans.flatMap { family, plans -> [MLXArray] in
+            guard let layer = now.layers.values.first(where: { $0.family == family }) else { return [] }
+            return plans.values.compactMap { $0(MLXArray.zeros([1, $0.w, k], dtype: .bfloat16), layer.bank, layer.tables) }
+        }
     }
 
     // MARK: Checks and choice, at load
 
-    /// After `prepareWideQ8` and `prepareParts`, which chooses between the other output kernels: every GDN layer against what
-    /// `applyWideQ8` serves now, then the time. All layers or none.
+    /// After `prepareWideQ8` and `prepareParts`, which chooses between the other output kernels: every layer of a family against what
+    /// `applyWideQ8` serves now, then the time. All layers of a family or none.
     static func prepare(_ all: [Qwen4ExpDecoderLayer]) {
         reset()
+        guard enabled, Device.defaultDevice().deviceType == .gpu else { return }
+        prepare(.gdn, all.compactMap { $0.linearAttn?.outProj })
+        if attention { prepare(.qsa, all.compactMap { $0.selfAttn?.oProj }) }
+    }
+
+    private static func prepare(_ family: Family, _ linears: [Linear]) {
+        func say(_ text: String) { Self.say(family, text) }
         let widths = widths.filter { CBv2CopiedWide.widths.contains($0) }
-        guard enabled, !widths.isEmpty, Device.defaultDevice().deviceType == .gpu else { return }
-        let linears = all.compactMap { $0.linearAttn?.outProj }
+        guard !widths.isEmpty else { return }
         let banks = linears.compactMap { linear in (linear as? QuantizedLinear).flatMap { q in checked(q).map { (q, $0) } } }
         guard !banks.isEmpty, banks.count == linears.count else { return say("a layer has another shape or range") }
         let cap = min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory))
@@ -138,7 +152,7 @@ enum Qwen4ExpSettledQ8 {
                 let tables = launch(bank)
                 guard tables.count == 3, let key = Bank.key(bank[0], bank[1], bank[2]) else { return [] }
                 try checkedEval(tables)
-                layers.append(Layer(linear: q, key: key, bank: bank, tables: tables))
+                layers.append(Layer(linear: q, key: key, bank: bank, tables: tables, family: family))
             }
             try fault.check()
             return layers
@@ -162,12 +176,14 @@ enum Qwen4ExpSettledQ8 {
         }
         guard !plans.isEmpty else { return }
         lock.withLock {
-            state = State(layers: Dictionary(uniqueKeysWithValues: layers.map { (ObjectIdentifier($0.linear), $0) }), plans: plans, stream: .default)
+            for layer in layers { state.layers[ObjectIdentifier(layer.linear)] = layer }
+            state.plans[family] = plans
+            state.stream = .default
         }
         say("tables \(layers.count * tableBytes >> 20) MiB")
     }
 
-    private static func present(_ layer: Layer, _ x: MLXArray, _ sums: MLXArray) -> MLXArray? {
+    private static func present(_ layer: Layer, _ x: MLXArray, _ sums: MLXArray?) -> MLXArray? {
         Qwen4ExpWideWindow.applyWideQ8(layer.linear, x, plain: true, sums: sums)
     }
 
@@ -182,7 +198,7 @@ enum Qwen4ExpSettledQ8 {
                 equal.append(alike(now, next))
             }
             try checkedEval(equal)
-            if let j = equal.firstIndex(where: { !$0.item(Bool.self) }) { return "GDN layer \(i) differs on \(kinds[j].name)" }
+            if let j = equal.firstIndex(where: { !$0.item(Bool.self) }) { return "\(layer.family.rawValue) layer \(i) differs on \(kinds[j].name)" }
         }
         return nil
     }
@@ -196,11 +212,13 @@ enum Qwen4ExpSettledQ8 {
         }
         let sums = xs.map(octetSums), zero = MLXArray(Float(0)).asType(.bfloat16)
         try checkedEval(xs + sums + [zero])
-        return try Qwen4ExpKernelChoice.preferAlternative("settled GDN out \(plan.w)", outputs: 5, trials: 12, cutoff: 0.97) { settled, t in
+        return try Qwen4ExpKernelChoice.preferAlternative("settled \(layers[0].family.rawValue) \(plan.w)", outputs: 5, trials: 12, cutoff: 0.97) { settled, t in
             var out = [MLXArray]()
             for j in 0 ..< 5 {
                 let layer = layers[(5 * t + j) % layers.count], x = out.last.map { xs[j % 2] + $0[0, 0, 0] * zero } ?? xs[j % 2]
-                guard let y = settled ? plan(x, layer.bank, layer.tables) : present(layer, x, sums[j % 2]) else { return [] }
+                // The caller gives the octet sums only in a GDN layer.
+                let given: MLXArray? = layer.family == .gdn ? sums[j % 2] : nil
+                guard let y = settled ? plan(x, layer.bank, layer.tables) : present(layer, x, given) else { return [] }
                 out.append(y)
             }
             return out
@@ -220,8 +238,8 @@ enum Qwen4ExpSettledQ8 {
         return [q.weight, q.scales, b]
     }
 
-    private static func say(_ text: String) {
-        FileHandle.standardError.write(Data("[qwen4-settled-q8] GDN out \(k)x\(n) \(text)\n".utf8))
+    private static func say(_ family: Family, _ text: String) {
+        FileHandle.standardError.write(Data("[qwen4-settled-q8] \(family.rawValue) \(k)x\(n) \(text)\n".utf8))
     }
 
     /// Equal bits; any NaN equals any other.
