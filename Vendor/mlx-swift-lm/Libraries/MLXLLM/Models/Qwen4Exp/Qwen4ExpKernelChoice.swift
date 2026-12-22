@@ -160,6 +160,21 @@ enum Qwen4ExpKernelChoice {
         "expert front deduplicated vs folded rows=3": false,
         "expert front words vs folded rows=3": false,
         "expert front shuffled vs folded rows=3": false,
+        // Keys as fragments beside the attention query: ~2% faster at median, and only that form
+        // lets query+gate serve apart or from SettledQ8 (5beb566).
+        "wide QSA accel 104 keys": false,
+        "wide QSA accel 128 keys": false,
+        // Settled projections win by 7..46% after full 0-ULP bit checks; pin against old incumbents
+        // (2D TileGrid self-races use distinct `"settled ... <gridA> vs <gridB>"` labels and still race).
+        "settled out 104": true,
+        "settled out 128": true,
+        "settled attention out 104": true,
+        "settled attention out 128": true,
+        "settled GDN in 24": true,
+        "settled GDN in 104": true,
+        "settled GDN in 128": true,
+        "settled query 104": true,
+        "settled query 128": true,
         "expert front separate vs folded rows=4": true,
         "expert front deduplicated vs separate rows=4": false,
         "expert front words vs separate rows=4": false,

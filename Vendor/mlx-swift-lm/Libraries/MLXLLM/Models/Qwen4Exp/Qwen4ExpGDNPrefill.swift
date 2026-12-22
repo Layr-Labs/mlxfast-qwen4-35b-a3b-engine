@@ -1264,7 +1264,7 @@ private struct PromptDelta {
             }
             // Share four iterations of the loop body, with a single row
             // per lane. Test after the alternatives that share K and Q.
-            if ilpEnabled, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_PROMPT_ILP4") {
+            if ilpEnabled {
                 candidates.append(("ilp4-n0-tg4", {
                     stripKernel.prepare(
                         template: [("T", DType.bfloat16), ("STEPS", t), ("KEEP_ZERO", false)],

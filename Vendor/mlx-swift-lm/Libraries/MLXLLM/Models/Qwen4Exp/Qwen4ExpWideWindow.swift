@@ -2192,9 +2192,10 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
                 }
             }
         }
-        // Both from one settled product instead, where that is faster with the keys beside it.
+        // Both from one settled product instead, where that is faster with the keys beside it (including 24 rows).
+        let settledWidths = Set(parts).union(kept.keys.filter { $0 == Qwen4ExpSettledQ8.small })
         Qwen4ExpSettledQ8.prepareQueries(all.map { a in
-            (a.qProj, Dictionary(uniqueKeysWithValues: parts.compactMap { w in kept[w]?.keysBeside(a).map { (w, $0) } }))
+            (a.qProj, Dictionary(uniqueKeysWithValues: settledWidths.compactMap { w in kept[w]?.keysBeside(a).map { (w, $0) } }))
         })
         stateLock.withLock { splitQSA = kept; splitParts = parts }
     }
@@ -3465,10 +3466,12 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
             } } }
             return r
         }
-        func timeWidth(_ w: Int) -> Double {
+        func timeWidth(_ w: Int, batch: Int = 1) -> Double {
             var lNs: UInt64 = 0
-            for i in 0 ..< nS {
-                let r = runLayer(i, width: w), t0 = DispatchTime.now().uptimeNanoseconds
+            for lo in stride(from: 0, to: nS, by: batch) {
+                var r = [MLXArray]()
+                for i in lo ..< min(lo + batch, nS) { r += runLayer(i, width: w) }
+                let t0 = DispatchTime.now().uptimeNanoseconds
                 if !r.isEmpty { eval(r) }
                 lNs += DispatchTime.now().uptimeNanoseconds - t0
             }
@@ -3509,10 +3512,23 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
         }
         // The short opening must save most of its eight rows, else the 32-row one is better.
         if let short = CBv2CopiedWide.opening, passed.contains(short), passed.contains(32) {
-            let cost = [short, 32].map { (tot[$0] ?? 0) * 0.5 + (sdpaAdd[$0] ?? 0) }
-            let ratio: Double = cost[1] > 0 ? cost[0] / cost[1] : 9.9
-            if ratio > 0.9 { passed.remove(short) }
-            FileHandle.standardError.write(Data(String(format: "[qwen4-wide-race] opening %d vs 32 rows: ratio=%.3f -> %@\n", short, ratio, ratio > 0.9 ? "32" : "used").utf8))
+            func trial(_ w: Int) -> Double { timeWidth(w, batch: 4) + (sdpaAdd[w] ?? 0) }
+            var ratios = [Double]()
+            for i in 0 ..< 6 {
+                let a = trial(i.isMultiple(of: 2) ? short : 32)
+                let b = trial(i.isMultiple(of: 2) ? 32 : short)
+                let (small, large) = i.isMultiple(of: 2) ? (a, b) : (b, a)
+                ratios.append(large > 0 ? small / large : 9.9)
+            }
+            let ratio = ratios.sorted()[ratios.count / 2]
+            let fastContinuation = short == 24 && CBv2CopiedWide.alignBlock == 128
+                && passed.contains(104)
+                && Qwen4ExpWideGroupFront.served(rows: 104)?.accel != nil
+                && Qwen4ExpWideGroupTail.served(rows: 104)?.accel != nil
+                && Qwen4ExpAccelQ8.plans(104, k: 2048, n: 12_352)
+            let cutoff = fastContinuation ? 1.0 : 0.90
+            if ratio > cutoff { passed.remove(short) }
+            FileHandle.standardError.write(Data(String(format: "[qwen4-wide-race] opening %d vs 32 rows: ratio=%.3f -> %@ (cut=%.2f)\n", short, ratio, ratio > cutoff ? "32" : "used", cutoff).utf8))
         }
         // A single wide pass has to beat the existing split on this
         // device. Compare at the same total row count, including SDPA.

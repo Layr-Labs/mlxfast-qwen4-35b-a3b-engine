@@ -1080,7 +1080,54 @@ enum Qwen4ExpWideGroupFront {
         guard all.count == blocks.count else { return report(rows, "matrix units: banks unavailable") }
         var note = "error"
         let made = try? withError { fault -> Launches? in
-            if tables == nil { tables = try Qwen4ExpAccelFront.Tables.make(all) }
+            if tables == nil {
+                var join = 1
+                if Qwen4ExpAccelFront.shortBoundEnabled {
+                    let probeIndices = all.count >= 4 ? [0, all.count / 3, 2 * all.count / 3, all.count - 1] : Array(all.indices)
+                    let probeAll = probeIndices.map { all[$0] }
+                    if let t96 = try? Qwen4ExpAccelFront.Tables.make(probeAll, join: 1),
+                        let t48 = try? Qwen4ExpAccelFront.Tables.make(probeAll, join: 2),
+                        let p96 = Qwen4ExpAccelFront.makePlan(rows: rows, tables: t96),
+                        let p48 = Qwen4ExpAccelFront.makePlan(rows: rows, tables: t48)
+                    {
+                        var l96 = prior; l96.accel = p96
+                        var l48 = prior; l48.accel = p48
+                        let tallP: MLXArray = which(
+                            MLXRandom.uniform(0.0 ..< 1.0, [1, 1, 2048], key: MLXRandom.key(0x4746_6000)) .< Float(0.004), Float(64), Float(1))
+                        let kindsP: [(Route, Float)] = [(.uneven, 0.25), (.uneven, 1), (.same, 4), (.mixed, 0.05)]
+                        var ok48 = true
+                        for (i, bank) in probeAll.enumerated() where ok48 {
+                            for (j, (route, scale)) in kindsP.enumerated() where ok48 {
+                                var a = frontInputs(bank, rows: rows, route: route, seed: 0x4746_6200 + 8 * i + j, scale: scale)
+                                if j == 1 { a[0] = contiguous((a[0].asType(.float32) * tallP).asType(.bfloat16)) }
+                                guard let want = run(prior, a), let got = run(l48, a),
+                                    (try? Qwen4ExpExpertFront.matches(want, got)) == true
+                                else { ok48 = false; break }
+                            }
+                        }
+                        if ok48 {
+                            let pCases = (0 ..< 4).map { i in
+                                frontInputs(probeAll[i % probeAll.count], rows: rows, route: .uneven, seed: 0x4746_6900 + i, scale: 0.25)
+                            }
+                            let zeroP = MLXArray(Float(0)).asType(.bfloat16)
+                            var lastP: MLXArray?, callsP = 0
+                            let won48 = (try? Qwen4ExpKernelChoice.preferAlternative(
+                                "routed front bound 48 vs 96 \(rows)", outputs: 5, timeGraphConstruction: false, trials: 16, cutoff: 0.99
+                            ) { alt, i in
+                                var a = pCases[(callsP / 6 * 3 + i) % pCases.count]
+                                callsP += 1
+                                if i > 0, let lastP { a[0] = a[0] + lastP; a[13] = a[13] + lastP }
+                                guard let out = run(alt ? l48 : l96, a) else { return [] }
+                                lastP = out[2][0, 0] * zeroP
+                                return out
+                            }) ?? false
+                            if won48 { join = 2 }
+                        }
+                    }
+                    report(rows, "accel front bound 48 vs 96: \(join == 2 ? "48 selected" : "96 stays")")
+                }
+                tables = try Qwen4ExpAccelFront.Tables.make(all, join: join)
+            }
             try fault.check()
             guard let tables, let plan = Qwen4ExpAccelFront.makePlan(rows: rows, tables: tables) else {
                 note = "no table"; return nil
@@ -1170,9 +1217,11 @@ enum Qwen4ExpWideGroupFront {
                 }
             }
             var tags = ["cut \(bestCut.least)/\(bestCut.split)"]
-            // Race unified tile32+tile16 at NT=64, then 32, + 4-SG finishKernel against separate tile32/tile16 NT=32
+            // Shape and tile count matter together. Each width runs its own
+            // comparison of the complete front including routing and repair.
             for nt in [64, 32] {
-                guard let uniPlan = Qwen4ExpAccelFront.makePlan(rows: rows, tables: tables, cut: bestCut, unified64: true, columns: nt)
+                guard let uniPlan = Qwen4ExpAccelFront.makePlan(
+                    rows: rows, tables: tables, cut: bestCut, unified64: true, panelWidth: nt)
                 else { continue }
                 var trial = best
                 trial.accel = uniPlan
