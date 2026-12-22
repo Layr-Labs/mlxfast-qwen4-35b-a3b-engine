@@ -1,6 +1,6 @@
 // Copyright © 2026 Eigen Labs.
 //
-// The mixer's up projection for 32, 104 and 128 rows (256 inputs, four streams of 2048 outputs) on the GPU's matrix units, with the
+// The mixer's up projection for 24, 32, 104 and 128 rows (256 inputs, four streams of 2048 outputs) on the GPU's matrix units, with the
 // sigmoid gates, the normed streams and the four-way mix in the same launch. Same bf16 results as the fragment kernel.
 //
 // The matrix units add in their own order, so a sum carries an allowance d for that distance, the one of `Qwen4ExpAccelQ8` with its row and
