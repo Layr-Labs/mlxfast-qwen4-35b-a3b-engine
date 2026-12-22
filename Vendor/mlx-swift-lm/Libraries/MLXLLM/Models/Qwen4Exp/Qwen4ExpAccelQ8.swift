@@ -66,7 +66,7 @@ enum Qwen4ExpAccelQ8 {
 
     /// nil when a coefficient is outside the range the allowance was derived for.
     static func makeTable(weight: MLXArray, scales: MLXArray, biases: MLXArray, k: Int, n: Int) throws -> Table? {
-        guard k % 2048 == 0 || k == 256, n % 32 == 0, weight.shape == [n, k / 4], weight.dtype == .uint32,
+        guard k % 2048 == 0 || k == 256 || k == 512, n % 32 == 0, weight.shape == [n, k / 4], weight.dtype == .uint32,
             scales.shape == [n, k / 64], biases.shape == scales.shape,
             scales.dtype == .bfloat16, biases.dtype == .bfloat16
         else { return nil }
@@ -78,7 +78,7 @@ enum Qwen4ExpAccelQ8 {
         let inside = within(scales) .&& within(biases)
         let out = columns(
             [weight, scales, biases], template: [("K", k), ("N", n), ("LIM", factors(k))], grid: (k / 64, n, 1),
-            threadGroup: (k / 64, 1, 1), outputShapes: [[n, k], [n / 32, k / 64, 64], [n, factors(k)], k == 2048 || k == 4096 || k == 256 ? [n, factors(k)] : [1]],
+            threadGroup: (k / 64, 1, 1), outputShapes: [[n, k], [n / 32, k / 64, 64], [n, factors(k)], [n, factors(k)]],
             outputDTypes: [.int8, .bfloat16, .bfloat16, .bfloat16])
         guard out.count == 4 else { return nil }
         try checkedEval(out + [inside])
@@ -576,7 +576,7 @@ enum Qwen4ExpAccelQ8 {
 
     // Check the single-product layout independently. The reference sums below are
     // signed integers and include both exact dots and isolated off-grid leaves.
-    private static let checkedSixteen = checkSingle(16)
+    static let checkedSixteen = checkSingle(16)
     /// More tiles for the single product, `MTxNTxSG` apart by commas, each checked at load as the 16-row one and raced against the
     /// winner so far: `DARKBLOOM_QWEN4_WIDE_Q8_SINGLE_TILES=0` keeps the 16x32 tile alone.
     static let singleTiles: [TileSpec] = {
@@ -692,12 +692,12 @@ enum Qwen4ExpAccelQ8 {
     }
 
     static func makePlan(w: Int, k: Int, n: Int, tile ts: TileSpec? = nil, direct: Bool = false, single: Bool = false) -> Plan? {
-        guard !single || (direct && (k == 2048 || k == 4096) && (w == 104 || w == 128)) else { return nil }
+        guard !single || (direct && (k % 2048 == 0 || k == 512) && w >= 16) else { return nil }
         let def = single ? (16, 32, 1) : tile(rowsLaunched(w))
         let chosen = ts ?? TileSpec(mt: def.0, nt: def.1, sg: def.2)
         let (mt, nt, sg) = (chosen.mt, chosen.nt, chosen.sg), span = 1
         let p = single ? ((w + mt - 1) / mt) * mt : rowsLaunched(w)
-        guard p >= w, p % mt == 0, n % nt == 0, n % 32 == 0, k % 2048 == 0 else { return nil }
+        guard p >= w, p % mt == 0, n % nt == 0, n % 32 == 0, (k % 2048 == 0 || k == 512) else { return nil }
         func product(_ kernel: MLXFast.MLXFastKernel, check: Int, _ part: Cut) -> Launch {
             kernel.prepare(
                 template: [("K", k), ("N", part.count), ("W", p), ("MT", mt), ("NT", nt), ("SG", sg), ("CAP", max(mt, 16) * nt / (32 * sg)), ("LIM", factors(k)), ("CHECK", check),
@@ -730,7 +730,7 @@ enum Qwen4ExpAccelQ8 {
         return Plan(
             w: w, k: k, n: n,
             rows: (single ? singleRows : (direct ? directRows : (three ? rowsThree : rowsMixed))).prepare(
-                template: [("W", p), ("K", k), ("LIM", factors(k))], grid: (w * 256, 1, 1), threadGroup: (256, 1, 1),
+                template: [("W", p), ("K", k), ("LIM", factors(k))], grid: (w * min(k / 8, 256), 1, 1), threadGroup: (min(k / 8, 256), 1, 1),
                 outputShapes: (direct ? [] : [[p, k]]) + [three ? [2, p, k] : [p, k], [p, k / 64, 2], [p, factors(k)]]
                     + (brief ? [[p, k / 8 + k / 64]] : []),
                 outputDTypes: (direct ? [] : [DType.int8]) + [three ? .int8 : .bfloat16, .float32, .bfloat16]
@@ -874,7 +874,7 @@ enum Qwen4ExpAccelQ8 {
             c[uint(K / BLK) + g] = as_type<bfloat>(ushort((as_type<uint>(rest) + 0xffffu) >> 16));
             c[uint(K / BLK + K / 64) + g] = bfloat(metal::abs(b));   // exact
             c[uint(K / BLK + K / 32) + g] = as_type<bfloat>(ushort((as_type<uint>(level) + 0xffffu) >> 16));
-            if (K == 2048 || K == 4096 || K == 256) {
+            if (K % 2048 == 0 || K == 256 || K == 512) {
                 device bfloat* d = alternate + n * uint(LIM);
                 for (uint h = 0; h < uint(64 / BLK); ++h)
                     d[g * uint(64 / BLK) + h] = c[g * uint(64 / BLK) + h];
@@ -1167,11 +1167,18 @@ enum Qwen4ExpAccelQ8 {
         // Row factors times column factors: non-negative terms, both factors bf16 and rounded up; the final factor carries 2^-6.
         tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> P(const_cast<device bfloat*>(lim) + m0 * uint(LIM), dextents<int32_t, 2>(LIM, MT));
         tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> Z(const_cast<device bfloat*>(cl) + n0 * uint(LIM), dextents<int32_t, 2>(LIM, NT));
-        constexpr auto small = matmul2d_descriptor(MT, NT, LIM, false, true, false, matmul2d_descriptor::mode::multiply);
+        constexpr int LSTEP = LIM <= 128 ? LIM : 128;
+        constexpr auto small = matmul2d_descriptor(MT, NT, LSTEP, false, true, false,
+            LIM <= 128 ? matmul2d_descriptor::mode::multiply : matmul2d_descriptor::mode::multiply_accumulate);
         matmul2d<small, execution_simdgroups<SG>> bop;
-        auto ps = P.template slice<LIM, MT>(0, 0); auto zs = Z.template slice<LIM, NT>(0, 0);
-        auto ib = bop.template get_destination_cooperative_tensor<decltype(ps), decltype(zs), float>();
-        bop.run(ps, zs, ib);
+        auto ps0 = P.template slice<LSTEP, MT>(0, 0); auto zs0 = Z.template slice<LSTEP, NT>(0, 0);
+        auto ib = bop.template get_destination_cooperative_tensor<decltype(ps0), decltype(zs0), float>();
+        if constexpr (LIM > 128) { for (uint16_t i = 0; i < ib.get_capacity(); ++i) ib[i] = 0.0f; }
+        _Pragma("clang loop unroll(full)")
+        for (int lg = 0; lg < LIM; lg += LSTEP) {
+          auto ps = P.template slice<LSTEP, MT>(lg, 0); auto zs = Z.template slice<LSTEP, NT>(lg, 0);
+          bop.run(ps, zs, ib);
+        }
         _Pragma("clang loop unroll(full)")
         for (uint16_t c = 0; c < C / 4; ++c) {
           if (CHECK != 0) {
@@ -1286,7 +1293,9 @@ enum Qwen4ExpAccelQ8 {
         // Products first, as the engine's kernel: a product that overflows must overflow here too.
         #define APART const float4 pa = a * float4(as_type<uchar4>(ww.x)), pb = b * float4(as_type<uchar4>(ww.y)); \\
           q = pa.x; q += pa.y; q += pa.z; q += pa.w; q += pb.x; q += pb.y; q += pb.z; q += pb.w;
-        if (simd_all(octet[uint(K / 8) + lane] >= 0x1p-93f)) { RECOMPUTE(BRIEF, 0x1p24f) } else { RECOMPUTE(APART, 1.0f) }
+        bool brief_ok = true;
+        for (uint g = lane; g < uint(K / 64); g += 32u) brief_ok = brief_ok && (octet[uint(K / 8) + g] >= 0x1p-93f);
+        if (simd_all(brief_ok)) { RECOMPUTE(BRIEF, 0x1p24f) } else { RECOMPUTE(APART, 1.0f) }
         """
 
     /// The same values from lists. A threadgroup has one row and SPAN outputs. It keeps the row in threadgroup memory, lists the

@@ -21,6 +21,7 @@
 import Foundation
 import MLX
 import MLXLMCommon
+import MLXNN
 
 enum Qwen4ExpWideGroupTail {
     typealias Launch = MLXFast.MLXFastKernel.Launch
@@ -292,10 +293,17 @@ enum Qwen4ExpWideGroupTail {
             // The shared expert's activations are packed beside the front's last launch, not beside the packets.
             var ready: [MLXArray]?, xr = a[4]
             if l.accel != nil, routed != nil, routedCount == 1, let matrix = l.matrix, Qwen4ExpWideGroupFront.sharedPlace != .graph {
-                let packed = matrix.prep([depends(input: a[0], dependencies: [xr])])
-                guard packed.count == 2 else { return nil }
-                ready = packed
-                xr = depends(input: xr, dependencies: [packed[0]])
+                if let accelDown = matrix.accelDown {
+                    let rx = accelDown.plan.rows([depends(input: a[0].reshaped([1, l.rows, 512]), dependencies: [xr])])
+                    guard rx.count == 4 else { return nil }
+                    ready = rx
+                    xr = depends(input: xr, dependencies: [rx[0]])
+                } else {
+                    let packed = matrix.prep([depends(input: a[0], dependencies: [xr])])
+                    guard packed.count == 2 else { return nil }
+                    ready = packed
+                    xr = depends(input: xr, dependencies: [packed[0]])
+                }
             }
             if let accel = l.accel, let routed, routedCount == 1,
                 let y = accel(xr, a[6], a[7], scores: a[8], routed)
@@ -668,8 +676,74 @@ enum Qwen4ExpWideGroupTail {
                 }
                 try fault.check()
                 let shape = Qwen4ExpAccelFront.tailCut
-                note = "cut \(shape.least)/\(shape.split), bit-exact on \(all.count) layers, \(won ? "selected" : "slower")"
-                return won ? candidate : nil
+                var best = won ? candidate : nil
+                var bestTag = won ? "mt16" : "slower"
+                if let plan32 = Qwen4ExpAccelTail.makePlan(rows: rows, tables: tables, mt32: true) {
+                    var cand32 = prior
+                    cand32.accel = plan32
+                    var ok32 = true
+                    for (i, bank) in all.enumerated() where ok32 {
+                        for (j, (route, scale)) in kinds.enumerated() where ok32 {
+                            let a = tailInputs(bank, rows: rows, route: route, seed: 0x4754_6000 + 7 * i + j, scale: scale)
+                            guard let r = Qwen4ExpAccelFront.routed(cut, a[5]),
+                                let want = run(prior, a, packets: r.all, routed: r),
+                                let got = run(cand32, a, packets: r.all, routed: r),
+                                (try? Qwen4ExpExpertFront.matches([want], [got])) == true
+                            else { ok32 = false; break }
+                        }
+                    }
+                    if ok32 {
+                        let inc = best ?? prior
+                        let won32 = try Qwen4ExpKernelChoice.preferAlternative(
+                            "routed down mt32 vs \(bestTag) \(rows)", outputs: 1,
+                            timeGraphConstruction: false, trials: 16, cutoff: best == nil ? 0.985 : 0.99
+                        ) { alt, i in
+                            let (a, r) = cases[i % cases.count]
+                            return run(alt ? cand32 : inc, a, packets: r.all, routed: r).map { [$0] } ?? []
+                        }
+                        try fault.check()
+                        if won32 {
+                            best = cand32
+                            bestTag = "mt32"
+                        }
+                    }
+                }
+                let base = best ?? prior
+                if let mat = base.matrix, let sharedDown = try SharedDownAccel.make(blocks, rows: rows) {
+                    var trial = base
+                    var trialMat = mat
+                    trialMat.accelDown = sharedDown
+                    trial.matrix = trialMat
+                    let x0 = tailInputs(all[0], rows: rows, route: .uneven, seed: 0x4754_7000, scale: 0.25)[0].reshaped([1, rows, 512])
+                    let firstOK = sharedDown.lookup(all[0][0], all[0][1], all[0][2]).flatMap {
+                        try? sharedDown.plan.placesAgree(x0, $0)
+                    } ?? false
+                    var sOK = firstOK
+                    for (i, bank) in all.enumerated() where sOK {
+                        let a = tailInputs(bank, rows: rows, route: .uneven, seed: 0x4754_7100 + i, scale: i % 2 == 0 ? 0.25 : 1.0)
+                        guard let r = Qwen4ExpAccelFront.routed(cut, a[5]),
+                            let want = run(base, a, packets: r.all, routed: r),
+                            let got = run(trial, a, packets: r.all, routed: r),
+                            (try? Qwen4ExpExpertFront.matches([want], [got])) == true
+                        else { sOK = false; break }
+                    }
+                    if sOK {
+                        let wonS = try Qwen4ExpKernelChoice.preferAlternative(
+                            "shared down SINGLE NAX \(rows)", outputs: 1,
+                            timeGraphConstruction: false, trials: 16, cutoff: 0.99
+                        ) { alt, i in
+                            let (a, r) = cases[i % cases.count]
+                            return run(alt ? trial : base, a, packets: r.all, routed: r).map { [$0] } ?? []
+                        }
+                        try fault.check()
+                        if wonS {
+                            best = trial
+                            bestTag += "+shared_single"
+                        }
+                    }
+                }
+                note = "cut \(shape.least)/\(shape.split), bit-exact on \(all.count) layers, \(best != nil ? "selected (\(bestTag))" : "slower")"
+                return best
             }
         } catch {
             note = "error: \(String(describing: error).prefix(300))"
@@ -680,6 +754,40 @@ enum Qwen4ExpWideGroupTail {
 
     // Retain each slot in top-k order, rounding the running sum at
     // every step and the scaled shared term before the last addition.
+    static let sharedDownAccelEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_SHARED_DOWN_ACCEL")
+        && Qwen4ExpAccelQ8.enabled && Qwen4ExpAccelQ8.brief && !Qwen4ExpAccelQ8.three
+        && Qwen4ExpAccelQ8.checkDirect && Qwen4ExpAccelQ8.checkedSixteen
+
+    struct SharedDownAccel {
+        typealias Bank = Qwen4ExpWideWindow.MatrixBank
+        private struct Entry { let source: [MLXArray], table: Qwen4ExpAccelQ8.Table }
+        private let entries: [Bank.Key: Entry]
+        private let stream: StreamOrDevice
+        let plan: Qwen4ExpAccelQ8.Plan
+
+        func lookup(_ w: MLXArray, _ s: MLXArray, _ b: MLXArray) -> Qwen4ExpAccelQ8.Table? {
+            guard stream == .default, let key = Bank.key(w, s, b) else { return nil }
+            return entries[key]?.table
+        }
+
+        static func make(_ blocks: [Qwen35SparseMoeBlock], rows: Int) throws -> SharedDownAccel? {
+            guard sharedDownAccelEnabled,
+                let plan = Qwen4ExpAccelQ8.makePlan(w: rows, k: 512, n: 2048, direct: true, single: true)
+            else { return nil }
+            var entries = [Bank.Key: Entry]()
+            for b in blocks {
+                guard let q = b.sharedExpert.downProj as? QuantizedLinear, let bias = q.biases,
+                    q.bits == 8, q.groupSize == 64, q.mode == .affine,
+                    q.weight.shape == [2048, 128], q.scales.shape == [2048, 8], bias.shape == q.scales.shape,
+                    let key = Bank.key(q.weight, q.scales, bias),
+                    let table = try Qwen4ExpAccelQ8.makeTable(weight: q.weight, scales: q.scales, biases: bias, k: 512, n: 2048)
+                else { return nil }
+                entries[key] = Entry(source: [q.weight, q.scales, bias], table: table)
+            }
+            return SharedDownAccel(entries: entries, stream: .default, plan: plan)
+        }
+    }
+
     struct MatrixFinish {
         typealias Bank = Qwen4ExpWideWindow.MatrixBank
         let bank: Bank
@@ -689,6 +797,8 @@ enum Qwen4ExpWideGroupTail {
         /// the sum over the slots.
         let down: Launch, sum: Launch
         var bound: [MLXArray]?
+        var accelDown: SharedDownAccel? = nil
+        var boundAccelDown: Qwen4ExpAccelQ8.Table? = nil
         /// `DARKBLOOM_QWEN4_WIDE_SHARED_DOWN_APART=0`: one launch behind the routed experts.
         static let apart = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_SHARED_DOWN_APART")
 
@@ -703,6 +813,17 @@ enum Qwen4ExpWideGroupTail {
                 gate.dtype == .bfloat16, gate.size == rows,
                 let table = bound ?? lookup(a[1], a[2], a[3]), table.count == 2
             else { return nil }
+            if let accelDown, let qtable = boundAccelDown ?? accelDown.lookup(a[1], a[2], a[3]) {
+                let x3 = a[0].reshaped([1, rows, 512])
+                let r = ready ?? accelDown.plan.rows([x3])
+                guard r.count == 4 else { return nil }
+                let late = ready != nil ? depends(inputs: r, dependencies: [routed]) : r
+                let p = accelDown.plan.product(late[0 ..< 3] + [qtable.codes, qtable.pairs, qtable.singleCaps])
+                guard p.count == 2,
+                    let y = accelDown.plan.redo([x3, qtable.codes, qtable.scales, qtable.biases, p[1], p[0], late[3]]).first
+                else { return nil }
+                return sum([routed, gate, y.reshaped([rows, 2048])]).first
+            }
             let packed = ready ?? prep([a[0]])
             guard packed.count == 2 else { return nil }
             if ready != nil, Self.apart {

@@ -28,7 +28,7 @@ enum Qwen4ExpAccelUp {
 
     static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_ACCEL") && Qwen4ExpAccelQ8.enabled && !Qwen4ExpAccelQ8.three
     static let singleEnabled = enabled && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SINGLE_DOT_UP")
-    static let widths: Set<Int> = [32, 104, 128]
+    static let widths: Set<Int> = [24, 32, 104, 128]
     private static let k = 256, n = 8192, tile = (rows: 16, columns: 32)
 
     static func say(_ text: String) {

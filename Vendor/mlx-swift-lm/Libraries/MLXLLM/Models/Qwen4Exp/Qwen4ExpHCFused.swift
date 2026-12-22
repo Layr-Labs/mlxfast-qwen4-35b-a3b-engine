@@ -4581,6 +4581,7 @@ extension Qwen4ExpHCFused {
         let up: MLXFast.MLXFastKernel.Launch
         let sums: Bool
         var down: WideDown? = nil
+        var downTiles: Qwen4ExpAccelDown.Plan? = nil  // before `down`
         var lift: WideUp? = nil
         var tiles: Qwen4ExpAccelUp.Plan? = nil  // before `lift`
         var late: WideLate? = nil  // with `tiles` only, before `down`
@@ -4771,6 +4772,7 @@ else hc_wide_project<T, 8, 2, 8>(xc, down_w, down_s, down_b, cc, ac, partial, 2u
     /// its own columns, so there is no threadgroup memory and no barrier. The block sums, their
     /// order and the closing lane sum are those of `hc_wide_project`.
     private static let wideLanesEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_WIDE_LANES")
+    static var wideLaneHeaderForAccel: String { wideLaneHeader }
     private static let wideLaneHeader = qwen4HCActHeader + """
 template <int M, int STRIDE>
 struct HCLaneHalve {
@@ -4998,7 +5000,7 @@ else {
             return (res ? n[0] : hyper, u[0], u[1])
         }
         if set.lateOnly { return nil }
-        let p = set.down?(down) ?? set.proj(down)
+        let p = set.downTiles?(down) ?? set.down?(down) ?? set.proj(down)
         guard p.count == expected else { return nil }
         var up = [p[0], plan.up.weight, plan.up.scales, ub, n[1], p[1]]
         if set.sums { up.append(p[2]) }
@@ -5121,6 +5123,7 @@ else {
             }
         }
         let upTables = Qwen4ExpAccelUp.widths.isDisjoint(with: CBv2CopiedWide.widths) ? nil : Qwen4ExpAccelUp.Tables.make(banked)
+        let downTables = Qwen4ExpAccelDown.widths.isDisjoint(with: CBv2CopiedWide.widths) ? nil : Qwen4ExpAccelDown.Tables.make(banked)
         let cold = mixers.count >= 24 ? (0 ..< 24).map { mixers[$0 * (mixers.count - 1) / 23] } : mixers
         func mk(_ w: Int, _ n: Int, _ seed: UInt64) -> [(MLXArray, MLXArray, MLXArray)] {
             let xs = (0 ..< n).map { i in
@@ -5390,6 +5393,31 @@ else {
                 if let times = chainedTimes(arms.map(\.set), mixers: cold, inputs: mk(w, 2, 0x5748_5000)) {
                     for (arm, t) in zip(arms, times) { report.append(String(format: "%@ chained %.1f us", arm.name, t)) }
                     if let k = times.indices.min(by: { times[$0] < times[$1] }) { chosen = arms[k] }
+                }
+            }
+            if let cur = chosen, cur.set.sums, let downTables {
+                let refDown: ([MLXArray]) -> [MLXArray]? = { a in cur.set.down?(a) ?? cur.set.proj(a) }
+                var dArms = [cur]
+                for useSingle in [false, true] {
+                    guard let downTiles = Qwen4ExpAccelDown.makePlan(rows: w, tables: downTables, single: useSingle) else { continue }
+                    var set = cur.set
+                    set.late = nil
+                    set.downTiles = downTiles
+                    let label = useSingle ? "single" : "mixed"
+                    let fault = downTiles.differs(banked, inputs: samples.map { $0.0 }, reference: refDown)
+                        ?? (exact(set) == nil ? "the whole mixer differs" : nil)
+                    if let fault {
+                        Qwen4ExpAccelDown.say("\(w) rows (\(label)): not used, \(fault)")
+                    } else {
+                        Qwen4ExpAccelDown.say("\(w) rows (\(label)): bit-exact on \(banked.count) mixers")
+                        dArms.append((name: cur.name + "+down_\(label)", set: set))
+                    }
+                }
+                if dArms.count > 1, let times = chainedTimes(dArms.map(\.set), mixers: cold, inputs: mk(w, 2, 0x5748_6000)) {
+                    for (arm, t) in zip(dArms, times) { report.append(String(format: "%@ chained %.1f us", arm.name, t)) }
+                    if let k = times.indices.min(by: { times[$0] < times[$1] }), k > 0, times[k] < times[0] * 0.99 {
+                        chosen = dArms[k]
+                    }
                 }
             }
             launchCacheLock.withLock { wideHCSets[w] = chosen?.set }

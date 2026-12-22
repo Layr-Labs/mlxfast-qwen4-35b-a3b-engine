@@ -19,6 +19,7 @@ enum Qwen4ExpAccelTail {
     typealias Launch = MLXFast.MLXFastKernel.Launch
 
     static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_TAIL_ACCEL")
+    static let mt32Enabled = enabled && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_TAIL_MT32")
 
     /// The rounding of the activations is held against centered codes (at most 8 instead of 15): 8 times its signed sum goes into the
     /// result. Fewer values have to be computed again. `DARKBLOOM_QWEN4_WIDE_TAIL_CENTER=0`: the codes as stored.
@@ -30,6 +31,7 @@ enum Qwen4ExpAccelTail {
     struct Tables {
         private struct Entry { let w, sb, code: MLXArray }
         let columnsPerLane: Int
+        let supportsMT32: Bool
         private let stream: StreamOrDevice
         private let entries: [ObjectIdentifier: Entry]
 
@@ -40,45 +42,47 @@ enum Qwen4ExpAccelTail {
 
         /// `banks`: each layer's `w_r, sb_r`. nil when a layer is outside the range the allowance was derived for, or without room.
         static func make(_ banks: [[MLXArray]]) throws -> Tables? {
-            let cap = min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory)), each = 256 * 2048 * 8 * 4
+            let cap = min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory)), each = 256 * 2048 * 8 * 8
             guard !banks.isEmpty, banks.count <= 64, Device.defaultDevice().deviceType == .gpu,
                 Memory.activeMemory + (banks.count + 2) * each + min(25 << 30, cap / 3) < cap,
-                let columnsPerLane = try vectorWidth()
+                let columnsPerLane = try vectorWidth(mt: 16)
             else { return nil }
+            let supportsMT32 = mt32Enabled && ((try? vectorWidth(mt: 32)) == columnsPerLane)
             var entries = [ObjectIdentifier: Entry]()
             for bank in banks {
                 guard bank.count == 2, bank[0].dtype == .uint32, bank[0].shape == [256, 2048, 64],
                     bank[1].dtype == .uint32, bank[1].shape == [256, 2048, 8], entries[ObjectIdentifier(bank[0])] == nil,
-                    let code = table(bank).first
+                    let packed = table(bank).first
                 else { return nil }
-                let inside = all(code .!= MLXArray(UInt32.max))
-                try checkedEval([code, inside])
+                let inside = all(packed[0..., 0..., 0..., 1, 0...] .!= MLXArray(UInt32.max))
+                try checkedEval([packed, inside])
                 guard inside.item(Bool.self) else { return nil }
-                entries[ObjectIdentifier(bank[0])] = Entry(w: bank[0], sb: bank[1], code: code)
+                entries[ObjectIdentifier(bank[0])] = Entry(w: bank[0], sb: bank[1], code: packed)
             }
-            return Tables(columnsPerLane: columnsPerLane, stream: .default, entries: entries)
+            return Tables(columnsPerLane: columnsPerLane, supportsMT32: supportsMT32, stream: .default, entries: entries)
         }
     }
 
     // The partial sums on this grid must preserve even the low bits of the
     // integer dot. Check the tail descriptor independently from the front.
-    private static func vectorWidth() throws -> Int? {
+    private static func vectorWidth(mt: Int) throws -> Int? {
+        let total = mt * 64
         let probe = MLXFast.metalKernel(
-            name: "qwen4_accel_tail_layout", inputNames: ["x", "w"], outputNames: ["places"],
+            name: "qwen4_accel_tail_layout_\(mt)", inputNames: ["x", "w"], outputNames: ["places"],
             source: """
-                tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> X(const_cast<device bfloat*>(x), dextents<int32_t, 2>(512, 16));
+                tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> X(const_cast<device bfloat*>(x), dextents<int32_t, 2>(512, MT));
                 tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> Y((device uchar*)const_cast<device uint*>(w), dextents<int32_t, 2>(512, 64));
-                constexpr auto a = matmul2d_descriptor(16, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply);
+                constexpr auto a = matmul2d_descriptor(MT, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply);
                 matmul2d<a, execution_simdgroups<2>> op;
-                auto u = X.template slice<64, 16>(0, 0); auto v = Y.template slice<64, 64>(0, 0);
+                auto u = X.template slice<64, MT>(0, 0); auto v = Y.template slice<64, 64>(0, 0);
                 auto y = op.template get_destination_cooperative_tensor<decltype(u), decltype(v), float>();
                 op.run(u, v, y);
-                for (uint16_t i = 0; i < 16; ++i) {
+                for (uint16_t i = 0; i < uint16_t(MT); ++i) {
                   uint index = 0xffffffffu;
-                  if (uint(y.get_capacity()) == 16u && y.is_valid_element(i)) {
+                  if (uint(y.get_capacity()) == uint(MT) && y.is_valid_element(i)) {
                     const auto dest = y.get_multidimensional_index(i);
                     const uint n = uint(dest[0]), m = uint(dest[1]);
-                    if (n < 64u && m < 16u) {
+                    if (n < 64u && m < uint(MT)) {
                       int dot = 0;
                       for (uint j = 0; j < 64u; ++j) {
                         const uint word = w[n * 64u + (j >> 3u)];
@@ -87,28 +91,28 @@ enum Qwen4ExpAccelTail {
                       if (float(y[i]) == float(dot)) index = m * 64u + n;
                     }
                   }
-                  places[thread_position_in_grid.x * 16u + i] = index;
+                  places[thread_position_in_grid.x * uint(MT) + i] = index;
                 }
                 """, header: Qwen4ExpAccelFront.header, ensureRowContiguous: true)
-        var x = [Float](repeating: 0, count: 16 * 512)
+        var x = [Float](repeating: 0, count: mt * 512)
         var w = [UInt32](repeating: 0, count: 64 * 64)
         for i in 0 ..< 64 {
             for j in 0 ..< 64 {
-                if i < 16 {
+                if i < mt {
                     let sign: Float = (i + j) % 3 == 0 ? -1 : 1
-                    x[i * 512 + j] = sign * (j == i * 4 ? 1_040_384 : Float(1 + (7 * j + 19 * i) % 31))
+                    x[i * 512 + j] = sign * (j == (i % 16) * 4 ? 1_040_384 : Float(1 + (7 * j + 19 * i) % 31))
                 }
                 let code = i == 0 ? 15 : ((i * 13 + j * 7) & 15)
                 w[i * 64 + j / 8] |= UInt32(code) << (4 * (j % 8))
             }
         }
-        let inputs = [MLXArray(x, [16, 512]).asType(.bfloat16), MLXArray(w, [64, 64])]
-        let out = probe(inputs, grid: (64, 1, 1), threadGroup: (64, 1, 1),
-                        outputShapes: [[1024]], outputDTypes: [.uint32])
+        let inputs = [MLXArray(x, [mt, 512]).asType(.bfloat16), MLXArray(w, [64, 64])]
+        let out = probe(inputs, template: [("MT", mt)], grid: (64, 1, 1), threadGroup: (64, 1, 1),
+                        outputShapes: [[total]], outputDTypes: [.uint32])
         guard out.count == 1 else { return nil }
         try checkedEval(out)
         let map = out[0].asArray(UInt32.self)
-        guard map.count == 1024, Set(map).count == 1024, map.allSatisfy({ $0 < 1024 }) else { return nil }
+        guard map.count == total, Set(map).count == total, map.allSatisfy({ $0 < total }) else { return nil }
         func linear(_ count: Int) -> Bool {
             for j in map.indices {
                 let first = map[j - j % count]
@@ -136,8 +140,10 @@ enum Qwen4ExpAccelTail {
         }
     }
 
-    static func makePlan(rows w: Int, tables: Tables) -> Plan? {
-        guard enabled, Qwen4ExpAccelFront.widths.contains(w), let mainKernel else { return nil }
+    static func makePlan(rows w: Int, tables: Tables, mt32: Bool = false) -> Plan? {
+        guard enabled, Qwen4ExpAccelFront.widths.contains(w) else { return nil }
+        if mt32 && !tables.supportsMT32 { return nil }
+        guard let kernel = mt32 ? mainKernel32 : mainKernel else { return nil }
         let s = 8 * w
         return Plan(
             rows: w,
@@ -146,7 +152,7 @@ enum Qwen4ExpAccelTail {
                 outputShapes: [[s + 32, 512], [s + 32, 8, 4]], outputDTypes: [.bfloat16, .float32]),
             // One threadgroup for each piece of work: at most (S + 3 * 256) / 4 packets of 16 pieces, and a tile has no more
             // than the packets of its rows would.
-            main: mainKernel.prepare(
+            main: kernel.prepare(
                 template: [("VEC", tables.columnsPerLane)], grid: (64 * 4 * (s + 768), 1, 1), threadGroup: (64, 1, 1),
                 outputShapes: [[s, 2048]], outputDTypes: [.bfloat16]),
             tables: tables)
@@ -169,12 +175,12 @@ enum Qwen4ExpAccelTail {
         // Every partial integer dot is below 2^24. Include the full residual in the uncertainty.
         // The matrix units add in their own order. `run` collects how far this and the packets' result can lie apart; where that could change the
         // bf16 value, the value is computed again below as the packets compute it. Rows past `own` belong to the next expert: read, never written.
-        template<int VEC>
+        template<int VEC, int MT>
         inline void tail_tile(
             const device bfloat* rounded, const device float4* grp, const device uint* w_r, const device uint* sb_r, const device uint* code,
             const device bfloat* scores, const device bfloat* xr, const device ushort* slot, device bfloat* yp, uint e, uint p0, uint own, uint n0,
             uint lane, uint sid, threadgroup ushort* open, threadgroup atomic_uint* tally) {
-          constexpr int MT = 16, NT = 64; constexpr uint C = 16u;
+          constexpr int NT = 64; constexpr uint C = uint(MT);
           const uint row0 = e * 2048u + n0;
           tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> L(const_cast<device bfloat*>(rounded) + p0 * 512u, dextents<int32_t, 2>(512, MT));
           tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> Y((device uchar*)const_cast<device uint*>(w_r + row0 * 64u), dextents<int32_t, 2>(512, NT));
@@ -208,10 +214,10 @@ enum Qwen4ExpAccelTail {
               op.run(ls, ys, il);
             _Pragma("clang loop unroll(full)")
             for (uint16_t c = 0; c < C / VEC; ++c) {
-              const uint r = (row0 + ni[c]) * 8u + uint(g);
-              Bits pr, info;
-            _Pragma("clang loop unroll(full)")
-            for (uint16_t j = 0; j < VEC; ++j) { pr[j] = sb_r[r + j * 8u]; info[j] = code[r + j * 8u]; }
+              const uint nb = n0 + ni[c];
+              const uint base = ((e * 64u + (nb >> 5u)) * 8u + uint(g)) * 64u + (nb & 31u);
+              const Bits pr = *(const device Bits*)(code + base);
+              const Bits info = *(const device Bits*)(code + base + 32u);
             const Real sv = as_type<Real>(pr << 16u), bv = as_type<Real>(pr & 0xffff0000u);
               const uint4 gx = ((const device uint4*)grp)[(p0 + mi[c]) * 8u + uint(g)];
               Real pv;
@@ -240,7 +246,7 @@ enum Qwen4ExpAccelTail {
             *(device Word*)(yp + uint(slot[r]) * 2048u + n0 + n) = Word(Real(a) * float(scores[slot[r]]));
             _Pragma("clang loop unroll(full)")
             for (uint i = 0; i < uint(VEC); ++i)
-              if (!same[i]) open[atomic_fetch_add_explicit(tally, 1u, memory_order_relaxed) & 1023u] = ushort(r * uint(NT) + n + i);
+              if (!same[i]) open[atomic_fetch_add_explicit(tally, 1u, memory_order_relaxed) & uint(MT * NT - 1)] = ushort(r * uint(NT) + n + i);
           }
           threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);   // yp: an open value is written again below, by another thread
           // Four open values at a time, in the packets' order: fours, the fours of a lane, scale and bias, 32 lanes.
@@ -295,13 +301,17 @@ enum Qwen4ExpAccelTail {
         const float z = s == 0.0f ? 0.0f : b / s, own = float(s2), cross = 2.0f * z * float(s1), flat = 64.0f * z * z;
         const float both = max(own + cross + flat, 0.0f) + 0x1p-18f * (own + abs(cross) + flat);
         const float n1 = ceil(sqrt(own) * (2.0f + 0x1p-10f)), n2 = ceil(sqrt(both) * (2.0f + 0x1p-10f));
-        code[row * 8u + g] = inside && n1 < 256.0f && n2 < 256.0f ? (s1 | (uint(n1) << 10u) | (uint(n2) << 18u)) : 0xffffffffu;
+        const uint word = inside && n1 < 256.0f && n2 < 256.0f ? (s1 | (uint(n1) << 10u) | (uint(n2) << 18u)) : 0xffffffffu;
+        const uint n = thread_position_in_grid.y, e = thread_position_in_grid.z;
+        const uint base = ((e * 64u + (n >> 5u)) * 8u + g) * 64u + (n & 31u);
+        code[base] = sb_r[row * 8u + g];
+        code[base + 32u] = word;
         """
     private static func table(_ bank: [MLXArray]) -> [MLXArray] {
         MLXFast.metalKernel(
-            name: "qwen4_accel_tail_table", inputNames: ["w_r", "sb_r"], outputNames: ["code"],
+            name: "qwen4_accel_tail_table_packed", inputNames: ["w_r", "sb_r"], outputNames: ["code"],
             source: tableSource, header: "using namespace metal;\n", ensureRowContiguous: true
-        )(bank, grid: (8, 2048, 256), threadGroup: (8, 32, 1), outputShapes: [[256, 2048, 8]], outputDTypes: [.uint32])
+        )(bank, grid: (8, 2048, 256), threadGroup: (8, 32, 1), outputShapes: [[256, 64, 8, 2, 32]], outputDTypes: [.uint32])
     }
 
     static let rowsSource = """
@@ -384,7 +394,12 @@ enum Qwen4ExpAccelTail {
         // The routed down projection: the packets of the experts with few slots, then the tiles of the busy ones, in one list of work items.
         // A packet has 16 items of 128 outputs (64 for each SIMD group), a tile of 16 rows 32 items of 64 outputs; a tile of 32 rows is two of 16.
         const uint lane = thread_index_in_simdgroup, sid = simdgroup_index_in_threadgroup;
-        const uint P = count2[0] * 16u, wide = 2u * tile_count[0], ALL = P + (wide + tile_count[1]) * 32u;
+        const uint P = count2[0] * 16u;
+        #if MT32
+        const uint wide = tile_count[0], ALL = P + (wide + tile_count[1]) * 32u;
+        #else
+        const uint wide = 2u * tile_count[0], ALL = P + (wide + tile_count[1]) * 32u;
+        #endif
         // One threadgroup an item. 4 (8 W + 768) threadgroups cover every route: 256 experts of up to R - 1 <= 15 slots beside the tiles make at most
         // (8 W + 3 * 256) / 4 packets, and a tile has no more items than the packets of its rows.
         const uint at = threadgroup_position_in_grid.x;
@@ -418,12 +433,26 @@ enum Qwen4ExpAccelTail {
           }
           return;
         }
-        const uint tile = (at - P) >> 5u, part = (at - P) & 31u, skip = tile < wide ? 16u * (tile & 1u) : 0u;
+        const uint tile = (at - P) >> 5u, part = (at - P) & 31u;
+        #if MT32
+        threadgroup ushort open[2048]; threadgroup atomic_uint tally;
+        if (tile < wide) {
+          const uint2 d = ((const device uint2*)tiles32)[tile];
+          tail_tile<VEC, 32>(rounded, (const device float4*)grp, w_r, sb_r, code, scores, xr, (const device ushort*)slots + 4u * (d.x >> 8u), yp,
+            d.x & 255u, d.y & 0xffffu, d.y >> 16u, part * 64u, lane, sid, open, &tally);
+        } else {
+          const uint2 d = ((const device uint2*)tiles16)[tile - wide];
+          tail_tile<VEC, 16>(rounded, (const device float4*)grp, w_r, sb_r, code, scores, xr, (const device ushort*)slots + 4u * (d.x >> 8u), yp,
+            d.x & 255u, d.y & 0xffffu, d.y >> 16u, part * 64u, lane, sid, open, &tally);
+        }
+        #else
+        const uint skip = tile < wide ? 16u * (tile & 1u) : 0u;
         threadgroup ushort open[1024]; threadgroup atomic_uint tally;
         const device uint2* list = (const device uint2*)(tile < wide ? tiles32 : tiles16);
         const uint2 d = list[tile < wide ? tile >> 1u : tile - wide];           // expert | its first packet << 8, first place | rows << 16
-        tail_tile<VEC>(rounded, (const device float4*)grp, w_r, sb_r, code, scores, xr, (const device ushort*)slots + 4u * (d.x >> 8u) + skip, yp,
+        tail_tile<VEC, 16>(rounded, (const device float4*)grp, w_r, sb_r, code, scores, xr, (const device ushort*)slots + 4u * (d.x >> 8u) + skip, yp,
           d.x & 255u, (d.y & 0xffffu) + skip, min(16u, (d.y >> 16u) - skip), part * 64u, lane, sid, open, &tally);
+        #endif
         """
     private static let mainKernel = header.map {
         MLXFast.metalKernel(
@@ -432,6 +461,15 @@ enum Qwen4ExpAccelTail {
                 "rounded", "grp", "w_r", "sb_r", "code", "scores", "xr", "slots", "jobs2", "slots2", "count2",
                 "tiles32", "tiles16", "tile_count",
             ],
-            outputNames: ["yp"], source: mainSource, header: $0, ensureRowContiguous: true)
+            outputNames: ["yp"], source: mainSource, header: $0 + "\n#define MT32 0\n", ensureRowContiguous: true)
+    }
+    private static let mainKernel32 = header.map {
+        MLXFast.metalKernel(
+            name: "qwen4_accel_tail_main_mt32",
+            inputNames: [
+                "rounded", "grp", "w_r", "sb_r", "code", "scores", "xr", "slots", "jobs2", "slots2", "count2",
+                "tiles32", "tiles16", "tile_count",
+            ],
+            outputNames: ["yp"], source: mainSource, header: $0 + "\n#define MT32 1\n", ensureRowContiguous: true)
     }
 }
