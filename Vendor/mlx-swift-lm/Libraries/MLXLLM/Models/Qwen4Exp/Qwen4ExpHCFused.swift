@@ -4928,8 +4928,8 @@ if ((lane&1u)==0u) mixed[row*2048u+col]=(peer.y+(peer.x+(b+a)))*T(0.25f);
 		inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv"],
 		outputNames: ["hidden", "normed", "norm_sums"],
 		source: normSource, header: sumsDefine, ensureRowContiguous: true)
-	/// `DARKBLOOM_QWEN4_HC_NORMDOWN_FUSED=0`: keep the separate wide norm and down launches.
-	static let fusedNormDownEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_NORMDOWN_FUSED")
+	/// `DARKBLOOM_QWEN4_HC_NORMDOWN_FUSED=1`: one launch for the wide norm and down may race. Off: where it wins, the mixer front behind it is skipped.
+	static let fusedNormDownEnabled = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_NORMDOWN_FUSED"] == "1"
 
 	/// One launch for the wide mixer's norm and down projection: the normed
 	/// streams stay in threadgroup memory for the projection, and the norm
@@ -6133,7 +6133,8 @@ else {
 					}
 				}
 				if let times = chainedTimes(arms.map(\.set), mixers: cold, inputs: mk(w, 2, 0x5748_5000)) {
-					let given = Qwen4ExpAccelUp.togetherForced ? arms.firstIndex { $0.set.tiles?.tile.several == true } : nil
+					let given = Qwen4ExpAccelUp.togetherForced ? arms.firstIndex { $0.set.tiles?.tile.several == true }
+						: Qwen4ExpAccelUp.pinned(w, among: arms.map { $0.set.tiles?.tile ?? .small })
 					var serves = given ?? 0
 					for i in times.indices.sorted(by: { times[$0] < times[$1] }) where given == nil && times[i] < 0.99 * times[0] {
 						if let tiles = arms[i].set.tiles, proof(tiles) == nil { serves = i; break }
@@ -6170,7 +6171,7 @@ else {
 					else { continue }
 					var set = host
 					set.down = down
-					if picked.set.down == nil && exact(set) == nil { continue }
+					if exact(set) == nil { report.append("\(name)+up_tiles mismatch"); continue }
 					arms.append((name: name + "+up_tiles", set: set))
 				}
 				// The rescheduled small-tile downs race here as well, each checked whole on the set that serves now.
@@ -6333,7 +6334,8 @@ else {
 				}
 				if streams.count == cold.count, let times = chainedTimes(sets, mixers: cold, inputs: streams) {
 					var name = present.name, faults = [String]()
-					for i in times.indices.sorted(by: { times[$0] < times[$1] }) {
+					let given = Qwen4ExpAccelUp.pinned(w, among: upForms.map(\.tile))
+					for i in given.map({ [$0] }) ?? times.indices.sorted(by: { times[$0] < times[$1] }) {
 						let form = upForms[i]
 						if form.tile == present { break }
 						if let fault = upProof?(form) ?? (exact(sets[i]) == nil ? "the whole mixer differs" : nil) {

@@ -80,6 +80,13 @@ enum Qwen4ExpAccelUp {
 		return ((w == 104 ? [(4, 1)] : []) + [(2, 2), (4, 2), (2, 4)]).map { Tile(rows: 16, columns: 32, groups: 1, together: $0.0, beside: $0.1) }
 	}
 
+	/// At 128 rows the four small tiles serve once they passed the checks, whichever form the short races put first: those lie within 1 % of each
+	/// other. `DARKBLOOM_QWEN4_HC_UP_PIN_128=0`: the fastest of the races, as at the other widths.
+	static func pinned(_ w: Int, among tiles: [Tile]) -> Int? {
+		guard w == 128, !togetherForced, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_PIN_128") else { return nil }
+		return tiles.firstIndex(of: Tile(rows: 16, columns: 32, groups: 1, together: 4))
+	}
+
 	static func say(_ text: String) {
 		FileHandle.standardError.write(Data("[qwen4-accel-up] \(k)x\(n) \(text)\n".utf8))
 	}

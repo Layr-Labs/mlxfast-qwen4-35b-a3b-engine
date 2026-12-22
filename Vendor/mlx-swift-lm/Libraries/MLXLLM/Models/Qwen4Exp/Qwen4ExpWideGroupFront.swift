@@ -805,6 +805,17 @@ const float sc = coeff.x, bi = coeff.y;
 		let cut = (depends(input: route[0], dependencies: [tail.place]), route[1], route[2])
 		var frags = cut.0, ready = [MLXArray](), shared = [MLXArray]()
 		let first = sharedPlace(rows: l.rows) == .first
+		// Or `tiles` first and then the product, both behind that barrier (`Qwen4ExpSettledGateUp.last`).
+		if first, let settled = matrix.settled, settled.last {
+			var started: MLXArray?
+			let product = settled.apply(after([cut.0, scaled[0]]), a, bound: matrix.settledBound, behind: { rows in
+				started = replay.front(scaled, bank, frags: depends(input: cut.0, dependencies: [rows]), list: cut.1, count: cut.2)
+				return started
+			})
+			guard let output = product, let yr = started else { return nil }
+			Qwen4ExpServedLog.note(.front, replay.settled ? "replay, one launch, settled" : "replay, one launch", (2048, 1024, l.rows))
+			return ([output[0], output[1], depends(input: yr, dependencies: [output[0]]), rs[0], rs[1]], tail.all, tail)
+		}
 		if first {
 			if let settled = matrix.settled {
 				// Its rows are packed beside the route; the product reads them, so it is behind the same barrier as below.

@@ -2859,6 +2859,7 @@ prepareI8(served, rows: rows, sources: sources, probes8: probes8, limit: limit, 
 }
 }
 prepareI4(out, sources: sources, probes8: probes8, limit: limit)
+prepareColumns(out, sources: sources, probes8: probes8, limit: limit)
 i8Lock.withLock { if i8Screens.isEmpty { i8Tables = nil } }
 }
 return out
@@ -3579,10 +3580,12 @@ let limits: MLXFast.MLXFastKernel.Launch?
 let tail: Wide
 /// Opens parts, then tiles, then scores them.
 let rescue: MLXFast.MLXFastKernel.Launch
+/// The order of the columns, where the tables hold another than the head's own.
+var order: [MLXArray] = []
 /// Tokens, flags and the merged state, as `Wide.run`; empty when a launch did not return all its outputs.
 func run(_ mixed: MLXArray, _ sources: [MLXArray], seedTokens: MLXArray?) -> [MLXArray] {
 guard tables.count == 5, sources.count == 3 else { return [] }
-let p = terms([mixed])  // terms, codes, meta, block scales, what the codes and the lane sums leave out
+let p = terms([mixed] + order)  // terms, codes, meta, block scales, what the codes and the lane sums leave out
 guard p.count == 5 else { return [] }
 let r: [MLXArray]  // largest values, seed tiles, part limits
 if let limits {
@@ -3612,6 +3615,20 @@ private static func i8Reset() { i8Lock.withLock { i8Screens = [:]; i8Tables = ni
 private static func i8Drop(_ width: Int) {
 i8Lock.withLock { if i8Screens.removeValue(forKey: width) != nil, i8Screens.isEmpty { i8Tables = nil } }
 }
+/// Whether a scan writes every entry: one launch into outputs filled beforehand with a value it does not write. A layout of the matrix unit other
+/// than the expected one might leave an entry out, and a round would read there what the buffer held before. That value coming out by itself
+/// would only turn the form away. The first output goes by tiles, of which those from `limit` on stay empty; any others go by parts.
+private static func writesAll(_ scan: MLXFast.MLXFastKernel.Launch, _ inputs: [MLXArray], limit: Int) throws -> Bool {
+let out = scan(inputs)
+guard let first = out.first else { return false }
+let read = [first[0..., 0 ..< ((limit + 3) / 4), 0...]] + out.dropFirst()
+let hits = read.map { all($0 .!= MLXArray(unwritten).asType($0.dtype)) }
+try checkedEval(hits)
+let whole = hits.allSatisfy { $0.item(Bool.self) }
+if !whole { Qwen4ExpWideWindows.report("plane head scan of \(first.dim(0) * 8)", "left entries unwritten, off") }
+return whole
+}
+private static let unwritten: Float = 30_000
 private static let i8PackKernel = MLXFast.metalKernel(
 name: "qwen4_plane_head_i8_pack", inputNames: ["w", "scales", "biases"],
 outputNames: ["w8", "tile_alpha", "rb", "cn"], source: """
@@ -3681,7 +3698,7 @@ caps[part * 16u + j] = most;
 ensureRowContiguous: true)
 /// The FP4 screen's terms, with the window as INT8 codes in place of its FP16 copy. nil when that text has changed.
 /// `eps` holds, for each block, what the codes leave out plus the rounding of the head's bf16 lane sums (`lsum` against the FP32 sum).
-private static let i8TermsKernel: MLXFast.MLXFastKernel? = Qwen4ExpWideWindows.edited(termsPair8NAXSource, [
+private static let i8TermsSource: String? = Qwen4ExpWideWindows.edited(termsPair8NAXSource, [
 ("const device T* xsrc = (t < 4u) ? a : b;", "const device T* xsrc = x;"),
 ("const uint tl = t & 3u;", "const uint tl = t;"),
 ("size += 12.0f * metal::sqrt(lost[k]);", ""),  // here `eps` pays for it, against the biases' own norm
@@ -3689,7 +3706,8 @@ private static let i8TermsKernel: MLXFast.MLXFastKernel? = Qwen4ExpWideWindows.e
 ("const device float4* cs4 = (const device float4*)(col_s + block * 256u + lane * 8u);", ""),
 ("hx[2u * lane] = half4((va * inv) * cs4[0]);", ""),
 ("hx[2u * lane + 1u] = half4((vb * inv) * cs4[1]);", i8Codes),
-]).map {
+])
+private static let i8TermsKernel: MLXFast.MLXFastKernel? = i8TermsSource.map {
 MLXFast.metalKernel(
 name: "qwen4_plane_terms_i8", inputNames: ["x"], outputNames: ["terms", "scan_x", "meta", "sx", "eps"],
 source: $0, header: headerV3, ensureRowContiguous: true)
@@ -3901,7 +3919,7 @@ if (tid < uint(WD)) {
 }
 """
 /// The paired rescue behind the INT8 scan, one group per eight positions and 32 parts. nil when the shipped text has changed.
-private static let i8RescueKernel: MLXFast.MLXFastKernel? = Qwen4ExpWideWindows.edited(widePairRescueBody, [
+private static let i8RescueSource: String? = Qwen4ExpWideWindows.edited(widePairRescueBody, [
 ("""
 const uint first = threadgroup_position_in_grid.z * 32u;
 uint wanted = 0u;
@@ -3952,9 +3970,11 @@ uint hits = simd_or(wanted != 0u ? 1u << lane : 0u);
 if (hits == 0u) continue;
 """),
 ("uint k2_rank = 0u;\nwhile (hits != 0u) {", "while (hits != 0u) {"),
-]).map {
+])
+private static let i8RescueKernel = i8RescueSource.map { i8Rescue("qwen4_plane_rescue_i8_parts", $0) }
+private static func i8Rescue(_ name: String, _ body: String) -> MLXFast.MLXFastKernel {
 MLXFast.metalKernel(
-name: "qwen4_plane_rescue_i8_parts",
+name: name,
 inputNames: ["all_terms", "raw", "plim", "bars", "meta", "eps", "rb", "cn", "w", "scales", "biases"],
 outputNames: ["states"], source: """
 const uint plane = threadgroup_position_in_grid.y;
@@ -3964,7 +3984,7 @@ auto parts = plim + plane * 8u * uint(PC);
 auto seeds = bars + plane * 8u;
 auto state = states + plane * 41u;
 
-""" + $0 + "\n}", header: headerV3 + widePairRescueHeader + "\n", ensureRowContiguous: true, atomicOutputs: true)
+""" + body + "\n}", header: headerV3 + widePairRescueHeader + "\n", ensureRowContiguous: true, atomicOutputs: true)
 }
 /// Whole windows of `rows` positions from the 8-row probes.
 private static func i8Windows(_ probes8: [MLXArray], rows: Int) -> [MLXArray] {
@@ -4020,14 +4040,17 @@ let i8Rescue = i8RescueKernel.prepare(
     grid: (32, 4 * (rows / 8), (pc + 31) / 32), threadGroup: (32, 4, 1),
     outputShapes: [[rows / 8, 41]], outputDTypes: [.uint32], initValue: 0)
 let shapes = [[rows / 8, limTiles, 8], [rows / 8, pc, 8], [rows / 8, pc, 8]], types: [DType] = [.float16, .uint32, .uint16]
+func makeScan(sg: Int, tiles: MLXFast.MLXFastKernel?, fill: Float? = nil) -> MLXFast.MLXFastKernel.Launch {
+    (tiles ?? (rows > 32 && sg == 4 ? i8ScanUnrolledKernel : i8ScanKernel)).prepare(
+        template: [("LIMIT", limit), ("N_ROWS", Self.n), ("WD", rows), ("LT", limTiles)] + (tiles == nil ? [("PC", pc)] : []) + [("SG", sg)],
+        grid: (32 * sg, 1, pc), threadGroup: (32 * sg, 1, 1),
+        outputShapes: tiles == nil ? shapes : [shapes[0]], outputDTypes: tiles == nil ? types : [types[0]], initValue: fill)
+}
 func makeScreen(sg: Int, tiles: MLXFast.MLXFastKernel? = nil) -> WideI8 {
     WideI8(
         tables: tables,
         terms: i8Terms,
-        scan: (tiles ?? (rows > 32 && sg == 4 ? i8ScanUnrolledKernel : i8ScanKernel)).prepare(
-            template: [("LIMIT", limit), ("N_ROWS", Self.n), ("WD", rows), ("LT", limTiles)] + (tiles == nil ? [("PC", pc)] : []) + [("SG", sg)],
-            grid: (32 * sg, 1, pc), threadGroup: (32 * sg, 1, 1),
-            outputShapes: tiles == nil ? shapes : [shapes[0]], outputDTypes: tiles == nil ? types : [types[0]]),
+        scan: makeScan(sg: sg, tiles: tiles),
         limits: tiles == nil ? nil : i8LimitsKernel.prepare(
             template: [("LIMIT", limit), ("LT", limTiles), ("PC", pc)],
             grid: (pc, rows / 8, 1), threadGroup: (128, 1, 1),
@@ -4037,15 +4060,19 @@ func makeScreen(sg: Int, tiles: MLXFast.MLXFastKernel? = nil) -> WideI8 {
 }
 let inputs = i8Windows(probes8, rows: rows)
 let candidateSGs = rows <= 32 ? [4, 8] : (i8FourEnabled && rows == 128 ? [8, 4] : [8])
-var candidates = candidateSGs.map { (name: "sg\($0)", screen: makeScreen(sg: $0)) }
+var candidates = candidateSGs.map { (name: "sg\($0)", screen: makeScreen(sg: $0), filled: makeScan(sg: $0, tiles: nil, fill: unwritten)) }
 if i8TilesEnabled {
-    if let kernel = i8TilesKernel { candidates.append(("tiles8", makeScreen(sg: 8, tiles: kernel))) }
-    if rows != 104, let kernel = i8TilesUnrolledKernel { candidates.append(("tiles8 unrolled", makeScreen(sg: 8, tiles: kernel))) }
+    if let kernel = i8TilesKernel { candidates.append(("tiles8", makeScreen(sg: 8, tiles: kernel), makeScan(sg: 8, tiles: kernel, fill: unwritten))) }
+    if rows != 104, let kernel = i8TilesUnrolledKernel { candidates.append(("tiles8 unrolled", makeScreen(sg: 8, tiles: kernel), makeScan(sg: 8, tiles: kernel, fill: unwritten))) }
 }
 var exactScreens = [(name: String, screen: WideI8)]()
 if !inputs.isEmpty {
-    for (name, candidate) in candidates {
+    for (name, candidate, filled) in candidates {
         let ok = (try? withError { error -> Bool in
+            let p = candidate.terms([inputs[0]])
+            guard p.count == 5, try writesAll(
+                filled, candidate.limits == nil ? [p[1], p[2], tables[0], tables[1], tables[4], p[3], p[4]] : [p[1], tables[0], tables[1], p[3]],
+                limit: limit) else { return false }
             for x in inputs {
                 guard let a = wide.screen(x, launch: wide.runScan) else { return false }
                 let ra = wide.run(a, sources, seedTokens: nil), rb = candidate.run(x, sources, seedTokens: nil)
@@ -4276,7 +4303,7 @@ name: "qwen4_plane_head_scan_wide_i4", inputNames: ["scan_x", "meta", "w_i4", "a
 outputNames: ["limits", "part_best"], source: $0, header: headerPair8NAX, ensureRowContiguous: true)
 }
 /// The paired rescue, its pairs of positions dealt out over 16 SIMD groups. nil when that text has changed.
-private static let i4RescueKernel: MLXFast.MLXFastKernel? = Qwen4ExpWideWindows.edited(widePairRescueBody, [
+private static let i4RescuePairs: [(String, String)] = [
 ("  if ((k2_rank++ & (TC == 8 ? 3u : 1u)) != k2_sg) continue;\n", ""),
 ("  while (mask != 0u) {\n", """
   while (mask != 0u) {
@@ -4287,7 +4314,8 @@ private static let i4RescueKernel: MLXFast.MLXFastKernel? = Qwen4ExpWideWindows.
     }
 
 """),
-]).map {
+]
+private static let i4RescueKernel: MLXFast.MLXFastKernel? = Qwen4ExpWideWindows.edited(widePairRescueBody, i4RescuePairs).map {
 MLXFast.metalKernel(
 name: "qwen4_plane_rescue_pairs_16", inputNames: ["all_terms", "bounds", "bars", "w", "scales", "biases"],
 outputNames: ["states"], source: """
@@ -4338,16 +4366,19 @@ private static func installI4(
 guard let i8TermsKernel, let i4ScanKernel, let i4RescueKernel else { return }
 let label = "plane head wide \(rows) i4"
 let pc = (limit + 63) / 64, limTiles = max(Self.tiles, pc * 16), planes = rows / 8, sg = 2
+let scan = { (fill: Float?) in
+    i4ScanKernel.prepare(
+        template: [("LIMIT", limit), ("N_ROWS", Self.n), ("WD", rows), ("LT", limTiles), ("PC", pc), ("SG", sg)],
+        grid: (32 * sg, 1, pc), threadGroup: (32 * sg, 1, 1),
+        outputShapes: [[planes, limTiles, 8], [planes, pc, 8]], outputDTypes: [.uint16, .uint32], initValue: fill)
+}
 let screen = WideI4(
     rows: rows, tables: tables,
     terms: i8TermsKernel.prepare(
         template: [("T", DType.bfloat16)], grid: (256, rows, 1), threadGroup: (256, 1, 1),
         outputShapes: [[rows, 8, 288], [rows, 2048], [rows, 16], [rows, 8], [rows, 8]],
         outputDTypes: [.float32, .int8, .float32, .float32, .float32]),
-    scan: i4ScanKernel.prepare(
-        template: [("LIMIT", limit), ("N_ROWS", Self.n), ("WD", rows), ("LT", limTiles), ("PC", pc), ("SG", sg)],
-        grid: (32 * sg, 1, pc), threadGroup: (32 * sg, 1, 1),
-        outputShapes: [[planes, limTiles, 8], [planes, pc, 8]], outputDTypes: [.uint16, .uint32]),
+    scan: scan(nil),
     seeds: wideSeedsRescueLaunches(rows: rows, limit: limit, pc: pc, limTiles: limTiles, grouped: true).seeds,
     rescue: i4RescueKernel.prepare(
         template: [("T", DType.bfloat16), ("TC", 8), ("LIMIT", limit), ("LT", limTiles)],
@@ -4361,6 +4392,8 @@ let out = i8.map { $0.run(x, sources, seedTokens: nil) }
 return out.count == 3 ? [out[0], out[1]] : []
 }
 let exact = !inputs.isEmpty && ((try? withError { error -> Bool in
+let p = screen.terms([inputs[0]])
+guard p.count == 5, try writesAll(scan(unwritten), [p[1], p[2]] + tables + [p[3], p[4]], limit: limit) else { return false }
 for x in inputs {
 guard let a = wide.screen(x, launch: wide.runScan) else { return false }
 let want = wide.run(a, sources, seedTokens: nil), got = screen.run(x, sources, seedTokens: nil)
@@ -4388,5 +4421,210 @@ i8Lock.withLock { i4Screens[rows] = screen }
 i8Drop(rows)
 }
 Qwen4ExpWideWindows.report(label, faster ? "bit-exact, used" : "bit-exact, slower, off")
+}
+}
+
+// MARK: The INT8 screen of 104 and 128 positions without 256 of the head's columns
+// `DARKBLOOM_QWEN4_HEAD_SCREEN_COLUMNS=0`: off. In some columns the decoded rows hold little, and so does the head. The scan leaves 256 of them
+// out, seven blocks of products for eight (-64 MB), and the limits pay for them:
+//   score = sum over the blocks of (codes x codes) + (what x's codes leave out) . A + x . (what A leaves out) + (rounding of the lane sums) . bias,
+// where A, the coded head, is zero in the eighth block: what it leaves out there is the head itself, charged with |x| |W| over those columns.
+// The blocks are formed after the columns are put in order. Cauchy-Schwarz holds for any grouping, and the shares charged for the head's own FP32
+// sums bound each term by itself, so they hold for any grouping too. The lane sums keep their places; their rounding over the whole window row
+// takes the eighth block's place in `eps`, beside the norm of all biases of a head row in `cn`.
+// Left out are the 256 columns with the smallest product of the two sums in that charge, of the decoded rows' squares and of the head's own around
+// its mean row, over rows decoded from ordinary texts. Another choice would cost time, never a token.
+// More tiles stay open than behind eight blocks, so sixteen SIMD groups share their pairs of positions. Installed only where tokens and flags equal
+// the FP4 screen's on every probe and where `Qwen4ExpKernelChoice` has it: at 128 rows.
+extension Qwen4ExpPlaneHead {
+static let columnsEnabled = i8Enabled && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HEAD_SCREEN_COLUMNS")
+/// The columns left out: a bit a column, the lowest bit of each digit first.
+private static let columnsLeftOut = "00200002004000024290800000000120800c05390c000000000420000001980004022001000010004180020100000000000420011100000208400424148c0400"
+    + "02100044100005020000800000c021020592100404800000080000000102118211010240841802868520000a08200000ca000200619201020004000800800020"
+    + "0000010c000040220c2014004810000000028060080a018800004000890400804800400100030000888940100000201810212009000088008004802800000000"
+    + "000204002000021110019000020a020010a80400801904410000c0030018e428402002000a40a500a00018100001404a830808840020020210002a0100004000"
+private static let columnOrder: [UInt16] = {
+let left = columnsLeftOut.enumerated().flatMap { i, digit in
+(0 ..< 4).filter { ((digit.hexDigitValue ?? 0) >> $0) & 1 == 1 }.map { UInt16(4 * i + $0) }
+}
+let out = Set(left)
+return (0 ..< 2048).map { UInt16($0) }.filter { !out.contains($0) } + left
+}()
+/// As `i8PackKernel`, over the columns in order: codes for seven blocks, 1,792 bytes a row. `rb` of the eighth block is the norm of the
+/// head's row there, `cn` of the eighth the norm of the row's biases, each counted for its eight lane sums.
+private static let columnsPackKernel = MLXFast.metalKernel(
+name: "qwen4_plane_head_i8_pack_columns", inputNames: ["w", "scales", "biases", "cols"],
+outputNames: ["w8", "tile_alpha", "rb", "cn"], source: """
+const uint lane = thread_position_in_threadgroup.x;
+const uint block = thread_position_in_threadgroup.y & 7u, sub = thread_position_in_threadgroup.y >> 3u;  // 32 SIMD groups: 4 rows x 8 blocks
+const uint tile = threadgroup_position_in_grid.z, row = tile * 4u + sub;
+threadgroup float tg_m[32], tg_r[32], tg_c[32];
+const device ushort* src = (const device ushort*)w + row * 768u;
+float wx[8];
+float lmax = 0.0f, size = 0.0f;
+for (uint i = 0; i < 8; ++i) {
+  const uint c = cols[block * 256u + lane * 8u + i], at = (c >> 3u) * 3u, idx = row * 32u + (c >> 6u);
+  const ulong bits = ulong(src[at]) | (ulong(src[at + 1u]) << 16) | (ulong(src[at + 2u]) << 32);
+  const float s_raw = float(scales[idx]), b_raw = float(biases[idx]), a2 = 63.0f * metal::abs(s_raw) + metal::abs(b_raw);
+  wx[i] = float(uint(bits >> (6u * (c & 7u))) & 63u) * s_raw + b_raw;
+  size += a2 * a2;
+  lmax = metal::max(lmax, metal::abs(wx[i]));
+}
+lmax = simd_max(lmax);
+if (lane == 0u) tg_m[sub * 8u + block] = block < 7u ? lmax : 0.0f;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+float am = tg_m[0];
+for (uint k = 1; k < 32; ++k) am = metal::max(am, tg_m[k]);
+const float alpha = am > 0.0f ? am / 127.0f : 1.0f;
+float rest = 0.0f, coded = 0.0f;
+uint2 word = uint2(0u);
+for (uint i = 0; i < 8; ++i) {
+  const float c = block < 7u ? metal::clamp(metal::rint(wx[i] / alpha), -127.0f, 127.0f) : 0.0f, ap = alpha * c, d = wx[i] - ap;
+  rest += d * d;
+  coded += ap * ap;
+  word[i >> 2u] |= (uint(int(c)) & 0xffu) << (8u * (i & 3u));
+}
+if (block < 7u) *(device uint2*)(w8 + row * 1792u + block * 256u + lane * 8u) = word;
+if (lane == 0u && block == 0u && sub == 0u) tile_alpha[tile] = alpha;
+const float own = float(biases[row * 32u + lane]);
+rest = metal::sqrt(simd_sum(rest));
+coded = metal::sqrt(simd_sum(coded));
+size = metal::sqrt(simd_sum(size));
+const float bias = metal::sqrt(simd_sum(8.0f * own * own));
+if (lane == 0u) {
+  tg_r[sub * 8u + block] = (rest + (coded + rest) * (0x1p-10f + 0x1p-19f) + size * 0x1p-12f) * (1.0f + 0x1p-9f);
+  tg_c[sub * 8u + block] = (block < 7u ? coded : bias) * (1.0f + 0x1p-9f);
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (lane == 0u && sub == 0u) {
+  float r = tg_r[block], c = tg_c[block];
+  for (uint k = 1; k < 4; ++k) { r = metal::max(r, tg_r[k * 8u + block]); c = metal::max(c, tg_c[k * 8u + block]); }
+  rb[tile * 8u + block] = plane_half_up(r);
+  cn[tile * 8u + block] = plane_half_up(c);
+}
+""",
+header: headerV3, ensureRowContiguous: true)
+/// The INT8 screen's terms with codes and block norms over the columns in order. The seeds' and the rescue's terms stay in the head's own order.
+private static let columnsTermsKernel: MLXFast.MLXFastKernel? = i8TermsSource.flatMap {
+Qwen4ExpWideWindows.edited($0, [
+("const float part = simd_sum(dot(va, va) + dot(vb, vb));", """
+const device ushort* at = cols + block * 256u + lane * 8u;
+const device T* xr = x + t * 2048u;
+const float4 oa = float4(xr[at[0]], xr[at[1]], xr[at[2]], xr[at[3]]), ob = float4(xr[at[4]], xr[at[5]], xr[at[6]], xr[at[7]]);
+const float part = simd_sum(dot(oa, oa) + dot(ob, ob));
+"""),
+("const float4 a0=va*inv, a1=vb*inv;", "const float4 a0=oa*inv, a1=ob*inv;"),
+("const float ld=(lsum-((va.x+va.y+va.z+va.w)+(vb.x+vb.y+vb.z+vb.w)))*inv;\n", ""),
+(", ld2=simd_sum(ld*ld);", ";"),
+(" eps[8u*t+block]=(sqrt(err2)+sqrt(ld2))*(1.f+0x1p-9f)+1.e-7f;", """
+ float ld2=lost[0];
+ for (uint k=1;k<8;++k) ld2+=lost[k];
+ eps[8u*t+block]=(block<7u ? sqrt(err2) : sqrt(ld2)*inv)*(1.f+0x1p-9f)+1.e-7f;
+"""),
+])
+}.map {
+MLXFast.metalKernel(
+name: "qwen4_plane_terms_i8_columns", inputNames: ["x", "cols"], outputNames: ["terms", "scan_x", "meta", "sx", "eps"],
+source: $0, header: headerV3, ensureRowContiguous: true)
+}
+/// The INT8 rescue with its pairs dealt out over 16 SIMD groups, as `3be1951b` (ercumentyildirim) does behind its cut.
+private static let columnsRescueKernel = i8RescueSource.flatMap { Qwen4ExpWideWindows.edited($0, i4RescuePairs) }.map { i8Rescue("qwen4_plane_rescue_i8_columns", $0) }
+private static let columnsScanKernel: MLXFast.MLXFastKernel? = {
+guard let end = i8ScanSource.range(of: "threadgroup atomic_uint tg_row[WD]"),
+let whole = readFirst(String(i8ScanSource[..<end.lowerBound]) + i8TilesEnd, codes: "w_i8", rowBytes: 2048),
+let text = Qwen4ExpWideWindows.edited(whole, [
+("typedef extents<int32_t, 2048, dynamic_extent> wext;", "typedef extents<int32_t, 1792, dynamic_extent> wext;"),
+("for (int b = 0; b < 8; ++b) {", "for (int b = 0; b < 7; ++b) {"),
+("* 2048u + uint(b) * 256u", "* 1792u + uint(b) * 256u"),
+]) else { return nil }
+return MLXFast.metalKernel(
+name: "qwen4_plane_head_tiles_wide_i8_columns", inputNames: ["scan_x", "w_i8", "alpha", "sx"], outputNames: ["raw"],
+source: text, header: headerPair8NAX + i8Keys, ensureRowContiguous: true)
+}()
+/// Windows that lean on the columns left out, whole and in part: there the limits must open what the scan cannot see.
+private static func columnsWindows(rows: Int) -> [MLXArray] {
+let out = Set(columnOrder[1792...])
+return [(Float(0), Float(8)), (1, 3)].enumerated().map { g, size in
+let scale = MLXArray((0 ..< 2048).map { out.contains(UInt16($0)) ? size.1 : size.0 })
+return (MLXRandom.normal([rows, 2048], key: MLXRandom.key(UInt64(0x504C_5200 + g))) * scale).asType(.bfloat16).reshaped([1, rows, 2048])
+}
+}
+private static func prepareColumns(_ wides: [Int: Wide], sources: [MLXArray], probes8: [MLXArray], limit: Int) {
+let widths = [128, 104].filter { wides[$0] != nil && i8Screen($0) != nil }
+guard columnsEnabled, !widths.isEmpty, sources.count == 3, columnOrder.count == 2048, Set(columnOrder).count == 2048,
+let columnsTermsKernel, let columnsScanKernel, let columnsRescueKernel else { return }
+let order = MLXArray(columnOrder)
+let tables: [MLXArray]? = (try? withError { error -> [MLXArray]? in
+guard Memory.activeMemory + Self.n * 1792 + (16 << 30)
+    < min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory)) else { return nil }
+var t = columnsPackKernel(
+sources + [order], grid: (32, 32, Self.tiles), threadGroup: (32, 32, 1),
+outputShapes: [[Self.n, 1792], [Self.tiles], [Self.tiles, 8], [Self.tiles, 8]],
+outputDTypes: [.int8, .float32, .float16, .float16])
+guard t.count == 4 else { return nil }
+t += i8PartsKernel(
+[t[2], t[3]], grid: (16, Self.tiles / 16, 1), threadGroup: (16, 1, 1),
+outputShapes: [[Self.tiles / 16, 16]], outputDTypes: [.float16])
+try error.check()
+try checkedEval(t)
+return t.count == 5 ? t : nil
+}) ?? nil
+guard let tables else { Qwen4ExpWideWindows.report("plane head wide columns", "off: memory or pack"); return }
+let pc = (limit + 63) / 64, limTiles = max(Self.tiles, pc * 16)
+for rows in widths {
+guard let wide = wides[rows], let i8 = i8Screen(rows) else { continue }
+let label = "plane head wide \(rows) i8 columns"
+let scan = { (fill: Float?) in
+    columnsScanKernel.prepare(
+        template: [("LIMIT", limit), ("N_ROWS", Self.n), ("WD", rows), ("LT", limTiles), ("SG", 8)],
+        grid: (256, 1, pc), threadGroup: (256, 1, 1),
+        outputShapes: [[rows / 8, limTiles, 8]], outputDTypes: [.float16], initValue: fill)
+}
+let screen = WideI8(
+    tables: tables,
+    terms: columnsTermsKernel.prepare(
+        template: [("T", DType.bfloat16)], grid: (256, rows, 1), threadGroup: (256, 1, 1),
+        outputShapes: [[rows, 8, 288], [rows, 2048], [rows, 16], [rows, 8], [rows, 8]],
+        outputDTypes: [.float32, .int8, .float32, .float32, .float32]),
+    scan: scan(nil),
+    limits: i8LimitsKernel.prepare(
+        template: [("LIMIT", limit), ("LT", limTiles), ("PC", pc)],
+        grid: (pc, rows / 8, 1), threadGroup: (128, 1, 1),
+        outputShapes: [[rows / 8, pc, 8], [rows / 8, pc, 8]], outputDTypes: [.uint32, .uint16]),
+    tail: i8.tail,
+    rescue: columnsRescueKernel.prepare(
+        template: [("T", DType.bfloat16), ("TC", 8), ("LIMIT", limit), ("LT", limTiles), ("PC", pc)],
+        grid: (32, 16 * (rows / 8), (pc + 31) / 32), threadGroup: (32, 16, 1),
+        outputShapes: [[rows / 8, 41]], outputDTypes: [.uint32], initValue: 0),
+    order: [order])
+let inputs = i8Windows(probes8, rows: rows)
+let exact = !inputs.isEmpty && ((try? withError { error -> Bool in
+let p = screen.terms([inputs[0], order])
+guard p.count == 5, try writesAll(scan(unwritten), [p[1], tables[0], tables[1], p[3]], limit: limit) else { return false }
+for x in inputs + columnsWindows(rows: rows) {
+guard let a = wide.screen(x, launch: wide.runScan) else { return false }
+let want = wide.run(a, sources, seedTokens: nil), got = screen.run(x, sources, seedTokens: nil)
+guard want.count == 3, got.count == 3 else { return false }
+try error.check()
+guard try Qwen4ExpWideWindows.bitEqual([want[0], want[1]], [got[0], got[1]]) else { return false }
+}
+return true
+}) ?? false)
+guard exact else { Qwen4ExpWideWindows.report(label, "MISMATCH, off"); continue }
+let timed = i4TimedWindows(rows: rows, sources: sources, limit: limit)
+let faster = (try? withError { error -> Bool in
+try checkedEval(timed)
+let r = try Qwen4ExpKernelChoice.preferAlternative("\(label) vs all", outputs: 2, trials: 12, cutoff: 0.985) { alt, i in
+let out = (alt ? screen : i8).run(timed[i % timed.count], sources, seedTokens: nil)
+return out.count == 3 ? [out[0], out[1]] : []
+}
+try error.check()
+return r
+}) ?? false
+if faster { i8Lock.withLock { i8Screens[rows] = screen } }
+Qwen4ExpWideWindows.report(label, faster ? "bit-exact, used" : "bit-exact, slower, off")
+}
+// The table with every column (+510.9 MB) stays only while a width reads it.
+i8Lock.withLock { if !i8Screens.values.contains(where: { $0.order.isEmpty }) { i8Tables = nil } }
 }
 }

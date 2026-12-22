@@ -53,6 +53,8 @@ enum Qwen4ExpWideGroupTail {
 		var pairsUnshifted: Launch? = nil
 		/// The routed projection with tiles on the matrix units; needs the front's cut.
 		var accel: Qwen4ExpAccelTail.Plan? = nil
+		/// What `accel` was before the counted allowance.
+		var uncounted: Qwen4ExpAccelTail.Plan? = nil
 	}
 
 	// Store the same two output rows for a lane next to one another.
@@ -184,6 +186,17 @@ enum Qwen4ExpWideGroupTail {
             return true
         }
     }
+	/// Where the tile serves with the counted allowance: with the short bound again. True if that changed anything.
+	static func dropCounted(rows: Int) -> Bool {
+		let dropped = lock.withLock {
+			guard selected[rows]?.accel?.counted == true, let plain = selected[rows]?.uncounted else { return false }
+			selected[rows]?.accel = plain
+			return true
+		}
+		if dropped { report(rows, "matrix units: counted allowance, dropped: the whole block differs") }
+		return dropped
+	}
+
 	/// Where the tile serves with the short bound: without it and the closing sum behind it. True if that changed anything.
 	static func dropShortBound(rows: Int) -> Bool {
 		let dropped = lock.withLock {
@@ -877,8 +890,46 @@ enum Qwen4ExpWideGroupTail {
 		guard Qwen4ExpAccelTail.enabled, let prior = served(rows: rows), prior.sharedProj != nil, prior.form == 1 else { return }
 		let all = blocks.compactMap { bankInputs($0, form: 1) }
 		guard all.count == blocks.count else { return report(rows, "matrix units: banks unavailable") }
-		if short, accelerate(all, prior, rows: rows, cut: cut, tables: &tables, short: true) { return }
+		if short, accelerate(all, prior, rows: rows, cut: cut, tables: &tables, short: true) { return count(all, prior, rows: rows, cut: cut) }
 		_ = accelerate(all, prior, rows: rows, cut: cut, tables: &tables, short: false)
+	}
+
+	/// The tile that serves now with the counted allowance, once every layer has the bits of `prior`, the packets alone: on the inputs of `accelerate`,
+	/// then on every kind of `Qwen4ExpSettledQ8.probes`, there with one slot of a row and nothing from the shared expert, so that no sum hides a value.
+	private static func count(_ all: [[MLXArray]], _ prior: Launches, rows: Int, cut: Launch) {
+		guard Qwen4ExpAccelTail.countedEnabled, let now = served(rows: rows), let plain = now.accel, plain.tables.short else { return }
+		func say(_ text: String) { report(rows, "matrix units: counted allowance, \(text)") }
+		guard Qwen4ExpAccelTail.roundsToNearest else { return say("off, the units do not round to nearest") }
+		guard let plan = Qwen4ExpAccelTail.makePlan(rows: rows, tables: plain.tables, tilesFirst: plain.tilesFirst, counted: true) else { return say("no launch") }
+		var candidate = now
+		(candidate.accel, candidate.uncounted) = (plan, plain)
+		let kinds: [(Route, Float)] = [(.uneven, 0.25), (.uneven, 4), (.same, 1), (.mixed, 0.05), (.copy, 1), (.singles, 1)]
+		let probes = Qwen4ExpSettledQ8.probes(w: 8 * rows, k: 512)
+		let wrong: String? = try? withError { fault -> String in
+			try checkedEval(probes.map(\.x))
+			for (i, bank) in all.enumerated() {
+				var equal = [MLXArray]()
+				for j in 0 ..< kinds.count + probes.count {
+					let (route, scale) = j < kinds.count ? kinds[j] : (j % 2 == 0 ? .uneven : .copy, 0.25)
+					var a = tailInputs(bank, rows: rows, route: route, seed: 0x4754_6C00 + 16 * i + j, scale: scale)
+					if j >= kinds.count {
+						let one = MLXArray((0 ..< 8 * rows).map { ($0 / 8 + i + j) % 8 == $0 % 8 ? Float(1) : 0 }, [rows, 8])
+						(a[0], a[4], a[8]) = (MLXArray.zeros(like: a[0]), probes[j - kinds.count].x.reshaped(a[4].shape), one.asType(.bfloat16))
+					}
+					guard let r = Qwen4ExpAccelFront.routed(cut, a[5]), let want = run(prior, a, packets: r.all, routed: r),
+						let got = run(candidate, a, packets: r.all, routed: r) else { return "no output" }
+					equal.append(Qwen4ExpSettledQ8.alike(want, got))
+				}
+				try checkedEval(equal)
+				try fault.check()
+				if let j = equal.firstIndex(where: { !$0.item(Bool.self) }) {
+					return "layer \(i) differs on " + (j < kinds.count ? "input \(j)" : probes[j - kinds.count].name)
+				}
+			}
+			return ""
+		}
+		if wrong == "" { lock.withLock { selected[rows] = candidate } }
+		say(wrong == "" ? "bit-exact on \(all.count) layers, serves" : wrong ?? "a launch failed")
 	}
 
 	private static func accelerate(

@@ -1,6 +1,7 @@
 // Copyright © 2026 Eigen Labs.
 //
 // The router's scores (2048 -> 256, bf16 weights) in a wide window on the GPU's matrix units, with the bits of `qwen4_router_fold`.
+// From `974daa50`, ercumentyildirim: the launch, its bound and the check at load. Changed: a score has one writer, the lane whose tile it is in.
 //
 // The matrix units add in another order. As in `Qwen4ExpSettledQ8`, the product also forms a bound D on the difference, a score is taken where
 // v - D and v + D round to the same bf16, and the others are formed again in the present order, here by the SIMD group that has them: 0.8 % of
@@ -61,7 +62,7 @@ enum Qwen4ExpSettledRouter {
     /// `gates`: all layers. After `Qwen4ExpRouterGEMV.prepareFoldedRouter`, before anything that traces the block.
     static func prepare(_ gates: [Linear]) {
         lock.withLock { sites.removeAll(); plans.removeAll() }
-        let widths = Qwen4ExpSettledQ8.widths.filter { CBv2CopiedWide.widths.contains($0) }, shape = Qwen4ExpSettledQ8.query
+        let widths = Qwen4ExpSettledQ8.widths.filter { CBv2CopiedWide.widths.contains($0) }
         guard Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_ROUTER"), !gates.isEmpty,
             !widths.isEmpty, Device.defaultDevice().deviceType == .gpu,
             gates.allSatisfy({
@@ -92,7 +93,7 @@ enum Qwen4ExpSettledRouter {
             let plan = makePlan(w)
             var note = "a launch failed"
             let won = (try? withError { fault -> Bool in
-                let kinds = Qwen4ExpSettledQ8.probes(w: w, shape)
+                let kinds = Qwen4ExpSettledQ8.probes(w: w, k: k)
                 try checkedEval(kinds.map(\.x))
                 for (i, site) in own.enumerated() {
                     var equal = [MLXArray]()
@@ -165,7 +166,7 @@ enum Qwen4ExpSettledRouter {
         #define EACH ALL for (uint c = 0; c < 4u; ++c)
         const uint lane = thread_index_in_simdgroup, p = simdgroup_index_in_threadgroup, mt = threadgroup_position_in_grid.x, nt = threadgroup_position_in_grid.y;
         constexpr uint Runs = uint(K / 32 / PARTS);
-        // The last tile ends with the last row: at 104 rows it shares eight with the tile before, and both write the same scores.
+        // The last tile ends with the last row: at 104 rows it shares eight with the tile before, which writes them.
         const uint top = min(mt * 16u, uint(W) - 16u);
         constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
         matmul2d<desc, execution_simdgroup> op;
@@ -211,7 +212,7 @@ enum Qwen4ExpSettledRouter {
           D = (D + 3.0f * fabs(v)) * (0x1p-24f * (1.0f + 0x1p-10f));
           const bool4 same = (as_type<ushort4>(bfloat4(v - D)) == as_type<ushort4>(bfloat4(v + D))) && D > 0x1p-100f && D < INFINITY;
           const uint row = top + mi[c], n0 = nt * 32u + ni[c];
-          if (row < uint(W)) {
+          if (row >= mt * 16u) {
             *(device bfloat4*)(y + row * uint(N) + n0) = bfloat4(v);
             const uint4 bit = select(uint4(1u, 2u, 4u, 8u), uint4(0u), same);
             left |= (bit.x | bit.y | bit.z | bit.w) << (4u * c);
@@ -232,7 +233,7 @@ enum Qwen4ExpSettledRouter {
             s += l.x * r.x; s += l.y * r.y; s += l.z * r.z; s += l.w * r.w;
           }
           ALL for (ushort j = 16; j > 0; j >>= 1) s += simd_shuffle_xor(s, j);
-          if (lane == 0u) y[(which >> 16u) * uint(N) + (which & 0xffffu)] = bfloat(s);
+          if (lane == first) y[(which >> 16u) * uint(N) + (which & 0xffffu)] = bfloat(s);  // the lane that wrote it above: no barrier needed
         }
         """
 }

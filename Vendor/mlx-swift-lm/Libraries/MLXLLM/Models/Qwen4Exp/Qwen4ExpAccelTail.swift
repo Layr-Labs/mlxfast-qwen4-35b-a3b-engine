@@ -32,11 +32,23 @@ enum Qwen4ExpAccelTail {
 	/// so a few more values are computed again, but the tile no longer reads the table of norms. Where this form does not serve, the one with the
 	/// table is tried. `DARKBLOOM_QWEN4_WIDE_TAIL_SHORT_BOUND=0`: only the table.
 	static let shortBound = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_TAIL_SHORT_BOUND")
-	private static func boundForm(_ short: Bool) -> String { "#define TAIL_SHORT_BOUND \(short ? 1 : 0)\n" }
+	private static func boundForm(_ short: Bool, _ counted: Bool) -> String {
+		"#define TAIL_SHORT_BOUND \(short ? 1 : 0)\n#define TAIL_COUNTED \(counted ? 1 : 0)\n"
+	}
+
+	/// On top of the short bound (from `5679e77a`, Meganpark980320, and `ed83fcf2`, ercumentyildirim): the tile takes the activations as they are, and
+	/// the allowance has only the roundings that can happen, each once. Fewer than half as many values are computed again. Serves once the matrix units
+	/// round this tile's sums to nearest and every layer has the bits of the packets. `DARKBLOOM_QWEN4_TAIL_COUNTED=0`: the short bound.
+	static let countedEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_TAIL_COUNTED")
+	static let roundsToNearest = Qwen4ExpAccelQ8.checkNearest(16, 64, 64, interleave ? 4 : 2, nibbles: true)
 
 	/// `DARKBLOOM_QWEN4_ACCEL_TAIL_OPT=0` (iwantaname21, cc4a68d3): the matrix-unit tail on two SIMD groups a threadgroup, packets
 	/// then tiles. Otherwise four SIMD groups a threadgroup, strips of packet and tile work interleaved.
 	private static let interleave = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_ACCEL_TAIL_OPT"] != "0"
+
+	/// A lane's open values go into the tile's list with one addition to the shared count (from `77d09dd8`, akki-rock05) at 128 rows as well.
+	/// `DARKBLOOM_QWEN4_TAIL_LANE_LISTS=0`: at 104 rows alone.
+	private static let laneLists = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_TAIL_LANE_LISTS")
 
 	// MARK: Tables
 
@@ -145,6 +157,7 @@ for (uint16_t i = 0; i < 32 / TAIL_PROBE_SG; ++i) {
 		let rows: Int
 		let prep, main: Launch
 		let tables: Tables
+		let tilesFirst: Bool, counted: Bool
 
         /// `beside`: what else to launch with the rows pass, behind the given output of it.
         func callAsFunction(
@@ -158,18 +171,20 @@ for (uint16_t i = 0; i < 32 / TAIL_PROBE_SG; ++i) {
                 guard let other = beside(v[0]) else { return nil }
                 v[0] = depends(input: v[0], dependencies: [other])
             }
-			Qwen4ExpServedLog.note(.tail, "matrix units and packets", (512, 2048, rows))
+			Qwen4ExpServedLog.note(.tail, "matrix units and packets" + (counted ? ", counted" : ""), (512, 2048, rows))
 			return main(v + [w, sb] + (tables.short ? [] : [code]) + [scores, xr, r.all[1]] + r.left + [r.tiles32, r.tiles16, r.count]).first
 		}
 	}
 
-	static func makePlan(rows w: Int, tables: Tables, tilesFirst: Bool = false) -> Plan? {
-		guard enabled, Qwen4ExpAccelFront.widths.contains(w), let mainKernel = w == 104 && interleave ? (tables.short ? shortRetry : tableRetry) : (tables.short ? shortMain : tableMain) else { return nil }
+	static func makePlan(rows w: Int, tables: Tables, tilesFirst: Bool = false, counted: Bool = false) -> Plan? {
+		let retry = interleave && (w == 104 || laneLists)
+		guard enabled, Qwen4ExpAccelFront.widths.contains(w), tables.short || !counted, let mainKernel = counted ? countedMains[retry ? 1 : 0]
+			: retry ? (tables.short ? shortRetry : tableRetry) : (tables.short ? shortMain : tableMain) else { return nil }
 		let s = 8 * w
 		let threads = interleave ? 128 : 64
 		return Plan(
 			rows: w,
-			prep: (tables.short ? shortRows : tableRows).prepare(
+			prep: (counted ? countedRows : tables.short ? shortRows : tableRows).prepare(
 				grid: (32 * s, 1, 1), threadGroup: (128, 1, 1),
 				outputShapes: [[s + 32, 512], [s + 32, 8, 4], [s]], outputDTypes: [.bfloat16, .float32, .uint32]),
 			// One threadgroup for each piece of work: at most (S + 3 * 256) / 4 packets of 16 pieces, and a tile has no more
@@ -178,7 +193,7 @@ for (uint16_t i = 0; i < 32 / TAIL_PROBE_SG; ++i) {
 				template: [("VEC", tables.columnsPerLane), ("TILES_FIRST", tilesFirst ? 1 : 0), ("RUN", w == 128 ? 4 : (w == 104 ? 2 : 32))],
 				grid: (threads * 4 * (s + 768), 1, 1), threadGroup: (threads, 1, 1),
 				outputShapes: [[s, 2048]], outputDTypes: [.bfloat16]),
-			tables: tables)
+			tables: tables, tilesFirst: tilesFirst, counted: counted)
 	}
 
 	// MARK: Kernels
@@ -264,6 +279,13 @@ Real tot[C / VEC], run[C / VEC]; ushort mi[C / VEC], ni[C / VEC];
     for (uint16_t j = 0; j < VEC; ++j) {
       pv[j] = il[VEC * c + j];
     }
+#if TAIL_COUNTED
+    const Real t = fma(pv, sv, as_type<float>(gx.y) * bv);
+      tot[c] += t;
+      // Two for each rounding: |t| for its own, for the packets' sum of the group and for their sum of two groups; |tot| for this addition, at the
+      // fourth and the eighth group also for the packets' sums of four groups (the second four: |tot| now and then) and of eight.
+      run[c] += abs(sv) * as_type<float>(gx.x) + abs(bv) * as_type<float>(gx.z) + 6.0f * abs(t) + ((g & 3) == 3 ? 6.0f : 2.0f) * abs(tot[c]);
+#else
     // The one rounding of `whole` is counted below, with the first |s|.
     const Real whole = pv + 8.0f * as_type<float>(gx.w & 0xffff0000u);
     const Real t = fma(whole, sv, as_type<float>(gx.y) * bv);
@@ -274,6 +296,7 @@ Real tot[C / VEC], run[C / VEC]; ushort mi[C / VEC], ni[C / VEC];
 #else
       run[c] += abs(sv) * (4.0f * abs(whole) + as_type<float>(gx.x) + as_type<float>(gx.z << 16u) * Real((info >> 10u) & 255u) + as_type<float>(gx.z & 0xffff0000u) * Real((info >> 18u) & 255u))
         + 2.0f * (abs(bv) * as_type<float>(gx.w << 16u) + 16.0f * abs(t));
+#endif
 #endif
     }
   }
@@ -407,6 +430,52 @@ if ((pl >> 31) == 0u) {
 if (lane == 0u) unsafeSlot[slot] = 0u;
 if ((pl >> 31) == 0u) return;
 const uint q = pl & 0xffffu;
+#if TAIL_COUNTED
+// x as it is. In units of 2^-25, two for a rounding to nearest of a number M: 2 |M|.
+const device bfloat4* src = (const device bfloat4*)(xr + slot * 512u + lane * 16u);
+ushort4 low[4]; float sum = 0.0f, sq = 0.0f, big = 0.0f, plus = 0.0f, minus = 0.0f;
+_Pragma("clang loop unroll(full)")
+for (int j = 0; j < 4; ++j) {
+  const bfloat4 v = src[j];
+  const bfloat s4 = ((v[0] + v[1]) + v[2]) + v[3];
+  sum += float(s4);                                   // the packets' own sum of 16, in its order and types
+  ((device bfloat4*)(rounded + q * 512u + lane * 16u))[j] = v;
+  const float4 x = float4(v), p = max(x, 0.0f), n = max(-x, 0.0f);
+  plus += (p.x + p.y) + (p.z + p.w); minus += (n.x + n.y) + (n.z + n.w);
+  sq += dot(x, x); big = max(big, max(max(p.x + n.x, p.y + n.y), max(p.z + n.z, p.w + n.w)));
+  const ushort4 bits = as_type<ushort4>(v) & ushort4(0x7fff);   // x is a multiple of 2^(low - 134), and so is x c
+  low[j] = select((bits >> ushort4(7)) + ctz(bits | ushort4(128)), ushort4(0x7000), bits == ushort4(0));
+}
+const float m = quad_max(big), up = 1.0f + 0x1p-9f;
+const bool ok = m == 0.0f || (m > 0x1p-40f && m < 0x1p60f);
+// A sum of products x c, c <= 15, in any order: each partial sum lies within 15 times the larger of the two sides, whose FP32 spacing is V. An
+// addition that rounds at a spacing uses up a term that is no multiple of it, so at most n(V) lose V / 2 and n(V / 2) more lose V / 4, and so on:
+// together at most V n(V), as n(V / 2) <= n(V). Once for the matrix units' 64 terms, once for a lane's 16 of the packets.
+const uint e64 = as_type<uint>(max(quad_sum(plus), quad_sum(minus)) * (15.0f * (1.0f + 0x1p-10f))) >> 23u;
+const uint e16 = as_type<uint>(max(plus, minus) * (15.0f * (1.0f + 0x1p-10f))) >> 23u;
+ushort4 n64 = ushort4(0), n16 = ushort4(0);
+_Pragma("clang loop unroll(full)")
+for (int j = 0; j < 4; ++j) {
+  n64 += select(ushort4(0), ushort4(1), low[j] + ushort4(16) < ushort4(e64));
+  n16 += select(ushort4(0), ushort4(1), low[j] + ushort4(16) < ushort4(e16));
+}
+const uint c64 = uint(n64.x + n64.y + n64.z + n64.w), c16 = uint(n16.x + n16.y + n16.z + n16.w);
+const float lost = (4.0f * (quad_sum(c64 == 0u ? 0.0f : float(c64) * as_type<float>(e64 << 23u))
+  + quad_sum(c16 == 0u ? 0.0f : float(c16) * as_type<float>(e16 << 23u))) + 0x1p-46f) * up;
+const float nx = sqrt(quad_sum(sq)) * up;
+// Of |b|: a lane's sum for the rounding of s q, as |s q| <= |s q + b sum| + |b sum|; again where b sum itself can round (b has 8 bits); three times
+// what its bf16 additions lost, as the norms below stand for the exact sum. The group's sum where its product with b can round, and what the
+// two additions to it lost, exactly.
+const float o1 = quad_shuffle_xor(sum, 1), s1 = sum + o1, z1 = s1 - sum, lost1 = abs((sum - (s1 - z1)) + (o1 - z1));
+const float o2 = quad_shuffle_xor(s1, 2), x4 = s1 + o2, z2 = x4 - s1, lost2 = abs((s1 - (x4 - z2)) + (o2 - z2));
+const float beta = quad_sum(abs(sum) + ((as_type<uint>(sum) & 255u) != 0u ? abs(sum) : 0.0f) + 3.0f * (abs(sum - (plus - minus)) + 0x1p-18f * (plus + minus)))
+  + ((as_type<uint>(x4) & 255u) != 0u ? abs(x4) : 0.0f) + (quad_sum(lost1) + lost2) * 0x1p24f;
+if ((lane & 3u) == 0u) {
+  // Three norms: s q, the step's result, the first addition of neighbours. The table has them in halves. NaN: every value is computed again.
+  const float most = (lost + 3.0f * nx * norms[2u * ((pl >> 16u) & 255u) + 1u] * up) * up;
+  ((device float4*)grp)[q * 8u + (lane >> 2u)] = float4(most, ok ? x4 : NAN, 2.0f * beta * up, 0.0f);
+}
+#else
 const device bfloat4* src = (const device bfloat4*)(xr + slot * 512u + lane * 16u);
 float4 x[4]; float sum = 0.0f, l1 = 0.0f, sq = 0.0f, big = 0.0f, low = INFINITY, wq = 0.0f, plus = 0.0f, minus = 0.0f;
 const float4 inner(3.0f, 3.0f, 2.0f, 1.0f);
@@ -480,12 +549,13 @@ if ((lane & 3u) == 0u) {
     uint(TAIL_UP16(usable ? (4.0f * lx + 2.0f * abs(x4) + 0x1.4p-5f * all) * up : 0.0f)) | (uint(as_type<ushort>(bfloat(kept))) << 16u));
 }
 #endif
+#endif
 """
-	private static let shortRows = rowsKernel(short: true), tableRows = rowsKernel(short: false)
-	private static func rowsKernel(short: Bool) -> MLXFast.MLXFastKernel {
+	private static let shortRows = rowsKernel(short: true), tableRows = rowsKernel(short: false), countedRows = rowsKernel(short: true, counted: true)
+	private static func rowsKernel(short: Bool, counted: Bool = false) -> MLXFast.MLXFastKernel {
 		MLXFast.metalKernel(
 			name: "qwen4_accel_tail_rows", inputNames: ["xr", "place"] + (short ? ["norms"] : []), outputNames: ["rounded", "grp", "unsafeSlot"],
-			source: rowsSource, header: "using namespace metal;\n" + slotTest + boundForm(short) + rowsHeader + "\n", ensureRowContiguous: true)
+			source: rowsSource, header: "using namespace metal;\n" + slotTest + boundForm(short, counted) + rowsHeader + "\n", ensureRowContiguous: true)
 	}
     /// The front's last launch where its tiles close (`Qwen4ExpAccelFront.Closing.finish`) with the rows pass behind it: a SIMD group has a slot's
     /// 512 values from the packets or the tiles, writes them, and goes on with them. Outputs: `finish`'s, then the rows pass's three.
@@ -526,7 +596,7 @@ if ((lane & 3u) == 0u) {
                 """),
             ("const device ushort4* p = (const device ushort4*)(xr + slot * 512u + lane * 16u);",
              "ushort4 p[4]; _Pragma(\"clang loop unroll(full)\") for (uint k = 0; k < 4u; ++k) p[k] = as_type<ushort4>(held[k]);"),
-            ("const device bfloat4* src = (const device bfloat4*)(xr + slot * 512u + lane * 16u);", "const thread bfloat4* src = held;"),
+            ("const device bfloat4* src = (const device bfloat4*)(xr + slot * 512u + lane * 16u);\nfloat4 x[4];", "const thread bfloat4* src = held;\nfloat4 x[4];"),
         ] {
             guard text.components(separatedBy: from).count == 2 else { return nil }
             text = text.replacingOccurrences(of: from, with: to)
@@ -649,14 +719,15 @@ tail_tile<VEC>(rounded, (const device float4*)grp, w_r, sb_r,
 """
 	private static let shortMain = mainKernel(short: true), tableMain = mainKernel(short: false)
 	private static let shortRetry = mainKernel(short: true, retry: true), tableRetry = mainKernel(short: false, retry: true)
-	private static func mainKernel(short: Bool, retry: Bool = false) -> MLXFast.MLXFastKernel? {
+	private static let countedMains = [false, true].map { mainKernel(short: true, counted: true, retry: $0) }
+	private static func mainKernel(short: Bool, counted: Bool = false, retry: Bool = false) -> MLXFast.MLXFastKernel? {
 		header.map {
 			MLXFast.metalKernel(
 				name: retry ? "qwen4_accel_tail_retry" : (interleave ? "qwen4_accel_tail_interleave" : "qwen4_accel_tail_main"),
 				inputNames: ["rounded", "grp", "unsafeSlot", "w_r", "sb_r"] + (short ? [] : ["code"]) + [
 					"scores", "xr", "slots", "jobs2", "slots2", "count2", "tiles32", "tiles16", "tile_count",
 				],
-				outputNames: ["yp"], source: mainSource, header: boundForm(short) + (retry ? "#define GROUP_TAIL_RETRY 1\n" : "") + $0, ensureRowContiguous: true)
+				outputNames: ["yp"], source: mainSource, header: boundForm(short, counted) + (retry ? "#define GROUP_TAIL_RETRY 1\n" : "") + $0, ensureRowContiguous: true)
 		}
 	}
 }

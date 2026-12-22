@@ -1298,21 +1298,31 @@ extension Qwen4ExpPairExperts {
 						Qwen4ExpWideGroupFront.settleShared(experts, rows: rows, tables: &settledGateUpTables)
 						Qwen4ExpWideGroupFront.closeOnTiles(experts, rows: rows)
 					}
-					// Last, on top of the front as it is: the routed experts in one launch. It goes again if a whole block differs, before what follows.
-					let replays = Qwen4ExpWideGroupFront.serveReplay(
+					// Last, on top of the front as it is: the routed experts in one launch.
+					_ = Qwen4ExpWideGroupFront.serveReplay(
 						experts, rows: rows, panels: model.layers.map { $0.promptPanels.up },
 						stock: { i, x, logits in
 							ExpertBanks(experts[i]).flatMap {
 								runWideFront(sel.front, route: sel.route, sums: sel.sums, sharedFour: sel.sharedFour, banks: $0, x: x, logits: logits)
 							}
 						})
-					if replays {
-						for l in model.layers { l.wideExperts.reset(windows: n) }
-						if attempt({ try wideMatches(layers, windows: n) ? true : nil }) != true { Qwen4ExpWideGroupFront.dropReplay(rows: rows) }
+					// What the steps below ask. While the replay front serves, every layer's traces have to hold as well. If anything fails it goes first, and
+					// the front and the tail without it answer the same question with fresh traces.
+					func wideMatches(_ some: [Qwen4ExpDecoderLayer], windows n: Int) throws -> Bool {
+						if Qwen4ExpWideGroupFront.served(rows: rows)?.replay != nil {
+							let holds = attempt {
+								try Qwen4ExpPairExperts.wideMatches(some, windows: n) && tracesHold(model.layers, windows: n) ? true : nil
+							}
+							if holds == true { return true }
+							Qwen4ExpWideGroupFront.dropReplay(rows: rows)
+							model.layers.forEach { $0.wideExperts.reset(windows: n) }
+						}
+						return try Qwen4ExpPairExperts.wideMatches(some, windows: n)
 					}
-                    // Without that launch the front ends with a short one, which makes the tail's rows too. They have the form of the table of norms.
+                    // Without that launch the front ends with a short one, which makes the tail's rows too. They have the form of the table of norms,
+                    // so the tail with the counted allowance keeps its own.
                     if let serveTableTail, Qwen4ExpAccelTail.joinsRows, let front = Qwen4ExpWideGroupFront.served(rows: rows), front.replay == nil,
-                        front.accel?.closing != nil
+                        front.accel?.closing != nil, Qwen4ExpWideGroupTail.served(rows: rows)?.accel?.counted != true
                     {
                         if Qwen4ExpWideGroupTail.leaveShortBound(rows: rows) { serveTableTail() }
                         Qwen4ExpWideGroupFront.joinTailRows(experts, rows: rows)
@@ -1325,6 +1335,10 @@ extension Qwen4ExpPairExperts {
                             groupedOK = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
                         }
 						// The tail's newest part goes first, for the tile it replaced.
+						if !groupedOK, Qwen4ExpWideGroupTail.dropCounted(rows: rows) {
+							for l in model.layers { l.wideExperts.reset(windows: n) }
+							groupedOK = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
+						}
 						if !groupedOK, let serveTableTail, Qwen4ExpWideGroupTail.dropShortBound(rows: rows) {
 							serveTableTail()
 							for l in model.layers { l.wideExperts.reset(windows: n) }
@@ -1351,7 +1365,9 @@ extension Qwen4ExpPairExperts {
 					}
 				}
                 settleShared(experts, layers, windows: n, tables: &settledGateUpTables) { for l in model.layers { l.wideExperts.reset(windows: n) } }
-				_ = attempt { try warmWideTraces(model.layers, windows: n) ? true : nil }
+				serveSmallCodes(experts, layers, windows: n) { for l in model.layers { l.wideExperts.reset(windows: n) } }
+				// With the replay front every trace is made and held by now.
+				if Qwen4ExpWideGroupFront.served(rows: rows)?.replay == nil { _ = attempt { try warmWideTraces(model.layers, windows: n) ? true : nil } }
 				if useSB { anySB = true }; if tailSB20 { anySB20i = true }
 			} else {
 				_ = Qwen4ExpWideGroupFront.drop(rows: rows)
@@ -1406,6 +1422,54 @@ extension Qwen4ExpPairExperts {
         }
         Settled.say("W=\(rows): \(note)")
     }
+
+	/// The routed experts' launch with its codes as small halves (`wideRoutedOnlyLaunch(small:)`) in place of the one that serves. It serves once every
+	/// layer gives that launch's bits on every kind of input, also where the operands overflow, and whole blocks theirs. No race.
+	private static func serveSmallCodes(_ blocks: [Qwen35SparseMoeBlock], _ layers: [Qwen4ExpDecoderLayer], windows n: Int, reset: () -> Void) {
+		let rows = 4 * n
+		guard Qwen4ExpExpertFront.smallCodes, rows <= 32, Qwen4ExpWideGroupFront.served(rows: rows) == nil,
+			let sel = wideLock.withLock({ wideSelected[n] }), let route = sel.route, sel.sharedFour != nil, sel.sums == nil,
+			let small = Qwen4ExpExpertFront.wideRoutedOnlyLaunch(rows: rows, small: true)
+		else { return }
+		// Bits written over some values of the input, 0: none. One value a row at the edge of the operands' range or past it, and subnormal numbers.
+		let edges: [Float] = [0x1p104, 0x1p103, .infinity, .nan, -3e38, -0x1p104, 0]
+		var single = [UInt16](repeating: 0, count: rows * 2048), tiny = single
+		for r in 0 ..< rows {
+			single[r * 2048 + (331 * r) % 2048] = UInt16(truncatingIfNeeded: edges[r % 7].bitPattern >> 16)
+			for c in stride(from: r % 3, to: 2048, by: 3) { tiny[r * 2048 + c] = UInt16((r + c) % 127 + 1) | (c % 2 == 0 ? 0x8000 : 0) }
+		}
+		let written = [single, tiny].map { MLXArray($0, [1, rows, 2048]) }
+		let large = MLXArray((0 ..< rows).map { $0 % 3 == 0 ? Float(0x1p106) : 1 }, [1, rows, 1])
+		var note = "a launch failed"
+		let same = attempt { () -> Bool? in
+			for (i, block) in blocks.enumerated() {
+				let normal = MLXRandom.normal([1, rows, 2048], key: MLXRandom.key(UInt64(0x5C0D_0000 + 64 * n + i)))
+				let x = normal.asType(.bfloat16)
+				guard let bank = ExpertBanks(block)?.routed.gateUp, let logits = Qwen4ExpRouterGEMV.applyWide(block.gate, x) else { return nil }
+				let r = route([logits])
+				guard r.count == 2 else { return nil }
+				let inputs = [x, (normal * large).asType(.bfloat16), (normal * Float(0x1p-120)).asType(.bfloat16)]
+					+ written.map { which($0 .== 0, x.view(dtype: .uint16), $0).view(dtype: .bfloat16) }
+				let want = inputs.flatMap { sel.front([$0, bank.weight, bank.scales, bank.biases, r[0]]) }
+				let got = inputs.flatMap { small([$0, bank.weight, bank.scales, bank.biases, r[0]]) }
+				guard want.count == inputs.count else { return nil }
+				guard try Qwen4ExpExpertFront.matches(want, got) else { note = "layer \(i) differs"; return false }
+			}
+			return true
+		}
+		if same == true {
+			wideLock.withLock { wideSelected[n]?.front = small }
+			reset()
+			if attempt({ try wideMatches(layers, windows: n) ? true : nil }) == true {
+				note = "bit-exact on \(blocks.count) layers, serves"
+			} else {
+				wideLock.withLock { wideSelected[n]?.front = sel.front }
+				note = "a whole block differs"
+			}
+			reset()
+		}
+		FileHandle.standardError.write(Data("[qwen4-small-codes] W=\(rows): \(note)\n".utf8))
+	}
 	private static func wideMatches(_ layers: [Qwen4ExpDecoderLayer], windows n: Int) throws -> Bool {
 		for (i, l) in layers.enumerated() {
 			for (j, f) in [Float(1), 4, 0.05, 1].enumerated() {
@@ -1431,6 +1495,28 @@ extension Qwen4ExpPairExperts {
 					else { return false }
 				}
 			}
+		}
+		return true
+	}
+	/// Every layer's traces by the plan that serves, made and evaluated each by itself: the block alone, and where the tail closes its sum on the residual
+	/// the one with the residual, which has to come out of both with the same bits. False if one is empty or differs.
+	private static func tracesHold(_ layers: [Qwen4ExpDecoderLayer], windows n: Int) throws -> Bool {
+		for (i, l) in layers.enumerated() {
+			let x = MLXRandom.normal([1, 4 * n, 2048], key: MLXRandom.key(UInt64(0x5757_0000 + 64 * n + i))).asType(.bfloat16)
+			guard let out = l.wideExperts.only(l.mlp, x) else { return false }
+			try checkedEval(out)
+			guard Qwen4ExpWideGroupTail.absorbs(4 * n) else { continue }
+			let sink = Qwen4ExpSettledQ8.sink(for: out, size: MLXArray(Float(1)), one: true, 0xC00 + i)
+			try checkedEval([sink.hyper, sink.injection])
+			guard sink.fits(4 * n) else { continue }
+			guard let y = l.wideExperts.only(l.mlp, x, sink: sink) else { return false }
+			try checkedEval(y)
+			guard let u = Qwen4ExpHCFused.wideInjected(hyper: sink.hyper, branch: out, injection: sink.injection),
+				let v = Qwen4ExpHCFused.wideInjected(hyper: sink.hyper, branch: y, injection: sink.injection)
+			else { return false }
+			let same = Qwen4ExpSettledQ8.alike(u, v)
+			try checkedEval(same)
+			guard same.item(Bool.self) else { return false }
 		}
 		return true
 	}
@@ -1473,6 +1559,12 @@ final class Qwen4ExpWideBlock: @unchecked Sendable {
 		if out.count != 1 { out = trace(block, windows: n)([x]) }
 		guard out.count == 1 else { return nil }
 		Qwen4ExpPairExperts.wideServed += 1; return out
+	}
+	/// One trace by itself, that with the residual if there is a `sink`. nil if it is empty; no other serves in its place.
+	func only(_ block: Qwen35SparseMoeBlock, _ x: MLXArray, sink: Qwen4ExpSettledQ8.Sink? = nil) -> MLXArray? {
+		let n = x.dim(1) / 4
+		let out = sink.map { trace(block, windows: n, sink: true)([x, $0.hyper, $0.injection]) } ?? trace(block, windows: n)([x])
+		return out.count == 1 ? out[0] : nil
 	}
 	/// Drops the traces of one width, or of all. The other widths' selections did not change.
 	func reset(windows n: Int? = nil) {

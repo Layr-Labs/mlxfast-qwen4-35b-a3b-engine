@@ -10,6 +10,8 @@
 //
 // `DARKBLOOM_QWEN4_SETTLED_SHARED_GATE_UP` (default `1`): `0` off, `1` on if it wins the race at load, `force` on without the race. `_104=0`, `_128=0`
 // after the name: not at that width. Load log: `[qwen4-settled-gate-up]`.
+// `DARKBLOOM_QWEN4_SETTLED_SHARED_LAST` (default `1`): `0`, the product starts in front of the routed experts' one launch, as before. `_104=0`, `_128=0`
+// after the name: at that width.
 import Foundation
 import MLX
 import MLXLMCommon
@@ -37,17 +39,24 @@ enum Qwen4ExpSettledGateUp {
     static let nearest24 = nearest && Qwen4ExpAccelQ8.checkNearest(24, 16, 32)
 
     /// `DARKBLOOM_QWEN4_SETTLED_EXACT_STEPS=1`: at 104 and 128 rows too the bound leaves out the engine's product of the octet sum and b where it is
-    /// exact, from `ed83fcf2` (ercumentyildirim); `all`: and counts the steps of an octet by spacings. Default `0`. Tiles of 24 rows have the first.
+    /// exact, from `ed83fcf2` (ercumentyildirim); `all`: and counts the steps of an octet by spacings. `0`: neither. Default `all`. Tiles of 24 rows have the first.
     private static let exactSteps: Int = {
-        switch (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SETTLED_EXACT_STEPS"] ?? "0").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        switch (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SETTLED_EXACT_STEPS"] ?? "all").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "1", "on", "true", "yes": 2
         case "all": 3
         default: 0
         }
     }()
 
+    /// Widths at which the product starts behind the one launch of the routed experts (the replay front's), both behind the same barrier.
+    /// That launch reads nearly all the time and the product is nearly all arithmetic, so it takes less as the second of the two.
+    static let last = !Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_SHARED_LAST") ? []
+        : [104, 128].filter { Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_SHARED_LAST_\($0)") }
+
     struct Plan {
         let w: Int
+        /// The order of the launches alone; the values are the same.
+        var last: Bool { Qwen4ExpSettledGateUp.last.contains(w) }
         fileprivate let rows: Launch, product: Launch
         fileprivate let tables: Table
 
@@ -58,6 +67,13 @@ enum Qwen4ExpSettledGateUp {
         func apply(_ x: MLXArray, _ a: [MLXArray], bound: [MLXArray]? = nil) -> [MLXArray]? {
             guard let r = prep(x) else { return nil }
             return apply(ready: r, a, bound: bound)
+        }
+
+        /// The same with another launch beside the product. `behind` gets the rows' pass and starts it; the product starts behind what it returns.
+        func apply(_ x: MLXArray, _ a: [MLXArray], bound: [MLXArray]?, behind: (MLXArray) -> MLXArray?) -> [MLXArray]? {
+            guard a.count >= 10, let t = bound ?? table(a[1], a[2], a[3]), t.count == 3, var r = prep(x), let other = behind(r[0]) else { return nil }
+            r[0] = depends(input: r[0], dependencies: [other])
+            return apply(ready: r, a, bound: t)
         }
 
         /// The rows' pass alone.

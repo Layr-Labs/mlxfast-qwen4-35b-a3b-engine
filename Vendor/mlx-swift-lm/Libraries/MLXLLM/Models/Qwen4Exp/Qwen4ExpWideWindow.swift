@@ -1936,6 +1936,7 @@ if (sid<Out) {
 	) -> (query: MLXArray, gate: MLXArray?, lateGate: Qwen4ExpAccelQ8.Late?, keys: [MLXArray])? {
 		let w = rows
 		let (split, joint, parts) = stateLock.withLock { (splitQSA[w], qsaSet[w], splitParts.contains(w)) }
+		if joint == nil || split != nil, let y = Qwen4ExpSettledQ8.smallWithKeys(a.qProj, x) { return (y[0], nil, nil, Array(y[1...])) }
 		if parts, let split, let y = split.applyParts(a, x) {
 			Qwen4ExpServedLog.note(.q8, split.name + ", query and gate apart", (2048, 1152, w))
 			return (y.arrays[0], y.arrays[1], Qwen4ExpAccelQ8.lateEnabled ? y.late : nil, Array(y.arrays[2...]))
@@ -3552,10 +3553,11 @@ if (sid < Out) {
 			let split = passed.contains(24) && passed.contains(104) ? [24, 104] : [32, 96]
 			let base = split.reduce(0.0) { $0 + cost($1) }
 			let ratio = base > 0 ? cost(128) / base : 9.9
-			if !split.allSatisfy({ passed.contains($0) }) || !(ratio > 0 && ratio < 0.955) {
+			let fixed = Qwen4ExpKernelChoice.fixed("wide round 128 vs split")
+			if !split.allSatisfy({ passed.contains($0) }) || !(ratio > 0 && (fixed ?? (ratio < 0.955))) {
 				passed.remove(128)
 			}
-			FileHandle.standardError.write(Data(String(format: "[qwen4-wide-race] 128 vs split %.4f -> %@\n", ratio, passed.contains(128) ? "used" : "split").utf8))
+			FileHandle.standardError.write(Data(String(format: "[qwen4-wide-race] 128 vs split %.4f -> %@%@\n", ratio, passed.contains(128) ? "used" : "split", fixed == nil ? "" : ", fixed").utf8))
 		}
 		stateLock.withLock { racedOK = passed }
 		planeHead.resetPair8State()

@@ -846,7 +846,7 @@ enum Qwen4ExpGDNWideSplit {
             + String(normSource[start.lowerBound ..< store.upperBound]) + "\nown = as_type<uint2>(result);\n}\n}\n" + whole
         return MLXFast.metalKernel(
             name: "qwen4_gdn_wide_norm_rows", inputNames: ["yr", "zg", "nw", "eps"], outputNames: ["y", "xp", "gx", "lim", "sp", "wild"],
-            source: source, header: header, ensureRowContiguous: false
+            source: source, header: header + "\n" + Qwen4ExpSettledQ8.stepsHeader, ensureRowContiguous: false
         ).prepare(
             template: [("T", DType.bfloat16)] + template, grid: (32, 32, rows), threadGroup: (32, 16, 1),
             outputShapes: [[1, w, 32, 128], [rows * 4096], [rows * groups], [rows * factors], [w, 512], [rows, 16]],

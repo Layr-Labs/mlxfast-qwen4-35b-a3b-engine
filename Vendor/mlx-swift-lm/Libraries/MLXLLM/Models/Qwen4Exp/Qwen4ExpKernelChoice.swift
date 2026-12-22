@@ -70,7 +70,8 @@ enum Qwen4ExpKernelChoice {
 			)
 			let rounds = roundsOff ? base : base.merging(roundCalibrated) { _, new in new }
             let filed = fragmentsOff ? rounds : rounds.merging(fragmentCalibrated) { _, new in new }
-            return Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_STEADY_PINS") ? filed.merging(steadyCalibrated) { _, new in new } : filed
+            let steady = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_STEADY_PINS") ? filed.merging(steadyCalibrated) { _, new in new } : filed
+            return Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_LOAD_PINS") ? steady.merging(loadCalibrated) { _, new in new } : steady
 		}
 		var table = [String: Bool]()
 		for entry in raw.split(separator: ";") {
@@ -477,6 +478,34 @@ enum Qwen4ExpKernelChoice {
 		"wide Q8 sums128 2048x2048 fragments p1q2": false,
 	]
 
+	/// So that one disturbed race at load can't leave a faster form out for the whole run. Counted over 104 loads of 31 builds: in the
+	/// ten slowest loads, over 130 s each, about six times as many races went the unusual way by a far-off ratio as in the others.
+	/// Read after the bit comparison, like every pin. Kill: `DARKBLOOM_QWEN4_LOAD_PINS=0`.
+	private static let loadCalibrated: [String: Bool] = [
+		// Below 0.90 in every load. The settled input and query need the accelerated plans; without its INT8 screen the head scans with a slower one.
+		"settled embedding 104": true, "settled embedding 128": true,  // whole decodes, switched in one load: 0.10 and 0.08 ms less
+		"wide Q8 accel104 2048x12352": true, "wide Q8 accel128 2048x12352": true,
+		"wide Q8 accel104 2048x8192": true, "wide Q8 accel128 2048x8192": true,
+		"plane head wide 24 i8 vs fp4": true, "plane head wide 104 i8 vs fp4": true, "plane head wide 128 i8 vs fp4": true,
+		"plane head wide 104 direct i8 vs chunks": true,
+		"plane head pair8 nax vs 2x4": true,
+		"gdn quad fold 12": true,
+		"prompt last layer 64 rows": true,
+		"qsa prefill ascending topk vs topk+sort rows=512": true,
+		// The label the two launches race under if four SIMD groups lost to eight before. In whole decodes they beat the four.
+		"plane head wide 128 i8 tiles8 vs sg8": true,
+		// Where one of these lost its race, the rotated row pairs raced behind it and won, and with them came a second packed bank of
+		// 5.6 GiB. No difference in decode time was seen.
+		"rotated fractional tail on uneven routes 128": true,
+		// All routed experts in one launch, with the bound of `866a0458` (akki-rock05), whose races at load gave 0.814 and 0.833. Every check still runs.
+		"routed front replay settled 104": true, "routed front replay settled 128": true,
+		// One round of 128 rows, not 24 and 104. The race at load gives the head made-up rows, and with 256 columns left out these open far more
+		// outputs than a decode's rows do: it read 1.01, and 0.67 to 0.79 before. A copied span took 47.5 ms in one round and 65.2 in two.
+		"wide round 128 vs split": true,
+		// Read in whole decodes, both forms in turn inside one load. It lies near its line and changed from load to load.
+		"wide QSA fragments 24": false,  // the query and the keys apart: 0.16 ms less
+	]
+
 	/// The remaining 24-, 104- and 128-row races, fixed as one set. Many of these
 	/// kernels are within 2 % of each other, so six short pairs gave a different set
 	/// per load and whole decodes moved by up to 1.4 %. The 24- and 104-row entries
@@ -493,6 +522,17 @@ enum Qwen4ExpKernelChoice {
 		"wide32 front sep_route_sh4 vs sep_route_sums": true,
 		"wide32 front sep_route_sh4 vs sep_route_shared8": true,
 		"wide32 front sep_route_sh4 vs sep_route_sums_shared8": true,
+		// The head's screens, switched on and off between whole decodes of one load (24 pairs each; standard errors 0.02 ms). At 24 rows
+		// the four-bit screen took 0.36 ms less than the 8-bit one in one launch and 0.24 ms less than that in two; the 8-bit screen in two
+		// launches took 0.20 ms less at 104 rows and 0.12 ms less at 128. The unrolled scan is within 1 % of it at load at 128 rows and
+		// was not timed in a decode, so the form that was timed stays.
+		"plane head wide 104 i8 tiles8 vs sg8": true,
+		"plane head wide 128 i8 tiles8 vs sg4": true,
+		"plane head wide 128 i8 tiles8 unrolled vs tiles8": false,
+		// Without 256 columns, switched the same way: 0.139 ms less with a round of 128 rows (standard error 0.009). With rounds of 24 and 104 rows it
+		// took 0.022 ms more (0.014), so 104 rows keep all columns. The race's made-up windows open far more rows than a decode does.
+		"plane head wide 104 i8 columns vs all": false,
+		"plane head wide 128 i8 columns vs all": true,
 		"compact grouped vs stock front 24": false,
 		"folded router rows 104": true,
 		"folded router rows 128": true,
@@ -512,6 +552,8 @@ enum Qwen4ExpKernelChoice {
 		"gdn rolling rows=24 chunk=8 final=true": false,
 		"gdn rotated pair rows=104": true,
 		"gdn rotated pair rows=128": false,
+		// The pair on eight SIMD groups doesn't serve at 128 rows, the form before it stays; at 24 and 104 rows they race.
+		"gdn rotated sg8 pair rows=128": false,
 		"plane head wide 104 direct vs chunks": false,
 		"plane head wide 104 scan n32_s4_four vs sg8": true,
 		"plane head wide 104 scan n64_s4_four vs n32_s4_four": false,
@@ -707,6 +749,11 @@ enum Qwen4ExpKernelChoice {
 		"wide shared stream 128": false,
 		"wide shared stream 24": false,
 	]
+
+	/// The choice `label` has without a race, for a caller that takes its own times.
+	static func fixed(_ label: String) -> Bool? {
+		forced.first(where: { label.hasPrefix($0.prefix) })?.pick ?? pins[label]
+	}
 
 	static func preferAlternative(
 		_ label: String, outputs: Int, timeGraphConstruction: Bool = true,
