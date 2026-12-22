@@ -168,6 +168,7 @@ enum Qwen4ExpAccelQ8 {
         let w: Int, k: Int, n: Int
         /// Named in the races' log lines; `wideSingleCutoff` and the direct forms' recompute read it.
         let label: String
+        let layout: TileSpec
         let rows, product, redo: Launch
         let direct: Bool
         let single: Bool
@@ -342,6 +343,7 @@ enum Qwen4ExpAccelQ8 {
     static func serve(
         _ q: QuantizedLinear, _ biases: MLXArray, _ x: MLXArray, k: Int, n: Int, beside: Beside?
     ) -> (MLXArray, [MLXArray])? {
+        if let y = Qwen4ExpSettledQ8.serve(q, biases, x, k: k, n: n, beside: beside) { return y }
         if k == 4096, !(trialOut ?? lock.withLock { outServed.contains(x.dim(1)) }) { return nil }
         guard let (site, plan) = find(q, biases, x, k: k, n: n) else { return nil }
         guard let y = plan.together(x, site.table, beside) else { return nil }
@@ -365,6 +367,7 @@ enum Qwen4ExpAccelQ8 {
     static func queryApart(
         _ q: QuantizedLinear, _ biases: MLXArray, _ x: MLXArray, k: Int, n: Int, beside: Beside
     ) -> (parts: [MLXArray], late: Late, beside: [MLXArray])? {
+        if trialTile == nil, let y = Qwen4ExpSettledQ8.queryApart(q, biases, x, k: k, n: n, beside: beside) { return y }
         guard queryPartsEnabled, n == 8192, let (site, served) = find(q, biases, x, k: k, n: n) else { return nil }
         let plan = trialTile.flatMap { i in lock.withLock { queryTiles[x.dim(1)]?[i] } } ?? served
         return plan.apart(x, site.table, beside, lastFirst: false)
@@ -767,14 +770,18 @@ enum Qwen4ExpAccelQ8 {
     static let singleEven = !["0", "false", "off", "no"].contains(
         (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_Q8_SINGLE_EVEN"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
     static func wideSingleCutoff(w: Int, n: Int, tile: TileSpec?, prior: Plan, otherwise: Double = 0.97) -> Double {
-        guard singleEven, w == 104, n == 12_352, prior.single, prior.label.hasPrefix("16x32s1"),
-            tile == TileSpec(mt: 64, nt: 32, sg: 2) else { return otherwise }
-        return 1.0
+        guard singleEven, w == 104, n == 12_352, prior.single else { return otherwise }
+        // Key the comparison by geometry so that a change to the log name
+        // (for instance +pool on a pooled correction) cannot disable it.
+        if prior.layout == TileSpec(mt: 16, nt: 64, sg: 2),
+            tile == TileSpec(mt: 32, nt: 64, sg: 4) || tile == TileSpec(mt: 64, nt: 32, sg: 2) { return 1.0 }
+        if prior.layout == TileSpec(mt: 16, nt: 32, sg: 1), tile == TileSpec(mt: 64, nt: 32, sg: 2) { return 1.0 }
+        return otherwise
     }
     /// More tiles for the single product, `MTxNTxSG` apart by commas, each checked at load as the 16-row one and raced against the
     /// winner so far: `DARKBLOOM_QWEN4_WIDE_Q8_SINGLE_TILES=0` keeps the 16x32 tile alone.
     static let singleTiles: [TileSpec] = {
-        let text = (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_Q8_SINGLE_TILES"] ?? "16x64x2,32x64x4,64x32x2").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let text = (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_Q8_SINGLE_TILES"] ?? "16x64x2,32x64x4,64x32x2,64x64x4").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !["0", "false", "off", "no", ""].contains(text) else { return [] }
         return text.split(separator: ",").compactMap { item -> TileSpec? in
             let f = item.split(separator: "x").compactMap { Int($0) }
@@ -906,7 +913,9 @@ enum Qwen4ExpAccelQ8 {
                 // banks share the row across four groups, smaller ones across two.
                 let large = n == 12352
                 let groups = pooled && !large ? 2 : 4
-                let columns = pooled && large ? 1024 : 512
+                let poolSpan = Int(Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_Q8_POOL_SPAN"] ?? "")
+                    .flatMap { $0 >= 128 && $0 <= 2048 && $0 % 128 == 0 ? $0 : nil } ?? 512
+                let columns = pooled ? poolSpan : 512
                 return ((pooled || strideList) ? strideKernel : listKernel).prepare(
                     template: [("K", k), ("N", part.count), ("W", w), ("LOW", part.low), ("SKIP", part.skip), ("GAP", part.gap),
                         ("TAKE", pooled ? 2 : 4), ("SGS", groups), ("SPAN", columns)],
@@ -943,6 +952,7 @@ enum Qwen4ExpAccelQ8 {
         return Plan(
             w: w, k: k, n: n,
             label: "\(mt)x\(nt)s\(sg)+\(k == 4096 ? "list" : (pooled ? "pool" : (colRedo && brief && k == 2048 ? "col32" : (brief ? "brief" : "orig"))))\(single ? "+single" : (direct ? "+direct" : ""))",
+            layout: TileSpec(mt: mt, nt: nt, sg: sg),
             rows: (single ? singleRows : (direct ? directRows : (three ? rowsThree : rowsMixed))).prepare(
                 template: [("W", p), ("K", k), ("LIM", factors(k)), ("FENCE", fence)], grid: (w * 256, 1, 1), threadGroup: (256, 1, 1),
                 outputShapes: (direct ? [] : [[p, k]]) + [three ? [2, p, k] : [p, k], [p, k / 64, fence == 0 ? 2 : 4], [p, factors(k)]]

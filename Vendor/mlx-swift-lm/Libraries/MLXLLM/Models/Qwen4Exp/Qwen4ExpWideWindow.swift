@@ -774,6 +774,11 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
                 #if defined(HC_DOWN_FRAGMENTS)
                     // Keep the four injection rows on their original four-column path.
                     // The remaining groups consume normalized input without transposing it.
+                    #if defined(HC_SPLIT_INJECTION)
+                    constexpr bool SPLIT_INJECT = true;
+                    #else
+                    constexpr bool SPLIT_INJECT = false;
+                    #endif
                     constexpr uint injectGroups = SPLIT_INJECT ? W/2 : (W+31)/32;
                     const uint group = threadgroup_position_in_grid.y;
                     if (group < injectGroups) {
@@ -1303,7 +1308,8 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
         }
         // Preserve the original reference and the winning fallback. Only
         // the order of the scale and bias reads differs from the striped tile.
-        if let table, let prior = best, w == 24 || w == 104 || w == 128,
+        if let table, let prior = best,
+            w == 24 || w == 64 || w == 96 || w == 104 || w == 128,
             let tiled = makeSumPair(
                 w: w, k: k, n: n, r: 8, t: 4, sg: rowGroups, striped: true,
                 tiled: table, fallback: prior),
@@ -2018,6 +2024,13 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
     nonisolated(unsafe) private static var splitQSA = [Int: SplitQSA]()
     /// The widths of `splitQSA` that serve the query and the gate apart.
     nonisolated(unsafe) private static var splitParts = Set<Int>()
+    /// Whether `SplitQSA` serves width `w` (and `applyParts` with key fragments when `apart` is true).
+    static func hasSplitQSA(_ w: Int, apart: Bool) -> Bool {
+        stateLock.withLock {
+            guard let split = splitQSA[w] else { return false }
+            return !apart || (splitParts.contains(w) && besideProduct && split.fragment != nil)
+        }
+    }
     /// The key fragments' place among the query's launches is fixed: beside its product.
     /// `DARKBLOOM_QWEN4_WIDE_QSA_ORDER=0` leaves it to the graph.
     private static let besideProduct = flagOn("DARKBLOOM_QWEN4_WIDE_QSA_ORDER")
@@ -2722,7 +2735,9 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
                 var table: AffineTable?
                 if flagOn("DARKBLOOM_QWEN4_WIDE_Q8_SUM8"), flagOn("DARKBLOOM_QWEN4_WIDE_Q8_STRIPE"),
                     flagOn("DARKBLOOM_QWEN4_WIDE_Q8_AFFINE_TILE"),
-                    CBv2CopiedWide.widths.contains(where: { $0 == 24 || $0 == 104 || $0 == 128 })
+                    CBv2CopiedWide.widths.contains(where: {
+                        $0 == 24 || $0 == 64 || $0 == 96 || $0 == 104 || $0 == 128
+                    })
                 {
                     table = try? withError { fault -> AffineTable? in
                         let bank = try AffineTable.packQ8(all, k: k, n: n)

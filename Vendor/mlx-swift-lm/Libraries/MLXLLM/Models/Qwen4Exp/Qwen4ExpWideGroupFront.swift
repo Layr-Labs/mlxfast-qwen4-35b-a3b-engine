@@ -48,8 +48,8 @@ enum Qwen4ExpWideGroupFront {
     /// 69.3 / 86.6 ms on an M5 Max with graph, 68.9 / 85.7 with router, 68.8 / 85.9 with finish, 68.6 / 85.3 with tiles.
     static let sharedPlace = SharedPlace(
         rawValue: (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_SHARED_PLACE"] ?? "").lowercased()) ?? .tiles
-    /// `DARKBLOOM_QWEN4_WIDE_SHARED_PLACE_ALL=1`: the same in the fronts without tiles.
-    static let sharedPlaceAll = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_SHARED_PLACE_ALL"] == "1"
+    /// `DARKBLOOM_QWEN4_WIDE_SHARED_PLACE_ALL=0`: keep the fronts without tiles on the graph order; default on.
+    static let sharedPlaceAll = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_SHARED_PLACE_ALL"] != "0"
 
     /// `DARKBLOOM_QWEN4_WIDE_SHARED_SUM8=0`: disable piggybacked `sums8` + multi-SG shared front.
     static let sharedSum8Enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_SHARED_SUM8")
@@ -966,7 +966,7 @@ enum Qwen4ExpWideGroupFront {
         }
         // A layout alone can miss its cutoff even when the combination
         // wins. Compare the full projection with whichever path is active.
-        if wins, rows == 104 || rows == 128, let pair = l.paired, rowTilesFraction,
+        if wins, (rows == 24 || rows == 104 || rows == 128), let pair = l.paired, rowTilesFraction,
             Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_FOUR_ROWS"),
             Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_FRACTION"),
             let alt = launches(rows: rows, shared: shared, packetBand: l.packetBand,
@@ -1110,8 +1110,94 @@ enum Qwen4ExpWideGroupFront {
             }
             try fault.check()
             let cut = Qwen4ExpAccelFront.frontCut
-            note = "cut \(cut.least)/\(cut.split), bit-exact on \(all.count) layers, \(won ? "selected" : "slower")"
-            return won ? candidate : nil
+            guard won else {
+                note = "cut \(cut.least)/\(cut.split), bit-exact on \(all.count) layers, slower"
+                return nil
+            }
+            var best = candidate
+            var bestCut = cut
+            if Qwen4ExpAccelFront.leastRaceEnabled {
+                for altLeast in [10, 8] where altLeast != cut.least {
+                    let altCut = Qwen4ExpAccelFront.Cut(least: altLeast, split: cut.split)
+                    guard let altPlan = Qwen4ExpAccelFront.makePlan(rows: rows, tables: tables, cut: altCut) else { continue }
+                    var trial = prior
+                    trial.accel = altPlan
+                    guard (try? matches(trial, stock, banks, rows: rows)) == true else { continue }
+                    var altOK = true
+                    for (i, bank) in all.enumerated() where altOK {
+                        for (j, (route, scale)) in kinds.enumerated() where altOK {
+                            var a = frontInputs(bank, rows: rows, route: route, seed: 0x4746_6100 + 8 * i + j, scale: scale)
+                            if j == 1 { a[0] = contiguous((a[0].asType(.float32) * tall).asType(.bfloat16)) }
+                            guard let want = run(prior, a), let got = run(trial, a),
+                                (try? Qwen4ExpExpertFront.matches(want, got)) == true
+                            else { altOK = false; break }
+                        }
+                    }
+                    guard altOK else { continue }
+                    let incumbent = best
+                    var last2: MLXArray?, calls2 = 0
+                    let altWon = (try? Qwen4ExpKernelChoice.preferAlternative(
+                        "routed experts cut \(altCut.least)/\(altCut.split) vs \(bestCut.least)/\(bestCut.split) \(rows)", outputs: 5,
+                        timeGraphConstruction: false, trials: 16, cutoff: 0.99
+                    ) { alt, i in
+                        var a = cases[(calls2 / 6 * 3 + i) % cases.count]
+                        calls2 += 1
+                        if i > 0, let last2 {
+                            a[0] = a[0] + last2
+                            a[13] = a[13] + last2
+                        }
+                        guard let out = run(alt ? trial : incumbent, a) else { return [] }
+                        last2 = out[2][0, 0] * zero
+                        return out
+                    }) ?? false
+                    try fault.check()
+                    if altWon {
+                        best = trial
+                        bestCut = altCut
+                    }
+                }
+            }
+            var tags = ["cut \(bestCut.least)/\(bestCut.split)"]
+            // Race unified tile32+tile16 at NT=64 + 4-SG finishKernel against separate tile32/tile16 NT=32
+            if let uniPlan = Qwen4ExpAccelFront.makePlan(rows: rows, tables: tables, cut: bestCut, unified64: true) {
+                var trial = best
+                trial.accel = uniPlan
+                var uniOK = (try? matches(trial, stock, banks, rows: rows)) == true
+                for (i, bank) in all.enumerated() where uniOK {
+                    for (j, (route, scale)) in kinds.enumerated() where uniOK {
+                        var a = frontInputs(bank, rows: rows, route: route, seed: 0x4746_6500 + 8 * i + j, scale: scale)
+                        if j == 1 { a[0] = contiguous((a[0].asType(.float32) * tall).asType(.bfloat16)) }
+                        guard let want = run(prior, a), let got = run(trial, a),
+                            (try? Qwen4ExpExpertFront.matches(want, got)) == true
+                        else { uniOK = false; break }
+                    }
+                }
+                if uniOK {
+                    let incumbent = best
+                    var lastU: MLXArray?, callsU = 0
+                    let uniWon = (try? Qwen4ExpKernelChoice.preferAlternative(
+                        "routed front unified nt64 \(rows)", outputs: 5,
+                        timeGraphConstruction: false, trials: 16, cutoff: 0.99
+                    ) { alt, i in
+                        var a = cases[(callsU / 6 * 3 + i) % cases.count]
+                        callsU += 1
+                        if i > 0, let lastU {
+                            a[0] = a[0] + lastU
+                            a[13] = a[13] + lastU
+                        }
+                        guard let out = run(alt ? trial : incumbent, a) else { return [] }
+                        lastU = out[2][0, 0] * zero
+                        return out
+                    }) ?? false
+                    try fault.check()
+                    if uniWon {
+                        best = trial
+                        tags.append("unified_nt64")
+                    }
+                }
+            }
+            note = "\(tags.joined(separator: "+")), bit-exact on \(all.count) layers, selected"
+            return best
         }
         if let made { l = made }
         report(rows, "matrix units: \(note)")

@@ -4262,6 +4262,13 @@ extension Qwen4ExpHCFused {
             return pass == true
         }
 
+        static let injectKernel = MLXFast.metalKernel(
+            name: "qwen4_hc_down_fragments_single",
+            inputNames: ["x", "w", "params", "inject_w", "inject_s", "inject_b", "sums"],
+            outputNames: ["combined", "act", "act_sums"], source: Bank.dotSource,
+            header: "#include <metal_simdgroup_matrix>\n#define HC_DOWN_FRAGMENTS 1\n#define HC_SPLIT_INJECTION 1\n"
+                + sumsDefine + wideLaneHeader, ensureRowContiguous: true)
+
         static let kernel = MLXFast.metalKernel(
             name: "qwen4_hc_down_fragments",
             inputNames: ["x", "w", "params", "inject_w", "inject_s", "inject_b", "sums"],
@@ -4321,19 +4328,18 @@ extension Qwen4ExpHCFused {
         /// `small_fragments` candidate; otherwise the original tiles.
         /// `tile`: another shape, for the race in `prepareWideHC`.
         /// `tuned`: one of the rescheduled kernels above (iwantaname21), else the base kernel
-        /// (`unrolled`: the injection loop unrolled by four). `split` (24 rows' small tiles only, on the base kernel):
-        /// 1x2 tiles, and one injection projection of one token a SIMD group (`SPLIT_INJECT`).
+        /// (`unrolled`: the injection loop unrolled by four).
         static func make(
             _ w: Int, bank: Bank, small: Bool = false, tile: (p: Int, q: Int)? = nil, unrolled: Bool = false,
             tuned: MLXFast.MLXFastKernel? = nil, split: Bool = false
         ) -> WideDown? {
             guard bank.k == 8192, bank.n == 256, w >= 24, w <= 128, w % 8 == 0,
-                !small || smallFragmentWidths.contains(w), !split || (small && w == 24 && tile == nil) else { return nil }
+                !small || smallFragmentWidths.contains(w), !split || (w == 24 && small && tile == nil) else { return nil }
             let p = tile?.p ?? (small ? 1 : (w == 24 ? 3 : (w % 16 == 0 ? 2 : 1)))
-            let q = tile?.q ?? (split ? 2 : (small ? (w == 24 ? 4 : 1) : (p == 3 ? 1 : (p == 2 ? 2 : 4))))
+            let q = tile?.q ?? (small ? (w == 24 ? (split ? 2 : 4) : 1) : (p == 3 ? 1 : (p == 2 ? 2 : 4)))
             let blocks = (split ? w / 2 : (w + 31) / 32) + (w / (8 * p)) * (256 / (8 * q))
-            let launch = (split ? kernel : tuned ?? (unrolled ? unrolledKernel : kernel)).prepare(
-                template: [("T", DType.bfloat16), ("W", w), ("K", 8192), ("N", 256), ("P", p), ("Q", q), ("SPLIT_INJECT", split ? 1 : 0)],
+            let launch = (split ? injectKernel : (tuned ?? (unrolled ? unrolledKernel : kernel))).prepare(
+                template: [("T", DType.bfloat16), ("W", w), ("K", 8192), ("N", 256), ("P", p), ("Q", q)],
                 grid: (32, blocks * 8, 1), threadGroup: (32, 8, 1),
                 outputShapes: [[1, w, 260], [1, w, 256], [w, 32]],
                 outputDTypes: [.bfloat16, .bfloat16, .float32])
@@ -4475,7 +4481,7 @@ extension Qwen4ExpHCFused {
             else { return nil }
             let blocks = (w + 31) / 32 + (w / (8 * p)) * (256 / (8 * q))
             let launch = unrolledKernel.prepare(
-                template: [("T", DType.bfloat16), ("W", w), ("K", 8192), ("N", 256), ("P", p), ("Q", q), ("SPLIT_INJECT", 0)],
+                template: [("T", DType.bfloat16), ("W", w), ("K", 8192), ("N", 256), ("P", p), ("Q", q)],
                 grid: (32, blocks * 8, 1), threadGroup: (32, 8, 1),
                 outputShapes: [[1, w, 260], [1, w, 256], [w, 32]],
                 outputDTypes: [.bfloat16, .bfloat16, .float32])
@@ -4846,6 +4852,9 @@ extension Qwen4ExpHCFused {
         var late: WideLate? = nil  // with `tiles` only, before `down`
         var front: Qwen4ExpHCFront.Plan? = nil  // with `tiles` only, before `late`
         var lateOnly = false  // for the checks at load: no quiet way round `late` or `front`
+        /// Fused norm + down (one launch, normed kept in threadgroup memory); nil: two launches.
+        var fusedPlain: FusedNormDown? = nil
+        var fusedResidual: FusedNormDown? = nil
     }
 
     nonisolated(unsafe) private static var wideHCSets: [Int: WideSet] = [:]
@@ -4911,6 +4920,262 @@ extension Qwen4ExpHCFused {
         inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv"],
         outputNames: ["hidden", "normed", "norm_sums"],
         source: normSource, header: sumsDefine, ensureRowContiguous: true)
+    /// `DARKBLOOM_QWEN4_HC_NORMDOWN_FUSED=0`: keep the separate wide norm and down launches.
+    static let fusedNormDownEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_NORMDOWN_FUSED")
+
+    /// One launch for the wide mixer's norm and down projection: the normed
+    /// streams stay in threadgroup memory for the projection, and the norm
+    /// launch is not made at all. `hidden` and `normed` are still written for
+    /// the residual and the up launch. Same arithmetic as `normSource` and the
+    /// checked lane projection, bit for bit.
+    struct FusedNormDown {
+        let launch: MLXFast.MLXFastKernel.Launch
+        let width: Int
+        let sums: Bool
+        let residual: Bool
+
+        func callAsFunction(_ a: [MLXArray]) -> [MLXArray]? {
+            guard a.count == 12 else { return nil }
+            let y = launch(a)
+            guard y.count == (sums ? 5 : 4) else { return nil }
+            return y
+        }
+    }
+    nonisolated(unsafe) private static var fusedNormDownCache: [String: FusedNormDown] = [:]
+
+    private static let hcLaneHalveHeader = """
+        template <int M, int STRIDE>
+        struct HCLaneHalve {
+          static __attribute__((always_inline)) inline float run(const thread float* v, uint lane) {
+            const bool upper = (lane & uint(STRIDE)) != 0u;
+            float next[M / 2];
+            _Pragma("clang loop unroll(full)")
+            for (int i = 0; i < M / 2; ++i) {
+              const float va = v[2 * i], vb = v[2 * i + 1];
+              next[i] = select(va, vb, upper) + simd_shuffle_xor(select(vb, va, upper), ushort(STRIDE));
+            }
+            return HCLaneHalve<M / 2, 2 * STRIDE>::run(next, lane);
+          }
+        };
+        template <int STRIDE>
+        struct HCLaneHalve<1, STRIDE> {
+          static __attribute__((always_inline)) inline float run(const thread float* v, uint) {
+            float x = v[0];
+            _Pragma("clang loop unroll(full)")
+            for (int s = STRIDE; s < 32; s *= 2) x = x + simd_shuffle_xor(x, ushort(s));
+            return x;
+          }
+        };
+        """
+
+    private static let fusedNormDownSource = """
+        const uint tid = thread_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint tg = threadgroup_position_in_grid.x;
+        const uint block = tg >> 1u, hpart = tg & 1u;
+        const uint t0 = block * 4u;
+        const uint r0 = hpart * 128u + sg * 8u;
+        threadgroup T nb[8192];
+        threadgroup float shared[32];
+        float acc[4][8];
+        float injAcc[4][4];
+        #pragma clang loop unroll(full)
+        for (uint t = 0; t < 4u; ++t) {
+          #pragma clang loop unroll(full)
+          for (uint r = 0; r < 8u; ++r) acc[t][r] = 0.0f;
+          #pragma clang loop unroll(full)
+          for (uint r = 0; r < 4u; ++r) injAcc[t][r] = 0.0f;
+        }
+        const bool isNorm = tid < 512u;
+        #pragma clang loop unroll(disable)
+        for (uint s = 0; s < 4u; ++s) {
+          #pragma clang loop unroll(disable)
+          for (uint t = 0; t < 4u; ++t) {
+            const uint lid4 = tid * 4u;
+            const uint tok = t0 + t;
+            const uint gbase = tok * 8192u + s * 2048u + lid4;
+            float xs[4];
+            T gamma[4];
+            if (isNorm) {
+              #pragma clang loop unroll(full)
+              for (uint i = 0; i < 4u; ++i) gamma[i] = weight[s * 2048u + lid4 + i];
+              float total = 0.0f;
+              #pragma clang loop unroll(full)
+              for (uint i = 0; i < 4u; ++i) {
+                T h;
+                #if HC_ND_RESIDUAL
+                {
+                  T b = branch[tok * 2048u + lid4 + i];
+                  T g = inject[tok * 4u + s];
+                  T weighted = b * g;
+                  h = hyper[gbase + i] + weighted;
+                  if (hpart == 0u) hidden[gbase + i] = h;
+                }
+                #else
+                h = hyper[gbase + i];
+                #endif
+                float y = static_cast<float>(h);
+                xs[i] = y;
+                float sq = y * y;
+                total = sq + total;
+              }
+              float partial = simd_sum(total);
+              if (lane == 0u) shared[sg] = partial;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (isNorm) {
+              float value = (lane < 16u) ? shared[lane] : 0.0f;
+              float sum = simd_sum(value);
+              float mean = sum * inv[0];
+              float shifted = mean + eps[0];
+              float r = metal::precise::rsqrt(shifted);
+              #pragma clang loop unroll(full)
+              for (uint i = 0; i < 4u; ++i) {
+                float scaled = xs[i] * r;
+                float factor = 1.0f + static_cast<float>(gamma[i]);
+                float out = scaled * factor;
+                T tv = static_cast<T>(out);
+                nb[t * 2048u + lid4 + i] = tv;
+                if (hpart == 0u) normed[gbase + i] = tv;
+              }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+          }
+          if (sg < 16u) {
+            #pragma clang loop unroll(disable)
+            for (uint kk = 0; kk < 8u; ++kk) {
+              const uint lcol = kk * 256u + lane * 8u;
+              const uint col = s * 2048u + lcol;
+              const uint grp = col >> 6u;
+              const uint wi = col >> 2u;
+              float a[4][8];
+              float sm[4];
+              #pragma clang loop unroll(full)
+              for (uint t = 0; t < 4u; ++t) {
+                float s8 = 0.0f;
+                #pragma clang loop unroll(full)
+                for (uint j = 0; j < 8u; ++j) {
+                  float v = static_cast<float>(nb[t * 2048u + lcol + j]);
+                  a[t][j] = v;
+                  s8 += v;
+                }
+                sm[t] = s8;
+              }
+              #pragma clang loop unroll(full)
+              for (uint r = 0; r < 8u; ++r) {
+                const uint rr = r0 + r;
+                const uint2 pw = *(const device uint2*)(down_w + rr * 2048u + wi);
+                const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                const float4 c0 = float4(ev.x, od.x, ev.y, od.y);
+                const float4 c1 = float4(ev.z, od.z, ev.w, od.w);
+                const float sc = static_cast<float>(down_s[rr * 128u + grp]);
+                const float bi = static_cast<float>(down_b[rr * 128u + grp]);
+                #pragma clang loop unroll(full)
+                for (uint t = 0; t < 4u; ++t) {
+                  float q = 0.0f;
+                  q += a[t][0] * c0.x; q += a[t][1] * c0.y; q += a[t][2] * c0.z; q += a[t][3] * c0.w;
+                  q += a[t][4] * c1.x; q += a[t][5] * c1.y; q += a[t][6] * c1.z; q += a[t][7] * c1.w;
+                  acc[t][r] += sc * q + sm[t] * bi;
+                }
+              }
+            }
+          } else if (hpart == 0u) {
+            #pragma clang loop unroll(disable)
+            for (uint kk = 0; kk < 16u; ++kk) {
+              const uint lcol = kk * 128u + lane * 4u;
+              const uint col = s * 2048u + lcol;
+              const uint grp = col >> 6u;
+              const uint wi = col >> 2u;
+              float a[4][4];
+              float sm[4];
+              #pragma clang loop unroll(full)
+              for (uint t = 0; t < 4u; ++t) {
+                float s4 = 0.0f;
+                #pragma clang loop unroll(full)
+                for (uint j = 0; j < 4u; ++j) {
+                  float v = static_cast<float>(nb[t * 2048u + lcol + j]);
+                  a[t][j] = v;
+                  s4 += v;
+                }
+                sm[t] = s4;
+              }
+              #pragma clang loop unroll(full)
+              for (uint r = 0; r < 4u; ++r) {
+                const uint pw1 = inj_w[r * 2048u + wi];
+                const half2 ev = as_type<half2>((pw1 & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+                const half2 od = as_type<half2>(((pw1 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+                const float4 c0 = float4(float(ev.x), float(od.x), float(ev.y), float(od.y));
+                const float sc = static_cast<float>(inj_s[r * 128u + grp]);
+                const float bi = static_cast<float>(inj_b[r * 128u + grp]);
+                #pragma clang loop unroll(full)
+                for (uint t = 0; t < 4u; ++t) {
+                  float q = 0.0f;
+                  q += a[t][0] * c0.x; q += a[t][1] * c0.y; q += a[t][2] * c0.z; q += a[t][3] * c0.w;
+                  injAcc[t][r] += sc * q + sm[t] * bi;
+                }
+              }
+            }
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (sg < 16u) {
+          float flat[32];
+          #pragma clang loop unroll(full)
+          for (uint t = 0; t < 4u; ++t)
+            #pragma clang loop unroll(full)
+            for (uint r = 0; r < 8u; ++r) flat[t * 8u + r] = acc[t][r];
+          const T v = static_cast<T>(HCLaneHalve<32, 1>::run(flat, lane));
+          const uint tok = t0 + lane / 8u, row = r0 + lane % 8u;
+          combined[tok * 260u + row] = v;
+          const T value = hca_activate(v);
+          act[tok * 256u + row] = value;
+          #if HC_ND_SUMS
+          float part = 0.0f;
+          #pragma clang loop unroll(full)
+          for (uint j = 0; j < 8u; ++j) part += simd_shuffle(float(value), ushort((lane & 24u) + j));
+          if ((lane & 7u) == 0u) act_sums[tok * 32u + row / 8u] = part;
+          #endif
+        } else if (hpart == 0u) {
+          float flat[16];
+          #pragma clang loop unroll(full)
+          for (uint t = 0; t < 4u; ++t)
+            #pragma clang loop unroll(full)
+            for (uint r = 0; r < 4u; ++r) flat[t * 4u + r] = injAcc[t][r];
+          const T v = static_cast<T>(HCLaneHalve<16, 1>::run(flat, lane));
+          if (lane < 16u) {
+            const uint tok = t0 + lane / 4u, row = lane % 4u;
+            combined[tok * 260u + 256u + row] = v;
+          }
+        }
+        """
+
+    private static func fusedNormDown(width w: Int, sums: Bool, residual: Bool) -> FusedNormDown? {
+        guard fusedNormDownEnabled, w == 104 || w == 128, Device.defaultDevice().deviceType == .gpu else { return nil }
+        let key = "\(w)-\(sums)-\(residual)"
+        return launchCacheLock.withLock {
+            if let cached = fusedNormDownCache[key] { return cached }
+            let kernel = MLXFast.metalKernel(
+                name: "qwen4_hc_wide_norm_down_\(w)_\(sums ? 1 : 0)_\(residual ? 1 : 0)",
+                inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv",
+                    "down_w", "down_s", "down_b", "inj_w", "inj_s", "inj_b"],
+                outputNames: ["hidden", "normed", "combined", "act"] + (sums ? ["act_sums"] : []),
+                source: fusedNormDownSource,
+                header: "#define HC_ND_SUMS \(sums ? 1 : 0)\n#define HC_ND_RESIDUAL \(residual ? 1 : 0)\n"
+                    + "using namespace metal;\n" + qwen4HCActHeader + hcLaneHalveHeader,
+                ensureRowContiguous: true)
+            let built = kernel.prepare(
+                template: [("T", DType.bfloat16)],
+                grid: (544 * (w / 4 * 2), 1, 1), threadGroup: (544, 1, 1),
+                outputShapes: [[1, w, 8192], [1, w, 8192], [1, w, 260], [1, w, 256]] + (sums ? [[w, 32]] : []),
+                outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .bfloat16] + (sums ? [.float32] : []))
+            let fused = FusedNormDown(launch: built, width: w, sums: sums, residual: residual)
+            if fusedNormDownCache.count < launchCacheLimit { fusedNormDownCache[key] = fused }
+            return fused
+        }
+    }
+
     static let wideHCSplit: Bool = {
         let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_HC_SPLIT"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -5265,6 +5530,17 @@ else {
         else { return nil }
         let res = pending != nil
         let (inv, eps) = decodeConstants(hidden: 2048, eps: mixer.hcNorm.eps, short: false)
+        if let fused = res ? set.fusedResidual : set.fusedPlain {
+            let a = [hyper, pending?.branch ?? hyper, pending?.inject ?? hyper,
+                     mixer.hcNorm.weight, eps, inv,
+                     downW.weight, downW.scales, db, injW.weight, injW.scales, ib]
+            if let y = fused(a) {
+                var up = [y[2], plan.up.weight, plan.up.scales, ub, y[1], y[3]]
+                if set.sums { up.append(y[4]) }
+                let u = set.tiles?(up) ?? set.lift?(up) ?? set.up(up)
+                if u.count == 2 { return (res ? y[0] : hyper, u[0], u[1]) }
+            }
+        }
         if let front = set.front, let tiles = set.tiles,
             let f = front(
                 [hyper, pending?.branch ?? hyper, pending?.inject ?? hyper, mixer.hcNorm.weight, eps, inv], residual: res,
@@ -5884,27 +6160,63 @@ else {
             }
             // Norm, down projection and rows pass on the matrix units (`Qwen4ExpHCFront`), on top of what serves now, which stays the way round.
             // Whole mixers race as a round runs them, on streams that leave as many outputs open as recorded ones.
-            if let frontTables, let base = chosen, base.set.tiles?.single == true, let front = Qwen4ExpHCFront.makePlan(rows: w, tables: frontTables) {
-                var set = base.set
-                set.front = front
-                set.lateOnly = true
-                let fault = frontFault(
-                    front, base.set, mixers: banked, inputs: [samples[0].0] + Qwen4ExpHCFront.probes(w), branch: samples[0].1, inject: samples[0].2)
-                    ?? (exact(set) == nil ? "the whole mixer differs" : nil)
-                if let fault {
-                    Qwen4ExpHCFront.say("W=\(w): not used, \(fault)")
+            if let frontTables, let base = chosen, base.set.tiles?.single == true {
+                let probeInputs = [samples[0].0] + Qwen4ExpHCFront.probes(w)
+                let quickMixers = Array(banked.prefix(2))
+                var candidates = [(front: Qwen4ExpHCFront.Plan, set: WideSet)]()
+                var firstFault: String?
+                for group in Qwen4ExpHCFront.candidateGroups {
+                    guard let front = Qwen4ExpHCFront.makePlan(rows: w, tables: frontTables, group: group) else { continue }
+                    if let fault = frontFault(front, base.set, mixers: quickMixers, inputs: probeInputs, branch: samples[0].1, inject: samples[0].2) {
+                        if firstFault == nil { firstFault = "\(group.label): \(fault)" }
+                        continue
+                    }
+                    var set = base.set
+                    set.front = front
+                    set.lateOnly = true
+                    candidates.append((front, set))
+                }
+                if candidates.isEmpty {
+                    if let firstFault { Qwen4ExpHCFront.say("W=\(w): not used, \(firstFault)") }
                 } else {
                     let xs = mk(w, 2, 0x5748_5000)
                     let streams = cold.enumerated().compactMap { i, m in
                         Qwen4ExpHCFront.recordedLike(m, xs[i % 2].0).map { ($0, xs[i % 2].1, xs[i % 2].2) }
                     }
                     eval(streams.map { $0.0 })
-                    let times = streams.count == cold.count ? chainedTimes([base.set, set], mixers: cold, inputs: streams) : nil
-                    let serves = Qwen4ExpHCFront.forced || times.map { $0[1] < 0.99 * $0[0] } ?? false
-                    set.lateOnly = false
-                    if serves { chosen = (name: base.name + "+front", set: set) }
-                    Qwen4ExpHCFront.say("W=\(w): bit-exact on \(banked.count) mixers, "
-                        + (times.map { String(format: "%.1f us a mixer against %.1f", $0[1], $0[0]) } ?? "not timed") + (serves ? ", serves" : ", present launches stay"))
+                    let times = streams.count == cold.count ? chainedTimes([base.set] + candidates.map(\.set), mixers: cold, inputs: streams) : nil
+                    let ranked: [(index: Int, time: Double?)] = times.map { ts in
+                        candidates.indices.map { ($0, ts[$0 + 1]) }.sorted { $0.1 < $1.1 }
+                    } ?? candidates.indices.map { ($0, nil) }
+                    var winner: (front: Qwen4ExpHCFront.Plan, set: WideSet, time: Double?)?
+                    var lastFault: String?
+                    for item in ranked {
+                        let beats = Qwen4ExpHCFront.forced || (times != nil && (item.time ?? .infinity) < 0.99 * (times?[0] ?? 0))
+                        guard beats else { continue }
+                        let cand = candidates[item.index]
+                        let fault = frontFault(cand.front, base.set, mixers: banked, inputs: probeInputs, branch: samples[0].1, inject: samples[0].2)
+                            ?? (exact(cand.set) == nil ? "the whole mixer differs" : nil)
+                        if let fault {
+                            lastFault = "\(cand.front.group.label): \(fault)"
+                            continue
+                        }
+                        var kept = cand.set
+                        kept.lateOnly = false
+                        winner = (cand.front, kept, item.time)
+                        break
+                    }
+                    let summary = times.map { ts in
+                        let parts = candidates.indices.map { String(format: "%@ %.1f", candidates[$0].front.group.label, ts[$0 + 1]) }.joined(separator: ", ")
+                        return String(format: "base %.1f us [%@]", ts[0], parts)
+                    } ?? "not timed"
+                    if let winner {
+                        chosen = (name: base.name + "+front(\(winner.front.group.label))", set: winner.set)
+                        Qwen4ExpHCFront.say("W=\(w): bit-exact on \(banked.count) mixers, \(summary) -> \(winner.front.group.label) serves")
+                    } else if let lastFault {
+                        Qwen4ExpHCFront.say("W=\(w): not used, \(lastFault) (\(summary))")
+                    } else {
+                        Qwen4ExpHCFront.say("W=\(w): \(summary), present launches stay")
+                    }
                 }
             }
             // The opening round has no matrix-unit up. Its sets race once more, all mixers chained, and each set with a fragment down launch also
@@ -5924,6 +6236,41 @@ else {
                 if let times = chainedTimes(arms.map(\.set), mixers: cold, inputs: mk(w, 2, 0x5748_5000)) {
                     for (arm, t) in zip(arms, times) { report.append(String(format: "%@ chained %.1f us", arm.name, t)) }
                     if let k = times.indices.min(by: { times[$0] < times[$1] }) { chosen = arms[k] }
+                }
+            }
+            if var fusedSet = chosen?.set, fusedNormDownEnabled, w == 104 || w == 128,
+                let plainFused = fusedNormDown(width: w, sums: fusedSet.sums, residual: false),
+                let residualFused = fusedNormDown(width: w, sums: fusedSet.sums, residual: true)
+            {
+                fusedSet.fusedPlain = plainFused
+                fusedSet.fusedResidual = residualFused
+                if exact(fusedSet) != nil {
+                    let xs = mk(w, 2, 0x5748_6000)
+                    func sweepFused(_ set: WideSet?) -> Double {
+                        var ns: UInt64 = 0
+                        for (idx, m) in cold.enumerated() {
+                            let s = xs[idx & 1], t0 = DispatchTime.now().uptimeNanoseconds
+                            for res in [false, true] {
+                                if let set, let g = applyWide(m, hyper: s.0, pending: res ? (s.1, s.2) : nil, using: set) {
+                                    eval(g.0, g.1, g.2)
+                                }
+                            }
+                            ns += DispatchTime.now().uptimeNanoseconds - t0
+                        }
+                        return Double(ns) / 1e6
+                    }
+                    _ = sweepFused(chosen?.set); _ = sweepFused(fusedSet)
+                    var bt = 0.0, ft = 0.0
+                    for it in 0 ..< 3 {
+                        if it % 2 == 0 { bt += sweepFused(chosen?.set); ft += sweepFused(fusedSet) }
+                        else { ft += sweepFused(fusedSet); bt += sweepFused(chosen?.set) }
+                    }
+                    let ratio = bt > 0 ? ft / bt : 9.9
+                    let use = ratio < 0.985
+                    FileHandle.standardError.write(Data(String(format: "[qwen4-hc-fused] W=%d norm+down ratio=%.4f -> %@\n", w, ratio, use ? "on" : "off").utf8))
+                    if use { chosen = (name: (chosen?.name ?? "set") + "+normdown", set: fusedSet) }
+                } else {
+                    FileHandle.standardError.write(Data("[qwen4-hc-fused] W=\(w) norm+down mismatch -> off\n".utf8))
                 }
             }
             launchCacheLock.withLock { wideHCSets[w] = chosen?.set }

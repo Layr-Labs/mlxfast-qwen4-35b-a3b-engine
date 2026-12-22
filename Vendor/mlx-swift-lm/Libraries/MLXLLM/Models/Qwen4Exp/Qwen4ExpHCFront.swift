@@ -41,6 +41,19 @@ enum Qwen4ExpHCFront {
 
     private static let k = 8192, n = 256, groups = 128
     private static let tile = (rows: 16, columns: 32), pieces = 16
+    /// Multi-SG lockstep tile groups (TM row-tiles x TN col-tiles of 16x32 per threadgroup) to share L1 weight/activation loads.
+    /// `DARKBLOOM_QWEN4_HC_FRONT_SHARED_TILES=0` keeps the original single-SG 16x32 tile alone.
+    struct TileGroup: Hashable {
+        let tm: Int, tn: Int
+        var sgs: Int { tm * tn }
+        var label: String { "\(tile.rows * tm)x\(tile.columns * tn)s\(sgs)" }
+    }
+    static let sharedTilesEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_SHARED_TILES")
+    static var candidateGroups: [TileGroup] {
+        sharedTilesEnabled
+            ? [TileGroup(tm: 1, tn: 1), TileGroup(tm: 2, tn: 1), TileGroup(tm: 4, tn: 1), TileGroup(tm: 2, tn: 2), TileGroup(tm: 4, tn: 2)]
+            : [TileGroup(tm: 1, tn: 1)]
+    }
     /// Four factors a group: the norm of w, a zero (the product takes whole sixteens), |b| and |b + 128 s|.
     private static let factors = 4 * groups
 
@@ -94,6 +107,7 @@ enum Qwen4ExpHCFront {
 
     struct Plan {
         let width: Int
+        let group: TileGroup
         fileprivate let norm: Launch, plain: Launch  // with and without a pending branch
         fileprivate let product: Launch, probe: Launch, inject: Launch, close: Launch
         fileprivate let tables: Tables
@@ -112,7 +126,7 @@ enum Qwen4ExpHCFront {
             guard p.count == 1, i.count == 1 else { return nil }
             let r = close([x[1], t[0], down[1], down[2], p[0], x[4]])
             guard r.count == 4 else { return nil }
-            Qwen4ExpServedLog.note(.hcDown, "matrix units in \(pieces) pieces, closed by rows", (k, n, width))
+            Qwen4ExpServedLog.note(.hcDown, "matrix units \(group.label) in \(pieces) pieces, closed by rows", (k, n, width))
             return (x[0], x[1], i[0], r)
         }
 
@@ -135,8 +149,10 @@ enum Qwen4ExpHCFront {
         }
     }
 
-    static func makePlan(rows w: Int, tables: Tables) -> Plan? {
-        guard enabled, widths.contains(w), let text = Qwen4ExpHCFused.frontNormSource else { return nil }
+    static func makePlan(rows w: Int, tables: Tables, group: TileGroup = TileGroup(tm: 1, tn: 1)) -> Plan? {
+        guard enabled, widths.contains(w), group.tm >= 1, group.tn >= 1, (n / tile.columns) % group.tn == 0,
+            let text = Qwen4ExpHCFused.frontNormSource else { return nil }
+        let blocksM = (w + tile.rows - 1) / tile.rows, sgs = group.sgs
         let normKernel = MLXFast.metalKernel(
             name: "qwen4_hc_front_norm", inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv"],
             outputNames: ["hidden", "normed", "grp", "lim", "octets"], source: text + rowsSource,
@@ -153,8 +169,8 @@ enum Qwen4ExpHCFront {
                 name: "qwen4_hc_front_product" + (probe ? "_probe" : ""), inputNames: ["x", "grp", "lim", "w", "co", "cl"], outputNames: ["parts"],
                 source: productSource, header: matrixHeader + "#define PROBE \(probe ? 1 : 0)\n" + layout, ensureRowContiguous: true
             ).prepare(
-                template: [("K", k), ("N", n), ("W", w), ("MT", tile.rows), ("NT", tile.columns), ("LIM", factors)],
-                grid: (32 * pieces, (w + tile.rows - 1) / tile.rows, n / tile.columns), threadGroup: (32, 1, 1),
+                template: [("K", k), ("N", n), ("W", w), ("MT", tile.rows), ("NT", tile.columns), ("TM", group.tm), ("TN", group.tn), ("LIM", factors)],
+                grid: (32 * sgs * pieces, (blocksM + group.tm - 1) / group.tm, (n / tile.columns) / group.tn), threadGroup: (32 * sgs, 1, 1),
                 outputShapes: [[w, pieces, 2, n]], outputDTypes: [.float32])
         }
         let inject = MLXFast.metalKernel(
@@ -170,7 +186,7 @@ enum Qwen4ExpHCFront {
             template: [("K", k), ("N", n), ("W", w)], grid: (256 * w, 1, 1), threadGroup: (256, 1, 1),
             outputShapes: [[1, w, n], [w, 4, 2], [w, 16], [w, 36]], outputDTypes: [.bfloat16, .float32, .bfloat16, .float32])
         return Plan(
-            width: w, norm: norm(true), plain: norm(false), product: product(probe: false), probe: product(probe: true), inject: inject, close: close,
+            width: w, group: group, norm: norm(true), plain: norm(false), product: product(probe: false), probe: product(probe: true), inject: inject, close: close,
             tables: tables)
     }
 
@@ -305,10 +321,14 @@ enum Qwen4ExpHCFront {
     /// x bf16 [1, W, K], grp f32 [W, G, 4], lim bf16 [W, LIM], codes int8 [N, K], pairs, caps bf16 [N, LIM] -> parts f32 [W, KP, 2, N]: a piece's sum
     /// of sum x (s q + b) = s sum x (q - 128) + (b + 128 s) sum x over its groups, and its share of the allowance.
     private static let productSource = """
-        constexpr uint G = uint(K / 64), LP = 4u * GP, C = uint(MT * NT / 32);
+        constexpr uint G = uint(K / 64), LP = 4u * GP, C = uint(MT * NT / 32), BLOCKS_M = uint((W + MT - 1) / MT);
+        const uint sg = simdgroup_index_in_threadgroup, sm = sg % uint(TM), sn = sg / uint(TM);
         const uint kp = threadgroup_position_in_grid.x, node = kp & 3u, from = (kp >> 2u) * GP;
+        const uint bm = threadgroup_position_in_grid.y * uint(TM) + sm;
+        const uint bn = threadgroup_position_in_grid.z * uint(TN) + sn;
+        if (bm >= BLOCKS_M) return;
         // 104 rows are no whole number of tiles: the last one starts eight rows early and leaves the rows before `first` to its neighbour.
-        const uint first = threadgroup_position_in_grid.y * uint(MT), m0 = min(first, uint(W - MT)), n0 = threadgroup_position_in_grid.z * uint(NT);
+        const uint first = bm * uint(MT), m0 = min(first, uint(W - MT)), n0 = bn * uint(NT);
         tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> L(const_cast<device bfloat*>(x) + m0 * uint(K), dextents<int32_t, 2>(K, MT));
         tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> Y(const_cast<device int8_t*>(w) + n0 * uint(K), dextents<int32_t, 2>(K, NT));
         constexpr auto desc = matmul2d_descriptor(MT, NT, 64, false, true, false, matmul2d_descriptor::mode::multiply);
