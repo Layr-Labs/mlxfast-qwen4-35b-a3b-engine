@@ -4991,9 +4991,13 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
             requestState: requestState, width: width, remaining: remaining, stopTokens: stopTokens,
             bonus: nil,
             choices: { copy, drafts in
-                windows = copy.openingWindows(
-                    drafts: drafts, width: width, minLength: Qwen4ExpMTPContextCopy.maximumMatch,
-                    margin: Self.wideSeamMargin, most: most
+                windows = (Qwen4ExpCopyPrefix.openingLeadAnyBonus
+                    ? copy.windowsBehindOpening(
+                        drafts: drafts, width: width, margin: Self.wideSeamMargin, most: most,
+                        omissionFirst: Self.omitCopyToken && (requestState as? RequestState)?.delayedPrime == true)
+                    : copy.openingWindows(
+                        drafts: drafts, width: width, minLength: Qwen4ExpMTPContextCopy.maximumMatch,
+                        margin: Self.wideSeamMargin, most: most)
                 ).filter { !$0.contains(where: stopTokens.contains) }
             })
         return windows
@@ -5080,6 +5084,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
             else { return nil }
             return window
         }
+        // One of the windows for any bonus instead (`choices`).
+        if projectedOpening, Qwen4ExpCopyPrefix.openingLeadAnyBonus { return nil }
         guard opens, !early, let next = copy.wideContinuation(after: state.roundCopy, width: width),
             !next.contains(where: stopTokens.contains)
         else { return nil }

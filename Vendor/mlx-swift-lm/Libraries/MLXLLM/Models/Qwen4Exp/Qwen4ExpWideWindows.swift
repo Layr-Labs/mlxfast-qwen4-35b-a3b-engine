@@ -753,12 +753,106 @@ enum Qwen4ExpGDNWideSplit {
         let state = r([ssm, rows[1], rows[2]])
         // z's recompute right behind the recurrence's launch and in its group: only the norm reads either.
         let gated = two?.lateZ?([state[0]]) ?? z
-        let out = n([state[0], gated, gdn.norm.weight, ResidualRMSNorm.Constants.shared.epsilon(gdn.norm.eps)])
+        let given = [state[0], gated, gdn.norm.weight, ResidualRMSNorm.Constants.shared.epsilon(gdn.norm.eps)]
+        let joined = lock.withLock { normsWithRows[qkv.dim(1)] }.map { $0(given) } ?? []
+        let out = joined.count == 6 ? [joined[0], joined[4].reshaped([-1])] : n(given)
         let history = p.finalOnly
             ? Qwen4ExpGDNDeferred.ConvReplay(previous: convState, projected: two?.qk ?? qkv, rest: two?.v) : nil
         return (.init(normed: out[0], storedConv: rows[0], stateFinal: state[1], tape: rows[1],
-                      tapeGB: rows[2], replayConv: history), out[1])
+                      tapeGB: rows[2], replayConv: history, projectionRows: joined.count == 6 ? Array(joined[1...]) : []), out[1])
     }
+
+    // MARK: The norm with the projection's rows pass
+
+    /// `DARKBLOOM_QWEN4_GDN_NORM_ROWS=24,104,128`: at these widths the norm's launch makes the rows pass of the settled output projection too
+    /// (`Qwen4ExpSettledQ8.Plan.rows`): a SIMD group holds a head's 128 values, two groups of the pass, and forms the octet sums anyway. A launch
+    /// and a barrier less in every recurrent layer. Default: none.
+    private static let normRowsWidths = Set((Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_NORM_ROWS"] ?? "").split(separator: ",")
+        .compactMap { Int($0.trimmingCharacters(in: .whitespaces)) })
+    nonisolated(unsafe) private static var normsWithRows = [Int: Launch]()
+
+    /// After the settled projections are chosen. Serves once every layer gives the bits of the two launches, for branches of several sizes.
+    static func prepareNormRows(_ layers: [Qwen35GatedDeltaNet]) {
+        lock.withLock { normsWithRows.removeAll() }
+        guard !layers.isEmpty else { return }
+        for w in [24, 104, 128] where normRowsWidths.contains(w) && covers(w) {
+            guard let made = Qwen4ExpSettledQ8.outputRows(w), let launch = normWithRows(w, made.source, made.template, made.rows, made.groups, made.factors) else {
+                Qwen4ExpWideWindows.report("gdn norm with rows \(w)", "off: no settled output, or its text has changed"); continue
+            }
+            let plain = self.launch(w).2
+            var note = "a launch failed"
+            let same = (try? withError { fault -> Bool in
+                for (i, gdn) in layers.enumerated() {
+                    for j in 0 ..< 3 {
+                        let key = UInt64(0x474E_5200 + w * 1024 + i * 4 + j)
+                        var y: MLXArray = MLXRandom.normal([1, w, 32, 128], key: MLXRandom.key(key)) * Float([0.05, 1, 30][j])
+                        // Heads of zeros, and values of very different sizes.
+                        if j > 0 { y = y * exp(MLXRandom.normal([1, w, 32, 128], key: MLXRandom.key(key + 0x1000_0000)) * Float(j == 1 ? 1 : 4)) }
+                        if j == 2 { y = which(MLXRandom.uniform(0.0 ..< 1.0, [1, w, 32, 1], key: MLXRandom.key(key + 0x2000_0000)) .< Float(0.1), Float(0), y) }
+                        let z: MLXArray = MLXRandom.normal([1, w, 32, 128], key: MLXRandom.key(key + 0x3000_0000)) * Float([1, 4, 12][j])
+                        let given = [y.asType(.bfloat16), z.asType(.bfloat16), gdn.norm.weight, ResidualRMSNorm.Constants.shared.epsilon(gdn.norm.eps)]
+                        let two = plain(given), got = launch(given)
+                        guard two.count == 2, got.count == 6 else { return false }
+                        let want = [two[0]] + made.pass([two[0].reshaped([1, w, 4096])])
+                        guard want.count == 6, try Qwen4ExpWideWindows.bitEqual(want, got) else { note = "layer \(i) input \(j) differs"; return false }
+                    }
+                    try fault.check()
+                }
+                return true
+            }) ?? false
+            if same { lock.withLock { normsWithRows[w] = launch } }
+            Qwen4ExpWideWindows.report("gdn norm with rows \(w)", same ? "bit-exact on \(layers.count) layers, serves" : "\(note), not used")
+        }
+    }
+
+    /// `rowsText` over the norm's own output. There a lane has an octet; here two lanes have it, the even one writes.
+    private static func normWithRows(
+        _ w: Int, _ rowsText: String, _ template: [(String, any KernelTemplateArg)], _ rows: Int, _ groups: Int, _ factors: Int
+    ) -> Launch? {
+        guard let sums = normSource.range(of: "float s0 = 0.0f;"), let start = normSource.range(of: "{ const uint norm_s"),
+            let store = normSource.range(of: "*(device V*)(y + (norm_s * HV + hv) * D + 4 * lane) = result;"), store.upperBound < sums.lowerBound,
+            let whole = edited(rowsText, [
+                ("""
+                const uint lane = thread_index_in_simdgroup;
+                const uint j = thread_position_in_grid.x, m = thread_position_in_grid.y, i = j >> 5u, g = j >> 3u, o = j & 7u;
+                """, """
+                const uint j = hv * 16u + (lane >> 1u), m = threadgroup_position_in_grid.z, i = j >> 5u, g = j >> 3u, o = j & 7u;
+                const bool writes = (lane & 1u) == 0u;
+                """),
+                ("const uint4 raw = m < uint(W) ? *(const device uint4*)(x + m * uint(K) + j * 8u) : uint4(0u);",
+                 "const uint2 its = simd_shuffle_xor(own, 1); const uint4 raw = writes ? uint4(own, its) : uint4(its, own);"),
+                ("*(device uint4*)(xp +", "if (writes) *(device uint4*)(xp +"),
+                ("if (m < uint(W)) sp[", "if (writes && m < uint(W)) sp["),
+                ("#define SUM8(v) v += simd_shuffle_xor(v, 1); v += simd_shuffle_xor(v, 2); v += simd_shuffle_xor(v, 4);",
+                 "#define SUM8(v) v += simd_shuffle_xor(v, 2); v += simd_shuffle_xor(v, 4); v += simd_shuffle_xor(v, 8);"),
+                ("#define LOW8(v) v = min(v, simd_shuffle_xor(v, 1)); v = min(v, simd_shuffle_xor(v, 2)); v = min(v, simd_shuffle_xor(v, 4));",
+                 "#define LOW8(v) v = min(v, simd_shuffle_xor(v, 2)); v = min(v, simd_shuffle_xor(v, 4)); v = min(v, simd_shuffle_xor(v, 8));"),
+                ("half_mass += simd_shuffle_xor(half_mass, 1);\nhalf_mass += simd_shuffle_xor(half_mass, 2);",
+                 "half_mass += simd_shuffle_xor(half_mass, 2);\nhalf_mass += simd_shuffle_xor(half_mass, 4);"),
+                ("for (ushort i = 8; i < 8 * JOIN; i *= 2)", "for (ushort i = 16; i < 16 * JOIN; i *= 2)"),
+                ("if (o == 0u) {", "if (writes && o == 0u) {"),
+                ("const bool odd = simd_any(!inside);\nif (lane == 0u) wild[m * uint(K / 256) + i] = odd ? 1 : 0;", """
+                // 256 columns are two heads, two SIMD groups.
+                const bool odd = simd_any(!inside);
+                threadgroup bool strange[16];
+                if (lane == 0u) strange[hv & 15u] = odd;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (lane == 0u && (hv & 1u) == 0u) wild[m * uint(K / 256) + i] = strange[hv & 15u] || strange[(hv & 15u) + 1u] ? 1 : 0;
+                """),
+            ])
+        else { return nil }
+        // The norm up to its result, for the rows there are; the rows that fill the last block are zeros.
+        let source = String(normSource[..<start.lowerBound]) + "uint2 own = uint2(0u);\nif (threadgroup_position_in_grid.z < uint(W))\n"
+            + String(normSource[start.lowerBound ..< store.upperBound]) + "\nown = as_type<uint2>(result);\n}\n}\n" + whole
+        return MLXFast.metalKernel(
+            name: "qwen4_gdn_wide_norm_rows", inputNames: ["yr", "zg", "nw", "eps"], outputNames: ["y", "xp", "gx", "lim", "sp", "wild"],
+            source: source, header: header, ensureRowContiguous: false
+        ).prepare(
+            template: [("T", DType.bfloat16)] + template, grid: (32, 32, rows), threadGroup: (32, 16, 1),
+            outputShapes: [[1, w, 32, 128], [rows * 4096], [rows * groups], [rows * factors], [w, 512], [rows, 16]],
+            outputDTypes: [.bfloat16, .bfloat16, .float32, .bfloat16, .float32, .uint8])
+    }
+    private static func edited(_ text: String, _ edits: [(String, String)]) -> String? { Qwen4ExpWideWindows.edited(text, edits) }
 
     private static let producerSource = """
         constexpr int HK = 16, HV = 32, C = 8192;
