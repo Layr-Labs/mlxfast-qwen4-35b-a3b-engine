@@ -55,7 +55,8 @@ enum Qwen4ExpLaunchOrder {
 	}
 	/// `DARKBLOOM_QWEN4_ORDER_ROUTER=1...3`: what the routed front needs of `x` alone runs beside the router, not beside the route.
 	/// 2 inside one load against 0: 0.072 +- 0.025 ms less with 24 and 104 rows, no change at 128; 1 loses.
-	static let router = read("ROUTER", 2)
+	/// 0: `DARKBLOOM_QWEN4_FRONT_ROWS_BESIDE_ROUTER` (a120fdd5) serves the same order and more. Read only with that switch off.
+	static let router = read("ROUTER", 0)
 	/// `DARKBLOOM_QWEN4_ORDER_INJECT=1, 2`: the mixer's injection beside its product, not beside its closing.
 	/// Both lose: 0.11 to 0.18 ms.
 	static let inject = read("INJECT", 0)
