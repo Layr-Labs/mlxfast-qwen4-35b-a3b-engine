@@ -69,7 +69,11 @@ enum Qwen4ExpKernelChoice {
 				Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_ROUND_PINS"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
 			)
 			let rounds = roundsOff ? base : base.merging(roundCalibrated) { _, new in new }
-			return fragmentsOff ? rounds : rounds.merging(fragmentCalibrated) { _, new in new }
+			let loadOff = ["0", "false", "no", "off"].contains(
+				Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_LOAD_PINS"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+			)
+			let all = fragmentsOff ? rounds : rounds.merging(fragmentCalibrated) { _, new in new }
+			return loadOff ? all : all.merging(loadCalibrated) { _, new in new }
 		}
 		var table = [String: Bool]()
 		for entry in raw.split(separator: ";") {
@@ -488,9 +492,6 @@ enum Qwen4ExpKernelChoice {
 		"gdn rolling rows=24 chunk=8 final=true": false,
 		"gdn rotated pair rows=104": true,
 		"gdn rotated pair rows=128": false,
-		// Two forms within 1 % of each other: over 94 loads the race took the second one in 11 at 104 rows and in 9 at 128 (the pin at 128: c1812df9).
-		"gdn rotated sg8 pair rows=104": false,
-		"gdn rotated sg8 pair rows=128": false,
 		"plane head wide 104 direct vs chunks": false,
 		"plane head wide 104 scan n32_s4_four vs sg8": true,
 		"plane head wide 104 scan n64_s4_four vs n32_s4_four": false,
@@ -726,6 +727,35 @@ enum Qwen4ExpKernelChoice {
 		"settled router 104": true,
 		"settled router 128": true,
 	]
+
+	/// So that one disturbed race at load can't leave a faster form out for the whole run. Read after the bit comparison, like every pin.
+	/// Kill: `DARKBLOOM_QWEN4_LOAD_PINS=0`.
+	private static let loadCalibrated: [String: Bool] = [
+		// Below 0.90 in every load (35 to 104 each). The settled input and query need the accelerated plans; without its INT8 screen the head scans
+		// with a slower one.
+		"wide Q8 accel104 2048x12352": true, "wide Q8 accel128 2048x12352": true,
+		"wide Q8 accel104 2048x8192": true, "wide Q8 accel128 2048x8192": true,
+		"plane head wide 24 i8 vs fp4": true, "plane head wide 104 i8 vs fp4": true, "plane head wide 128 i8 vs fp4": true,
+		"plane head wide 104 direct i8 vs chunks": true,
+		"plane head pair8 nax vs 2x4": true,
+		"prompt last layer 64 rows": true,
+		"qsa prefill ascending topk vs topk+sort rows=512": true,
+		// Faster in whole decodes, switched from request to request inside one load.
+		"plane head wide 24 i4 vs i8": true,
+		"plane head wide 104 i8 tiles8 vs sg8": true, "plane head wide 128 i8 tiles8 vs sg4": true, "plane head wide 128 i8 tiles8 vs sg8": true,
+		"plane head wide 128 i8 tiles8 unrolled vs tiles8": false,
+		// The pair on eight SIMD groups doesn't serve at 128 rows, the form before it stays.
+		"gdn rotated sg8 pair rows=104": false,
+		"gdn rotated sg8 pair rows=128": false,
+		// One round of 128 rows, not 24 and 104. The race at load gives the head made-up rows, of which its screen leaves far more outputs open than
+		// of a decode's: with columns left out it has read 1.01. A copied span took 47.5 ms in one round and 65.2 in two.
+		"wide round 128 vs split": true,
+	]
+
+	/// The choice `label` has without a race, for a caller that takes its own times.
+	static func fixed(_ label: String) -> Bool? {
+		forced.first(where: { label.hasPrefix($0.prefix) })?.pick ?? pins[label]
+	}
 
 	static func preferAlternative(
 		_ label: String, outputs: Int, timeGraphConstruction: Bool = true,

@@ -194,7 +194,7 @@ for (uint16_t i = 0; i < 32 / TAIL_PROBE_SG; ++i) {
 
 	static func makePlan(rows w: Int, tables: Tables, tilesFirst: Bool = false, count: Int) -> Plan? {
 		guard enabled, Qwen4ExpAccelFront.widths.contains(w), !tables.brief || count > 0, case let form = tables.brief ? briefForms[count] : forms[count],
-			let mainKernel = w == 104 && interleave && retryLists ? form.retry : form.main else { return nil }
+			let mainKernel = interleave && retryLists && (w == 104 || laneLists) ? form.retry : form.main else { return nil }
 		let s = 8 * w
 		let threads = interleave ? 128 : 64
 		return Plan(
@@ -359,19 +359,19 @@ Real tot[C / VEC], run[C / VEC]; ushort mi[C / VEC], ni[C / VEC];
   }
   #endif
   threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);   // yp: an open value is written again below, by another thread
-  // Four open values at a time, in the packets' order: fours, the fours of a lane, scale and bias, 32 lanes.
+  // Two open values at a time, in the packets' order: fours, the fours of a lane, scale and bias, 32 lanes.
   const uint seen = atomic_load_explicit(tally, memory_order_relaxed);
   const bool every = (seen >> 31) != 0u;
   const uint total = every ? own * uint(NT) : seen;
   _Pragma("clang loop unroll(disable)")
 #ifdef QWEN4_TAIL_INTERLEAVE
-  for (uint k = sid * 4u; k < total; k += 16u) {
+  for (uint k = sid * 2u; k < total; k += 8u) {
 #else
-  for (uint k = sid * 4u; k < total; k += 8u) {
+  for (uint k = sid * 2u; k < total; k += 4u) {
 #endif
-    float acc[4]; uint to[4]; float score[4];
+    float acc[2]; uint to[2]; float score[2];
     _Pragma("clang loop unroll(full)")
-    for (uint i = 0; i < 4u; ++i) {
+    for (uint i = 0; i < 2u; ++i) {
       const uint at = min(k + i, total - 1u), id = every ? at : uint(open[at]), sl = slot[id / uint(NT)], n = n0 + id % uint(NT);
       to[i] = sl * 2048u + n; score[i] = float(scores[sl]);
       const device bfloat4* src = (const device bfloat4*)(xr + sl * 512u + lane * 16u);
@@ -400,8 +400,8 @@ Real tot[C / VEC], run[C / VEC]; ushort mi[C / VEC], ni[C / VEC];
       acc[i] = sc * q + xsum * bi;
 #endif
     }
-    const bfloat value = bfloat(qwen4_lane_sum<4>(acc, lane));
-    if (lane < 4u && k + lane < total) yp[to[lane]] = bfloat(float(value) * score[lane]);
+    const bfloat value = bfloat(qwen4_lane_sum<2>(acc, lane));
+    if (lane < 2u && k + lane < total) yp[to[lane]] = bfloat(float(value) * score[lane]);
   }
 }
 """
@@ -885,6 +885,8 @@ tail_tile<VEC>(rounded, (const device float4*)grp, w_r, sb_r,
 	/// From `32cabb39` (akki-rock05), at 104 rows: a lane lists all its open values with one addition to the shared count instead of one for each.
 	/// The same values are formed again in the same way. `DARKBLOOM_QWEN4_TAIL_RETRY_LISTS=0`: one addition a value.
 	private static let retryLists = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_TAIL_RETRY_LISTS")
+	/// The same at 128 rows. `DARKBLOOM_QWEN4_TAIL_LANE_LISTS=0`: at 104 rows alone.
+	private static let laneLists = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_TAIL_LANE_LISTS")
 	private static func makeMain(_ count: Int, lists: Bool, brief: Bool = false) -> MLXFast.MLXFastKernel? {
 		header.map {
 			MLXFast.metalKernel(

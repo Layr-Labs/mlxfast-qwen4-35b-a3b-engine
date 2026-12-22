@@ -242,8 +242,14 @@ enum Qwen4ExpWideGroupTail {
 			r == 2 || r == 4, (1 ... 8).contains(s), nr >= 1, 2048 % (r * s * nr) == 0,
 			let base = Qwen4ExpExpertTail.wideGroupedHeader(sb20i: form == 2)
 		else { return nil }
+		// Permute the packet lanes and decode the nibbles in place only for
+		// the unpaired two-row opening. Keep the original comparison at load.
+		let openingCodes = rows == 24 && form == 1 && r == 2 && s == 4 && nr == 8
+			&& packetBand && !rotated && !rowPairs && !fraction
+			&& Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_OPEN_CODES")
 		let header = base + "\n#define GT_FORM \(form)\n" + groupHeader
-			+ (rotated ? "\n#define GT_ROTATE 1\n" : "\n#define GT_ROTATE 0\n") + (rowPairs ? "#define GT_ROW_PAIRS 1\n" : "")
+			+ (openingCodes ? "\n#define GT_OPEN_CODES 1\n" : "")
+			+ ((rotated || openingCodes) ? "\n#define GT_ROTATE 1\n" : "\n#define GT_ROTATE 0\n") + (rowPairs ? "#define GT_ROW_PAIRS 1\n" : "")
 			+ (fraction ? "#define GT_FRACTION 1\n" : "") + splitPacketHeader
 		let routed: [String]
 		switch form {
@@ -267,7 +273,7 @@ enum Qwen4ExpWideGroupTail {
 		// MLX keys a custom kernel by name and template values, not by header: the rotated
 		// row-pair tile needs its own name.
 		let routedKernel = MLXFast.metalKernel(
-			name: "qwen4_wide_group_tail_routed_pkt" + (fraction ? "_frac" : "")
+			name: "qwen4_wide_group_tail_routed_pkt" + (openingCodes ? "_open" : "") + (fraction ? "_frac" : "")
 				+ (rowPairs ? (rotated ? "_pairs_rot" : "_pairs") : (rotated ? "_rot" : "")) + suffix + (tall ? "_tall" : ""),
 			inputNames: ["xr", "w_r"] + routed + ["scores", "jobs", "slots", "job_count"],
 			outputNames: ["yp"], source: splitRoutedSource, header: header,
@@ -1811,6 +1817,17 @@ __attribute__((always_inline)) inline void gt_routed_packet(
         const uint w = pw[widx];
         // A nibble in the low bits of a half represents code * 2^-24.
         // Restore its exponent once per scale, keeping dot order intact.
+        #if defined(GT_OPEN_CODES)
+        // In a half, 1024 + m has unit spacing. At 64 the spacing is 1/16.
+        // Mask the upper nibble in place and it contributes exactly its code.
+        const uint hi = w >> 8u;
+        const half2 da = as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+        const half2 db = as_type<half2>((w & 0x00F000F0u) | 0x54005400u) - half2(64.0h);
+        const half2 dc = as_type<half2>((hi & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+        const half2 dd = as_type<half2>((hi & 0x00F000F0u) | 0x54005400u) - half2(64.0h);
+        const float4 wd0(float(da.x), float(db.x), float(dc.x), float(dd.x));
+        const float4 wd1(float(da.y), float(db.y), float(dc.y), float(dd.y));
+        #else
         const half2 da = FRACTION ? as_type<half2>(w & 0x000F000Fu)
             : as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
         const half2 db = FRACTION ? as_type<half2>((w >> 4u) & 0x000F000Fu)
@@ -1821,6 +1838,7 @@ __attribute__((always_inline)) inline void gt_routed_packet(
             : as_type<half2>(((w >> 12) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
         const float4 wd0(float(da.x), float(db.x), float(dc.x), float(dd.x));
         const float4 wd1(float(da.y), float(db.y), float(dc.y), float(dd.y));
+        #endif
         _Pragma("clang loop unroll(full)")
         for (uint j = 0; j < uint(C); ++j) {
           const float4 vx0 = xfloat[j][2u * widx];

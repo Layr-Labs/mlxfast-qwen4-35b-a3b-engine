@@ -1184,7 +1184,7 @@ private struct PromptDelta {
 		func say(_ text: String) {
 			FileHandle.standardError.write(Data("[qwen4-gdn-prompt-xor] T=256 halves, two SIMD groups, alternating heads: \(text)\n".utf8))
 		}
-		let other = mrKernel.prepare(
+		let other = (halfAhead ? halfKernel : mrKernel).prepare(
 			template: [("T", DType.bfloat16), ("STEPS", 256), ("KEEP_ZERO", false), ("R", 2), ("ALTERNATE", true)],
 			grid: (32, 16, 32), threadGroup: (32, 2, 1),
 			outputShapes: [[1, 256, 32, 128], [1, 32, 128, 128]], outputDTypes: [.bfloat16, .float32])
@@ -1478,6 +1478,96 @@ private struct PromptDelta {
 	// keeps rows dv = (y * 4 + rg) * R + r, r < R, all with the same 16-key
 	// slice (lr * 16). Each row's state, operations, order and butterflies
 	// are ilpSource's; only the k/q loads and their widening are shared.
+	// After spariev (6176b421), reduce the preceding dot while the new keys load.
+	// Only the alternating 256-step path, with two rows per lane, stores a pair.
+	// Keep the other lengths, the race and the existing whole-window comparison unchanged.
+	private static let halfAhead = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PROMPT_DELTA_XOR_AHEAD")
+	private static let halfKernel = MLXFast.metalKernel(
+		name: "qwen4_gdn_prompt_xor_half4",
+		inputNames: ["q", "k", "v", "g", "beta", "state_in"],
+		outputNames: ["y", "state_out"], source: halfSource,
+		header: ilpHeader, ensureRowContiguous: true, mathMode: .safe)
+
+	private static let halfSource = """
+static_assert(STEPS == 256, "prompt geometry");
+static_assert(R == 2, "rows per lane");
+const uint lane = thread_index_in_simdgroup;
+// ALTERNATE: the threadgroups of two SIMD groups at one z take different heads; for a fixed y this is a permutation of the 32 heads.
+const uint hv = thread_position_in_grid.z ^ (ALTERNATE ? thread_position_in_grid.y >> 1u : 0u);
+const uint lr = lane & 7u;
+const uint d = lr * 16u;
+const uint row0 = hv * 128u + (thread_position_in_grid.y * 4u + (lane >> 3)) * R;
+const uint qk = (hv >> 1) * 128u + d;
+float4 s[R][4];
+float pending[R];
+#pragma clang loop unroll(full)
+for (int r = 0; r < R; ++r) {
+    const uint base = (row0 + r) * 128u + d;
+    #pragma clang loop unroll(full)
+    for (int c = 0; c < 4; ++c) s[r][c] = *(const device float4*)(state_in + base + 4 * c);
+    pending[r] = 0.0f;
+}
+#pragma clang loop unroll_count(4)
+for (uint t = 0; t < STEPS; ++t) {
+    const uint off = t * 2048u + qk;
+    const float gt = g[t * 32u + hv];
+    const float bt = beta[t * 32u + hv];
+    float vt[R];
+    #pragma clang loop unroll(full)
+    for (int r = 0; r < R; ++r) vt[r] = float(v[t * 4096u + row0 + r]);
+    const uint4 kr0 = *(const device uint4*)(k + off);
+    const uint4 kr1 = *(const device uint4*)(k + off + 8);
+    const uint4 qr0 = *(const device uint4*)(q + off);
+    const uint4 qr1 = *(const device uint4*)(q + off + 8);
+    #pragma clang loop unroll(full)
+    for (ushort m = 1; m < 8; m *= 2) {
+        #pragma clang loop unroll(full)
+        for (int r = 0; r < R; ++r) pending[r] += simd_shuffle_xor(pending[r], m);
+    }
+    if (t != 0 && lr == 0)
+        *(device vec<T,2>*)(y + (t - 1) * 4096u + row0) = vec<T,2>(T(pending[0]), T(pending[1]));
+    const float4 kf0 = float4(as_type<vec<T, 4>>(kr0.xy));
+    const float4 kf1 = float4(as_type<vec<T, 4>>(kr0.zw));
+    const float4 kf2 = float4(as_type<vec<T, 4>>(kr1.xy));
+    const float4 kf3 = float4(as_type<vec<T, 4>>(kr1.zw));
+    const float4 qf0 = float4(as_type<vec<T, 4>>(qr0.xy));
+    const float4 qf1 = float4(as_type<vec<T, 4>>(qr0.zw));
+    const float4 qf2 = float4(as_type<vec<T, 4>>(qr1.xy));
+    const float4 qf3 = float4(as_type<vec<T, 4>>(qr1.zw));
+    float mem[R];
+    #pragma clang loop unroll(full)
+    for (int r = 0; r < R; ++r) {
+        mem[r] = qwen4_kahan4x4_ilp<KEEP_ZERO>(
+            s[r][0], s[r][1], s[r][2], s[r][3], gt, kf0, kf1, kf2, kf3);
+    }
+    #pragma clang loop unroll(full)
+    for (ushort m = 1; m < 8; m *= 2) {
+        #pragma clang loop unroll(full)
+        for (int r = 0; r < R; ++r) {
+            mem[r] += simd_shuffle_xor(mem[r], m);
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (int r = 0; r < R; ++r) {
+        const float delta = (vt[r] - mem[r]) * bt;
+        pending[r] = qwen4_update_dot4x4_ilp(
+            s[r][0], s[r][1], s[r][2], s[r][3], kf0, kf1, kf2, kf3,
+            qf0, qf1, qf2, qf3, delta);
+    }
+}
+#pragma clang loop unroll(full)
+for (int r = 0; r < R; ++r) {
+    float p = pending[r];
+    p += simd_shuffle_xor(p, 1);
+    p += simd_shuffle_xor(p, 2);
+    p += simd_shuffle_xor(p, 4);
+    if (lr == 0) y[(STEPS - 1) * 4096u + row0 + r] = T(p);
+    const uint base = (row0 + r) * 128u + d;
+    #pragma clang loop unroll(full)
+    for (int c = 0; c < 4; ++c) *(device float4*)(state_out + base + 4 * c) = s[r][c];
+}
+"""
+
 	private static let mrSource = """
 static_assert(STEPS == 256 || STEPS == 512, "prompt geometry");
 static_assert(R == 2 || R == 4, "rows per lane");
