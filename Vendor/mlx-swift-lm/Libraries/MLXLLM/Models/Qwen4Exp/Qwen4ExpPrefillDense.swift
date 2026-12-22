@@ -131,7 +131,7 @@ enum Qwen4ExpPrefillDense {
 	/// `x` `[rows, K]` bf16 -> `[rows, N]`.
 	private static func run(
 		_ kind: Kind, _ bank: QuantizedLinear, _ x: MLXArray, variant: Variant = .stock,
-		expanded: MLXArray? = nil, panel: Panel? = nil, eight: Bool? = nil
+		expanded: MLXArray? = nil, panel: Panel? = nil
 	) -> MLXArray {
 		let rows = x.dim(0)
 		if let expanded {
@@ -139,7 +139,7 @@ enum Qwen4ExpPrefillDense {
 			let sm = 32
 			// Reduce rows per group on small input projections without changing K order.
 			let small = smallInputGroups && kind == .gdnIn && rows <= 8 * sm
-			let sg = kind.k == 2048 && !small ? ((eight ?? eightGroups.contains(kind)) && rows % (8 * sm) == 0 ? 8 : 4) : 2
+			let sg = kind.k == 2048 && !small ? 4 : 2
 			if rows % (sm * sg) == 0 {
 				if kind.runs > 1 {
 					return directRuns(
@@ -265,7 +265,6 @@ enum Qwen4ExpPrefillDense {
 				preparePanel(kind, ids: ids, table: &next)
 			}
 		}
-		for kind in [Kind.gdnIn, .qsaQ] { prepareEight(kind, (byKind[kind] ?? []).compactMap { next[ObjectIdentifier($0.0)] }) }
 		lock.withLock { table = next }
 		preparePhases(inputs, banks: next)
 		let cached = next.values.filter { $0.expanded != nil }.count
@@ -282,50 +281,6 @@ enum Qwen4ExpPrefillDense {
 				("[qwen4-prefill-dense] band \(band): "
 					+ "bit-identical and served: " + list.joined(separator: ", ")
 					+ String(format: "; %.0f ms\n", ms)).utf8))
-	}
-
-	// MARK: Eight SIMD groups
-
-	/// The kinds whose threadgroups hold eight SIMD groups (256 rows) in place of four: a weight tile then serves twice the rows from one
-	/// core. The same tiles and K order, so the same bits. `DARKBLOOM_QWEN4_PREFILL_DENSE_EIGHT=0`: four, as before.
-	nonisolated(unsafe) private static var eightGroups: Set<Kind> = []
-
-	/// Every bank of the kind must give the bits of four groups, and eight must win on banks that are not in the cache. The race runs its
-	/// launches one after another, as the prompt pass does: each reads the one before it.
-	private static func prepareEight(_ kind: Kind, _ banks: [Bank]) {
-		eightGroups.remove(kind)
-		guard Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PREFILL_DENSE_EIGHT"), !smallInputGroups, banks.count >= 3,
-			banks.allSatisfy({ $0.expanded != nil && $0.panel == nil }), kind != .qsaQ || !qsaBandsEnabled || qsaWideBand
-		else { return }
-		let rows = kind == .gdnIn ? 256 : 512, zero = MLXArray(Float(0)).asType(.bfloat16)
-		func form(_ bank: Bank, _ x: MLXArray, _ eight: Bool) -> MLXArray { run(kind, bank.bank, x, expanded: bank.expanded, eight: eight) }
-		let result = try? withError { fault -> (same: Int, won: Bool, ratio: Double) in
-			var same = 0
-			for (i, bank) in banks.enumerated() {
-				let x = (MLXRandom.normal([512, kind.k], key: MLXRandom.key(UInt64(8700 + i))) * Float(i % 2 == 0 ? 1 : 24)).asType(.bfloat16)
-				let parts = rows == 512 ? [x] : [x[..<256], x[256...]]
-				if try Qwen4ExpGDNPrefill.sameBits(parts.map { form(bank, $0, true) }, parts.map { form(bank, $0, false) }) { same += 1 }
-			}
-			try fault.check()
-			guard same == banks.count else { return (same, false, 1) }
-			let x = MLXRandom.normal([rows, kind.k], key: MLXRandom.key(8790)).asType(.bfloat16)
-			try checkedEval(x, zero)
-			let sample = (0 ..< min(banks.count, 6)).map { banks[$0 * banks.count / min(banks.count, 6)] }
-			let race = try Qwen4ExpHCPrefillNax.minRace(pairs: 10, warmup: 2, cutoff: 0.992) { eight in
-				var last = x
-				for bank in sample { last = x + form(bank, last, eight)[0..., ..<kind.k] * zero }
-				return [last]
-			}
-			try fault.check()
-			return (same, race.won, race.ratio)
-		}
-		if let result, result.won { eightGroups.insert(kind) }
-		FileHandle.standardError.write(
-			Data(
-				(result.map {
-					String(format: "[qwen4-prefill-dense] %@ eight SIMD groups: %d of %d banks same bits, ratio %.4f, %@\n", kind.name, $0.same,
-						banks.count, $0.ratio, $0.won ? "served" : "four kept")
-				} ?? "[qwen4-prefill-dense] \(kind.name) eight SIMD groups: launch error, four kept\n").utf8))
 	}
 
 	/// Bit-checks and cold-races 16 KiB (`DB=true`) and 8 KiB (`DB=false`) BCF
@@ -436,14 +391,14 @@ enum Qwen4ExpPrefillDense {
 
 	private static let expandBytes = MLXFast.metalKernel(
 		name: "qwen4_prompt_decode_bytes", inputNames: ["w", "s", "b"], outputNames: ["d"],
-        source: """
+		source: """
 const uint i = thread_position_in_grid.x;
 const float scale = float(s[i >> 4]), bias = float(b[i >> 4]);
 const uchar4 bytes = as_type<uchar4>(w[i]);
 for (int j = 0; j < 4; ++j) d[4u * i + j] = T(scale * float(bytes[j]) + bias);
 """, header: "using namespace metal;\n", ensureRowContiguous: true)
 
-    private static let directSource = """
+	private static let directSource = """
 using Frag=typename BaseNAXFrag::template dtype_frag_t<T>;
 constexpr int BM=SM*SG;
 const uint gy=threadgroup_position_in_grid.y, gx=threadgroup_position_in_grid.x;
@@ -486,7 +441,7 @@ tile.store(y+m0*N+n0,N);
 	// Without its two anchors in `directSource` it is that launch, whose bits differ, and the check at load keeps MLX's.
 	private static let directRuns = MLXFast.metalKernel(
 		name: "qwen4_prompt_dense_runs", inputNames: ["x", "w"], outputNames: ["y"],
-        source: directSource.replacingOccurrences(of: """
+		source: directSource.replacingOccurrences(of: """
 tile.clear();
 #pragma clang loop unroll_count(4)
 for (uint off=0; off<uint(K); off+=16u) {
@@ -525,7 +480,7 @@ sum.store(y+m0*N+n0,N);
 	}()
 	private static let directBanded = MLXFast.metalKernel(
 		name: "qwen4_prompt_dense_qsa_banded", inputNames: ["x", "w"], outputNames: ["y"],
-        source: directSource.replacingOccurrences(of: bandAnchor, with: """
+		source: directSource.replacingOccurrences(of: bandAnchor, with: """
 uint gx=threadgroup_position_in_grid.x, gy=threadgroup_position_in_grid.y;
 if constexpr (BAND > 0) {
   const uint nx=threadgroups_per_grid.x, ny=threadgroups_per_grid.y;
@@ -698,7 +653,7 @@ if constexpr (BAND > 0) {
 		}
 	}
 
-    private static let directPanelSource = """
+	private static let directPanelSource = """
 using Frag=typename BaseNAXFrag::template dtype_frag_t<T>;
 constexpr int BM=SM*SG;
 uint gx=threadgroup_position_in_grid.x, gy=threadgroup_position_in_grid.y;
@@ -752,7 +707,7 @@ tile.store(y+m0*N+n0,N);
 	// All tiles still use the complete original K loop and weight bank.
 	private static func phasedKernel(panel: Bool) -> MLXFast.MLXFastKernel {
 		let source = (panel ? directPanelSource : directSource)
-            .replacingOccurrences(of: "const uint n0 = gx * SN;", with: """
+			.replacingOccurrences(of: "const uint n0 = gx * SN;", with: """
 static_assert(SN==32 || SN==64, "whole column groups");
 const uint col = gx * SN;
 const uint n0 = PHASE == 0 ? (col < 8192u ? col : col+4096u)
@@ -761,7 +716,7 @@ const bool z = n0 >= 8192u && n0 < 12288u;
 const uint offset = (PHASE == 0 || (PHASE == 1 && z)) ? 0u : 256u*K;
 """)
 			.replacingOccurrences(of: "(x+base)", with: "(x+offset+base)")
-            .replacingOccurrences(of: "tile.store(y+m0*N+n0,N);", with: """
+			.replacingOccurrences(of: "tile.store(y+m0*N+n0,N);", with: """
 if (n0 < 8192u) tile.store(y+m0*8192u+n0,8192);
 else if (z) tile.store(y+(PHASE==2 ? 0u : 256u*8192u)+m0*4096u+(n0-8192u),4096);
 else tile.store(y+256u*(N-64u)+m0*64u+(n0-12288u),64);
@@ -894,7 +849,7 @@ else tile.store(y+256u*(N-64u)+m0*64u+(n0-12288u),64);
 		name: "qwen4_prefill_dense",
 		inputNames: ["x", "w", "scales", "biases"],
 		outputNames: ["y"],
-        source: """
+		source: """
 threadgroup T Ws[2 * 64 * (64 + 16 / sizeof(T))];
 uint3 tid = threadgroup_position_in_grid;
 // Cell i of the grid, counted along x: bands of `width` columns,
@@ -922,7 +877,7 @@ qmm_t_nax_staged_impl<T, 64, 8, T, 64, 64, 64, 16>(
 		name: "qwen4_prefill_dense_bcf",
 		inputNames: ["x", "w", "scales", "biases"],
 		outputNames: ["y"],
-        source: #"""
+		source: #"""
 static_assert(sizeof(T) == 2 && (K % 64) == 0 && (N % 64) == 0, "W8 dense 64x64");
 constexpr int tile = 64 * 64;
 threadgroup T Ws[(DB ? 2 : 1) * tile];

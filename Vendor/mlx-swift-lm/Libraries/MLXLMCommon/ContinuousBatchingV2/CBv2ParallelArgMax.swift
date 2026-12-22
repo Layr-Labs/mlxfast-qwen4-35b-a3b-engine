@@ -25,111 +25,111 @@ import MLXFast
 /// `Qwen4ExpGreedyPick`); nothing here reads a model type. The kernels keep
 /// their names and sources, so their compiled libraries are the same.
 public enum CBv2ParallelArgMax {
-    public static let threads = 256
-    /// Default values per threadgroup of the first pass (32 per thread).
-    public static let chunk = 8_192
-    public static let maxRows = 65_535
+	public static let threads = 256
+	/// Default values per threadgroup of the first pass (32 per thread).
+	public static let chunk = 8_192
+	public static let maxRows = 65_535
 
-    /// Scoped opt-in for callers whose returned logits are strictly internal
-    /// and immediately reduced by `CBv2ParallelArgMax.pick` (never exposed to
-    /// diagnostics, constraints, logprobs, or external samplers). When set by a
-    /// model whose reserved tail slots would otherwise be overwritten with
-    /// lowest-finite, `pick` scans only `0 ..< limit` without copying the full
-    /// vocabulary.
-    public final class DeferredValidVocab: @unchecked Sendable {
-        public var limit: Int?
-        /// Set by a model that found the window's greedy tokens and non-finite
-        /// flags (`[rows * width]` int32) itself: exactly the values `pick`
-        /// gives on its logits. The returned logits are then a placeholder.
-        public var picked: (tokens: MLXArray, nonFinite: MLXArray)?
-        public init() {}
-    }
+	/// Scoped opt-in for callers whose returned logits are strictly internal
+	/// and immediately reduced by `CBv2ParallelArgMax.pick` (never exposed to
+	/// diagnostics, constraints, logprobs, or external samplers). When set by a
+	/// model whose reserved tail slots would otherwise be overwritten with
+	/// lowest-finite, `pick` scans only `0 ..< limit` without copying the full
+	/// vocabulary.
+	public final class DeferredValidVocab: @unchecked Sendable {
+		public var limit: Int?
+		/// Set by a model that found the window's greedy tokens and non-finite
+		/// flags (`[rows * width]` int32) itself: exactly the values `pick`
+		/// gives on its logits. The returned logits are then a placeholder.
+		public var picked: (tokens: MLXArray, nonFinite: MLXArray)?
+		public init() {}
+	}
 
-    @TaskLocal public static var deferredValidVocab: DeferredValidVocab?
+	@TaskLocal public static var deferredValidVocab: DeferredValidVocab?
 
-    /// `(argMax(logits.asType(.float32), axis: -1).asType(.int32),
-    /// CBv2NonFiniteLogits.flags(logits))` for `logits [rows, vocab]`, or nil
-    /// where not covered. When `validVocab` is provided (`1 ... vocab`), scans
-    /// only columns `0 ..< validVocab` while preserving the full row stride
-    /// `vocab` — mathematically bit-identical to overwriting columns
-    /// `validVocab ..< vocab` with lowest-finite before greedy argmax and
-    /// non-finite checking.
-    public static func pick(
-        _ logits: MLXArray, validVocab: Int? = nil
-    ) -> (tokens: MLXArray, nonFinite: MLXArray)? {
-        guard Device.defaultDevice().deviceType == .gpu, logits.ndim == 2,
-            [.bfloat16, .float16, .float32].contains(logits.dtype),
-            logits.dim(0) >= 1, logits.dim(0) <= maxRows,
-            logits.dim(1) >= 1, logits.dim(1) < Int(Int32.max) - chunk
-        else { return nil }
-        let rows = logits.dim(0)
-        let vocab = logits.dim(1)
-        let limit = validVocab ?? vocab
-        guard limit >= 1, limit <= vocab else { return nil }
-        let key = PickKey(rows: rows, width: vocab, limit: limit, dtype: logits.dtype)
-        let plan = prepared(key)
-        let partial = plan.reduce([logits, plan.bounds])
-        guard partial.count == 3 else { return nil }
-        let final = plan.merge([partial[0], partial[1], partial[2], plan.parts])
-        guard final.count == 2 else { return nil }
-        return (final[0], final[1])
-    }
+	/// `(argMax(logits.asType(.float32), axis: -1).asType(.int32),
+	/// CBv2NonFiniteLogits.flags(logits))` for `logits [rows, vocab]`, or nil
+	/// where not covered. When `validVocab` is provided (`1 ... vocab`), scans
+	/// only columns `0 ..< validVocab` while preserving the full row stride
+	/// `vocab` — mathematically bit-identical to overwriting columns
+	/// `validVocab ..< vocab` with lowest-finite before greedy argmax and
+	/// non-finite checking.
+	public static func pick(
+		_ logits: MLXArray, validVocab: Int? = nil
+	) -> (tokens: MLXArray, nonFinite: MLXArray)? {
+		guard Device.defaultDevice().deviceType == .gpu, logits.ndim == 2,
+			[.bfloat16, .float16, .float32].contains(logits.dtype),
+			logits.dim(0) >= 1, logits.dim(0) <= maxRows,
+			logits.dim(1) >= 1, logits.dim(1) < Int(Int32.max) - chunk
+		else { return nil }
+		let rows = logits.dim(0)
+		let vocab = logits.dim(1)
+		let limit = validVocab ?? vocab
+		guard limit >= 1, limit <= vocab else { return nil }
+		let key = PickKey(rows: rows, width: vocab, limit: limit, dtype: logits.dtype)
+		let plan = prepared(key)
+		let partial = plan.reduce([logits, plan.bounds])
+		guard partial.count == 3 else { return nil }
+		let final = plan.merge([partial[0], partial[1], partial[2], plan.parts])
+		guard final.count == 2 else { return nil }
+		return (final[0], final[1])
+	}
 
-    /// The width is the source stride. The valid limit can be smaller.
-    /// Cache only dispatch configuration and these integer constants.
-    private struct PickKey: Hashable {
-        let rows: Int
-        let width: Int
-        let limit: Int
-        let dtype: DType
-        /// `vectorKernel` for the first pass (set by `prepared`).
-        var vector = false
-    }
+	/// The width is the source stride. The valid limit can be smaller.
+	/// Cache only dispatch configuration and these integer constants.
+	private struct PickKey: Hashable {
+		let rows: Int
+		let width: Int
+		let limit: Int
+		let dtype: DType
+		/// `vectorKernel` for the first pass (set by `prepared`).
+		var vector = false
+	}
 
-    private struct PickPlan {
-        let reduce: MLXFast.MLXFastKernel.Launch
-        let merge: MLXFast.MLXFastKernel.Launch
-        let bounds: MLXArray
-        let parts: MLXArray
-    }
+	private struct PickPlan {
+		let reduce: MLXFast.MLXFastKernel.Launch
+		let merge: MLXFast.MLXFastKernel.Launch
+		let bounds: MLXArray
+		let parts: MLXArray
+	}
 
-    private static let planLock = NSLock()
-    nonisolated(unsafe) private static var plans: [PickKey: PickPlan] = [:]
+	private static let planLock = NSLock()
+	nonisolated(unsafe) private static var plans: [PickKey: PickPlan] = [:]
 
-    private static func prepared(_ asked: PickKey) -> PickPlan {
-        var key = asked
-        key.vector =
-            vectorVerified && key.dtype.size == 2 && key.width % 8 == 0 && key.limit >= 64
-        if let hit = planLock.withLock({ plans[key] }) { return hit }
-        // At 49,152 columns the original partition exposes only six groups.
-        // Increase parallelism for a single short row. The comparator and
-        // the nonfinite reduction are independent of the partition.
-        let block = key.rows == 1 && key.limit >= 16_384 && key.limit <= 65_536
-            ? 1_024 : chunk
-        let count = (key.limit + block - 1) / block
-        let reduce = (key.vector ? vectorKernel ?? partialKernel : partialKernel).prepare(
-            template: [("T", key.dtype), ("TPB", threads), ("CHUNK", block)],
-            grid: (threads, count, key.rows), threadGroup: (threads, 1, 1),
-            outputShapes: [[key.rows, count], [key.rows, count], [key.rows, count]],
-            outputDTypes: [.uint32, .float32, .int32])
-        let merge = finalKernel.prepare(
-            grid: (32, 1, key.rows), threadGroup: (32, 1, 1),
-            outputShapes: [[key.rows], [key.rows]], outputDTypes: [.int32, .int32])
-        let bounds = MLXArray([Int32(key.width), Int32(key.limit)])
-        let parts = MLXArray([Int32(count)])
-        eval(bounds, parts)
-        let plan = PickPlan(
-            reduce: reduce, merge: merge,
-            bounds: bounds,
-            parts: parts)
-        return planLock.withLock {
-            if let hit = plans[key] { return hit }
-            if plans.count < 128 { plans[key] = plan }
-            return plan
-        }
-    }
+	private static func prepared(_ asked: PickKey) -> PickPlan {
+		var key = asked
+		key.vector =
+			vectorVerified && key.dtype.size == 2 && key.width % 8 == 0 && key.limit >= 64
+		if let hit = planLock.withLock({ plans[key] }) { return hit }
+		// At 49,152 columns the original partition exposes only six groups.
+		// Increase parallelism for a single short row. The comparator and
+		// the nonfinite reduction are independent of the partition.
+		let block = key.rows == 1 && key.limit >= 16_384 && key.limit <= 65_536
+			? 1_024 : chunk
+		let count = (key.limit + block - 1) / block
+		let reduce = (key.vector ? vectorKernel ?? partialKernel : partialKernel).prepare(
+			template: [("T", key.dtype), ("TPB", threads), ("CHUNK", block)],
+			grid: (threads, count, key.rows), threadGroup: (threads, 1, 1),
+			outputShapes: [[key.rows, count], [key.rows, count], [key.rows, count]],
+			outputDTypes: [.uint32, .float32, .int32])
+		let merge = finalKernel.prepare(
+			grid: (32, 1, key.rows), threadGroup: (32, 1, 1),
+			outputShapes: [[key.rows], [key.rows]], outputDTypes: [.int32, .int32])
+		let bounds = MLXArray([Int32(key.width), Int32(key.limit)])
+		let parts = MLXArray([Int32(count)])
+		eval(bounds, parts)
+		let plan = PickPlan(
+			reduce: reduce, merge: merge,
+			bounds: bounds,
+			parts: parts)
+		return planLock.withLock {
+			if let hit = plans[key] { return hit }
+			if plans.count < 128 { plans[key] = plan }
+			return plan
+		}
+	}
 
-    private static let header = """
+	private static let header = """
 // MLX ArgMax's `reduce` (arg_reduce.metal): whether `(cv, ci)`
 // replaces the best `(bv, bi)`.
 inline bool qwen4_pick_takes(float bv, uint bi, float cv, uint ci) {
@@ -148,7 +148,7 @@ inline void qwen4_pick_simd(thread float& bv, thread uint& bi) {
 }
 """
 
-    private static let partialSource = """
+	private static let partialSource = """
 constexpr uint EMPTY = 0xFFFFFFFFu;
 constexpr uint NSG = uint(TPB) / 32;
 threadgroup float tg_v[NSG];
@@ -201,32 +201,32 @@ if (sg == 0) {
 }
 """
 
-    private static let partialKernel = MLXFast.metalKernel(
-        name: "qwen4_greedy_pick_partial",
-        inputNames: ["x", "dims"],
-        outputNames: ["pidx", "pval", "pbad"],
-        source: partialSource,
-        header: header,
-        ensureRowContiguous: true)
+	private static let partialKernel = MLXFast.metalKernel(
+		name: "qwen4_greedy_pick_partial",
+		inputNames: ["x", "dims"],
+		outputNames: ["pidx", "pval", "pbad"],
+		source: partialSource,
+		header: header,
+		ensureRowContiguous: true)
 
-    /// The first pass with eight values a load (16 bytes) where the row is
-    /// 16-byte aligned, for 2-byte logits. Each threadgroup keeps its chunk,
-    /// so the partial results are the same: the maximum of a strict total
-    /// order does not depend on the order a thread visits its values, and
-    /// the flag is an OR. Bench (rows of 248,320 bf16, partial + final, us):
-    /// 1 / 2 / 3 / 4 rows 11.47 / 12.48 / 12.89 / 13.21 -> 5.43 / 6.38 /
-    /// 7.39 / 8.30, partial outputs equal on 80 banks. Compared with the
-    /// stock pass at load (`preCheckVector`, ties, NaN, infinities, signed
-    /// zeros); a difference or a failed launch keeps it.
-    /// Kill: `DARKBLOOM_QWEN4_PICK_VECTOR=0`.
-    public static let vectorEnabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PICK_VECTOR"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "no", "off"].contains(raw ?? "")
-    }()
-    nonisolated(unsafe) private static var vectorVerified = false
-    private static let vectorKernel: MLXFast.MLXFastKernel? = {
-        let old = """
+	/// The first pass with eight values a load (16 bytes) where the row is
+	/// 16-byte aligned, for 2-byte logits. Each threadgroup keeps its chunk,
+	/// so the partial results are the same: the maximum of a strict total
+	/// order does not depend on the order a thread visits its values, and
+	/// the flag is an OR. Bench (rows of 248,320 bf16, partial + final, us):
+	/// 1 / 2 / 3 / 4 rows 11.47 / 12.48 / 12.89 / 13.21 -> 5.43 / 6.38 /
+	/// 7.39 / 8.30, partial outputs equal on 80 banks. Compared with the
+	/// stock pass at load (`preCheckVector`, ties, NaN, infinities, signed
+	/// zeros); a difference or a failed launch keeps it.
+	/// Kill: `DARKBLOOM_QWEN4_PICK_VECTOR=0`.
+	public static let vectorEnabled: Bool = {
+		let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PICK_VECTOR"]?
+			.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+		return !["0", "false", "no", "off"].contains(raw ?? "")
+	}()
+	nonisolated(unsafe) private static var vectorVerified = false
+	private static let vectorKernel: MLXFast.MLXFastKernel? = {
+		let old = """
 for (uint i = start + tid; i < stop; i += uint(TPB)) {
   const float v = static_cast<float>(xr[i]);
   bad |= metal::isfinite(v) ? 0 : 1;
@@ -236,14 +236,14 @@ for (uint i = start + tid; i < stop; i += uint(TPB)) {
   }
 }
 """
-        guard partialSource.components(separatedBy: old).count == 2 else { return nil }
-        return MLXFast.metalKernel(
-            name: "qwen4_greedy_pick_partial_vec",
-            inputNames: ["x", "dims"],
-            outputNames: ["pidx", "pval", "pbad"],
-            source: partialSource.replacingOccurrences(
-                of: old,
-                with: """
+		guard partialSource.components(separatedBy: old).count == 2 else { return nil }
+		return MLXFast.metalKernel(
+			name: "qwen4_greedy_pick_partial_vec",
+			inputNames: ["x", "dims"],
+			outputNames: ["pidx", "pval", "pbad"],
+			source: partialSource.replacingOccurrences(
+				of: old,
+				with: """
 const bool wide = (reinterpret_cast<ulong>(xr) & 15ul) == 0;
 for (uint i0 = start + tid * 8u; wide && i0 < stop; i0 += uint(TPB) * 8u) {
   if (i0 + 8u <= stop) {
@@ -278,61 +278,61 @@ for (uint i = start + tid; !wide && i < stop; i += uint(TPB)) {
   }
 }
 """),
-            header: header,
-            ensureRowContiguous: true)
-    }()
+			header: header,
+			ensureRowContiguous: true)
+	}()
 
-    /// The vector first pass against the stock one on rows of every special
-    /// value; returns the differing partial results (nil: not run).
-    public static func preCheckVector() throws -> Int? {
-        vectorVerified = false
-        guard vectorEnabled, Device.defaultDevice().deviceType == .gpu, let vector = vectorKernel
-        else { return nil }
-        let width = 248_320
-        var differing = 0
-        for (rows, limit) in [(1, width), (4, 248_077), (3, 200_003)] {
-            var values = (MLXRandom.normal([rows, width], key: MLXRandom.key(UInt64(4_100 + rows))) * 4)
-                .asType(.bfloat16)
-            // Exact ties (the lower index wins), NaN, infinities and signed zeros.
-            let special: [(Int, Float)] = [
-                (5, 30), (17, 30), (8_200, 30), (190_001, .nan), (190_017, .nan),
-                (60_000, .infinity), (61_000, -.infinity), (70_000, -0.0), (70_001, 0.0),
-            ]
-            var flat = values.reshaped(-1).asType(.float32).asArray(Float.self)
-            for row in 0 ..< rows {
-                for (column, value) in special where row != 1 || !value.isNaN {
-                    flat[row * width + column] = value
-                }
-            }
-            values = MLXArray(flat).reshaped(rows, width).asType(.bfloat16)
-            let count = (limit + chunk - 1) / chunk
-            let bounds = MLXArray([Int32(width), Int32(limit)])
-            func run(_ kernel: MLXFast.MLXFastKernel) -> [MLXArray] {
-                kernel(
-                    [values, bounds],
-                    template: [("T", DType.bfloat16), ("TPB", threads), ("CHUNK", chunk)],
-                    grid: (threads, count, rows), threadGroup: (threads, 1, 1),
-                    outputShapes: [[rows, count], [rows, count], [rows, count]],
-                    outputDTypes: [.uint32, .float32, .int32])
-            }
-            let stock = run(partialKernel)
-            let wide = run(vector)
-            guard stock.count == 3, wide.count == 3 else { return -1 }
-            eval(stock + wide)
-            for (a, b) in zip(stock, wide) {
-                differing += notEqual(a.view(dtype: .uint32), b.view(dtype: .uint32))
-                    .asType(.int32).sum().item(Int.self)
-            }
-        }
-        vectorVerified = differing == 0
-        return differing
-    }
+	/// The vector first pass against the stock one on rows of every special
+	/// value; returns the differing partial results (nil: not run).
+	public static func preCheckVector() throws -> Int? {
+		vectorVerified = false
+		guard vectorEnabled, Device.defaultDevice().deviceType == .gpu, let vector = vectorKernel
+		else { return nil }
+		let width = 248_320
+		var differing = 0
+		for (rows, limit) in [(1, width), (4, 248_077), (3, 200_003)] {
+			var values = (MLXRandom.normal([rows, width], key: MLXRandom.key(UInt64(4_100 + rows))) * 4)
+				.asType(.bfloat16)
+			// Exact ties (the lower index wins), NaN, infinities and signed zeros.
+			let special: [(Int, Float)] = [
+				(5, 30), (17, 30), (8_200, 30), (190_001, .nan), (190_017, .nan),
+				(60_000, .infinity), (61_000, -.infinity), (70_000, -0.0), (70_001, 0.0),
+			]
+			var flat = values.reshaped(-1).asType(.float32).asArray(Float.self)
+			for row in 0 ..< rows {
+				for (column, value) in special where row != 1 || !value.isNaN {
+					flat[row * width + column] = value
+				}
+			}
+			values = MLXArray(flat).reshaped(rows, width).asType(.bfloat16)
+			let count = (limit + chunk - 1) / chunk
+			let bounds = MLXArray([Int32(width), Int32(limit)])
+			func run(_ kernel: MLXFast.MLXFastKernel) -> [MLXArray] {
+				kernel(
+					[values, bounds],
+					template: [("T", DType.bfloat16), ("TPB", threads), ("CHUNK", chunk)],
+					grid: (threads, count, rows), threadGroup: (threads, 1, 1),
+					outputShapes: [[rows, count], [rows, count], [rows, count]],
+					outputDTypes: [.uint32, .float32, .int32])
+			}
+			let stock = run(partialKernel)
+			let wide = run(vector)
+			guard stock.count == 3, wide.count == 3 else { return -1 }
+			eval(stock + wide)
+			for (a, b) in zip(stock, wide) {
+				differing += notEqual(a.view(dtype: .uint32), b.view(dtype: .uint32))
+					.asType(.int32).sum().item(Int.self)
+			}
+		}
+		vectorVerified = differing == 0
+		return differing
+	}
 
-    private static let finalKernel = MLXFast.metalKernel(
-        name: "qwen4_greedy_pick_final",
-        inputNames: ["pidx", "pval", "pbad", "dims"],
-        outputNames: ["tokens", "flags"],
-        source: """
+	private static let finalKernel = MLXFast.metalKernel(
+		name: "qwen4_greedy_pick_final",
+		inputNames: ["pidx", "pval", "pbad", "dims"],
+		outputNames: ["tokens", "flags"],
+		source: """
 constexpr uint EMPTY = 0xFFFFFFFFu;
 const uint lane = thread_index_in_simdgroup;
 const uint row = threadgroup_position_in_grid.z;
@@ -355,51 +355,51 @@ if (lane == 0) {
   flags[row] = bad;
 }
 """,
-        header: header,
-        ensureRowContiguous: true)
+		header: header,
+		ensureRowContiguous: true)
 }
 
 /// Device results that are useful to an assistant, scoped to the very arrays
 /// used for this round. Finalization still reads the original acceptance packet.
 package struct CBv2MTPPrefoldSelection {
-    let targets: MLXArray
-    let drafts: MLXArray
-    let tokens: MLXArray
-    let position: MLXArray
+	let targets: MLXArray
+	let drafts: MLXArray
+	let tokens: MLXArray
+	let position: MLXArray
 
-    package func inputs(matching targets: MLXArray, drafts: MLXArray)
-        -> (tokens: MLXArray, position: MLXArray)?
-    {
-        guard targets === self.targets, drafts === self.drafts else { return nil }
-        return (tokens, position)
-    }
+	package func inputs(matching targets: MLXArray, drafts: MLXArray)
+		-> (tokens: MLXArray, position: MLXArray)?
+	{
+		guard targets === self.targets, drafts === self.drafts else { return nil }
+		return (tokens, position)
+	}
 }
 
 extension CBv2ParallelArgMax {
-    struct Window {
-        let packet: MLXArray
-        let targets: MLXArray
-        let tokens: MLXArray
-        let position: MLXArray
-    }
+	struct Window {
+		let packet: MLXArray
+		let targets: MLXArray
+		let tokens: MLXArray
+		let position: MLXArray
+	}
 
-    /// Off: judged runs with it decoded no faster. `DARKBLOOM_CBV2_MTP_JOIN_PICK=1` turns it on.
-    private static let joinedEnabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_JOIN_PICK"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return ["1", "true", "on", "yes"].contains(raw ?? "")
-    }()
-    private static let joinLock = NSLock()
-    nonisolated(unsafe) private static var joins = [Int: MLXFast.MLXFastKernel.Launch]()
+	/// Off: judged runs with it decoded no faster. `DARKBLOOM_CBV2_MTP_JOIN_PICK=1` turns it on.
+	private static let joinedEnabled: Bool = {
+		let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_JOIN_PICK"]?
+			.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+		return ["1", "true", "on", "yes"].contains(raw ?? "")
+	}()
+	private static let joinLock = NSLock()
+	nonisolated(unsafe) private static var joins = [Int: MLXFast.MLXFastKernel.Launch]()
 
-    // A single group has one SIMD group per column. Each column uses the
-    // ordinary partial reduction and final comparator. The only inter-column
-    // reduction is the first disagreement, needed by the assistant alone.
-    private static let joinedKernel = MLXFast.metalKernel(
-        name: "cbv2_greedy_window_merge",
-        inputNames: ["pidx", "pval", "pbad", "dims", "window_ids"],
-        outputNames: ["packet", "targets", "safe_ids", "position"],
-        source: """
+	// A single group has one SIMD group per column. Each column uses the
+	// ordinary partial reduction and final comparator. The only inter-column
+	// reduction is the first disagreement, needed by the assistant alone.
+	private static let joinedKernel = MLXFast.metalKernel(
+		name: "cbv2_greedy_window_merge",
+		inputNames: ["pidx", "pval", "pbad", "dims", "window_ids"],
+		outputNames: ["packet", "targets", "safe_ids", "position"],
+		source: """
 constexpr uint EMPTY = 0xFFFFFFFFu;
 const uint lane = thread_index_in_simdgroup;
 const uint row = simdgroup_index_in_threadgroup;
@@ -441,86 +441,86 @@ if (row == 0 && lane == 0) {
   position[0] = first;
 }
 """,
-        header: header, ensureRowContiguous: true)
+		header: header, ensureRowContiguous: true)
 
-    /// Qualify each width with synthetic partial results at model load.
-    /// No logits, draft IDs or request data survive a trial.
-    package static func prepareGreedyWindows() {
-        guard joinedEnabled, Device.defaultDevice().deviceType == .gpu else { return }
-        var checked = [Int: MLXFast.MLXFastKernel.Launch]()
-        for width in 2 ... 4 {
-            let passed = try? withError { fault -> MLXFast.MLXFastKernel.Launch? in
-                let launch = joinedKernel.prepare(
-                    template: [("WIDTH", width)],
-                    grid: (32, width, 1), threadGroup: (32, width, 1),
-                    outputShapes: [[2 * width - 1], [1, width], [1, width], [1]],
-                    outputDTypes: [.int32, .int32, .int32, .int32])
-                try fault.check()
-                for (probe, parts) in [31, 32, 1, 7, 31].enumerated() {
-                    let k = width - 1
-                    var ids = [UInt32](), values = [Float](), flags = [Int32]()
-                    var expected = [Int32](), drafts = [Int32]()
-                    for row in 0 ..< width {
-                        let id = Int32(100 + row)
-                        let bad = probe == 4 && row == k / 2
-                        for part in 0 ..< parts {
-                            ids.append(UInt32(id) + UInt32((parts - part - 1) * 256))
-                            values.append(bad && part == 1 ? .nan : Float(part / 2))
-                            flags.append(bad && part == 1 ? 1 : 0)
-                        }
-                        expected.append(bad ? CBv2NonFiniteLogits.invalidTarget : id)
-                        if row < k { drafts.append(probe == row ? id + 7 : id) }
-                    }
-                    let safe = expected.map { max(0, $0) }
-                    let mismatch = (0 ..< k).first { drafts[$0] != safe[$0] } ?? k
-                    let partials = [
-                        MLXArray(ids).reshaped(width, parts), MLXArray(values).reshaped(width, parts),
-                        MLXArray(flags).reshaped(width, parts), MLXArray([Int32(parts)]),
-                        MLXArray([Int32(6)] + drafts).reshaped(1, width),
-                    ]
-                    try fault.check()
-                    let out = launch(partials)
-                    try fault.check()
-                    guard out.count == 4 else { return nil }
-                    try checkedEval(out)
-                    let wanted = [drafts + expected, expected, safe, [Int32(mismatch)]]
-                    for (tensor, reference) in zip(out, wanted) {
-                        guard tensor.dtype == .int32, tensor.size == reference.count,
-                            tensor.asArray(Int32.self) == reference
-                        else { return nil }
-                    }
-                }
-                return launch
-            }
-            if let passed { checked[width] = passed }
-        }
-        joinLock.withLock { joins = checked }
-    }
+	/// Qualify each width with synthetic partial results at model load.
+	/// No logits, draft IDs or request data survive a trial.
+	package static func prepareGreedyWindows() {
+		guard joinedEnabled, Device.defaultDevice().deviceType == .gpu else { return }
+		var checked = [Int: MLXFast.MLXFastKernel.Launch]()
+		for width in 2 ... 4 {
+			let passed = try? withError { fault -> MLXFast.MLXFastKernel.Launch? in
+				let launch = joinedKernel.prepare(
+					template: [("WIDTH", width)],
+					grid: (32, width, 1), threadGroup: (32, width, 1),
+					outputShapes: [[2 * width - 1], [1, width], [1, width], [1]],
+					outputDTypes: [.int32, .int32, .int32, .int32])
+				try fault.check()
+				for (probe, parts) in [31, 32, 1, 7, 31].enumerated() {
+					let k = width - 1
+					var ids = [UInt32](), values = [Float](), flags = [Int32]()
+					var expected = [Int32](), drafts = [Int32]()
+					for row in 0 ..< width {
+						let id = Int32(100 + row)
+						let bad = probe == 4 && row == k / 2
+						for part in 0 ..< parts {
+							ids.append(UInt32(id) + UInt32((parts - part - 1) * 256))
+							values.append(bad && part == 1 ? .nan : Float(part / 2))
+							flags.append(bad && part == 1 ? 1 : 0)
+						}
+						expected.append(bad ? CBv2NonFiniteLogits.invalidTarget : id)
+						if row < k { drafts.append(probe == row ? id + 7 : id) }
+					}
+					let safe = expected.map { max(0, $0) }
+					let mismatch = (0 ..< k).first { drafts[$0] != safe[$0] } ?? k
+					let partials = [
+						MLXArray(ids).reshaped(width, parts), MLXArray(values).reshaped(width, parts),
+						MLXArray(flags).reshaped(width, parts), MLXArray([Int32(parts)]),
+						MLXArray([Int32(6)] + drafts).reshaped(1, width),
+					]
+					try fault.check()
+					let out = launch(partials)
+					try fault.check()
+					guard out.count == 4 else { return nil }
+					try checkedEval(out)
+					let wanted = [drafts + expected, expected, safe, [Int32(mismatch)]]
+					for (tensor, reference) in zip(out, wanted) {
+						guard tensor.dtype == .int32, tensor.size == reference.count,
+							tensor.asArray(Int32.self) == reference
+						else { return nil }
+					}
+				}
+				return launch
+			}
+			if let passed { checked[width] = passed }
+		}
+		joinLock.withLock { joins = checked }
+	}
 
-    static func greedyWindow(_ logits: MLXArray, packed: MLXArray, validVocab: Int?) -> Window? {
-        guard joinedEnabled, Device.defaultDevice().deviceType == .gpu,
-            logits.ndim == 3, logits.dim(0) == 1, (2 ... 4).contains(logits.dim(1)),
-            [.bfloat16, .float16, .float32].contains(logits.dtype),
-            packed.ndim == 2, packed.dim(0) == 1, packed.dim(1) == logits.dim(1),
-            packed.dtype == .int32
-        else { return nil }
-        let rows = logits.dim(1), vocab = logits.dim(2)
-        let limit = validVocab ?? vocab
-        guard limit >= 1, limit <= vocab, limit <= chunk * 32,
-            vocab < Int(Int32.max) - chunk,
-            let merge = joinLock.withLock({ joins[rows] })
-        else { return nil }
-        let plan = prepared(PickKey(rows: rows, width: vocab, limit: limit, dtype: logits.dtype))
-        let partial = plan.reduce([logits.reshaped(rows, vocab), plan.bounds])
-        guard partial.count == 3 else { return nil }
-        // The C bridge calls its error handler before returning a failed
-        // launch. Scope the new primitive so construction can fall back to
-        // the ordinary reduction on these same logits.
-        guard let result = try? withError({ fault in
-            let out = merge([partial[0], partial[1], partial[2], plan.parts, packed])
-            try fault.check()
-            return out
-        }), result.count == 4 else { return nil }
-        return Window(packet: result[0], targets: result[1], tokens: result[2], position: result[3])
-    }
+	static func greedyWindow(_ logits: MLXArray, packed: MLXArray, validVocab: Int?) -> Window? {
+		guard joinedEnabled, Device.defaultDevice().deviceType == .gpu,
+			logits.ndim == 3, logits.dim(0) == 1, (2 ... 4).contains(logits.dim(1)),
+			[.bfloat16, .float16, .float32].contains(logits.dtype),
+			packed.ndim == 2, packed.dim(0) == 1, packed.dim(1) == logits.dim(1),
+			packed.dtype == .int32
+		else { return nil }
+		let rows = logits.dim(1), vocab = logits.dim(2)
+		let limit = validVocab ?? vocab
+		guard limit >= 1, limit <= vocab, limit <= chunk * 32,
+			vocab < Int(Int32.max) - chunk,
+			let merge = joinLock.withLock({ joins[rows] })
+		else { return nil }
+		let plan = prepared(PickKey(rows: rows, width: vocab, limit: limit, dtype: logits.dtype))
+		let partial = plan.reduce([logits.reshaped(rows, vocab), plan.bounds])
+		guard partial.count == 3 else { return nil }
+		// The C bridge calls its error handler before returning a failed
+		// launch. Scope the new primitive so construction can fall back to
+		// the ordinary reduction on these same logits.
+		guard let result = try? withError({ fault in
+			let out = merge([partial[0], partial[1], partial[2], plan.parts, packed])
+			try fault.check()
+			return out
+		}), result.count == 4 else { return nil }
+		return Window(packet: result[0], targets: result[1], tokens: result[2], position: result[3])
+	}
 }

@@ -25,141 +25,141 @@ import MLXLMCommon
 /// `Qwen4ExpPrefillMoERegFast.prepare` uses. A difference or an error keeps today's
 /// kernel. Nothing is timed.
 enum Qwen4ExpPromptExpertForms {
-    struct Form: Sendable {
-        let chain: Int
-        let wide: Bool
-        var name: String { "\(chain)\(wide ? "w" : "")" }
-    }
+	struct Form: Sendable {
+		let chain: Int
+		let wide: Bool
+		var name: String { "\(chain)\(wide ? "w" : "")" }
+	}
 
-    private static func value(_ key: String, _ standard: String) -> String? {
-        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_" + key]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard let raw, !raw.isEmpty else { return standard }
-        return raw == "0" ? nil : raw
-    }
-    private static func form(_ key: String, _ standard: String) -> Form? {
-        guard var raw = value(key, standard) else { return nil }
-        let wide = raw.hasSuffix("w")
-        if wide { raw.removeLast() }
-        guard let chain = Int(raw), [1, 2, 4].contains(chain) else {
-            log("\(key): not a form")
-            return nil
-        }
-        return Form(chain: chain, wide: wide)
-    }
-    private static let up = form("PFMOE_FORM_UP", "1w")
-    private static let down = form("PFMOE_FORM_DOWN", "2w")
-    static let sharedLast = value("SHARED_LAST", "1") == "1"
-    static let sharedDownFirst = value("SHARED_DOWN_FIRST", "1") == "1"
+	private static func value(_ key: String, _ standard: String) -> String? {
+		let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_" + key]?
+			.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+		guard let raw, !raw.isEmpty else { return standard }
+		return raw == "0" ? nil : raw
+	}
+	private static func form(_ key: String, _ standard: String) -> Form? {
+		guard var raw = value(key, standard) else { return nil }
+		let wide = raw.hasSuffix("w")
+		if wide { raw.removeLast() }
+		guard let chain = Int(raw), [1, 2, 4].contains(chain) else {
+			log("\(key): not a form")
+			return nil
+		}
+		return Form(chain: chain, wide: wide)
+	}
+	private static let up = form("PFMOE_FORM_UP", "1w")
+	private static let down = form("PFMOE_FORM_DOWN", "2w")
+	static let sharedLast = value("SHARED_LAST", "1") == "1"
+	static let sharedDownFirst = value("SHARED_DOWN_FIRST", "1") == "1"
 
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var served: (up: Bool, down: Bool) = (false, false)
-    nonisolated(unsafe) private static var trial: (up: Bool, down: Bool) = (false, false)
+	private static let lock = NSLock()
+	nonisolated(unsafe) private static var served: (up: Bool, down: Bool) = (false, false)
+	nonisolated(unsafe) private static var trial: (up: Bool, down: Bool) = (false, false)
 
-    private static func log(_ message: String) {
-        FileHandle.standardError.write(Data("[qwen4-prompt-expert-forms] \(message)\n".utf8))
-    }
+	private static func log(_ message: String) {
+		FileHandle.standardError.write(Data("[qwen4-prompt-expert-forms] \(message)\n".utf8))
+	}
 
-    // MARK: Load
+	// MARK: Load
 
-    static func begin() {
-        lock.withLock {
-            served = (false, false)
-            trial = (up != nil, down != nil)
-        }
-    }
+	static func begin() {
+		lock.withLock {
+			served = (false, false)
+			trial = (up != nil, down != nil)
+		}
+	}
 
-    /// One route and bank: the form against `want`, the register kernel's output.
-    static func compare(
-        _ want: MLXArray, x: MLXArray, sorted: Qwen4ExpPrefillMoE.Sorted, rowMap: MLXArray?,
-        bank: Qwen4ExpSparseMoePrefill.Bank, gateUp: Bool
-    ) {
-        guard let form = gateUp ? up : down, lock.withLock({ gateUp ? trial.up : trial.down })
-        else { return }
-        // Say why a form is dropped: an error and a differing word are not the same thing.
-        var reason = ""
-        var same = false
-        do {
-            same = try withError { fault -> Bool in
-                let got = run(
-                    form, x: x, sorted: sorted, rowMap: rowMap, weight: bank.weight,
-                    scales: bank.scales, biases: bank.biases, gateUp: gateUp)
-                try fault.check()
-                try checkedEval(want, got)
-                guard want.shape == got.shape else {
-                    reason = "shape \(got.shape), expected \(want.shape)"
-                    return false
-                }
-                if Qwen4ExpPrefillMoE.sameBits(want, got) { return true }
-                let differ = notEqual(want.view(dtype: .uint16), got.view(dtype: .uint16))
-                    .asType(.int32).sum()
-                try checkedEval(differ)
-                reason = "\(differ.item(Int.self)) of \(want.size) words differ"
-                return false
-            }
-        } catch {
-            reason = "error: " + String("\(error)".prefix(1_500))
-        }
-        if !same {
-            log("\(gateUp ? "up" : "down") \(form.name), \(sorted.ids.size) rows: \(reason)")
-        }
-        if !same { lock.withLock { if gateUp { trial.up = false } else { trial.down = false } } }
-    }
+	/// One route and bank: the form against `want`, the register kernel's output.
+	static func compare(
+		_ want: MLXArray, x: MLXArray, sorted: Qwen4ExpPrefillMoE.Sorted, rowMap: MLXArray?,
+		bank: Qwen4ExpSparseMoePrefill.Bank, gateUp: Bool
+	) {
+		guard let form = gateUp ? up : down, lock.withLock({ gateUp ? trial.up : trial.down })
+		else { return }
+		// Say why a form is dropped: an error and a differing word are not the same thing.
+		var reason = ""
+		var same = false
+		do {
+			same = try withError { fault -> Bool in
+				let got = run(
+					form, x: x, sorted: sorted, rowMap: rowMap, weight: bank.weight,
+					scales: bank.scales, biases: bank.biases, gateUp: gateUp)
+				try fault.check()
+				try checkedEval(want, got)
+				guard want.shape == got.shape else {
+					reason = "shape \(got.shape), expected \(want.shape)"
+					return false
+				}
+				if Qwen4ExpPrefillMoE.sameBits(want, got) { return true }
+				let differ = notEqual(want.view(dtype: .uint16), got.view(dtype: .uint16))
+					.asType(.int32).sum()
+				try checkedEval(differ)
+				reason = "\(differ.item(Int.self)) of \(want.size) words differ"
+				return false
+			}
+		} catch {
+			reason = "error: " + String("\(error)".prefix(1_500))
+		}
+		if !same {
+			log("\(gateUp ? "up" : "down") \(form.name), \(sorted.ids.size) rows: \(reason)")
+		}
+		if !same { lock.withLock { if gateUp { trial.up = false } else { trial.down = false } } }
+	}
 
-    static func finish(_ ok: Bool) {
-        lock.withLock { served = ok ? trial : (false, false) }
-        for (name, form, on) in [("up", up, served.up), ("down", down, served.down)] {
-            guard let form else { continue }
-            log("\(name) \(form.name): \(on ? "bit-exact, used" : "DIFFERENT or failed, today's kernel")")
-        }
-    }
+	static func finish(_ ok: Bool) {
+		lock.withLock { served = ok ? trial : (false, false) }
+		for (name, form, on) in [("up", up, served.up), ("down", down, served.down)] {
+			guard let form else { continue }
+			log("\(name) \(form.name): \(on ? "bit-exact, used" : "DIFFERENT or failed, today's kernel")")
+		}
+	}
 
-    // MARK: Launch
+	// MARK: Launch
 
-    /// The checked form's launch, or nil: today's.
-    static func launch(
-        x: MLXArray, sorted: Qwen4ExpPrefillMoE.Sorted, rowMap: MLXArray?,
-        weight: MLXArray, scales: MLXArray, biases: MLXArray, gateUp: Bool
-    ) -> MLXArray? {
-        guard let form = gateUp ? up : down, lock.withLock({ gateUp ? served.up : served.down })
-        else { return nil }
-        return run(
-            form, x: x, sorted: sorted, rowMap: rowMap, weight: weight, scales: scales,
-            biases: biases, gateUp: gateUp)
-    }
+	/// The checked form's launch, or nil: today's.
+	static func launch(
+		x: MLXArray, sorted: Qwen4ExpPrefillMoE.Sorted, rowMap: MLXArray?,
+		weight: MLXArray, scales: MLXArray, biases: MLXArray, gateUp: Bool
+	) -> MLXArray? {
+		guard let form = gateUp ? up : down, lock.withLock({ gateUp ? served.up : served.down })
+		else { return nil }
+		return run(
+			form, x: x, sorted: sorted, rowMap: rowMap, weight: weight, scales: scales,
+			biases: biases, gateUp: gateUp)
+	}
 
-    private static func run(
-        _ form: Form, x: MLXArray, sorted: Qwen4ExpPrefillMoE.Sorted, rowMap: MLXArray?,
-        weight: MLXArray, scales: MLXArray, biases: MLXArray, gateUp: Bool
-    ) -> MLXArray {
-        let n = weight.dim(1)
-        let k = weight.dim(2) * 8
-        let gx = 8
-        let groups = (sorted.maxTiles + gx - 1) / gx * (n / 64 / form.chain)
-        return kernel(
-            [
-                x.reshaped([-1, k]), weight, scales, biases, sorted.tiles, sorted.tileCount,
-                rowMap ?? sorted.ids,
-            ],
-            template: [
-                ("T", x.dtype), ("N", n), ("K", k), ("ROW_MAP", rowMap != nil), ("EPI", gateUp),
-                ("EARLY", !gateUp), ("CHAIN", form.chain), ("WIDE", form.wide), ("GX", gx),
-            ],
-            grid: (gx * 32, groups * 2, 1), threadGroup: (32, 2, 1),
-            outputShapes: [[sorted.ids.size, 1, gateUp ? n / 2 : n]], outputDTypes: [x.dtype])[0]
-    }
+	private static func run(
+		_ form: Form, x: MLXArray, sorted: Qwen4ExpPrefillMoE.Sorted, rowMap: MLXArray?,
+		weight: MLXArray, scales: MLXArray, biases: MLXArray, gateUp: Bool
+	) -> MLXArray {
+		let n = weight.dim(1)
+		let k = weight.dim(2) * 8
+		let gx = 8
+		let groups = (sorted.maxTiles + gx - 1) / gx * (n / 64 / form.chain)
+		return kernel(
+			[
+				x.reshaped([-1, k]), weight, scales, biases, sorted.tiles, sorted.tileCount,
+				rowMap ?? sorted.ids,
+			],
+			template: [
+				("T", x.dtype), ("N", n), ("K", k), ("ROW_MAP", rowMap != nil), ("EPI", gateUp),
+				("EARLY", !gateUp), ("CHAIN", form.chain), ("WIDE", form.wide), ("GX", gx),
+			],
+			grid: (gx * 32, groups * 2, 1), threadGroup: (32, 2, 1),
+			outputShapes: [[sorted.ids.size, 1, gateUp ? n / 2 : n]], outputDTypes: [x.dtype])[0]
+	}
 
-    private static let kernel = MLXFast.metalKernel(
-        name: "qwen4_prompt_expert_forms",
-        inputNames: ["x", "w", "scales", "biases", "tiles", "tile_count", "row_map"],
-        outputNames: ["y"], source: source,
-        header: MiMoV26NAXMetalSources.mlxHeader + "\n"
-            + Qwen4ExpPrefillMoENax.tileHeader(
-                "qwen4_forms", bm: 32, bn: 64, bk: 64, wm: 1, registers: true)
-            + header + "\n",
-        ensureRowContiguous: true)
+	private static let kernel = MLXFast.metalKernel(
+		name: "qwen4_prompt_expert_forms",
+		inputNames: ["x", "w", "scales", "biases", "tiles", "tile_count", "row_map"],
+		outputNames: ["y"], source: source,
+		header: MiMoV26NAXMetalSources.mlxHeader + "\n"
+			+ Qwen4ExpPrefillMoENax.tileHeader(
+				"qwen4_forms", bm: 32, bn: 64, bk: 64, wm: 1, registers: true)
+			+ header + "\n",
+		ensureRowContiguous: true)
 
-    private static let source = """
+	private static let source = """
 constexpr int BLOCKS = N / 64 / CHAIN;
 const uint3 tg = threadgroup_position_in_grid;
 const int tile = int(tg.y / uint(BLOCKS)) * GX + int(tg.x);
@@ -171,10 +171,10 @@ qwen4_forms::expert_tile<T, N, K, ROW_MAP, EPI, EARLY, CHAIN, WIDE>(
     simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
 """
 
-    // Behind `Qwen4ExpPrefillMoENax.tileHeader` (its tile constants, the packed
-    // word transpose and the pinned functors). The steps are those of
-    // `gather_tile` with the next step's weights loaded one step ahead.
-    private static let header = #"""
+	// Behind `Qwen4ExpPrefillMoENax.tileHeader` (its tile constants, the packed
+	// word transpose and the pinned functors). The steps are those of
+	// `gather_tile` with the next step's weights loaded one step ahead.
+	private static let header = #"""
 
 namespace qwen4_forms {
 

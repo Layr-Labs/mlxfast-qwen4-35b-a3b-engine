@@ -12,230 +12,230 @@ import MLXLMCommon
 import MLXNN
 
 enum Qwen4ExpMoEFrontDedup {
-    static let environmentKey = "DARKBLOOM_QWEN4_MOE_FRONT_DEDUP"
+	static let environmentKey = "DARKBLOOM_QWEN4_MOE_FRONT_DEDUP"
 
-    static let enabledByEnvironment: Bool = {
-        let raw = Qwen4ExpEnvironment.snapshot[environmentKey]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "off", "no"].contains(raw ?? "")
-    }()
+	static let enabledByEnvironment: Bool = {
+		let raw = Qwen4ExpEnvironment.snapshot[environmentKey]?
+			.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+		return !["0", "false", "off", "no"].contains(raw ?? "")
+	}()
 
-    static let maxRows = 4
-    static let topK = 8
-    static let numExperts = 256
+	static let maxRows = 4
+	static let topK = 8
+	static let numExperts = 256
 
-    private static let routerDedupKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
-        name: "qwen4_router_topk_dedup",
-        inputNames: ["logits"],
-        outputNames: ["ids_out", "scores_out", "u_expert", "u_packed", "u_count"],
-        source: routerDedupSource,
-        header: "using namespace metal;\n",
-        ensureRowContiguous: true)
+	private static let routerDedupKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
+		name: "qwen4_router_topk_dedup",
+		inputNames: ["logits"],
+		outputNames: ["ids_out", "scores_out", "u_expert", "u_packed", "u_count"],
+		source: routerDedupSource,
+		header: "using namespace metal;\n",
+		ensureRowContiguous: true)
 
-    private static let frontDedupKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
-        name: "qwen4_moe_front_dedup",
-        inputNames: [
-            "x", "w_g", "s_g", "b_g", "w_u", "s_u", "b_u", "w_l", "s_l", "b_l",
-            "w_r", "s_r", "b_r", "u_expert", "u_packed", "u_count",
-        ],
-        outputNames: ["y", "yl", "yr"],
-        source: frontDedupSource,
-        header: frontDedupHeader,
-        ensureRowContiguous: true)
+	private static let frontDedupKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
+		name: "qwen4_moe_front_dedup",
+		inputNames: [
+			"x", "w_g", "s_g", "b_g", "w_u", "s_u", "b_u", "w_l", "s_l", "b_l",
+			"w_r", "s_r", "b_r", "u_expert", "u_packed", "u_count",
+		],
+		outputNames: ["y", "yl", "yr"],
+		source: frontDedupSource,
+		header: frontDedupHeader,
+		ensureRowContiguous: true)
 
-    private static let routerLaunchLock = NSLock()
-    nonisolated(unsafe) private static var routerLaunchCache: [Int: MLXFast.MLXFastKernel.Launch] =
-        [:]
+	private static let routerLaunchLock = NSLock()
+	nonisolated(unsafe) private static var routerLaunchCache: [Int: MLXFast.MLXFastKernel.Launch] =
+		[:]
 
-    private struct FrontLaunchKey: Hashable {
-        let rows: Int
-        let leading: [Int]
-        let sharedBits: Int
-        let sharedGroup: Int
-        let pptShared: Int
-        let logitBits: Int
-        let logitGroup: Int
-        let pptLogit: Int
-        let routedBits: Int
-        let routedGroup: Int
-        let inputDim: Int
-        let sharedN: Int
-        let logitN: Int
-        let intermediate: Int
-    }
+	private struct FrontLaunchKey: Hashable {
+		let rows: Int
+		let leading: [Int]
+		let sharedBits: Int
+		let sharedGroup: Int
+		let pptShared: Int
+		let logitBits: Int
+		let logitGroup: Int
+		let pptLogit: Int
+		let routedBits: Int
+		let routedGroup: Int
+		let inputDim: Int
+		let sharedN: Int
+		let logitN: Int
+		let intermediate: Int
+	}
 
-    private static let frontLaunchLock = NSLock()
-    nonisolated(unsafe) private static var frontLaunchCache:
-        [FrontLaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+	private static let frontLaunchLock = NSLock()
+	nonisolated(unsafe) private static var frontLaunchCache:
+		[FrontLaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
 
-    private static func preparedRouterLaunch(rows: Int) -> MLXFast.MLXFastKernel.Launch? {
-        if let cached = routerLaunchLock.withLock({ routerLaunchCache[rows] }) {
-            return cached
-        }
-        guard let routerKernel = routerDedupKernel else { return nil }
-        let maxUnique = rows * topK
-        let built = routerKernel.prepare(
-            template: [("T", MLX.DType.bfloat16), ("W", rows)],
-            grid: (32, rows, 1),
-            threadGroup: (32, rows, 1),
-            outputShapes: [
-                [rows, topK],
-                [rows, topK],
-                [maxUnique],
-                [maxUnique],
-                [1],
-            ],
-            outputDTypes: [.uint32, .bfloat16, .uint32, .uint32, .uint32]
-        )
-        routerLaunchLock.withLock {
-            if routerLaunchCache.count < 16 {
-                routerLaunchCache[rows] = built
-            }
-        }
-        return built
-    }
+	private static func preparedRouterLaunch(rows: Int) -> MLXFast.MLXFastKernel.Launch? {
+		if let cached = routerLaunchLock.withLock({ routerLaunchCache[rows] }) {
+			return cached
+		}
+		guard let routerKernel = routerDedupKernel else { return nil }
+		let maxUnique = rows * topK
+		let built = routerKernel.prepare(
+			template: [("T", MLX.DType.bfloat16), ("W", rows)],
+			grid: (32, rows, 1),
+			threadGroup: (32, rows, 1),
+			outputShapes: [
+				[rows, topK],
+				[rows, topK],
+				[maxUnique],
+				[maxUnique],
+				[1],
+			],
+			outputDTypes: [.uint32, .bfloat16, .uint32, .uint32, .uint32]
+		)
+		routerLaunchLock.withLock {
+			if routerLaunchCache.count < 16 {
+				routerLaunchCache[rows] = built
+			}
+		}
+		return built
+	}
 
-    private static func preparedFrontLaunch(key: FrontLaunchKey) -> MLXFast.MLXFastKernel.Launch? {
-        if let cached = frontLaunchLock.withLock({ frontLaunchCache[key] }) {
-            return cached
-        }
-        guard let frontKernel = frontDedupKernel else { return nil }
-        let sharedTiles = (key.sharedN + 3) / 4
-        let routedTiles = key.intermediate / 4
-        let maxUnique = key.rows * topK
-        let totalTiles = sharedTiles + 1 + maxUnique * routedTiles
-        let built = frontKernel.prepare(
-            template: [
-                ("T", MLX.DType.bfloat16),
-                ("W", key.rows),
-                ("BITS", key.sharedBits),
-                ("GS", key.sharedGroup),
-                ("PACKS_PER_THREAD", key.pptShared),
-                ("BITS2", key.logitBits),
-                ("GS2", key.logitGroup),
-                ("PACKS_PER_THREAD2", key.pptLogit),
-                ("BITS_R", key.routedBits),
-                ("GS_R", key.routedGroup),
-                ("K_SIZE", key.inputDim),
-                ("N_SIZE", key.sharedN),
-                ("N2_SIZE", key.logitN),
-                ("N_TILES", sharedTiles),
-                ("I_SIZE", key.intermediate),
-                ("R_TILES", routedTiles),
-                ("TOPK", topK),
-            ],
-            grid: (32, 2, totalTiles),
-            threadGroup: (32, 2, 1),
-            outputShapes: [
-                key.leading + [key.sharedN],
-                key.leading + [key.logitN],
-                [key.rows * topK, key.intermediate],
-            ],
-            outputDTypes: [.bfloat16, .bfloat16, .bfloat16]
-        )
-        frontLaunchLock.withLock {
-            if frontLaunchCache.count < 64 {
-                frontLaunchCache[key] = built
-            }
-        }
-        return built
-    }
+	private static func preparedFrontLaunch(key: FrontLaunchKey) -> MLXFast.MLXFastKernel.Launch? {
+		if let cached = frontLaunchLock.withLock({ frontLaunchCache[key] }) {
+			return cached
+		}
+		guard let frontKernel = frontDedupKernel else { return nil }
+		let sharedTiles = (key.sharedN + 3) / 4
+		let routedTiles = key.intermediate / 4
+		let maxUnique = key.rows * topK
+		let totalTiles = sharedTiles + 1 + maxUnique * routedTiles
+		let built = frontKernel.prepare(
+			template: [
+				("T", MLX.DType.bfloat16),
+				("W", key.rows),
+				("BITS", key.sharedBits),
+				("GS", key.sharedGroup),
+				("PACKS_PER_THREAD", key.pptShared),
+				("BITS2", key.logitBits),
+				("GS2", key.logitGroup),
+				("PACKS_PER_THREAD2", key.pptLogit),
+				("BITS_R", key.routedBits),
+				("GS_R", key.routedGroup),
+				("K_SIZE", key.inputDim),
+				("N_SIZE", key.sharedN),
+				("N2_SIZE", key.logitN),
+				("N_TILES", sharedTiles),
+				("I_SIZE", key.intermediate),
+				("R_TILES", routedTiles),
+				("TOPK", topK),
+			],
+			grid: (32, 2, totalTiles),
+			threadGroup: (32, 2, 1),
+			outputShapes: [
+				key.leading + [key.sharedN],
+				key.leading + [key.logitN],
+				[key.rows * topK, key.intermediate],
+			],
+			outputDTypes: [.bfloat16, .bfloat16, .bfloat16]
+		)
+		frontLaunchLock.withLock {
+			if frontLaunchCache.count < 64 {
+				frontLaunchCache[key] = built
+			}
+		}
+		return built
+	}
 
-    static func project(
-        x: MLXArray,
-        gate: Qwen4ExpMoEDecodeFolds.Packed,
-        up: Qwen4ExpMoEDecodeFolds.Packed,
-        gateLogit: Qwen4ExpMoEDecodeFolds.Packed,
-        routedGateUp: Qwen4ExpMoEDecodeFolds.Packed,
-        routerLogits: MLXArray
-    ) -> (
-        swiglu: MLXArray, gateLogit: MLXArray, routed: MLXArray,
-        ids: MLXArray, scores: MLXArray
-    )? {
-        let compute = MLX.DType.bfloat16
-        guard x.dtype == compute, x.ndim >= 2,
-            routerLogits.dtype == compute,
-            gate.weight.shape == up.weight.shape, gate.bits == up.bits,
-            gate.groupSize == up.groupSize,
-            [
-                gate.scales, gate.biases, up.scales, up.biases, gateLogit.scales,
-                gateLogit.biases, routedGateUp.scales, routedGateUp.biases,
-            ].allSatisfy({ $0.dtype == compute }),
-            [gate.weight, up.weight, gateLogit.weight, routedGateUp.weight]
-                .allSatisfy({ $0.dtype == .uint32 }),
-            gate.weight.ndim == 2, gateLogit.weight.ndim == 2, routedGateUp.weight.ndim == 3
-        else { return nil }
+	static func project(
+		x: MLXArray,
+		gate: Qwen4ExpMoEDecodeFolds.Packed,
+		up: Qwen4ExpMoEDecodeFolds.Packed,
+		gateLogit: Qwen4ExpMoEDecodeFolds.Packed,
+		routedGateUp: Qwen4ExpMoEDecodeFolds.Packed,
+		routerLogits: MLXArray
+	) -> (
+		swiglu: MLXArray, gateLogit: MLXArray, routed: MLXArray,
+		ids: MLXArray, scores: MLXArray
+	)? {
+		let compute = MLX.DType.bfloat16
+		guard x.dtype == compute, x.ndim >= 2,
+			routerLogits.dtype == compute,
+			gate.weight.shape == up.weight.shape, gate.bits == up.bits,
+			gate.groupSize == up.groupSize,
+			[
+				gate.scales, gate.biases, up.scales, up.biases, gateLogit.scales,
+				gateLogit.biases, routedGateUp.scales, routedGateUp.biases,
+			].allSatisfy({ $0.dtype == compute }),
+			[gate.weight, up.weight, gateLogit.weight, routedGateUp.weight]
+				.allSatisfy({ $0.dtype == .uint32 }),
+			gate.weight.ndim == 2, gateLogit.weight.ndim == 2, routedGateUp.weight.ndim == 3
+		else { return nil }
 
-        let inputDim = x.dim(-1)
-        let rows = x.size / inputDim
-        let sharedN = gate.weight.dim(0)
-        let logitN = gateLogit.weight.dim(0)
-        let experts = routedGateUp.weight.dim(0)
-        let routedRows = routedGateUp.weight.dim(1)
-        let intermediate = routedRows / 2
-        let rBits = routedGateUp.bits
-        let rGroup = routedGateUp.groupSize
-        guard (2 ... maxRows).contains(rows), routerLogits.size == rows * numExperts,
-            experts == numExperts,
-            rBits == 4, [32, 64, 128].contains(rGroup),
-            routedRows % 2 == 0, intermediate % 4 == 0, inputDim % 512 == 0,
-            sharedN % 4 == 0, logitN >= 1, logitN <= 8,
-            [4, 5, 6, 8].contains(gate.bits), [4, 5, 6, 8].contains(gateLogit.bits),
-            routedGateUp.weight.dim(2) == inputDim * rBits / 32,
-            routedGateUp.scales.shape == [experts, routedRows, inputDim / rGroup],
-            routedGateUp.biases.shape == routedGateUp.scales.shape,
-            gate.weight.dim(1) == inputDim * gate.bits / 32,
-            gate.scales.shape == [sharedN, inputDim / gate.groupSize],
-            gate.biases.shape == gate.scales.shape,
-            up.scales.shape == gate.scales.shape, up.biases.shape == gate.scales.shape,
-            gateLogit.weight.dim(1) == inputDim * gateLogit.bits / 32,
-            gateLogit.scales.shape == [logitN, inputDim / gateLogit.groupSize],
-            gateLogit.biases.shape == gateLogit.scales.shape
-        else { return nil }
+		let inputDim = x.dim(-1)
+		let rows = x.size / inputDim
+		let sharedN = gate.weight.dim(0)
+		let logitN = gateLogit.weight.dim(0)
+		let experts = routedGateUp.weight.dim(0)
+		let routedRows = routedGateUp.weight.dim(1)
+		let intermediate = routedRows / 2
+		let rBits = routedGateUp.bits
+		let rGroup = routedGateUp.groupSize
+		guard (2 ... maxRows).contains(rows), routerLogits.size == rows * numExperts,
+			experts == numExperts,
+			rBits == 4, [32, 64, 128].contains(rGroup),
+			routedRows % 2 == 0, intermediate % 4 == 0, inputDim % 512 == 0,
+			sharedN % 4 == 0, logitN >= 1, logitN <= 8,
+			[4, 5, 6, 8].contains(gate.bits), [4, 5, 6, 8].contains(gateLogit.bits),
+			routedGateUp.weight.dim(2) == inputDim * rBits / 32,
+			routedGateUp.scales.shape == [experts, routedRows, inputDim / rGroup],
+			routedGateUp.biases.shape == routedGateUp.scales.shape,
+			gate.weight.dim(1) == inputDim * gate.bits / 32,
+			gate.scales.shape == [sharedN, inputDim / gate.groupSize],
+			gate.biases.shape == gate.scales.shape,
+			up.scales.shape == gate.scales.shape, up.biases.shape == gate.scales.shape,
+			gateLogit.weight.dim(1) == inputDim * gateLogit.bits / 32,
+			gateLogit.scales.shape == [logitN, inputDim / gateLogit.groupSize],
+			gateLogit.biases.shape == gateLogit.scales.shape
+		else { return nil }
 
-        let pptShared = Qwen4ExpAffineQMV.packsPerThread(
-            inputDim: inputDim, outputDim: sharedN, bits: gate.bits)
-        let pptLogit = Qwen4ExpAffineQMV.packsPerThread(
-            inputDim: inputDim, outputDim: logitN, bits: gateLogit.bits)
-        guard (1 ... 2).contains(pptShared), (1 ... 2).contains(pptLogit) else { return nil }
+		let pptShared = Qwen4ExpAffineQMV.packsPerThread(
+			inputDim: inputDim, outputDim: sharedN, bits: gate.bits)
+		let pptLogit = Qwen4ExpAffineQMV.packsPerThread(
+			inputDim: inputDim, outputDim: logitN, bits: gateLogit.bits)
+		guard (1 ... 2).contains(pptShared), (1 ... 2).contains(pptLogit) else { return nil }
 
-        let leading = Array(x.shape.dropLast())
-        let frontKey = FrontLaunchKey(
-            rows: rows, leading: leading,
-            sharedBits: gate.bits, sharedGroup: gate.groupSize, pptShared: pptShared,
-            logitBits: gateLogit.bits, logitGroup: gateLogit.groupSize, pptLogit: pptLogit,
-            routedBits: rBits, routedGroup: rGroup,
-            inputDim: inputDim, sharedN: sharedN, logitN: logitN, intermediate: intermediate)
-        guard let routerLaunch = preparedRouterLaunch(rows: rows),
-            let frontLaunch = preparedFrontLaunch(key: frontKey)
-        else { return nil }
+		let leading = Array(x.shape.dropLast())
+		let frontKey = FrontLaunchKey(
+			rows: rows, leading: leading,
+			sharedBits: gate.bits, sharedGroup: gate.groupSize, pptShared: pptShared,
+			logitBits: gateLogit.bits, logitGroup: gateLogit.groupSize, pptLogit: pptLogit,
+			routedBits: rBits, routedGroup: rGroup,
+			inputDim: inputDim, sharedN: sharedN, logitN: logitN, intermediate: intermediate)
+		guard let routerLaunch = preparedRouterLaunch(rows: rows),
+			let frontLaunch = preparedFrontLaunch(key: frontKey)
+		else { return nil }
 
-        let flatLogits = routerLogits.reshaped(rows, numExperts)
-        let routedOutputs = routerLaunch([flatLogits])
-        guard routedOutputs.count == 5 else { return nil }
-        let idsOut = routedOutputs[0]
-        let scoresOut = routedOutputs[1]
-        let uExpert = routedOutputs[2]
-        let uPacked = routedOutputs[3]
-        let uCount = routedOutputs[4]
+		let flatLogits = routerLogits.reshaped(rows, numExperts)
+		let routedOutputs = routerLaunch([flatLogits])
+		guard routedOutputs.count == 5 else { return nil }
+		let idsOut = routedOutputs[0]
+		let scoresOut = routedOutputs[1]
+		let uExpert = routedOutputs[2]
+		let uPacked = routedOutputs[3]
+		let uCount = routedOutputs[4]
 
-        let frontOutputs = frontLaunch([
-            x.reshaped(rows, inputDim),
-            gate.weight, gate.scales, gate.biases,
-            up.weight, up.scales, up.biases,
-            gateLogit.weight, gateLogit.scales, gateLogit.biases,
-            routedGateUp.weight, routedGateUp.scales, routedGateUp.biases,
-            uExpert, uPacked, uCount,
-        ])
-        guard frontOutputs.count == 3 else { return nil }
-        return (frontOutputs[0], frontOutputs[1], frontOutputs[2], idsOut, scoresOut)
-    }
+		let frontOutputs = frontLaunch([
+			x.reshaped(rows, inputDim),
+			gate.weight, gate.scales, gate.biases,
+			up.weight, up.scales, up.biases,
+			gateLogit.weight, gateLogit.scales, gateLogit.biases,
+			routedGateUp.weight, routedGateUp.scales, routedGateUp.biases,
+			uExpert, uPacked, uCount,
+		])
+		guard frontOutputs.count == 3 else { return nil }
+		return (frontOutputs[0], frontOutputs[1], frontOutputs[2], idsOut, scoresOut)
+	}
 
-    // MARK: - Metal Kernels
+	// MARK: - Metal Kernels
 
-    /// Single-threadgroup (`W` SIMD groups) exact router softmax + top-8 +
-    /// cross-token unique expert deduplication.
-    static let routerDedupSource = """
+	/// Single-threadgroup (`W` SIMD groups) exact router softmax + top-8 +
+	/// cross-token unique expert deduplication.
+	static let routerDedupSource = """
 uint b_idx = simdgroup_index_in_threadgroup;
 uint lane = thread_index_in_simdgroup;
 threadgroup uint tg_ids[W * 8];
@@ -341,7 +341,7 @@ if (b_idx == 0) {
 }
 """
 
-    static let frontDedupHeader = """
+	static let frontDedupHeader = """
 using namespace metal;
 
 template <int bits>
@@ -521,7 +521,7 @@ inline float dedup_qmv_qdot_bytes(
 }
 """
 
-    static let frontDedupSource = """
+	static let frontDedupSource = """
 uint n_tile = threadgroup_position_in_grid.z;
 uint sg = simdgroup_index_in_threadgroup;
 uint lane = thread_index_in_simdgroup;

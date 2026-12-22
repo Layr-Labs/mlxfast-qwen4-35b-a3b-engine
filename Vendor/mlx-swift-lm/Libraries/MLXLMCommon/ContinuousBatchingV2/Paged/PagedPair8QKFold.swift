@@ -4,27 +4,27 @@
 // Kill: `DARKBLOOM_QWEN4_PAIR8_QK_FOLD=0`; the whole paired launch: `DARKBLOOM_QWEN4_QSA_PAIR8_SDPA=0`.
 
 extension PagedDirectVectorSDPA {
-    /// `pair8QKKernelSource` with each thread's eight columns of the four queries held in
-    /// registers: the threadgroup copy is read once, after its barrier, not once per key.
-    /// `type`: `float`, or `T` (exact for the 1/16 scale). Nil where the text is not as expected.
-    static func pair8QKRegSource(_ type: String) -> String? {
-        var text = pair8QKKernelSource
-        for (old, new, count) in [
-            (
-                "float o[NQ][8], max_score[NQ], sum_exp_score[NQ];",
-                "float o[NQ][8], max_score[NQ], sum_exp_score[NQ];\n\(type) qv[NQ][8];\n"
-                    + "_Pragma(\"clang loop unroll(full)\") for (int qj = 0; qj < NQ * 8; ++qj)\n"
-                    + "  qv[qj >> 3][qj & 7] = \(type)(q_tg[(qj >> 3) * D + (qj & 7) * 32 + int(simd_lid)]);", 1
-            ),
-            ("q_tg[qi * D + j * 32 + int(simd_lid)] * buf[j]", "float(qv[qi][j]) * buf[j]", 2),
-        ] {
-            guard text.components(separatedBy: old).count == count + 1 else { return nil }
-            text = text.replacingOccurrences(of: old, with: new)
-        }
-        return text
-    }
+	/// `pair8QKKernelSource` with each thread's eight columns of the four queries held in
+	/// registers: the threadgroup copy is read once, after its barrier, not once per key.
+	/// `type`: `float`, or `T` (exact for the 1/16 scale). Nil where the text is not as expected.
+	static func pair8QKRegSource(_ type: String) -> String? {
+		var text = pair8QKKernelSource
+		for (old, new, count) in [
+			(
+				"float o[NQ][8], max_score[NQ], sum_exp_score[NQ];",
+				"float o[NQ][8], max_score[NQ], sum_exp_score[NQ];\n\(type) qv[NQ][8];\n"
+					+ "_Pragma(\"clang loop unroll(full)\") for (int qj = 0; qj < NQ * 8; ++qj)\n"
+					+ "  qv[qj >> 3][qj & 7] = \(type)(q_tg[(qj >> 3) * D + (qj & 7) * 32 + int(simd_lid)]);", 1
+			),
+			("q_tg[qi * D + j * 32 + int(simd_lid)] * buf[j]", "float(qv[qi][j]) * buf[j]", 2),
+		] {
+			guard text.components(separatedBy: old).count == count + 1 else { return nil }
+			text = text.replacingOccurrences(of: old, with: new)
+		}
+		return text
+	}
 
-    static let pair8QKKernelSource = """
+	static let pair8QKKernelSource = """
 constexpr int BN = 32, BD = 32, D = 256, S = 16, NQ = 2 * HPT;
 threadgroup float outputs[4][BN * BD];
 static_assert(NQ * D == BN * BD, "q_tg aliases outputs[0]");

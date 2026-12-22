@@ -416,7 +416,7 @@ enum Qwen4ExpVerifyFold8 {
 	}()
 
 	private static let closingReduction: String = useLaneSums
-        ? """
+		? """
 {
     constexpr int NV = TC * ROWS;
     static_assert(NV <= 32, "lane sums: at most 32 values");
@@ -456,7 +456,7 @@ enum Qwen4ExpVerifyFold8 {
     }
 }
 """
-        : """
+		: """
 _Pragma("clang loop unroll(full)")
 for (int t = 0; t < TC; ++t) {
     _Pragma("clang loop unroll(full)")
@@ -469,7 +469,7 @@ for (int t = 0; t < TC; ++t) {
 }
 """
 
-    private static let kernelHeader = """
+	private static let kernelHeader = """
 using namespace metal;
 \(useLaneSums ? Qwen4ExpLaneSums.header : "")
 template <typename T, int TC, int ROWS>
@@ -549,7 +549,7 @@ inline void vf8_project_bank(
 		name: "qwen4_verify_fold8_pair",
 		inputNames: ["x", "w0", "scales0", "biases0", "w1", "scales1", "biases1", "meta"],
 		outputNames: ["y0", "y1"],
-        source: """
+		source: """
 const uint z = threadgroup_position_in_grid.z;
 const uint sg = simdgroup_index_in_threadgroup;
 const uint lane = thread_index_in_simdgroup;
@@ -570,7 +570,7 @@ if (z < t1) {
 			"w2", "scales2", "biases2", "w3", "scales3", "biases3", "meta",
 		],
 		outputNames: ["y0", "y1", "y2", "y3"],
-        source: """
+		source: """
 const uint z = threadgroup_position_in_grid.z;
 const uint sg = simdgroup_index_in_threadgroup;
 const uint lane = thread_index_in_simdgroup;

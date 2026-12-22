@@ -22,45 +22,45 @@ import MLXNN
 /// batch); a differing value or a failed launch keeps the stock kernel.
 /// Kill: `DARKBLOOM_QWEN4_QSA_QK_LANES=0`.
 enum Qwen4ExpQSAQKLanes {
-    static let enabled: Bool = {
-        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_QSA_QK_LANES"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "no", "off"].contains(raw ?? "")
-    }()
-    nonisolated(unsafe) static var verified = false
-    /// The self-check only: forces the stock (false) or this (true) kernel.
-    @TaskLocal static var override: Bool?
+	static let enabled: Bool = {
+		let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_QSA_QK_LANES"]?
+			.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+		return !["0", "false", "no", "off"].contains(raw ?? "")
+	}()
+	nonisolated(unsafe) static var verified = false
+	/// The self-check only: forces the stock (false) or this (true) kernel.
+	@TaskLocal static var override: Bool?
 
-    static var active: Bool { override ?? (enabled && verified) }
+	static var active: Bool { override ?? (enabled && verified) }
 
-    /// `DARKBLOOM_QWEN4_QSA_QK_FAST`: 0B-TGP, 0-barrier (`simd_shuffle`), `vec4`-store Q/K norm+RoPE (`QG=1,2,4`).
-    static let fastEnvKey = "DARKBLOOM_QWEN4_QSA_QK_FAST"
-    enum FastEnvMode: Sendable { case off, race, force1, force2, force4 }
-    static let fastEnvMode: FastEnvMode = {
-        let r = Qwen4ExpEnvironment.snapshot[fastEnvKey]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-        if ["0", "false", "no", "off"].contains(r) { return .off }
-        if r == "force" || r == "force_1h" { return .force1 }
-        if r == "force_2h" { return .force2 }
-        return r == "force_4h" ? .force4 : .race
-    }()
-    private static let fastLock = NSLock()
-    nonisolated(unsafe) private static var fastNarrowQG = 0, fastWideQG = 0, fastPrefillQG = 0, fastPairQG = 0
+	/// `DARKBLOOM_QWEN4_QSA_QK_FAST`: 0B-TGP, 0-barrier (`simd_shuffle`), `vec4`-store Q/K norm+RoPE (`QG=1,2,4`).
+	static let fastEnvKey = "DARKBLOOM_QWEN4_QSA_QK_FAST"
+	enum FastEnvMode: Sendable { case off, race, force1, force2, force4 }
+	static let fastEnvMode: FastEnvMode = {
+		let r = Qwen4ExpEnvironment.snapshot[fastEnvKey]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+		if ["0", "false", "no", "off"].contains(r) { return .off }
+		if r == "force" || r == "force_1h" { return .force1 }
+		if r == "force_2h" { return .force2 }
+		return r == "force_4h" ? .force4 : .race
+	}()
+	private static let fastLock = NSLock()
+	nonisolated(unsafe) private static var fastNarrowQG = 0, fastWideQG = 0, fastPrefillQG = 0, fastPairQG = 0
 
-    static func selectedFastQG(length: Int, pair: Bool, dimensions: Int, queryHeads: Int, keyHeads: Int, rotaryDim: Int, dtype: DType) -> Int {
-        guard override == nil, fastEnvMode != .off, active, dimensions == 256, rotaryDim == 64, dtype == .bfloat16 || dtype == .float16 else { return 0 }
-        let qg = fastLock.withLock { pair ? fastPairQG : (length <= 4 ? fastNarrowQG : (length <= 16 ? fastWideQG : fastPrefillQG)) }
-        return (qg > 0 && queryHeads % qg == 0 && keyHeads % min(qg, keyHeads) == 0) ? qg : 0
-    }
+	static func selectedFastQG(length: Int, pair: Bool, dimensions: Int, queryHeads: Int, keyHeads: Int, rotaryDim: Int, dtype: DType) -> Int {
+		guard override == nil, fastEnvMode != .off, active, dimensions == 256, rotaryDim == 64, dtype == .bfloat16 || dtype == .float16 else { return 0 }
+		let qg = fastLock.withLock { pair ? fastPairQG : (length <= 4 ? fastNarrowQG : (length <= 16 ? fastWideQG : fastPrefillQG)) }
+		return (qg > 0 && queryHeads % qg == 0 && keyHeads % min(qg, keyHeads) == 0) ? qg : 0
+	}
 
-    static func fastGridZ(batch: Int, length: Int, queryHeads: Int, keyHeads: Int, qg: Int) -> Int {
-        batch * length * (queryHeads / qg + keyHeads / min(qg, keyHeads))
-    }
+	static func fastGridZ(batch: Int, length: Int, queryHeads: Int, keyHeads: Int, qg: Int) -> Int {
+		batch * length * (queryHeads / qg + keyHeads / min(qg, keyHeads))
+	}
 
-    static let fastGrpKernel = MLXFast.metalKernel(
-        name: "qwen4_qsa_qk_norm_rope_fast_grp",
-        inputNames: ["xq", "xk", "wq", "wk", "eps", "offs", "log_base"],
-        outputNames: ["yq", "yk"],
-        source: """
+	static let fastGrpKernel = MLXFast.metalKernel(
+		name: "qwen4_qsa_qk_norm_rope_fast_grp",
+		inputNames: ["xq", "xk", "wq", "wk", "eps", "offs", "log_base"],
+		outputNames: ["yq", "yk"],
+		source: """
 constexpr int HALF = ROT / 2, KG = QG >= HK ? HK : QG;
 static_assert(sizeof(T) == 2 && D == 256 && ROT == 64 && HALF == 32 && HQ % QG == 0 && HK % KG == 0, "qkl");
 const uint lane = thread_index_in_simdgroup, L = uint(xq_shape[1]);
@@ -129,13 +129,13 @@ for (uint sub = 0u; sub < uint(QG); ++sub) {
  out[lane] = T(rx1); out[lane + 32u] = T(rx2);
 }
 """,
-        ensureRowContiguous: false)
+		ensureRowContiguous: false)
 
-    static let kernel = MLXFast.metalKernel(
-        name: "qwen4_qsa_qk_norm_rope_lanes",
-        inputNames: ["xq", "xk", "wq", "wk", "eps", "offs", "log_base"],
-        outputNames: ["yq", "yk"],
-        source: """
+	static let kernel = MLXFast.metalKernel(
+		name: "qwen4_qsa_qk_norm_rope_lanes",
+		inputNames: ["xq", "xk", "wq", "wk", "eps", "offs", "log_base"],
+		outputNames: ["yq", "yk"],
+		source: """
 constexpr int N_READS = 4;
 constexpr int BLOCKS = D / (32 * N_READS);
 constexpr int HALF = ROT / 2;
@@ -265,15 +265,15 @@ for (int p = 0; p < PAIRS; ++p) {
   }
 }
 """,
-        ensureRowContiguous: false)
+		ensureRowContiguous: false)
 
-    /// Dedicated paired 8-row Q/K norm + RoPE kernel writing `[2, H, 4, D]`
-    /// directly without modifying single-window `kernel`.
-    static let pairKernel = MLXFast.metalKernel(
-        name: "qwen4_qsa_qk_norm_rope_lanes_pair",
-        inputNames: ["xq", "xk", "wq", "wk", "eps", "offs", "log_base"],
-        outputNames: ["yq", "yk"],
-        source: """
+	/// Dedicated paired 8-row Q/K norm + RoPE kernel writing `[2, H, 4, D]`
+	/// directly without modifying single-window `kernel`.
+	static let pairKernel = MLXFast.metalKernel(
+		name: "qwen4_qsa_qk_norm_rope_lanes_pair",
+		inputNames: ["xq", "xk", "wq", "wk", "eps", "offs", "log_base"],
+		outputNames: ["yq", "yk"],
+		source: """
 constexpr int N_READS = 4;
 constexpr int BLOCKS = D / (32 * N_READS);
 constexpr int HALF = ROT / 2;
@@ -401,136 +401,136 @@ for (int p = 0; p < PAIRS; ++p) {
   }
 }
 """,
-        ensureRowContiguous: false)
+		ensureRowContiguous: false)
 
-    /// Load-time comparison with the stock launch on one attention layer's
-    /// q/k norm weights (`Qwen4ExpTextModel.prepare`).
-    static func preCheck(_ layer: Qwen4ExpAttention?) {
-        guard enabled, Qwen4ExpQSAQKKernel.isEnabled, let layer, layer.rope is RoPE,
-            Device.defaultDevice().deviceType == .gpu
-        else { return }
-        let heads = layer.attentionHeads
-        let kvHeads = layer.kvHeads
-        let dimensions = layer.headDim
-        verified = qwen4PromptLaunchMatches("qwen4-qsa-qk-lanes") {
-            var differing = 0
-            var seed: UInt64 = 900
-            for (batch, length) in [(1, 1), (1, 2), (1, 3), (1, 4), (4, 1), (1, 9)] {
-                seed += 4
-                // q as the attention reads it: the first half of each head's
-                // [query, gate] pair.
-                let pair = (MLXRandom.normal(
-                    [batch, length, heads, 2 * dimensions], key: MLXRandom.key(seed)) * 3)
-                    .asType(layer.qNorm.weight.dtype)
-                let q = pair.split(parts: 2, axis: -1)[0]
-                let k = (MLXRandom.normal(
-                    [batch, length, kvHeads, dimensions], key: MLXRandom.key(seed + 1)) * 3)
-                    .asType(q.dtype)
-                let offsets = MLXRandom.randInt(Int32(0) ..< 200_000, [batch], key: MLXRandom.key(seed + 2))
-                func run(_ lanes: Bool) -> [MLXArray]? {
-                    $override.withValue(lanes) {
-                        Qwen4ExpQSAQKKernel.apply(
-                            q: q, k: k, qWeight: layer.qNorm.weight, kWeight: layer.kNorm.weight,
-                            eps: layer.qNorm.eps, offsets: offsets, rotaryDim: layer.ropeDims,
-                            base: layer.ropeBase
-                        ).map { [$0.queries, $0.keys] }
-                    }
-                }
-                guard let stock = run(false), let lanes = run(true) else { return -1 }
-                for (a, b) in zip(stock, lanes) {
-                    guard a.shape == b.shape, a.dtype.size == 2 else { return -1 }
-                    differing += notEqual(a.view(dtype: .uint16), b.view(dtype: .uint16))
-                        .asType(.int32).sum().item(Int.self)
-                }
-            }
-            return differing
-        }
-        if verified { preCheckFast(layer) }
-    }
+	/// Load-time comparison with the stock launch on one attention layer's
+	/// q/k norm weights (`Qwen4ExpTextModel.prepare`).
+	static func preCheck(_ layer: Qwen4ExpAttention?) {
+		guard enabled, Qwen4ExpQSAQKKernel.isEnabled, let layer, layer.rope is RoPE,
+			Device.defaultDevice().deviceType == .gpu
+		else { return }
+		let heads = layer.attentionHeads
+		let kvHeads = layer.kvHeads
+		let dimensions = layer.headDim
+		verified = qwen4PromptLaunchMatches("qwen4-qsa-qk-lanes") {
+			var differing = 0
+			var seed: UInt64 = 900
+			for (batch, length) in [(1, 1), (1, 2), (1, 3), (1, 4), (4, 1), (1, 9)] {
+				seed += 4
+				// q as the attention reads it: the first half of each head's
+				// [query, gate] pair.
+				let pair = (MLXRandom.normal(
+					[batch, length, heads, 2 * dimensions], key: MLXRandom.key(seed)) * 3)
+					.asType(layer.qNorm.weight.dtype)
+				let q = pair.split(parts: 2, axis: -1)[0]
+				let k = (MLXRandom.normal(
+					[batch, length, kvHeads, dimensions], key: MLXRandom.key(seed + 1)) * 3)
+					.asType(q.dtype)
+				let offsets = MLXRandom.randInt(Int32(0) ..< 200_000, [batch], key: MLXRandom.key(seed + 2))
+				func run(_ lanes: Bool) -> [MLXArray]? {
+					$override.withValue(lanes) {
+						Qwen4ExpQSAQKKernel.apply(
+							q: q, k: k, qWeight: layer.qNorm.weight, kWeight: layer.kNorm.weight,
+							eps: layer.qNorm.eps, offsets: offsets, rotaryDim: layer.ropeDims,
+							base: layer.ropeBase
+						).map { [$0.queries, $0.keys] }
+					}
+				}
+				guard let stock = run(false), let lanes = run(true) else { return -1 }
+				for (a, b) in zip(stock, lanes) {
+					guard a.shape == b.shape, a.dtype.size == 2 else { return -1 }
+					differing += notEqual(a.view(dtype: .uint16), b.view(dtype: .uint16))
+						.asType(.int32).sum().item(Int.self)
+				}
+			}
+			return differing
+		}
+		if verified { preCheckFast(layer) }
+	}
 
-    private static func preCheckFast(_ layer: Qwen4ExpAttention) {
-        guard fastEnvMode != .off, layer.headDim == 256, layer.ropeDims == 64,
-            layer.attentionHeads % 4 == 0, layer.kvHeads % 2 == 0
-        else { return }
-        let dt = layer.qNorm.weight.dtype
-        guard dt == .bfloat16 || dt == .float16 else { return }
-        let hq = layer.attentionHeads, hk = layer.kvHeads, d = layer.headDim, rot = layer.ropeDims
-        let epsA = Qwen4ExpRMSNormKernel.cachedScalar(layer.qNorm.eps), lbA = Qwen4ExpRMSNormKernel.cachedScalar(log2(layer.ropeBase))
-        let qW = layer.qNorm.weight, kW = layer.kNorm.weight
-        func run(_ q: MLXArray, _ k: MLXArray, _ o: MLXArray, _ pair: Bool, _ qg: Int) -> [MLXArray] {
-            let b = q.dim(0), l = q.dim(1), sh = pair ? [[2, hq, 4, d], [2, hk, 4, d]] : [[b, hq, l, d], [b, hk, l, d]]
-            let base: [(String, any KernelTemplateArg)] = [("T", dt), ("D", d), ("HQ", hq), ("HK", hk), ("ROT", rot), ("CONTRACT", 2)]
-            if qg == 0 {
-                return (pair ? pairKernel : kernel)([q, k, qW, kW, epsA, o, lbA], template: base, grid: (32, 1, b * l * (hq + hk)), threadGroup: (32, 1, 1), outputShapes: sh, outputDTypes: [dt, dt])
-            }
-            return fastGrpKernel([q, k, qW, kW, epsA, o, lbA], template: base + [("PAIR_OUT", pair), ("QG", qg)], grid: (32, 1, fastGridZ(batch: b, length: l, queryHeads: hq, keyHeads: hk, qg: qg)), threadGroup: (32, 1, 1), outputShapes: sh, outputDTypes: [dt, dt])
-        }
-        let res: (Int, Int, Int, Int) = (try? withError { fault -> (Int, Int, Int, Int) in
-            CBv2DeferredHostFill.resolveBeforeEvaluation()
-            var okS: Set<Int> = [], okP: Set<Int> = []
-            func mk(_ len: Int, _ s: UInt64, _ sc: Float) -> (MLXArray, MLXArray) {
-                ((MLXRandom.normal([1, len, hq, 2 * d], key: MLXRandom.key(s)) * sc).asType(dt).split(parts: 2, axis: -1)[0],
-                 (MLXRandom.normal([1, len, hk, d], key: MLXRandom.key(s + 1)) * sc).asType(dt))
-            }
-            func match(_ q: MLXArray, _ k: MLXArray, _ o: MLXArray, _ pair: Bool, _ qg: Int) throws -> Bool {
-                let a = run(q, k, o, pair, 0), b = run(q, k, o, pair, qg); try fault.check()
-                let c0 = all(a[0].view(dtype: .uint16) .== b[0].view(dtype: .uint16)), c1 = all(a[1].view(dtype: .uint16) .== b[1].view(dtype: .uint16))
-                try checkedEval(c0, c1); return c0.item(Bool.self) && c1.item(Bool.self)
-            }
-            for qg in [1, 2, 4] {
-                var sOK = true, pOK = true
-                for (i, len) in [1, 2, 4, 8, 64].enumerated() {
-                    let s = UInt64(0x514b_F000 + qg * 32 + i * 4), (q, k) = mk(len, s, 2.5)
-                    if !(try match(q, k, MLXRandom.randInt(Int32(0) ..< 131_000, [1], key: MLXRandom.key(s + 2)), false, qg)) { sOK = false; break }
-                }
-                if sOK { okS.insert(qg) }
-                for (i, ov) in [0, 37, 1021].enumerated() {
-                    let (q, k) = mk(8, UInt64(0x514b_F400 + qg * 32 + i * 4), 2.5)
-                    if !(try match(q, k, MLXArray([Int32(ov)]), true, qg)) { pOK = false; break }
-                }
-                if pOK { okP.insert(qg) }
-            }
-            let s1 = okS.contains(1) ? 1 : 0, p1 = okP.contains(1) ? 1 : 0
-            switch fastEnvMode {
-            case .off: return (0, 0, 0, 0)
-            case .force1: return (s1, s1, s1, p1)
-            case .force2: let s2 = okS.contains(2) ? 2 : s1; return (s1, s2, s2, okP.contains(2) ? 2 : p1)
-            case .force4: let s4 = okS.contains(4) ? 4 : s1; return (s1, s4, s4, okP.contains(4) ? 4 : p1)
-            case .race: break
-            }
-            func race(_ lbl: String, _ len: Int, _ pair: Bool, _ pb: Int, _ cands: [Int]) throws -> Int {
-                guard !cands.isEmpty else { return 0 }
-                var qs: [MLXArray] = [], ks: [MLXArray] = [], os: [MLXArray] = []
-                for idx in 0 ..< (3 * pb) {
-                    let (q, k) = mk(len, UInt64(0x514b_A000 + len * 64 + (pair ? 32 : 0) + idx * 3), 1.5)
-                    qs.append(q); ks.append(k); os.append(MLXArray([Int32(512 + idx * 4)]))
-                }
-                try checkedEval(qs + ks + os)
-                var w: [MLXArray] = []
-                for qg in [0] + cands { w.append(contentsOf: run(qs[0], ks[0], os[0], pair, qg)) }
-                try checkedEval(w); try fault.check()
-                var best = 0
-                for c in cands {
-                    let inc = best
-                    let won = try Qwen4ExpKernelChoice.preferAlternative("\(lbl) qg=\(c) vs \(inc)", outputs: pb * 2, timeGraphConstruction: false, trials: 16, cutoff: 0.985, run: { alt, i in
-                        let qg = alt ? c : inc
-                        var ys: [MLXArray] = []
-                        for j in 0 ..< pb { ys.append(contentsOf: run(qs[i * pb + j], ks[i * pb + j], os[i * pb + j], pair, qg)) }
-                        return ys
-                    })
-                    try fault.check(); if won { best = c }
-                }
-                return best
-            }
-            let sC = [1, 2, 4].filter { okS.contains($0) }, pC = [1, 2, 4].filter { okP.contains($0) }
-            return (
-                try race("qsa qk fast L=4", 4, false, 4, okS.contains(1) ? [1] : []),
-                try race("qsa qk fast L=8", 8, false, 4, sC),
-                try race("qsa qk fast L=512", 512, false, 1, sC),
-                try race("qsa qk fast pair8", 8, true, 4, pC)
-            )
-        }) ?? (0, 0, 0, 0)
-        fastLock.withLock { fastNarrowQG = res.0; fastWideQG = res.1; fastPrefillQG = res.2; fastPairQG = res.3 }
-        FileHandle.standardError.write(Data("[qwen4-qsa-qk-fast] qg n=\(res.0) w8=\(res.1) p8=\(res.3) pf=\(res.2)\n".utf8))
-    }
+	private static func preCheckFast(_ layer: Qwen4ExpAttention) {
+		guard fastEnvMode != .off, layer.headDim == 256, layer.ropeDims == 64,
+			layer.attentionHeads % 4 == 0, layer.kvHeads % 2 == 0
+		else { return }
+		let dt = layer.qNorm.weight.dtype
+		guard dt == .bfloat16 || dt == .float16 else { return }
+		let hq = layer.attentionHeads, hk = layer.kvHeads, d = layer.headDim, rot = layer.ropeDims
+		let epsA = Qwen4ExpRMSNormKernel.cachedScalar(layer.qNorm.eps), lbA = Qwen4ExpRMSNormKernel.cachedScalar(log2(layer.ropeBase))
+		let qW = layer.qNorm.weight, kW = layer.kNorm.weight
+		func run(_ q: MLXArray, _ k: MLXArray, _ o: MLXArray, _ pair: Bool, _ qg: Int) -> [MLXArray] {
+			let b = q.dim(0), l = q.dim(1), sh = pair ? [[2, hq, 4, d], [2, hk, 4, d]] : [[b, hq, l, d], [b, hk, l, d]]
+			let base: [(String, any KernelTemplateArg)] = [("T", dt), ("D", d), ("HQ", hq), ("HK", hk), ("ROT", rot), ("CONTRACT", 2)]
+			if qg == 0 {
+				return (pair ? pairKernel : kernel)([q, k, qW, kW, epsA, o, lbA], template: base, grid: (32, 1, b * l * (hq + hk)), threadGroup: (32, 1, 1), outputShapes: sh, outputDTypes: [dt, dt])
+			}
+			return fastGrpKernel([q, k, qW, kW, epsA, o, lbA], template: base + [("PAIR_OUT", pair), ("QG", qg)], grid: (32, 1, fastGridZ(batch: b, length: l, queryHeads: hq, keyHeads: hk, qg: qg)), threadGroup: (32, 1, 1), outputShapes: sh, outputDTypes: [dt, dt])
+		}
+		let res: (Int, Int, Int, Int) = (try? withError { fault -> (Int, Int, Int, Int) in
+			CBv2DeferredHostFill.resolveBeforeEvaluation()
+			var okS: Set<Int> = [], okP: Set<Int> = []
+			func mk(_ len: Int, _ s: UInt64, _ sc: Float) -> (MLXArray, MLXArray) {
+				((MLXRandom.normal([1, len, hq, 2 * d], key: MLXRandom.key(s)) * sc).asType(dt).split(parts: 2, axis: -1)[0],
+				 (MLXRandom.normal([1, len, hk, d], key: MLXRandom.key(s + 1)) * sc).asType(dt))
+			}
+			func match(_ q: MLXArray, _ k: MLXArray, _ o: MLXArray, _ pair: Bool, _ qg: Int) throws -> Bool {
+				let a = run(q, k, o, pair, 0), b = run(q, k, o, pair, qg); try fault.check()
+				let c0 = all(a[0].view(dtype: .uint16) .== b[0].view(dtype: .uint16)), c1 = all(a[1].view(dtype: .uint16) .== b[1].view(dtype: .uint16))
+				try checkedEval(c0, c1); return c0.item(Bool.self) && c1.item(Bool.self)
+			}
+			for qg in [1, 2, 4] {
+				var sOK = true, pOK = true
+				for (i, len) in [1, 2, 4, 8, 64].enumerated() {
+					let s = UInt64(0x514b_F000 + qg * 32 + i * 4), (q, k) = mk(len, s, 2.5)
+					if !(try match(q, k, MLXRandom.randInt(Int32(0) ..< 131_000, [1], key: MLXRandom.key(s + 2)), false, qg)) { sOK = false; break }
+				}
+				if sOK { okS.insert(qg) }
+				for (i, ov) in [0, 37, 1021].enumerated() {
+					let (q, k) = mk(8, UInt64(0x514b_F400 + qg * 32 + i * 4), 2.5)
+					if !(try match(q, k, MLXArray([Int32(ov)]), true, qg)) { pOK = false; break }
+				}
+				if pOK { okP.insert(qg) }
+			}
+			let s1 = okS.contains(1) ? 1 : 0, p1 = okP.contains(1) ? 1 : 0
+			switch fastEnvMode {
+			case .off: return (0, 0, 0, 0)
+			case .force1: return (s1, s1, s1, p1)
+			case .force2: let s2 = okS.contains(2) ? 2 : s1; return (s1, s2, s2, okP.contains(2) ? 2 : p1)
+			case .force4: let s4 = okS.contains(4) ? 4 : s1; return (s1, s4, s4, okP.contains(4) ? 4 : p1)
+			case .race: break
+			}
+			func race(_ lbl: String, _ len: Int, _ pair: Bool, _ pb: Int, _ cands: [Int]) throws -> Int {
+				guard !cands.isEmpty else { return 0 }
+				var qs: [MLXArray] = [], ks: [MLXArray] = [], os: [MLXArray] = []
+				for idx in 0 ..< (3 * pb) {
+					let (q, k) = mk(len, UInt64(0x514b_A000 + len * 64 + (pair ? 32 : 0) + idx * 3), 1.5)
+					qs.append(q); ks.append(k); os.append(MLXArray([Int32(512 + idx * 4)]))
+				}
+				try checkedEval(qs + ks + os)
+				var w: [MLXArray] = []
+				for qg in [0] + cands { w.append(contentsOf: run(qs[0], ks[0], os[0], pair, qg)) }
+				try checkedEval(w); try fault.check()
+				var best = 0
+				for c in cands {
+					let inc = best
+					let won = try Qwen4ExpKernelChoice.preferAlternative("\(lbl) qg=\(c) vs \(inc)", outputs: pb * 2, timeGraphConstruction: false, trials: 16, cutoff: 0.985, run: { alt, i in
+						let qg = alt ? c : inc
+						var ys: [MLXArray] = []
+						for j in 0 ..< pb { ys.append(contentsOf: run(qs[i * pb + j], ks[i * pb + j], os[i * pb + j], pair, qg)) }
+						return ys
+					})
+					try fault.check(); if won { best = c }
+				}
+				return best
+			}
+			let sC = [1, 2, 4].filter { okS.contains($0) }, pC = [1, 2, 4].filter { okP.contains($0) }
+			return (
+				try race("qsa qk fast L=4", 4, false, 4, okS.contains(1) ? [1] : []),
+				try race("qsa qk fast L=8", 8, false, 4, sC),
+				try race("qsa qk fast L=512", 512, false, 1, sC),
+				try race("qsa qk fast pair8", 8, true, 4, pC)
+			)
+		}) ?? (0, 0, 0, 0)
+		fastLock.withLock { fastNarrowQG = res.0; fastWideQG = res.1; fastPrefillQG = res.2; fastPairQG = res.3 }
+		FileHandle.standardError.write(Data("[qwen4-qsa-qk-fast] qg n=\(res.0) w8=\(res.1) p8=\(res.3) pf=\(res.2)\n".utf8))
+	}
 }

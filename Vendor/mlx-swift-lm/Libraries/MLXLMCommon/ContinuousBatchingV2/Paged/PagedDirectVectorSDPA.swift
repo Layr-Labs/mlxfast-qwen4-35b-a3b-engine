@@ -624,7 +624,7 @@ enum PagedDirectVectorSDPA {
 		}
 	}
 
-    private static let kernelHeader = """
+	private static let kernelHeader = """
 struct PagedDirectSigmoid {
   template <typename U>
   U operator()(U x) thread {
@@ -812,7 +812,7 @@ inline void paged_direct_copy8_to_seg<bfloat16_t>(
 				"previous", "scale",
 			],
 			outputNames: ["out", "fence", "next_offsets"],
-            source: both[..<end.lowerBound] + """
+			source: both[..<end.lowerBound] + """
 float mine = out_vals[0];
   _Pragma("clang loop unroll(full)")
   for (int j = 1; j < 8; ++j) mine = simd_lid == uint(j) ? out_vals[j] : mine;
@@ -854,24 +854,24 @@ float mine = out_vals[0];
 		guard
 			let declared = replacing(
 				kernelSource,
-                """
+				"""
 threadgroup float outputs[4][BN * BD];
 threadgroup float max_scores[BN];
 threadgroup float sum_exp_scores[BN];
 """,
-                """
+				"""
 constexpr int CAP = 6;
 threadgroup float xch[CAP * BN * BD];
 threadgroup float xms[2 * HPT * BN];
 """),
 			let paged = replacing(
 				declared,
-                """
+				"""
 int i = int(simd_gid);
 for (; i < hist_limit; i += BN) {
   const int page = table[i >> 4];
 """,
-                """
+				"""
 int i = int(simd_gid);
 int page_next = i < hist_limit ? table[i >> 4] : 0;
 for (; i < hist_limit; i += BN) {
@@ -888,7 +888,7 @@ for (; i < hist_limit; i += BN) {
 				"previous", "scale",
 			],
 			outputNames: ["out", "fence", "next_offsets"],
-            source: paged[..<end.lowerBound] + """
+			source: paged[..<end.lowerBound] + """
 // Cross-simdgroup reduction: every head's eight value chunks go through
 // threadgroup memory CAP chunks at a time (sdpa_vector's order per value).
 const int64_t g_s1 = gate_strides[1];
@@ -1028,7 +1028,7 @@ if (simd_lid < uint(8 * HPT)) {
 		return differing
 	}
 
-    private static let fastHeader = kernelHeader + """
+	private static let fastHeader = kernelHeader + """
 
 template <typename T>
 inline void paged_direct_unpack8(uint4 packed, thread float* out) {
@@ -1108,7 +1108,7 @@ inline void paged_direct_online_step(
 	/// (strides 1, 2, 4, 8, 16) with the first three steps shared. nil when the stock loop
 	/// is not found exactly once.
 	private static let fastKernelSourceW3: String? = {
-        let stock = """
+		let stock = """
   float acc = 0.0f;
   _Pragma("clang loop unroll(full)")
   for (int j = 0; j < 8; ++j) {
@@ -1122,7 +1122,7 @@ inline void paged_direct_online_step(
 			of: stock, with: "  float acc = cbv2_w3_lane_sum8(x[h], simd_lid);\n")
 	}()
 
-    private static let w3LaneHeader = """
+	private static let w3LaneHeader = """
 
 template <int M, int STRIDE>
 struct Cbv2W3LaneHalve {
@@ -1261,7 +1261,7 @@ __attribute__((always_inline)) inline float cbv2_w3_lane_sum8(const thread float
 		source: wideRegKernelSource,
 		header: fastHeader)
 
-    private static let wideRegKernelSource = """
+	private static let wideRegKernelSource = """
 constexpr int BN = 32, BD = 32, D = 256, S = 16, NQ = HPT, RB = REDUCE_BLOCK;
 threadgroup float outputs[RB][BN * BD];
 const int hg_idx = int(threadgroup_position_in_grid.x);
@@ -1503,7 +1503,7 @@ for (int qi = 0; qi < NQ; ++qi) {
 	// Match the existing eight-term FP32 fragment probe before attempting paged QK.
 	private static let checkDot = MLXFast.metalKernel(
 		name: "cbv2_sdpa_fragment_order", inputNames: ["seed"], outputNames: ["diff"],
-        source: """
+		source: """
 const uint lane = thread_index_in_simdgroup;
 const uint r = ((lane/4)&4)+((lane/2)%4);
 const uint c = ((lane/4)&2)*2+(lane%2)*2;
@@ -1648,7 +1648,7 @@ inline float qk_probe_w(uint v, uint h, uint j) {
 	private static let unitsRoundToNearest: Bool = (try? withError { fault -> Bool in
 		let probe = MLXFast.metalKernel(
 			name: "cbv2_sdpa_units_nearest", inputNames: ["hi", "vt"], outputNames: ["sums"],
-            source: """
+			source: """
 const uint tile = threadgroup_position_in_grid.x;
 using E = dextents<int32_t, 2>;
 tensor<device half, E, tensor_inline> H(const_cast<device half*>(hi) + tile * 512u, E(32, 16));
@@ -1755,7 +1755,7 @@ using namespace mpp::tensor_ops;
 	private static let settledStore = pageKernel(
 		name: "cbv2_sdpa_settled_store", inputNames: ["k", "v", "segment", "table", "meta", "vbase", "previous"],
 		outputNames: ["stored"],
-        source: """
+		source: """
 const uint lane = thread_index_in_simdgroup, wt = threadgroup_position_in_grid.x, wh = simdgroup_index_in_threadgroup;
 const int pos = meta[1] + int(wt);
 const size_t dst = ((size_t(table[pos >> 4] - meta[3]) * 2 + wh) * 16 + size_t(pos & 15)) * 256 + lane * 8;
@@ -1771,7 +1771,7 @@ if (thread_position_in_grid.x == 0) stored[0] = previous[0] + 1;
 	private static let settledTurn = MLXFast.metalKernel(
 		name: "cbv2_sdpa_settled_turn", inputNames: ["v", "segment", "table", "meta", "vbase", "previous"],
 		outputNames: ["vt", "vmax"],
-        source: """
+		source: """
 const uint g = thread_index_in_simdgroup, key = threadgroup_position_in_grid.x * 32u + g;
 const uint d0 = threadgroup_position_in_grid.y * 32u, kvh = threadgroup_position_in_grid.z, frontier = uint(meta[1]);
 const bool old = key < frontier, live = key < frontier + uint(W);
@@ -1811,7 +1811,7 @@ for (uint i = 0; i < 4u; ++i) {
 	/// A SIMD group for each token and head, a lane for each class: `finish`'s factors and S, then each key's weight from the last key back.
 	private static let settledWeights = MLXFast.metalKernel(
 		name: "cbv2_sdpa_settled_weights", inputNames: ["scores", "meta"], outputNames: ["parts", "charge", "sums"],
-        source: """
+		source: """
 const uint g = thread_index_in_simdgroup, head = threadgroup_position_in_grid.y;
 const uint tok = threadgroup_position_in_grid.x * 4u + simdgroup_index_in_threadgroup;
 const uint n = (uint(meta[1]) + tok + 32u - g) / 32u;      // this class's keys
@@ -1860,7 +1860,7 @@ for (int j = ST - 1; j >= 0; --j) {
 	private static let settledProduct = MLXFast.metalKernel(
 		name: "cbv2_sdpa_settled_product", inputNames: ["parts", "charge", "vt", "vmax", "meta", "gate"],
 		outputNames: ["first", "open"],
-        source: """
+		source: """
 constexpr int PARTS = ST * 4;
 const uint m0 = threadgroup_position_in_grid.x * 16u, d0 = (threadgroup_position_in_grid.y * 2u + simdgroup_index_in_threadgroup) * 32u;
 const uint kvh = threadgroup_position_in_grid.z, r0 = kvh * uint(W * 8) + m0, c0 = kvh * 256u + d0;
@@ -1928,7 +1928,7 @@ using namespace mpp::tensor_ops;
 		name: "cbv2_sdpa_settled_finish",
 		inputNames: ["first", "open", "scores", "sums", "vt", "meta", "gate", "stored", "offsets"],
 		outputNames: ["out", "fence", "next_offsets"],
-        source: """
+		source: """
 const uint g = thread_index_in_simdgroup, tok = threadgroup_position_in_grid.x, head = threadgroup_position_in_grid.y;
 const uint w0 = simdgroup_index_in_threadgroup * 4u, base = (tok * 16u + head) * 256u, kvh = head / 8u;
 if (all(thread_position_in_grid == 0)) {
@@ -1994,7 +1994,7 @@ for (uint i = 0; i < 4u; ++i) {
 
 	private static let fragmentPack = MLXFast.metalKernel(
 		name: "cbv2_sdpa_fragment_pack", inputNames: ["q", "k", "scale"], outputNames: ["packed"],
-        source: """
+		source: """
 // Layout matches the two B elements owned by this lane.
 const uint lane = thread_index_in_simdgroup;
 const uint i = simdgroup_index_in_threadgroup + threadgroup_position_in_grid.x * 4u;
@@ -2016,7 +2016,7 @@ packed[((hg * W + tok) * 32u + i) * 32u + lane] = as_type<uint>(bfloat2(x));
 	private static let fragmentDot = MLXFast.metalKernel(
 		name: "cbv2_sdpa_fragment_dot",
 		inputNames: ["packed", "segment", "table", "meta", "previous"], outputNames: ["scores"],
-        source: """
+		source: """
 // Each SIMD group covers eight causal keys by the eight heads sharing K.
 const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
 const uint tok = threadgroup_position_in_grid.y, hg = threadgroup_position_in_grid.z;
@@ -2121,7 +2121,7 @@ float2 pair = ((x[0]+x[1]) + (x[2]+x[3])) + ((x[4]+x[5]) + (x[6]+x[7]));
 		outputNames: ["out", "fence", "next_offsets"],
 		source: wideTwinSource, header: fragmentHeader)
 
-    private static let wideTwinSource = """
+	private static let wideTwinSource = """
 constexpr int BN = 32, BD = 16, D = 256, S = 16, NQ = 2, RB = 4;
 // Each value exchange uses all four floats at a single address.
 // Separate maxima and denominators keep that array free while
@@ -2458,7 +2458,7 @@ for (int qi = 0; qi < NQ; ++qi) {
 		return made
 	}()
 
-    private static let pair8KernelSource = """
+	private static let pair8KernelSource = """
 constexpr int BN = 32, BD = 32, BDP = BD + 1, D = 256, S = 16, NQ = 2 * HPT, RB = 3;
 threadgroup float outputs[RB][BN * BDP];
 threadgroup float max_scores[NQ][BN];
@@ -2621,7 +2621,7 @@ for (int qi = 0; qi < NQ; ++qi) {
 	/// (`outputs[4][32 * 32]`, aliasing `max_scores`/`sum_exp_scores` in `outputs[0]`
 	/// to cut `24 -> 17` 1024-thread barriers with 0 bank conflicts and 0 ULP diff).
 	/// Kill: `DARKBLOOM_QWEN4_QSA_PAIR8_PIPE=0`.
-    private static let pair8PipeKernelSource = """
+	private static let pair8PipeKernelSource = """
 constexpr int BN = 32, BD = 32, D = 256, S = 16, NQ = 2 * HPT;
 threadgroup float outputs[4][BN * BD];
 const int hg_idx = int(threadgroup_position_in_grid.x);
@@ -2817,7 +2817,7 @@ for (int qi = 0; qi < NQ; ++qi) {
 }
 """
 
-    private static let fastKernelSource = """
+	private static let fastKernelSource = """
 constexpr int BN = 32;
 constexpr int BD = 32;
 constexpr int D = 256;
@@ -3264,7 +3264,7 @@ for (int h = 0; h < HPT; ++h) {
 	// statistics. Alternating the transpose direction lets each thread overwrite
 	// only its own last read, with one publish barrier per four output channels.
 	private static let fastKernelSource16K: String = {
-        let oldDecl = """
+		let oldDecl = """
 constexpr int BDP = BD + 1;
 constexpr int RB = 6;
 threadgroup float outputs[RB][BN * BDP];
@@ -3275,7 +3275,7 @@ threadgroup T qrow[HPT][D];
 threadgroup T krow[4][D];
 #endif
 """
-        let newDecl = """
+		let newDecl = """
 constexpr int RB = 4;
 threadgroup float outputs[RB][BN * BD];
 #ifdef CBV2_QK_PREWORK
@@ -3295,7 +3295,7 @@ threadgroup T* krow_flat = qrow_flat + HPT * D;
 			.replacingOccurrences(of: "qrow[h][d0 + j]", with: "qrow_el(h, d0 + j)")
 			.replacingOccurrences(of: "krow[local_t][d0 + j]", with: "krow_el(local_t, d0 + j)")
 		guard let cut = s.range(of: marker) else { return fastKernelSource }
-        return String(s[..<cut.lowerBound]) + """
+		return String(s[..<cut.lowerBound]) + """
 static_assert(HPT == 1 || HPT == 2, "four banks hold up to two pairs of softmax statistics");
 const int out_d0 = int(simd_gid) * 8;
 const uint col = (simd_gid + simd_lid) & 31u;
@@ -3356,7 +3356,7 @@ for (int h = 0; h < HPT; ++h) {
 """
 	}()
 
-    private static let kernelSource = """
+	private static let kernelSource = """
 constexpr int BN = 32;
 constexpr int BD = 32;
 constexpr int D = 256;

@@ -26,185 +26,185 @@ import MLXLMCommon
 /// Steel kernel on real selections at 4K-256K keys).
 /// Kill: DARKBLOOM_QWEN4_QSA_SPARSE_SPLIT=0.
 enum Qwen4ExpQSASparseSplit {
-    static let envFlag = "DARKBLOOM_QWEN4_QSA_SPARSE_SPLIT"
-    /// Tests and A/B: `direct` reads K straight instead of staging it.
-    static let keyModeEnvFlag = "DARKBLOOM_QWEN4_QSA_SPARSE_SPLIT_K"
+	static let envFlag = "DARKBLOOM_QWEN4_QSA_SPARSE_SPLIT"
+	/// Tests and A/B: `direct` reads K straight instead of staging it.
+	static let keyModeEnvFlag = "DARKBLOOM_QWEN4_QSA_SPARSE_SPLIT_K"
 
-    static var isEnabled: Bool {
-        !["0", "false", "off", "no"].contains(
-            Qwen4ExpEnvironment.snapshot[envFlag]?.trimmingCharacters(
-                in: .whitespacesAndNewlines
-            ).lowercased() ?? "")
-    }
+	static var isEnabled: Bool {
+		!["0", "false", "off", "no"].contains(
+			Qwen4ExpEnvironment.snapshot[envFlag]?.trimmingCharacters(
+				in: .whitespacesAndNewlines
+			).lowercased() ?? "")
+	}
 
-    /// 0: K staged per simdgroup (default); 1: K read straight.
-    static var keyMode: Int {
-        Qwen4ExpEnvironment.snapshot[keyModeEnvFlag]?.lowercased() == "direct" ? 1 : 0
-    }
+	/// 0: K staged per simdgroup (default); 1: K read straight.
+	static var keyMode: Int {
+		Qwen4ExpEnvironment.snapshot[keyModeEnvFlag]?.lowercased() == "direct" ? 1 : 0
+	}
 
-    /// Inputs `[queries, keys, values, blocks, offset]` as the Steel kernel
-    /// takes them (blocks `[1, 1, qL, 512]` uint32, offset `[qOffset]`); nil
-    /// where off. Every array is read through its strides.
-    static func attend(
-        queries: MLXArray, keys: MLXArray, values: MLXArray, blocks: MLXArray, offset: MLXArray
-    ) -> MLXArray? {
-        guard isEnabled, queries.ndim == 4, queries.dim(1) == 16,
-            keys.ndim == 4, values.ndim == 4, keys.dim(1) == 2, values.dim(1) == 2,
-            queries.dim(3) == 256, keys.dim(3) == 256, values.dim(3) == 256,
-            queries.dtype == keys.dtype, keys.dtype == values.dtype,
-            [.bfloat16, .float16].contains(queries.dtype)
-        else { return nil }
-        let q = queries
-        let qL = q.dim(2)
-        let mode = keyMode
-        let w4 = mode == 0 ? w4Choice() : 0
-        Qwen4ExpQSASparseSplitInvocation.record(keyMode: mode)
-        if w4 > 0 {
-            return w4Kernels[w4 - 1](
-                [q, keys, values, blocks, offset],
-                template: [("T", q.dtype), ("BK", 64)],
-                grid: (qL * 32, 2 * 4, 1),
-                threadGroup: (32, 4, 1),
-                outputShapes: [[1, q.dim(1), qL, 256]],
-                outputDTypes: [q.dtype])[0]
-        }
-        return kernels[mode](
-            [q, keys, values, blocks, offset],
-            template: [("T", q.dtype), ("BK", 64)],
-            grid: (qL * 32, 2 * 2, 1),
-            threadGroup: (32, 2, 1),
-            outputShapes: [[1, q.dim(1), qL, 256]],
-            outputDTypes: [q.dtype])[0]
-    }
+	/// Inputs `[queries, keys, values, blocks, offset]` as the Steel kernel
+	/// takes them (blocks `[1, 1, qL, 512]` uint32, offset `[qOffset]`); nil
+	/// where off. Every array is read through its strides.
+	static func attend(
+		queries: MLXArray, keys: MLXArray, values: MLXArray, blocks: MLXArray, offset: MLXArray
+	) -> MLXArray? {
+		guard isEnabled, queries.ndim == 4, queries.dim(1) == 16,
+			keys.ndim == 4, values.ndim == 4, keys.dim(1) == 2, values.dim(1) == 2,
+			queries.dim(3) == 256, keys.dim(3) == 256, values.dim(3) == 256,
+			queries.dtype == keys.dtype, keys.dtype == values.dtype,
+			[.bfloat16, .float16].contains(queries.dtype)
+		else { return nil }
+		let q = queries
+		let qL = q.dim(2)
+		let mode = keyMode
+		let w4 = mode == 0 ? w4Choice() : 0
+		Qwen4ExpQSASparseSplitInvocation.record(keyMode: mode)
+		if w4 > 0 {
+			return w4Kernels[w4 - 1](
+				[q, keys, values, blocks, offset],
+				template: [("T", q.dtype), ("BK", 64)],
+				grid: (qL * 32, 2 * 4, 1),
+				threadGroup: (32, 4, 1),
+				outputShapes: [[1, q.dim(1), qL, 256]],
+				outputDTypes: [q.dtype])[0]
+		}
+		return kernels[mode](
+			[q, keys, values, blocks, offset],
+			template: [("T", q.dtype), ("BK", 64)],
+			grid: (qL * 32, 2 * 2, 1),
+			threadGroup: (32, 2, 1),
+			outputShapes: [[1, q.dim(1), qL, 256]],
+			outputDTypes: [q.dtype])[0]
+	}
 
-    // MARK: Zero-spill WM=4 GQA-8 kernels (0-ULP, 79-89 GPR, 0 B spill vs k0's 126 GPR / 80 B spill)
+	// MARK: Zero-spill WM=4 GQA-8 kernels (0-ULP, 79-89 GPR, 0 B spill vs k0's 126 GPR / 80 B spill)
 
-    private static let w4Mode: String = {
-        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_QSA_SPARSE_SPLIT_W4"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "race"
-        if ["0", "false", "off", "no"].contains(raw) { return "off" }
-        return ["race", "force", "w4k1v1", "w4k1v0", "w4k0v0"].contains(raw) ? raw : "race"
-    }()
-    private static let w4Labels = ["w4k1v1", "w4k1v0", "w4k0v0"]
-    private static let w4Lock = NSLock()
-    nonisolated(unsafe) private static var w4Prepared = false
-    nonisolated(unsafe) private static var w4Selected = 0
-    private static func w4Choice() -> Int { w4Lock.withLock { w4Selected } }
+	private static let w4Mode: String = {
+		let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_QSA_SPARSE_SPLIT_W4"]?
+			.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "race"
+		if ["0", "false", "off", "no"].contains(raw) { return "off" }
+		return ["race", "force", "w4k1v1", "w4k1v0", "w4k0v0"].contains(raw) ? raw : "race"
+	}()
+	private static let w4Labels = ["w4k1v1", "w4k1v0", "w4k0v0"]
+	private static let w4Lock = NSLock()
+	nonisolated(unsafe) private static var w4Prepared = false
+	nonisolated(unsafe) private static var w4Selected = 0
+	private static func w4Choice() -> Int { w4Lock.withLock { w4Selected } }
 
-    static func prepare() {
-        guard isEnabled, keyMode == 0, w4Mode != "off",
-            Device.defaultDevice().deviceType == .gpu
-        else { return }
-        if w4Lock.withLock({ w4Prepared }) { return }
-        let start = DispatchTime.now().uptimeNanoseconds
-        var notes = [String]()
-        var picked = 0
-        do {
-            try withError { fault in
-                // 0-ULP check against incumbent k0 (aligned + mask/tail edges + strided view)
-                var valid = [Int]()
-                let q0 = (MLXRandom.normal([1, 16, 128, 256], key: MLXRandom.key(0x5153_0001)) * 0.5).asType(.bfloat16)
-                let k0b = (MLXRandom.normal([1, 2, 4096, 256], key: MLXRandom.key(0x5153_0002)) * 0.5).asType(.bfloat16)
-                let v0b = (MLXRandom.normal([1, 2, 4096, 256], key: MLXRandom.key(0x5153_0003)) * 0.5).asType(.bfloat16)
-                let blk0 = (MLXRandom.randInt(0 ..< 1024, [1, 1, 128, 512], key: MLXRandom.key(0x5153_0004))).asType(.uint32)
-                let qStr = MLXRandom.normal([1, 16, 67, 257], key: MLXRandom.key(0x5153_0005)).asType(.bfloat16)[0..., 0..., 0..., ..<256]
-                let kStr = MLXRandom.normal([1, 2, 128, 257], key: MLXRandom.key(0x5153_0006)).asType(.bfloat16)[0..., 0..., 0..., ..<256]
-                let vStr = MLXRandom.normal([1, 2, 128, 257], key: MLXRandom.key(0x5153_0007)).asType(.bfloat16)[0..., 0..., 0..., ..<256]
-                let blkStr = MLXRandom.randInt(0 ..< 40, [1, 1, 67, 512], key: MLXRandom.key(0x5153_0008)).asType(.uint32)
-                let cases: [(MLXArray, MLXArray, MLXArray, MLXArray, Int32)] = [
-                    (q0, k0b, v0b, blk0, 0),
-                    (q0, k0b, v0b, blk0, 17),
-                    (q0, k0b, v0b, blk0, 2050),
-                    (q0, k0b, v0b, blk0, 3960),
-                    (qStr, kStr, vStr, blkStr, 10),
-                ]
-                var refs = [MLXArray]()
-                for (q, k, v, b, off) in cases {
-                    refs.append(kernels[0](
-                        [q, k, v, b, MLXArray([off])], template: [("T", DType.bfloat16), ("BK", 64)],
-                        grid: (q.dim(2) * 32, 4, 1), threadGroup: (32, 2, 1),
-                        outputShapes: [[1, 16, q.dim(2), 256]], outputDTypes: [.bfloat16])[0])
-                }
-                eval(refs)
-                try fault.check()
-                for ci in 0 ..< w4Kernels.count {
-                    let lbl = w4Labels[ci]
-                    if w4Mode != "race", w4Mode != "force", w4Mode != lbl { continue }
-                    var ok = true
-                    for (idx, (q, k, v, b, off)) in cases.enumerated() {
-                        let got = w4Kernels[ci](
-                            [q, k, v, b, MLXArray([off])], template: [("T", DType.bfloat16), ("BK", 64)],
-                            grid: (q.dim(2) * 32, 8, 1), threadGroup: (32, 4, 1),
-                            outputShapes: [[1, 16, q.dim(2), 256]], outputDTypes: [.bfloat16])[0]
-                        eval(got)
-                        try fault.check()
-                        if !Qwen4ExpPrefillMoE.sameBits(got, refs[idx]) { ok = false; break }
-                    }
-                    if ok { valid.append(ci) } else { notes.append("\(lbl)=DIFF") }
-                }
-                guard !valid.isEmpty else { return }
-                if let forced = w4Labels.firstIndex(of: w4Mode), valid.contains(forced) {
-                    picked = forced + 1
-                    notes.append("\(w4Labels[forced])=forced")
-                    return
-                }
-                // 8-pair cold-DRAM race (64 MiB KV >> 48 MB SLC, cutoff = 0.985)
-                let qL = 64, kL = 4096, pairs = 8
-                let qR = (MLXRandom.normal([1, 16, qL, 256], key: MLXRandom.key(0x5153_0100)) * 0.5).asType(.bfloat16)
-                var kPs = [MLXArray](), vPs = [MLXArray](), bPs = [MLXArray]()
-                for i in 0 ..< pairs {
-                    kPs.append((MLXRandom.normal([1, 2, kL, 256], key: MLXRandom.key(UInt64(0x5153_0200 + i))) * 0.5).asType(.bfloat16))
-                    vPs.append((MLXRandom.normal([1, 2, kL, 256], key: MLXRandom.key(UInt64(0x5153_0300 + i))) * 0.5).asType(.bfloat16))
-                    bPs.append(MLXRandom.randInt(0 ..< 1024, [1, 1, qL, 512], key: MLXRandom.key(UInt64(0x5153_0400 + i))).asType(.uint32))
-                }
-                let offR = MLXArray([Int32(3900)])
-                eval(qR); eval(offR); eval(kPs); eval(vPs); eval(bPs)
-                try fault.check()
-                func time(_ idx: Int) -> Double {
-                    var best = Double.greatestFiniteMagnitude
-                    for r in 0 ..< 3 {
-                        let t0 = DispatchTime.now().uptimeNanoseconds
-                        var outs = [MLXArray]()
-                        for p in 0 ..< pairs {
-                            let inp = [qR, kPs[p], vPs[p], bPs[p], offR]
-                            let o = idx == 0
-                                ? kernels[0](inp, template: [("T", DType.bfloat16), ("BK", 64)], grid: (qL * 32, 4, 1), threadGroup: (32, 2, 1), outputShapes: [[1, 16, qL, 256]], outputDTypes: [.bfloat16])[0]
-                                : w4Kernels[idx - 1](inp, template: [("T", DType.bfloat16), ("BK", 64)], grid: (qL * 32, 8, 1), threadGroup: (32, 4, 1), outputShapes: [[1, 16, qL, 256]], outputDTypes: [.bfloat16])[0]
-                            outs.append(o)
-                        }
-                        eval(outs)
-                        let dt = Double(DispatchTime.now().uptimeNanoseconds - t0)
-                        if r > 0 && dt < best { best = dt }
-                    }
-                    return best
-                }
-                let baseNs = time(0)
-                var bestRatio = w4Mode == "force" ? Double.greatestFiniteMagnitude : 0.985
-                for ci in valid {
-                    let ns = time(ci + 1)
-                    let ratio = ns / baseNs
-                    notes.append(String(format: "%@=%.4f", w4Labels[ci], ratio))
-                    if ratio < bestRatio { bestRatio = ratio; picked = ci + 1 }
-                }
-            }
-        } catch {
-            picked = 0
-            notes.append("err=\(error)")
-        }
-        w4Lock.withLock { w4Prepared = true; w4Selected = picked }
-        let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
-        let win = picked == 0 ? "k0" : w4Labels[picked - 1]
-        FileHandle.standardError.write(
-            Data(String(format: "[qwen4-qsa-split-w4] %@ [%@], %.0f ms\n", win, notes.joined(separator: " "), ms).utf8))
-    }
+	static func prepare() {
+		guard isEnabled, keyMode == 0, w4Mode != "off",
+			Device.defaultDevice().deviceType == .gpu
+		else { return }
+		if w4Lock.withLock({ w4Prepared }) { return }
+		let start = DispatchTime.now().uptimeNanoseconds
+		var notes = [String]()
+		var picked = 0
+		do {
+			try withError { fault in
+				// 0-ULP check against incumbent k0 (aligned + mask/tail edges + strided view)
+				var valid = [Int]()
+				let q0 = (MLXRandom.normal([1, 16, 128, 256], key: MLXRandom.key(0x5153_0001)) * 0.5).asType(.bfloat16)
+				let k0b = (MLXRandom.normal([1, 2, 4096, 256], key: MLXRandom.key(0x5153_0002)) * 0.5).asType(.bfloat16)
+				let v0b = (MLXRandom.normal([1, 2, 4096, 256], key: MLXRandom.key(0x5153_0003)) * 0.5).asType(.bfloat16)
+				let blk0 = (MLXRandom.randInt(0 ..< 1024, [1, 1, 128, 512], key: MLXRandom.key(0x5153_0004))).asType(.uint32)
+				let qStr = MLXRandom.normal([1, 16, 67, 257], key: MLXRandom.key(0x5153_0005)).asType(.bfloat16)[0..., 0..., 0..., ..<256]
+				let kStr = MLXRandom.normal([1, 2, 128, 257], key: MLXRandom.key(0x5153_0006)).asType(.bfloat16)[0..., 0..., 0..., ..<256]
+				let vStr = MLXRandom.normal([1, 2, 128, 257], key: MLXRandom.key(0x5153_0007)).asType(.bfloat16)[0..., 0..., 0..., ..<256]
+				let blkStr = MLXRandom.randInt(0 ..< 40, [1, 1, 67, 512], key: MLXRandom.key(0x5153_0008)).asType(.uint32)
+				let cases: [(MLXArray, MLXArray, MLXArray, MLXArray, Int32)] = [
+					(q0, k0b, v0b, blk0, 0),
+					(q0, k0b, v0b, blk0, 17),
+					(q0, k0b, v0b, blk0, 2050),
+					(q0, k0b, v0b, blk0, 3960),
+					(qStr, kStr, vStr, blkStr, 10),
+				]
+				var refs = [MLXArray]()
+				for (q, k, v, b, off) in cases {
+					refs.append(kernels[0](
+						[q, k, v, b, MLXArray([off])], template: [("T", DType.bfloat16), ("BK", 64)],
+						grid: (q.dim(2) * 32, 4, 1), threadGroup: (32, 2, 1),
+						outputShapes: [[1, 16, q.dim(2), 256]], outputDTypes: [.bfloat16])[0])
+				}
+				eval(refs)
+				try fault.check()
+				for ci in 0 ..< w4Kernels.count {
+					let lbl = w4Labels[ci]
+					if w4Mode != "race", w4Mode != "force", w4Mode != lbl { continue }
+					var ok = true
+					for (idx, (q, k, v, b, off)) in cases.enumerated() {
+						let got = w4Kernels[ci](
+							[q, k, v, b, MLXArray([off])], template: [("T", DType.bfloat16), ("BK", 64)],
+							grid: (q.dim(2) * 32, 8, 1), threadGroup: (32, 4, 1),
+							outputShapes: [[1, 16, q.dim(2), 256]], outputDTypes: [.bfloat16])[0]
+						eval(got)
+						try fault.check()
+						if !Qwen4ExpPrefillMoE.sameBits(got, refs[idx]) { ok = false; break }
+					}
+					if ok { valid.append(ci) } else { notes.append("\(lbl)=DIFF") }
+				}
+				guard !valid.isEmpty else { return }
+				if let forced = w4Labels.firstIndex(of: w4Mode), valid.contains(forced) {
+					picked = forced + 1
+					notes.append("\(w4Labels[forced])=forced")
+					return
+				}
+				// 8-pair cold-DRAM race (64 MiB KV >> 48 MB SLC, cutoff = 0.985)
+				let qL = 64, kL = 4096, pairs = 8
+				let qR = (MLXRandom.normal([1, 16, qL, 256], key: MLXRandom.key(0x5153_0100)) * 0.5).asType(.bfloat16)
+				var kPs = [MLXArray](), vPs = [MLXArray](), bPs = [MLXArray]()
+				for i in 0 ..< pairs {
+					kPs.append((MLXRandom.normal([1, 2, kL, 256], key: MLXRandom.key(UInt64(0x5153_0200 + i))) * 0.5).asType(.bfloat16))
+					vPs.append((MLXRandom.normal([1, 2, kL, 256], key: MLXRandom.key(UInt64(0x5153_0300 + i))) * 0.5).asType(.bfloat16))
+					bPs.append(MLXRandom.randInt(0 ..< 1024, [1, 1, qL, 512], key: MLXRandom.key(UInt64(0x5153_0400 + i))).asType(.uint32))
+				}
+				let offR = MLXArray([Int32(3900)])
+				eval(qR); eval(offR); eval(kPs); eval(vPs); eval(bPs)
+				try fault.check()
+				func time(_ idx: Int) -> Double {
+					var best = Double.greatestFiniteMagnitude
+					for r in 0 ..< 3 {
+						let t0 = DispatchTime.now().uptimeNanoseconds
+						var outs = [MLXArray]()
+						for p in 0 ..< pairs {
+							let inp = [qR, kPs[p], vPs[p], bPs[p], offR]
+							let o = idx == 0
+								? kernels[0](inp, template: [("T", DType.bfloat16), ("BK", 64)], grid: (qL * 32, 4, 1), threadGroup: (32, 2, 1), outputShapes: [[1, 16, qL, 256]], outputDTypes: [.bfloat16])[0]
+								: w4Kernels[idx - 1](inp, template: [("T", DType.bfloat16), ("BK", 64)], grid: (qL * 32, 8, 1), threadGroup: (32, 4, 1), outputShapes: [[1, 16, qL, 256]], outputDTypes: [.bfloat16])[0]
+							outs.append(o)
+						}
+						eval(outs)
+						let dt = Double(DispatchTime.now().uptimeNanoseconds - t0)
+						if r > 0 && dt < best { best = dt }
+					}
+					return best
+				}
+				let baseNs = time(0)
+				var bestRatio = w4Mode == "force" ? Double.greatestFiniteMagnitude : 0.985
+				for ci in valid {
+					let ns = time(ci + 1)
+					let ratio = ns / baseNs
+					notes.append(String(format: "%@=%.4f", w4Labels[ci], ratio))
+					if ratio < bestRatio { bestRatio = ratio; picked = ci + 1 }
+				}
+			}
+		} catch {
+			picked = 0
+			notes.append("err=\(error)")
+		}
+		w4Lock.withLock { w4Prepared = true; w4Selected = picked }
+		let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+		let win = picked == 0 ? "k0" : w4Labels[picked - 1]
+		FileHandle.standardError.write(
+			Data(String(format: "[qwen4-qsa-split-w4] %@ [%@], %.0f ms\n", win, notes.joined(separator: " "), ms).utf8))
+	}
 
-    private static let w4Kernels: [MLXFast.MLXFastKernel] = [(1, 1), (1, 0), (0, 0)].enumerated().map { idx, cfg in
-        let ksDecl = (cfg.0 != 0 || cfg.1 != 0) ? "threadgroup T Ks[64 * 72];" : "threadgroup T Ks[1];"
-        return MLXFast.metalKernel(
-            name: "darkbloom_qwen4_qsa_sparse_split_gqa8_w4_\(w4Labels[idx])",
-            inputNames: ["queries", "keys", "values", "selected", "q_offset"],
-            outputNames: ["output"],
-            source: """
+	private static let w4Kernels: [MLXFast.MLXFastKernel] = [(1, 1), (1, 0), (0, 0)].enumerated().map { idx, cfg in
+		let ksDecl = (cfg.0 != 0 || cfg.1 != 0) ? "threadgroup T Ks[64 * 72];" : "threadgroup T Ks[1];"
+		return MLXFast.metalKernel(
+			name: "darkbloom_qwen4_qsa_sparse_split_gqa8_w4_\(w4Labels[idx])",
+			inputNames: ["queries", "keys", "values", "selected", "q_offset"],
+			outputNames: ["output"],
+			source: """
 \(ksDecl)
 threadgroup float Ss[8 * 68];
 threadgroup int selected_pos[64];
@@ -217,11 +217,11 @@ qsa_w4_safe<T, \(cfg.0), \(cfg.1)>(
     size_t(selected_strides[2]), Ks, Ss, selected_pos,
     threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
 """,
-            header: qwen4SparseGQASteelHeader + "\n" + qwen4SparseGQAStridedLoadHeader + "\n" + w4Header,
-            ensureRowContiguous: false, mathMode: .safe)
-    }
+			header: qwen4SparseGQASteelHeader + "\n" + qwen4SparseGQAStridedLoadHeader + "\n" + w4Header,
+			ensureRowContiguous: false, mathMode: .safe)
+	}
 
-    private static let w4Header = #"""
+	private static let w4Header = #"""
 template <typename T, int KSTAGE, int VSTAGE>
 METAL_FUNC void qsa_w4_safe(
     const device T* queries, const device T* keys, const device T* values,
@@ -405,32 +405,32 @@ METAL_FUNC void qsa_w4_safe(
 }
 """#
 
-    private static let kernels = [0, 1].map { mode in
-        MLXFast.metalKernel(
-            name: "darkbloom_qwen4_qsa_sparse_split_gqa8_k\(mode)",
-            inputNames: ["queries", "keys", "values", "selected", "q_offset"],
-            outputNames: ["output"],
-            source: source(keyMode: mode),
-            header: qwen4SparseGQASteelHeader + "\n" + qwen4SparseGQAStridedLoadHeader,
-            ensureRowContiguous: false)
-    }
+	private static let kernels = [0, 1].map { mode in
+		MLXFast.metalKernel(
+			name: "darkbloom_qwen4_qsa_sparse_split_gqa8_k\(mode)",
+			inputNames: ["queries", "keys", "values", "selected", "q_offset"],
+			outputNames: ["output"],
+			source: source(keyMode: mode),
+			header: qwen4SparseGQASteelHeader + "\n" + qwen4SparseGQAStridedLoadHeader,
+			ensureRowContiguous: false)
+	}
 
-    /// The kernel source: one tile loop with vector loads where the arrays
-    /// allow them (unit-stride rows at aligned addresses: the prefill mirror
-    /// and the projections), one through the arrays' strides otherwise; the
-    /// same values and the same arithmetic either way.
-    static func source(keyMode: Int) -> String {
-        prelude(keyMode: keyMode)
-            + "    if (q_pairs && v_pairs && k_words) {\n"
-            + tileLoop(keyMode: keyMode, fast: true)
-            + "    } else {\n"
-            + tileLoop(keyMode: keyMode, fast: false)
-            + "    }\n"
-            + epilogue
-    }
+	/// The kernel source: one tile loop with vector loads where the arrays
+	/// allow them (unit-stride rows at aligned addresses: the prefill mirror
+	/// and the projections), one through the arrays' strides otherwise; the
+	/// same values and the same arithmetic either way.
+	static func source(keyMode: Int) -> String {
+		prelude(keyMode: keyMode)
+			+ "    if (q_pairs && v_pairs && k_words) {\n"
+			+ tileLoop(keyMode: keyMode, fast: true)
+			+ "    } else {\n"
+			+ tileLoop(keyMode: keyMode, fast: false)
+			+ "    }\n"
+			+ epilogue
+	}
 
-    private static func prelude(keyMode: Int) -> String {
-        """
+	private static func prelude(keyMode: Int) -> String {
+		"""
     constexpr int KMODE = \(keyMode);
     uint simd_lane_id = thread_index_in_simdgroup;
     uint simd_group_id = simdgroup_index_in_threadgroup;
@@ -506,35 +506,35 @@ METAL_FUNC void qsa_w4_safe(
     const int n_tiles = (selected_tokens + BK - 1) / BK;
 
 """
-    }
+	}
 
-    /// Q fragment elements (row sm, dimensions `d` + sn, + sn + 1).
-    private static func loadQ(_ d: String, fast: Bool) -> String {
-        fast
-            ? """
+	/// Q fragment elements (row sm, dimensions `d` + sn, + sn + 1).
+	private static func loadQ(_ d: String, fast: Bool) -> String {
+		fast
+			? """
     {
         const vec<T, 2> q2 = *(const device vec<T, 2>*)(q_row + (\(d)));
         Qtile.frag_at(0, 0)[0] = static_cast<float>(q2[0]);
         Qtile.frag_at(0, 0)[1] = static_cast<float>(q2[1]);
     }
 """
-            : """
+			: """
     Qtile.frag_at(0, 0)[0] = static_cast<float>(q_row[(\(d)) * qs3]);
     Qtile.frag_at(0, 0)[1] = static_cast<float>(q_row[((\(d)) + 1) * qs3]);
 """
-    }
+	}
 
-    /// The 16-byte word of key row `p` at dimension `d` (a multiple of 8).
-    private static func keyWord(_ p: String, _ d: String, fast: Bool) -> String {
-        fast
-            ? "*((const device uint4*)(k_base + int64_t(\(p)) * k_row + (\(d))))"
-            : "qsa_load_raw_kv_bits(k_base, int64_t(\(p)) * k_row + int64_t(\(d)) * ks3, ks3)"
-    }
+	/// The 16-byte word of key row `p` at dimension `d` (a multiple of 8).
+	private static func keyWord(_ p: String, _ d: String, fast: Bool) -> String {
+		fast
+			? "*((const device uint4*)(k_base + int64_t(\(p)) * k_row + (\(d))))"
+			: "qsa_load_raw_kv_bits(k_base, int64_t(\(p)) * k_row + int64_t(\(d)) * ks3, ks3)"
+	}
 
-    private static func tileLoop(keyMode: Int, fast: Bool) -> String {
-        let scores =
-            keyMode == 1
-            ? """
+	private static func tileLoop(keyMode: Int, fast: Bool) -> String {
+		let scores =
+			keyMode == 1
+			? """
         // Lane (sm, sn): K^T elements (dimension sm, keys sn, sn + 1).
         int kp[TKH][2];
         for (short j = 0; j < TKH; ++j) {
@@ -556,7 +556,7 @@ METAL_FUNC void qsa_w4_safe(
             qsa_tile_matmad<float, 1, TKH, 1>(Shalf, Qtile, Khalf, Shalf);
         }
 """
-            : """
+			: """
         // This simdgroup's 32 keys staged key-major 64 dimensions at a
         // time; the next chunk's words (8 a lane) load into registers
         // while this chunk multiplies.
@@ -597,21 +597,21 @@ METAL_FUNC void qsa_w4_safe(
             simdgroup_barrier(mem_flags::mem_threadgroup);
         }
 """
-        let loadV =
-            fast
-            ? """
+		let loadV =
+			fast
+			? """
                     const vec<T, 2> v2 = *(const device vec<T, 2>*)(
                         v_base + int64_t(p) * v_row + dcol);
                     Vtile.frag_at(0, 0)[0] = static_cast<float>(v2[0]);
                     Vtile.frag_at(0, 0)[1] = static_cast<float>(v2[1]);
 """
-            : """
+			: """
                     const device T* vr =
                         v_base + int64_t(p) * v_row + int64_t(dcol) * vs3;
                     Vtile.frag_at(0, 0)[0] = static_cast<float>(vr[0]);
                     Vtile.frag_at(0, 0)[1] = static_cast<float>(vr[vs3]);
 """
-        return """
+		return """
     for (int ktile = 0; ktile < n_tiles; ++ktile) {
         const int topk_off = ktile * BK;
         for (int k = lane; k < BK; k += 64) {
@@ -709,9 +709,9 @@ METAL_FUNC void qsa_w4_safe(
     }
 
 """
-    }
+	}
 
-    private static let epilogue = """
+	private static let epilogue = """
     Otile.template row_bin_op<QsaDivOp>(sum_score);
     const int o_ld = int(qL) * D;
     device T* out = output
@@ -725,11 +725,11 @@ METAL_FUNC void qsa_w4_safe(
 
 /// Dispatch counts of `Qwen4ExpQSASparseSplit` by K strategy (tests).
 enum Qwen4ExpQSASparseSplitInvocation {
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var counts = [0, 0]
+	private static let lock = NSLock()
+	nonisolated(unsafe) private static var counts = [0, 0]
 
-    static func record(keyMode: Int) { lock.withLock { counts[keyMode] += 1 } }
-    static func snapshot() -> (staged: Int, direct: Int) {
-        lock.withLock { (counts[0], counts[1]) }
-    }
+	static func record(keyMode: Int) { lock.withLock { counts[keyMode] += 1 } }
+	static func snapshot() -> (staged: Int, direct: Int) {
+		lock.withLock { (counts[0], counts[1]) }
+	}
 }

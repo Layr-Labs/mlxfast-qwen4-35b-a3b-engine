@@ -15,74 +15,74 @@ import MLX
 import MLXLMCommon
 
 enum Qwen4ExpSteelIndexer: Sendable {
-    static let envFlag = "DARKBLOOM_QWEN4_QSA_INDEXER_STEEL"
-    static let blockN = 64
-    static let blockK = 16
-    static let warpsN = 2
-    static let prefillBlockM = 64
-    static let prefillWarpsM = 2
-    static let narrowBlockM = 8
-    static let midBlockM = 16
-    static let narrowWarpsM = 1
+	static let envFlag = "DARKBLOOM_QWEN4_QSA_INDEXER_STEEL"
+	static let blockN = 64
+	static let blockK = 16
+	static let warpsN = 2
+	static let prefillBlockM = 64
+	static let prefillWarpsM = 2
+	static let narrowBlockM = 8
+	static let midBlockM = 16
+	static let narrowWarpsM = 1
 
-    static func isEnabled(
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
-    ) -> Bool {
-        let raw = environment[envFlag]?.trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        return raw == "1" || raw == "true" || raw == "yes" || raw == "on"
-    }
+	static func isEnabled(
+		environment: [String: String] = Qwen4ExpEnvironment.snapshot
+	) -> Bool {
+		let raw = environment[envFlag]?.trimmingCharacters(in: .whitespacesAndNewlines)
+			.lowercased()
+		return raw == "1" || raw == "true" || raw == "yes" || raw == "on"
+	}
 
-    /// Fusion dispatch: BM=8/WM=1 for M≤8, BM=16/WM=1 for M≤16, else BM=64/WM=2.
-    static func tile(queryTokens: Int) -> (blockM: Int, warpsM: Int, threads: Int) {
-        if queryTokens <= narrowBlockM {
-            return (narrowBlockM, narrowWarpsM, narrowWarpsM * warpsN * 32)
-        }
-        if queryTokens <= midBlockM {
-            return (midBlockM, narrowWarpsM, narrowWarpsM * warpsN * 32)
-        }
-        return (prefillBlockM, prefillWarpsM, prefillWarpsM * warpsN * 32)
-    }
+	/// Fusion dispatch: BM=8/WM=1 for M≤8, BM=16/WM=1 for M≤16, else BM=64/WM=2.
+	static func tile(queryTokens: Int) -> (blockM: Int, warpsM: Int, threads: Int) {
+		if queryTokens <= narrowBlockM {
+			return (narrowBlockM, narrowWarpsM, narrowWarpsM * warpsN * 32)
+		}
+		if queryTokens <= midBlockM {
+			return (midBlockM, narrowWarpsM, narrowWarpsM * warpsN * 32)
+		}
+		return (prefillBlockM, prefillWarpsM, prefillWarpsM * warpsN * 32)
+	}
 
-    /// `queries` is `[1,4,M,128]`, `pooled` is `[1,1,N,128]`. Nil if the
-    /// steel preamble is missing or the opt-in flag is off.
-    static func scores(
-        queries: MLXArray, pooled: MLXArray, maskQOffset: MLXArray,
-        queryTokens: Int, blocks: Int, dtype: DType,
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
-    ) -> MLXArray? {
-        guard isEnabled(environment: environment), let kernel = steelIndexerScoreKernel
-        else { return nil }
-        guard queryTokens > 0, blocks > 0 else { return nil }
-        let tile = tile(queryTokens: queryTokens)
-        let tilesN = (blocks + blockN - 1) / blockN
-        let tilesM = (queryTokens + tile.blockM - 1) / tile.blockM
-        return kernel(
-            [queries, pooled, maskQOffset],
-            template: [
-                ("T", dtype),
-                ("BM", tile.blockM),
-                ("BN", blockN),
-                ("BK", blockK),
-                ("WM", tile.warpsM),
-                ("WN", warpsN),
-            ],
-            grid: (tilesN * tile.threads, tilesM, 1),
-            threadGroup: (tile.threads, 1, 1),
-            outputShapes: [[1, queryTokens, blocks]],
-            outputDTypes: [.float32])[0]
-    }
+	/// `queries` is `[1,4,M,128]`, `pooled` is `[1,1,N,128]`. Nil if the
+	/// steel preamble is missing or the opt-in flag is off.
+	static func scores(
+		queries: MLXArray, pooled: MLXArray, maskQOffset: MLXArray,
+		queryTokens: Int, blocks: Int, dtype: DType,
+		environment: [String: String] = Qwen4ExpEnvironment.snapshot
+	) -> MLXArray? {
+		guard isEnabled(environment: environment), let kernel = steelIndexerScoreKernel
+		else { return nil }
+		guard queryTokens > 0, blocks > 0 else { return nil }
+		let tile = tile(queryTokens: queryTokens)
+		let tilesN = (blocks + blockN - 1) / blockN
+		let tilesM = (queryTokens + tile.blockM - 1) / tile.blockM
+		return kernel(
+			[queries, pooled, maskQOffset],
+			template: [
+				("T", dtype),
+				("BM", tile.blockM),
+				("BN", blockN),
+				("BK", blockK),
+				("WM", tile.warpsM),
+				("WN", warpsN),
+			],
+			grid: (tilesN * tile.threads, tilesM, 1),
+			threadGroup: (tile.threads, 1, 1),
+			outputShapes: [[1, queryTokens, blocks]],
+			outputDTypes: [.float32])[0]
+	}
 }
 
 private let steelIndexerScoreKernel: MLXFast.MLXFastKernel? = {
-    guard let header = qwen4SteelIndexerHeader() else { return nil }
-    return MLXFast.metalKernel(
-        name: "darkbloom_qwen4_qsa_indexer_score_steel",
-        inputNames: ["queries", "pooled", "mask_q_offset"],
-        outputNames: ["scores"],
-        source: qwen4SteelIndexerScoreSource,
-        header: header,
-        ensureRowContiguous: true)
+	guard let header = qwen4SteelIndexerHeader() else { return nil }
+	return MLXFast.metalKernel(
+		name: "darkbloom_qwen4_qsa_indexer_score_steel",
+		inputNames: ["queries", "pooled", "mask_q_offset"],
+		outputNames: ["scores"],
+		source: qwen4SteelIndexerScoreSource,
+		header: header,
+		ensureRowContiguous: true)
 }()
 
 private let qwen4SteelIndexerScoreSource = """
@@ -198,5 +198,5 @@ for (short i = 0; i < decltype(mma_op.Ctile)::kTileRows; ++i) {
 """
 
 private func qwen4SteelIndexerHeader() -> String? {
-    Qwen4ExpMetalHeaders.gemm
+	Qwen4ExpMetalHeaders.gemm
 }

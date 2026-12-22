@@ -15,110 +15,110 @@ import Foundation
 import MLX
 
 public enum CBv2Qwen4PromptAttention {
-    public static let rows = 512
-    static let heads = 16, keyHeads = 2, headDim = 256
-    private static let enabled: Bool = {
-        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PROMPT_ATTENTION_ONE"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "off", "no"].contains(raw ?? "")
-    }()
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var chosen = false
-    public static var isServed: Bool { lock.withLock { chosen } }
+	public static let rows = 512
+	static let heads = 16, keyHeads = 2, headDim = 256
+	private static let enabled: Bool = {
+		let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PROMPT_ATTENTION_ONE"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+		return !["0", "false", "off", "no"].contains(raw ?? "")
+	}()
+	private static let lock = NSLock()
+	nonisolated(unsafe) private static var chosen = false
+	public static var isServed: Bool { lock.withLock { chosen } }
 
-    /// `queries` `[1, 16, 512, 256]`, `keys` and `values` `[1, 2, 512, 256]`, `gate` `[1, 512, 16, 256]` -> `[1, 16, 512, 256]`, gated with a
-    /// gate. Nil where this launch does not serve the call.
-    static func attend(queries: MLXArray, keys: MLXArray, values: MLXArray, gate: MLXArray?, scale: Float) -> MLXArray? {
-        guard isServed, scale == 0.0625, CBv2AttentionV1.queryBlockSize == 128, queries.shape == [1, heads, rows, headDim],
-            keys.shape == [1, keyHeads, rows, headDim], values.shape == keys.shape, gate == nil || gate!.shape == [1, rows, heads, headDim],
-            queries.dtype == .bfloat16, keys.dtype == .bfloat16, values.dtype == .bfloat16, gate == nil || gate!.dtype == .bfloat16
-        else { return nil }
-        return launch(queries, keys, values, gate)
-    }
+	/// `queries` `[1, 16, 512, 256]`, `keys` and `values` `[1, 2, 512, 256]`, `gate` `[1, 512, 16, 256]` -> `[1, 16, 512, 256]`, gated with a
+	/// gate. Nil where this launch does not serve the call.
+	static func attend(queries: MLXArray, keys: MLXArray, values: MLXArray, gate: MLXArray?, scale: Float) -> MLXArray? {
+		guard isServed, scale == 0.0625, CBv2AttentionV1.queryBlockSize == 128, queries.shape == [1, heads, rows, headDim],
+			keys.shape == [1, keyHeads, rows, headDim], values.shape == keys.shape, gate == nil || gate!.shape == [1, rows, heads, headDim],
+			queries.dtype == .bfloat16, keys.dtype == .bfloat16, values.dtype == .bfloat16, gate == nil || gate!.dtype == .bfloat16
+		else { return nil }
+		return launch(queries, keys, values, gate)
+	}
 
-    private static func launch(_ q: MLXArray, _ k: MLXArray, _ v: MLXArray, _ gate: MLXArray?) -> MLXArray {
-        kernel(
-            [q, k, v, gate ?? q],
-            template: [("T", DType.bfloat16), ("L", rows), ("HQ", heads), ("HK", keyHeads), ("R", 16), ("SG", 4), ("ORDER", 1), ("GATE", gate == nil ? 0 : 1)],
-            grid: (heads * rows / 16 * 128, 1, 1), threadGroup: (128, 1, 1), outputShapes: [[1, rows, heads, headDim]],
-            outputDTypes: [.bfloat16])[0].transposed(0, 2, 1, 3)
-    }
+	private static func launch(_ q: MLXArray, _ k: MLXArray, _ v: MLXArray, _ gate: MLXArray?) -> MLXArray {
+		kernel(
+			[q, k, v, gate ?? q],
+			template: [("T", DType.bfloat16), ("L", rows), ("HQ", heads), ("HK", keyHeads), ("R", 16), ("SG", 4), ("ORDER", 1), ("GATE", gate == nil ? 0 : 1)],
+			grid: (heads * rows / 16 * 128, 1, 1), threadGroup: (128, 1, 1), outputShapes: [[1, rows, heads, headDim]],
+			outputDTypes: [.bfloat16])[0].transposed(0, 2, 1, 3)
+	}
 
-    /// The engine's blocks and gate (`PagedLayerCache.prefillAttend`, `Qwen35DecodeFusions.sigmoidGate`).
-    private static func blocks(_ q: MLXArray, _ k: MLXArray, _ v: MLXArray, _ gate: MLXArray?) -> MLXArray {
-        let parts = stride(from: 0, to: rows, by: 128).map { at in
-            CBv2Qwen4CausalSoftmax.composed(
-                queries: q[0..., 0..., at ..< at + 128, 0...], keys: k[0..., 0..., 0 ..< at + 128, 0...],
-                values: v[0..., 0..., 0 ..< at + 128, 0...], scale: 0.0625)
-        }
-        let whole = concatenated(parts, axis: 2)
-        guard let gate else { return whole }
-        return sigmoidGate([whole.transposed(0, 2, 1, 3), gate])[0].transposed(0, 2, 1, 3)
-    }
-    private static let sigmoidGate: @Sendable ([MLXArray]) -> [MLXArray] = compile(shapeless: true) { [$0[0] * sigmoid($0[1])] }
+	/// The engine's blocks and gate (`PagedLayerCache.prefillAttend`, `Qwen35DecodeFusions.sigmoidGate`).
+	private static func blocks(_ q: MLXArray, _ k: MLXArray, _ v: MLXArray, _ gate: MLXArray?) -> MLXArray {
+		let parts = stride(from: 0, to: rows, by: 128).map { at in
+			CBv2Qwen4CausalSoftmax.composed(
+				queries: q[0..., 0..., at ..< at + 128, 0...], keys: k[0..., 0..., 0 ..< at + 128, 0...],
+				values: v[0..., 0..., 0 ..< at + 128, 0...], scale: 0.0625)
+		}
+		let whole = concatenated(parts, axis: 2)
+		guard let gate else { return whole }
+		return sigmoidGate([whole.transposed(0, 2, 1, 3), gate])[0].transposed(0, 2, 1, 3)
+	}
+	private static let sigmoidGate: @Sendable ([MLXArray]) -> [MLXArray] = compile(shapeless: true) { [$0[0] * sigmoid($0[1])] }
 
-    /// At load: random inputs in the engine's own views, small and large, with and without the gate, against the blocks; then a race of
-    /// three layers, each waiting for the one before it.
-    public static func prepare(heads: Int, kvHeads: Int) {
-        lock.withLock { chosen = false }
-        guard enabled, heads == Self.heads, kvHeads == keyHeads, CBv2Qwen4CausalSoftmax.isVerified, Device.defaultDevice().deviceType == .gpu
-        else { return }
-        let start = DispatchTime.now().uptimeNanoseconds
-        func inputs(_ seed: UInt64, _ size: Float) -> [MLXArray] {
-            let key = MLXRandom.split(key: MLXRandom.key(0x51B0_0000 + seed), into: 4)
-            func normal(_ shape: [Int], _ i: Int, _ s: Float) -> MLXArray { (MLXRandom.normal(shape, key: key[i]) * s).asType(.bfloat16) }
-            let gates = normal([1, rows, Self.heads, 2 * headDim], 3, 2).split(parts: 2, axis: -1)[1]
-            return [
-                normal([1, Self.heads, rows, headDim], 0, size), normal([1, keyHeads, rows, headDim], 1, size),
-                normal([1, rows, keyHeads, headDim], 2, 1).transposed(0, 2, 1, 3), gates,
-            ]
-        }
-        var probes = 0, same = 0
-        let result = try? withError { fault -> (won: Bool, ratio: Double) in
-            for (i, size) in [Float(0.25), 1, 1, 2, 6].enumerated() {
-                let x = inputs(UInt64(i), size)
-                for gate in [x[3], nil] {
-                    let a = launch(x[0], x[1], x[2], gate), b = blocks(x[0], x[1], x[2], gate)
-                    let equal = arrayEqual(contiguous(a).view(dtype: .uint16), contiguous(b).view(dtype: .uint16))
-                    try checkedEval(equal)
-                    probes += 1
-                    if equal.item(Bool.self) { same += 1 }
-                }
-            }
-            try fault.check()
-            guard same == probes else { return (false, 1) }
-            let sets = (0 ..< 3).map { inputs(UInt64(20 + $0), 1) }, zero = MLXArray(Float(0)).asType(.bfloat16)
-            try checkedEval(sets.flatMap { $0 } + [zero])
-            func pass(_ one: Bool) throws -> UInt64 {
-                var last = sets[0][0]
-                for x in sets { last = x[0] + (one ? launch(last, x[1], x[2], x[3]) : blocks(last, x[1], x[2], x[3])) * zero }
-                let t = DispatchTime.now().uptimeNanoseconds
-                try checkedEval(last)
-                return DispatchTime.now().uptimeNanoseconds - t
-            }
-            var ratios = [Double]()
-            for i in 0 ..< 12 {
-                let one = i % 2 == 0, a = try pass(one), b = try pass(!one)
-                if i >= 2 { ratios.append(one ? Double(a) / Double(b) : Double(b) / Double(a)) }
-            }
-            try fault.check()
-            let ratio = ratios.sorted()[ratios.count / 2]
-            return (ratio <= 0.97, ratio)
-        }
-        lock.withLock { chosen = result?.won == true }
-        FileHandle.standardError.write(
-            Data(
-                String(
-                    format: "[qwen4-prompt-attention] %d of %d probes same bits, one launch against the blocks %.4f: %@, %.0f ms\n", same, probes,
-                    result?.ratio ?? 0, result == nil ? "launch error, blocks kept" : (isServed ? "served" : "blocks kept"),
-                    Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
-                ).utf8))
-    }
+	/// At load: random inputs in the engine's own views, small and large, with and without the gate, against the blocks; then a race of
+	/// three layers, each waiting for the one before it.
+	public static func prepare(heads: Int, kvHeads: Int) {
+		lock.withLock { chosen = false }
+		guard enabled, heads == Self.heads, kvHeads == keyHeads, CBv2Qwen4CausalSoftmax.isVerified, Device.defaultDevice().deviceType == .gpu
+		else { return }
+		let start = DispatchTime.now().uptimeNanoseconds
+		func inputs(_ seed: UInt64, _ size: Float) -> [MLXArray] {
+			let key = MLXRandom.split(key: MLXRandom.key(0x51B0_0000 + seed), into: 4)
+			func normal(_ shape: [Int], _ i: Int, _ s: Float) -> MLXArray { (MLXRandom.normal(shape, key: key[i]) * s).asType(.bfloat16) }
+			let gates = normal([1, rows, Self.heads, 2 * headDim], 3, 2).split(parts: 2, axis: -1)[1]
+			return [
+				normal([1, Self.heads, rows, headDim], 0, size), normal([1, keyHeads, rows, headDim], 1, size),
+				normal([1, rows, keyHeads, headDim], 2, 1).transposed(0, 2, 1, 3), gates,
+			]
+		}
+		var probes = 0, same = 0
+		let result = try? withError { fault -> (won: Bool, ratio: Double) in
+			for (i, size) in [Float(0.25), 1, 1, 2, 6].enumerated() {
+				let x = inputs(UInt64(i), size)
+				for gate in [x[3], nil] {
+					let a = launch(x[0], x[1], x[2], gate), b = blocks(x[0], x[1], x[2], gate)
+					let equal = arrayEqual(contiguous(a).view(dtype: .uint16), contiguous(b).view(dtype: .uint16))
+					try checkedEval(equal)
+					probes += 1
+					if equal.item(Bool.self) { same += 1 }
+				}
+			}
+			try fault.check()
+			guard same == probes else { return (false, 1) }
+			let sets = (0 ..< 3).map { inputs(UInt64(20 + $0), 1) }, zero = MLXArray(Float(0)).asType(.bfloat16)
+			try checkedEval(sets.flatMap { $0 } + [zero])
+			func pass(_ one: Bool) throws -> UInt64 {
+				var last = sets[0][0]
+				for x in sets { last = x[0] + (one ? launch(last, x[1], x[2], x[3]) : blocks(last, x[1], x[2], x[3])) * zero }
+				let t = DispatchTime.now().uptimeNanoseconds
+				try checkedEval(last)
+				return DispatchTime.now().uptimeNanoseconds - t
+			}
+			var ratios = [Double]()
+			for i in 0 ..< 12 {
+				let one = i % 2 == 0, a = try pass(one), b = try pass(!one)
+				if i >= 2 { ratios.append(one ? Double(a) / Double(b) : Double(b) / Double(a)) }
+			}
+			try fault.check()
+			let ratio = ratios.sorted()[ratios.count / 2]
+			return (ratio <= 0.97, ratio)
+		}
+		lock.withLock { chosen = result?.won == true }
+		FileHandle.standardError.write(
+			Data(
+				String(
+					format: "[qwen4-prompt-attention] %d of %d probes same bits, one launch against the blocks %.4f: %@, %.0f ms\n", same, probes,
+					result?.ratio ?? 0, result == nil ? "launch error, blocks kept" : (isServed ? "served" : "blocks kept"),
+					Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+				).utf8))
+	}
 
-    private static let kernel = MLXFast.metalKernel(
-        name: "cbv2_qwen4_prompt_attention", inputNames: ["q", "kk", "vv", "gate"], outputNames: ["out"], source: source, header: header,
-        ensureRowContiguous: false)
+	private static let kernel = MLXFast.metalKernel(
+		name: "cbv2_qwen4_prompt_attention", inputNames: ["q", "kk", "vv", "gate"], outputNames: ["out"], source: source, header: header,
+		ensureRowContiguous: false)
 
-    private static let header = """
+	private static let header = """
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
 // MLX's fragment of a 16 x 16 tile (steel/gemm/nax.h): columns fn .. fn + 3 of rows fm and fm + 8.
@@ -137,7 +137,7 @@ inline void hcn_mma(thread hcn_acc& c0, thread hcn_acc& c1, thread const vec<T, 
 template <typename T> inline T hcn_sigmoid(T x) { auto y = 1 / (1 + metal::precise::exp(metal::abs(x))); return (x < 0) ? y : 1 - y; }
 """
 
-    private static let source = """
+	private static let source = """
 constexpr int D = 256, F = R / 16, CW = D / SG;
 const int sg = int(simdgroup_index_in_threadgroup), lane = int(thread_index_in_simdgroup);
 const int tg = ORDER == 1 ? HQ * L / R - 1 - int(threadgroup_position_in_grid.x) : int(threadgroup_position_in_grid.x);

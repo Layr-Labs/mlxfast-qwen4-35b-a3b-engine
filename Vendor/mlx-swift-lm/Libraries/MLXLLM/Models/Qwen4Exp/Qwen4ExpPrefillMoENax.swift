@@ -41,237 +41,237 @@ import MLX
 import MLXLMCommon
 
 enum Qwen4ExpPrefillMoENax {
-    static let gemmByEnvironment =
-        Qwen4ExpPrefillMoE.master && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_GEMM")
-    static let wideByEnvironment =
-        Qwen4ExpPrefillMoE.master && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_WIDE")
-    private static let registerWeights =
-        Qwen4ExpPrefillMoE.master && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_REGISTERS")
-    private static let stripes = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_STRIPES")
-    private enum Layout: String { case staged, registers, stripes }
-    @TaskLocal static var preparing = false
-    private struct Projection: Hashable {
-        let gated: Bool
-        let sparse: Bool
-    }
-    private static let choiceLock = NSLock()
-    nonisolated(unsafe) private static var chosen: [Projection: (base: Layout, striped: Bool)] = [:]
+	static let gemmByEnvironment =
+		Qwen4ExpPrefillMoE.master && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_GEMM")
+	static let wideByEnvironment =
+		Qwen4ExpPrefillMoE.master && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_WIDE")
+	private static let registerWeights =
+		Qwen4ExpPrefillMoE.master && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_REGISTERS")
+	private static let stripes = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_STRIPES")
+	private enum Layout: String { case staged, registers, stripes }
+	@TaskLocal static var preparing = false
+	private struct Projection: Hashable {
+		let gated: Bool
+		let sparse: Bool
+	}
+	private static let choiceLock = NSLock()
+	nonisolated(unsafe) private static var chosen: [Projection: (base: Layout, striped: Bool)] = [:]
 
-    /// Tests only (nil: the environment's choice).
-    @TaskLocal static var gemmOverride: Bool?
-    @TaskLocal static var wideOverride: Bool?
-    /// Set by the load-time run (`prepareQwen4PromptMoEChecks`) when a launch
-    /// raised: the GEMMs stay off and the record's sort and kernels run.
-    nonisolated(unsafe) static var loadFailed = false
-    static var gemmEnabled: Bool { !loadFailed && (gemmOverride ?? gemmByEnvironment) }
-    static var wideEnabled: Bool { wideOverride ?? wideByEnvironment }
+	/// Tests only (nil: the environment's choice).
+	@TaskLocal static var gemmOverride: Bool?
+	@TaskLocal static var wideOverride: Bool?
+	/// Set by the load-time run (`prepareQwen4PromptMoEChecks`) when a launch
+	/// raised: the GEMMs stay off and the record's sort and kernels run.
+	nonisolated(unsafe) static var loadFailed = false
+	static var gemmEnabled: Bool { !loadFailed && (gemmOverride ?? gemmByEnvironment) }
+	static var wideEnabled: Bool { wideOverride ?? wideByEnvironment }
 
-    /// Windows up to this many tokens average at most 24 rows an expert
-    /// (8 T / 256): one partly filled tile per expert, a weight-streaming loop.
-    static let smallWindowTokens = 768
+	/// Windows up to this many tokens average at most 24 rows an expert
+	/// (8 T / 256): one partly filled tile per expert, a weight-streaming loop.
+	static let smallWindowTokens = 768
 
-    struct Schedule: Equatable, CustomStringConvertible {
-        let tileRows: Int
-        let depthK: Int
-        var description: String { "bm\(tileRows) bk\(depthK) seg gx\(gridX)" }
-        var gridX: Int { 32 }
-    }
+	struct Schedule: Equatable, CustomStringConvertible {
+		let tileRows: Int
+		let depthK: Int
+		var description: String { "bm\(tileRows) bk\(depthK) seg gx\(gridX)" }
+		var gridX: Int { 32 }
+	}
 
-    static let standard = Schedule(tileRows: 64, depthK: 64)
-    // A diagnostic build may try 32-row tiles for small windows instead
-    // (`-Xswiftc -DQWEN4_PFMOE_DIAG_BM32`): same bits, but experts past 32
-    // rows then take two tiles and dequantize their weights twice.
-    #if QWEN4_PFMOE_DIAG_BM32
-    static let small = Schedule(tileRows: 32, depthK: 64)
-    #else
-    static let small = Schedule(tileRows: 64, depthK: 128)
-    #endif
+	static let standard = Schedule(tileRows: 64, depthK: 64)
+	// A diagnostic build may try 32-row tiles for small windows instead
+	// (`-Xswiftc -DQWEN4_PFMOE_DIAG_BM32`): same bits, but experts past 32
+	// rows then take two tiles and dequantize their weights twice.
+	#if QWEN4_PFMOE_DIAG_BM32
+	static let small = Schedule(tileRows: 32, depthK: 64)
+	#else
+	static let small = Schedule(tileRows: 64, depthK: 128)
+	#endif
 
-    static func schedule(tokens: Int) -> Schedule {
-        wideEnabled && tokens <= smallWindowTokens ? small : standard
-    }
+	static func schedule(tokens: Int) -> Schedule {
+		wideEnabled && tokens <= smallWindowTokens ? small : standard
+	}
 
-    /// The tile rows the route sort cuts for a window of `tokens` tokens.
-    static func tileRows(tokens: Int) -> Int { schedule(tokens: tokens).tileRows }
+	/// The tile rows the route sort cuts for a window of `tokens` tokens.
+	static func tileRows(tokens: Int) -> Int { schedule(tokens: tokens).tileRows }
 
-    /// Whether `launch` takes these operands with `sorted`'s descriptors.
-    static func supports(
-        x: MLXArray, sorted: Qwen4ExpPrefillMoE.Sorted, rowMap: MLXArray?,
-        weight: MLXArray, scales: MLXArray, biases: MLXArray, swiGLU: Bool, schedule: Schedule
-    ) -> Bool {
-        guard gemmEnabled, sorted.tileRows == schedule.tileRows,
-            Qwen4ExpNAXGateUp.supports(
-                x: x, ids: sorted.ids, rowMap: rowMap, weight: weight, scales: scales,
-                biases: biases)
-        else { return false }
-        let n = weight.dim(1)
-        let k = weight.dim(2) * 8
-        return k % schedule.depthK == 0 && (!swiGLU || n % 128 == 0)
-    }
+	/// Whether `launch` takes these operands with `sorted`'s descriptors.
+	static func supports(
+		x: MLXArray, sorted: Qwen4ExpPrefillMoE.Sorted, rowMap: MLXArray?,
+		weight: MLXArray, scales: MLXArray, biases: MLXArray, swiGLU: Bool, schedule: Schedule
+	) -> Bool {
+		guard gemmEnabled, sorted.tileRows == schedule.tileRows,
+			Qwen4ExpNAXGateUp.supports(
+				x: x, ids: sorted.ids, rowMap: rowMap, weight: weight, scales: scales,
+				biases: biases)
+		else { return false }
+		let n = weight.dim(1)
+		let k = weight.dim(2) * 8
+		return k % schedule.depthK == 0 && (!swiGLU || n % 128 == 0)
+	}
 
-    /// `y[i] = x[row(i)] @ dequant(W[ids[i]]).T` as `[R, 1, N]` (with `swiGLU`,
-    /// silu(gate) * up as `[R, 1, N / 2]`), the shared NAX kernel's contract.
-    static func launch(
-        x: MLXArray, sorted: Qwen4ExpPrefillMoE.Sorted, rowMap: MLXArray?,
-        weight: MLXArray, scales: MLXArray, biases: MLXArray, swiGLU: Bool, schedule: Schedule
-    ) -> MLXArray {
-        let n = weight.dim(1)
-        let k = weight.dim(2) * 8
-        let rows = sorted.ids.size
-        let colBlocks = n / 64
-        let gx = schedule.gridX
-        func run(_ layout: Layout, _ boundary: (MLXArray, MLXArray)? = nil) -> [MLXArray] {
-            let wm = layout == .registers ? 1 : schedule.tileRows / 32
-            let blocks = layout == .stripes ? colBlocks / 2 : colBlocks
-            let project: MLXFast.MLXFastKernel
-            switch layout {
-            case .staged: project = kernel(schedule)
-            case .registers: project = registerKernel
-            case .stripes: project = stripeKernel
-            }
-            return project(
-                [
-                    x.reshaped([-1, k]), weight, scales, biases,
-                    boundary?.0 ?? sorted.tiles, boundary?.1 ?? sorted.tileCount,
-                    MLXArray([Int32(n), Int32(k)]), rowMap ?? sorted.ids,
-                ],
-                template: [
-                    ("T", x.dtype), ("DB", false), ("ROW_MAP", rowMap != nil), ("EPI", swiGLU),
-                    ("GX", gx),
-                ],
-                grid: (gx * 32, ((sorted.maxTiles + gx - 1) / gx) * blocks * 2, wm),
-                threadGroup: (32, 2, wm),
-                outputShapes: [[rows, 1, swiGLU ? n / 2 : n]], outputDTypes: [x.dtype])
-        }
+	/// `y[i] = x[row(i)] @ dequant(W[ids[i]]).T` as `[R, 1, N]` (with `swiGLU`,
+	/// silu(gate) * up as `[R, 1, N / 2]`), the shared NAX kernel's contract.
+	static func launch(
+		x: MLXArray, sorted: Qwen4ExpPrefillMoE.Sorted, rowMap: MLXArray?,
+		weight: MLXArray, scales: MLXArray, biases: MLXArray, swiGLU: Bool, schedule: Schedule
+	) -> MLXArray {
+		let n = weight.dim(1)
+		let k = weight.dim(2) * 8
+		let rows = sorted.ids.size
+		let colBlocks = n / 64
+		let gx = schedule.gridX
+		func run(_ layout: Layout, _ boundary: (MLXArray, MLXArray)? = nil) -> [MLXArray] {
+			let wm = layout == .registers ? 1 : schedule.tileRows / 32
+			let blocks = layout == .stripes ? colBlocks / 2 : colBlocks
+			let project: MLXFast.MLXFastKernel
+			switch layout {
+			case .staged: project = kernel(schedule)
+			case .registers: project = registerKernel
+			case .stripes: project = stripeKernel
+			}
+			return project(
+				[
+					x.reshaped([-1, k]), weight, scales, biases,
+					boundary?.0 ?? sorted.tiles, boundary?.1 ?? sorted.tileCount,
+					MLXArray([Int32(n), Int32(k)]), rowMap ?? sorted.ids,
+				],
+				template: [
+					("T", x.dtype), ("DB", false), ("ROW_MAP", rowMap != nil), ("EPI", swiGLU),
+					("GX", gx),
+				],
+				grid: (gx * 32, ((sorted.maxTiles + gx - 1) / gx) * blocks * 2, wm),
+				threadGroup: (32, 2, wm),
+				outputShapes: [[rows, 1, swiGLU ? n / 2 : n]], outputDTypes: [x.dtype])
+		}
 
-        // Check the two A3B banks against the staged schedule, including a
-        // separate check for sparse windows such as the final layer's tail.
-        guard registerWeights, schedule.tileRows == 64, schedule.depthK == 128,
-            weight.dim(0) == 256, x.dtype == .bfloat16, x.size <= Int(UInt32.max),
-            (swiGLU && rowMap != nil && n == 1024 && k == 2048)
-                || (!swiGLU && rowMap == nil && n == 2048 && k == 512)
-        else { return run(.staged)[0] }
-        let key = Projection(gated: swiGLU, sparse: rows <= 8 * weight.dim(0))
-        // Above one 16-row fragment per expert on average, the shared B
-        // reads can outweigh the small-tile savings. Keep the prior winner.
-        let tryStripes = stripes && rows <= 16 * weight.dim(0)
-        if let selected = choiceLock.withLock({ chosen[key] }) {
-            if tryStripes && selected.striped {
-                let output = run(.stripes)
-                if output.count == 1 { return output[0] }
-            }
-            return run(selected.base)[0]
-        }
-        let original = run(.staged)[0]
-        guard preparing else { return original }
+		// Check the two A3B banks against the staged schedule, including a
+		// separate check for sparse windows such as the final layer's tail.
+		guard registerWeights, schedule.tileRows == 64, schedule.depthK == 128,
+			weight.dim(0) == 256, x.dtype == .bfloat16, x.size <= Int(UInt32.max),
+			(swiGLU && rowMap != nil && n == 1024 && k == 2048)
+				|| (!swiGLU && rowMap == nil && n == 2048 && k == 512)
+		else { return run(.staged)[0] }
+		let key = Projection(gated: swiGLU, sparse: rows <= 8 * weight.dim(0))
+		// Above one 16-row fragment per expert on average, the shared B
+		// reads can outweigh the small-tile savings. Keep the prior winner.
+		let tryStripes = stripes && rows <= 16 * weight.dim(0)
+		if let selected = choiceLock.withLock({ chosen[key] }) {
+			if tryStripes && selected.striped {
+				let output = run(.stripes)
+				if output.count == 1 { return output[0] }
+			}
+			return run(selected.base)[0]
+		}
+		let original = run(.staged)[0]
+		guard preparing else { return original }
 
-        // Synthetic preparation only. A failed trial preserves the current choice.
-        func beats(_ candidate: Layout, _ incumbent: Layout) -> Bool {
-            (try? withError { error -> Bool in
-                let probe = run(candidate)
-                try error.check()
-                guard probe.count == 1 else { return false }
-                CBv2DeferredHostFill.resolveBeforeEvaluation()
-                try checkedEval(original, probe[0])
-                guard Qwen4ExpPrefillMoE.sameBits(original, probe[0]) else { return false }
-                if candidate == .stripes {
-                    // A real router may leave one or more stripe widths untested.
-                    let boundary = boundaryTiles(rows: rows)
-                    let a = run(.staged, boundary)
-                    let b = run(candidate, boundary)
-                    try error.check()
-                    guard a.count == 1, b.count == 1 else { return false }
-                    try checkedEval(a[0], b[0])
-                    guard Qwen4ExpPrefillMoE.sameBits(a[0], b[0]) else { return false }
-                }
-                let faster = try Qwen4ExpKernelChoice.preferAlternative(
-                    "\(candidate.rawValue) expert n\(n) k\(k) rows=\(rows) vs \(incumbent.rawValue)",
-                    outputs: 1
-                ) { alternate, _ in
-                    let result = run(alternate ? candidate : incumbent)
-                    try error.check()
-                    return result
-                }
-                try error.check()
-                return faster
-            }) ?? false
-        }
-        let base: Layout = beats(.registers, .staged) ? .registers : .staged
-        let striped = tryStripes && beats(.stripes, base)
-        choiceLock.withLock { chosen[key] = (base, striped) }
-        return original
-    }
+		// Synthetic preparation only. A failed trial preserves the current choice.
+		func beats(_ candidate: Layout, _ incumbent: Layout) -> Bool {
+			(try? withError { error -> Bool in
+				let probe = run(candidate)
+				try error.check()
+				guard probe.count == 1 else { return false }
+				CBv2DeferredHostFill.resolveBeforeEvaluation()
+				try checkedEval(original, probe[0])
+				guard Qwen4ExpPrefillMoE.sameBits(original, probe[0]) else { return false }
+				if candidate == .stripes {
+					// A real router may leave one or more stripe widths untested.
+					let boundary = boundaryTiles(rows: rows)
+					let a = run(.staged, boundary)
+					let b = run(candidate, boundary)
+					try error.check()
+					guard a.count == 1, b.count == 1 else { return false }
+					try checkedEval(a[0], b[0])
+					guard Qwen4ExpPrefillMoE.sameBits(a[0], b[0]) else { return false }
+				}
+				let faster = try Qwen4ExpKernelChoice.preferAlternative(
+					"\(candidate.rawValue) expert n\(n) k\(k) rows=\(rows) vs \(incumbent.rawValue)",
+					outputs: 1
+				) { alternate, _ in
+					let result = run(alternate ? candidate : incumbent)
+					try error.check()
+					return result
+				}
+				try error.check()
+				return faster
+			}) ?? false
+		}
+		let base: Layout = beats(.registers, .staged) ? .registers : .staged
+		let striped = tryStripes && beats(.stripes, base)
+		choiceLock.withLock { chosen[key] = (base, striped) }
+		return original
+	}
 
-    // Exercise every stripe transition with the same activation rows. Construct
-    // descriptors directly so no fabricated duplicate top-k IDs enter the sort.
-    private static func boundaryTiles(rows: Int) -> (MLXArray, MLXArray) {
-        let edges = [1, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64]
-        var tiles = [UInt32]()
-        var offset = 0
-        while offset < rows {
-            let i = tiles.count / 4
-            let length = min(i < edges.count ? edges[i] : 64, rows - offset)
-            let expert = offset + length == rows ? 255 : i
-            tiles += [UInt32(offset), UInt32(expert), UInt32(length), 0]
-            offset += length
-        }
-        return (MLXArray(tiles), MLXArray([UInt32(tiles.count / 4)]))
-    }
+	// Exercise every stripe transition with the same activation rows. Construct
+	// descriptors directly so no fabricated duplicate top-k IDs enter the sort.
+	private static func boundaryTiles(rows: Int) -> (MLXArray, MLXArray) {
+		let edges = [1, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64]
+		var tiles = [UInt32]()
+		var offset = 0
+		while offset < rows {
+			let i = tiles.count / 4
+			let length = min(i < edges.count ? edges[i] : 64, rows - offset)
+			let expert = offset + length == rows ? 255 : i
+			tiles += [UInt32(offset), UInt32(expert), UInt32(length), 0]
+			offset += length
+		}
+		return (MLXArray(tiles), MLXArray([UInt32(tiles.count / 4)]))
+	}
 
-    private static func kernel(_ schedule: Schedule) -> MLXFast.MLXFastKernel {
-        switch (schedule.tileRows, schedule.depthK) {
-        case (64, 128): return kernelBM64BK128
-        case (32, 64): return kernelBM32BK64
-        default: return kernelBM64BK64
-        }
-    }
+	private static func kernel(_ schedule: Schedule) -> MLXFast.MLXFastKernel {
+		switch (schedule.tileRows, schedule.depthK) {
+		case (64, 128): return kernelBM64BK128
+		case (32, 64): return kernelBM32BK64
+		default: return kernelBM64BK64
+		}
+	}
 
-    private static let kernelBM64BK64 = makeKernel(tileRows: 64, depthK: 64)
-    private static let kernelBM64BK128 = makeKernel(tileRows: 64, depthK: 128)
-    private static let kernelBM32BK64 = makeKernel(tileRows: 32, depthK: 64)
-    private static let registerKernel = makeKernel(tileRows: 64, depthK: 64, registers: true)
+	private static let kernelBM64BK64 = makeKernel(tileRows: 64, depthK: 64)
+	private static let kernelBM64BK128 = makeKernel(tileRows: 64, depthK: 128)
+	private static let kernelBM32BK64 = makeKernel(tileRows: 32, depthK: 64)
+	private static let registerKernel = makeKernel(tileRows: 64, depthK: 64, registers: true)
 
-    private static func makeKernel(tileRows: Int, depthK: Int, registers: Bool = false)
-        -> MLXFast.MLXFastKernel
-    {
-        let wm = registers ? 1 : tileRows / 32
-        precondition(depthK / wm <= 64)
-        let header = tileHeader(
-            "qwen4_gqmm", bm: tileRows, bn: 64, bk: depthK, wm: wm, registers: registers)
-        return build(
-            name: "qwen4_pfmoe_nax_affine4_bm\(tileRows)_bk\(depthK)" + (registers ? "_reg" : ""),
-            source: Self.source, header: header)
-    }
+	private static func makeKernel(tileRows: Int, depthK: Int, registers: Bool = false)
+		-> MLXFast.MLXFastKernel
+	{
+		let wm = registers ? 1 : tileRows / 32
+		precondition(depthK / wm <= 64)
+		let header = tileHeader(
+			"qwen4_gqmm", bm: tileRows, bn: 64, bk: depthK, wm: wm, registers: registers)
+		return build(
+			name: "qwen4_pfmoe_nax_affine4_bm\(tileRows)_bk\(depthK)" + (registers ? "_reg" : ""),
+			source: Self.source, header: header)
+	}
 
-    // A group always covers 128 weight rows. One SIMD group per 16 x 32
-    // accumulator. Trade N width for K depth as more SIMD groups share B.
-    // Each fetch covers 128 lanes x 64 values. Each weight is read and
-    // dequantized once per descriptor, even for experts with 33 to 64 rows.
-    private static let stripeKernel = build(
-        name: "qwen4_pfmoe_nax_affine4_stripes",
-        source: stripeSource,
-        header: tileHeader("qwen4_one", bm: 16, bn: 128, bk: 64, wm: 1, registers: true)
-            + "#undef QWEN4_PFMOE_REGISTERS\n"
-            + tileHeader("qwen4_two", bm: 32, bn: 64, bk: 128, wm: 2, registers: false)
-            + "#undef QWEN4_PFMOE_REGISTERS\n"
-            + tileHeader("qwen4_four", bm: 64, bn: 32, bk: 256, wm: 4, registers: false))
+	// A group always covers 128 weight rows. One SIMD group per 16 x 32
+	// accumulator. Trade N width for K depth as more SIMD groups share B.
+	// Each fetch covers 128 lanes x 64 values. Each weight is read and
+	// dequantized once per descriptor, even for experts with 33 to 64 rows.
+	private static let stripeKernel = build(
+		name: "qwen4_pfmoe_nax_affine4_stripes",
+		source: stripeSource,
+		header: tileHeader("qwen4_one", bm: 16, bn: 128, bk: 64, wm: 1, registers: true)
+			+ "#undef QWEN4_PFMOE_REGISTERS\n"
+			+ tileHeader("qwen4_two", bm: 32, bn: 64, bk: 128, wm: 2, registers: false)
+			+ "#undef QWEN4_PFMOE_REGISTERS\n"
+			+ tileHeader("qwen4_four", bm: 64, bn: 32, bk: 256, wm: 4, registers: false))
 
-    static func build(name: String, source: String, header: String) -> MLXFast.MLXFastKernel
-    {
-        MLXFast.metalKernel(
-            name: name,
-            inputNames: ["x", "w", "scales", "biases", "tiles", "tile_count", "params", "row_map"],
-            outputNames: ["y"], source: source,
-            header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header + "\n",
-            ensureRowContiguous: true)
-    }
+	static func build(name: String, source: String, header: String) -> MLXFast.MLXFastKernel
+	{
+		MLXFast.metalKernel(
+			name: name,
+			inputNames: ["x", "w", "scales", "biases", "tiles", "tile_count", "params", "row_map"],
+			outputNames: ["y"], source: source,
+			header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header + "\n",
+			ensureRowContiguous: true)
+	}
 
-    // MARK: Metal (adapted from Qwen4ExpNAXGateUpMetalSources)
+	// MARK: Metal (adapted from Qwen4ExpNAXGateUpMetalSources)
 
-    static func tileHeader(
-        _ scope: String, bm: Int, bn: Int, bk: Int, wm: Int, registers: Bool
-    ) -> String {
-        """
+	static func tileHeader(
+		_ scope: String, bm: Int, bn: Int, bk: Int, wm: Int, registers: Bool
+	) -> String {
+		"""
 #define QWEN4_PFMOE_REGISTERS \(registers ? 1 : 0)
 using namespace metal;
 using namespace mlx::steel;
@@ -284,11 +284,11 @@ STEEL_CONST int kWM = \(wm);
 STEEL_CONST int kWN = \(bn / 32);
 
 """ + header + "\n"
-    }
+	}
 
-    // The loader comments describe the 64-column base case. The same
-    // gate/up pairing repeats every 32 columns for kBN of 32 or 128.
-    private static let header = #"""
+	// The loader comments describe the 64-column base case. The same
+	// gate/up pairing repeats every 32 columns for kBN of 32 or 128.
+	private static let header = #"""
 STEEL_CONST int kThreads = kWM * kWN * 32;
 STEEL_CONST short kSK = 32;
 STEEL_CONST short kSM = kBM / kWM;
@@ -610,7 +610,7 @@ METAL_FUNC void gather_tile(
 } // namespace
 """#
 
-    static let source = #"""
+	static let source = #"""
     #if QWEN4_PFMOE_REGISTERS
     threadgroup T* Ws = nullptr;
     #else
@@ -638,7 +638,7 @@ METAL_FUNC void gather_tile(
         simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
 """#
 
-    private static let stripeSource = #"""
+	private static let stripeSource = #"""
     // Four SIMD groups. All lanes select the same path and participate
     // in every staged fetch, even when the last 16 rows are empty.
     threadgroup T Ws[64 * (128 + 8)];
@@ -678,38 +678,38 @@ METAL_FUNC void gather_tile(
 // For Qwen4ExpPrefillMoERegFast: the record's load-time layout choice, and its
 // register kernel as the bit reference.
 extension Qwen4ExpPrefillMoENax {
-    /// Whether the load-time choice serves windows of `rows` sorted rows with
-    /// the register kernel, without stripes, for both projections.
-    static func registersServe(rows: Int, experts: Int = 256) -> Bool {
-        let sparse = rows <= 8 * experts
-        let tryStripes = stripes && rows <= 16 * experts
-        return choiceLock.withLock {
-            [true, false].allSatisfy { gated in
-                guard let c = chosen[Projection(gated: gated, sparse: sparse)] else { return false }
-                return c.base == .registers && !(tryStripes && c.striped)
-            }
-        }
-    }
+	/// Whether the load-time choice serves windows of `rows` sorted rows with
+	/// the register kernel, without stripes, for both projections.
+	static func registersServe(rows: Int, experts: Int = 256) -> Bool {
+		let sparse = rows <= 8 * experts
+		let tryStripes = stripes && rows <= 16 * experts
+		return choiceLock.withLock {
+			[true, false].allSatisfy { gated in
+				guard let c = chosen[Projection(gated: gated, sparse: sparse)] else { return false }
+				return c.base == .registers && !(tryStripes && c.striped)
+			}
+		}
+	}
 
-    /// The record's register kernel on `sorted`'s 64-row tiles.
-    static func launchRegisters(
-        x: MLXArray, sorted: Qwen4ExpPrefillMoE.Sorted, rowMap: MLXArray?,
-        weight: MLXArray, scales: MLXArray, biases: MLXArray, swiGLU: Bool
-    ) -> MLXArray {
-        let n = weight.dim(1)
-        let k = weight.dim(2) * 8
-        let gx = 32
-        return registerKernel(
-            [
-                x.reshaped([-1, k]), weight, scales, biases, sorted.tiles, sorted.tileCount,
-                MLXArray([Int32(n), Int32(k)]), rowMap ?? sorted.ids,
-            ],
-            template: [
-                ("T", x.dtype), ("DB", false), ("ROW_MAP", rowMap != nil), ("EPI", swiGLU),
-                ("GX", gx),
-            ],
-            grid: (gx * 32, ((sorted.maxTiles + gx - 1) / gx) * (n / 64) * 2, 1),
-            threadGroup: (32, 2, 1),
-            outputShapes: [[sorted.ids.size, 1, swiGLU ? n / 2 : n]], outputDTypes: [x.dtype])[0]
-    }
+	/// The record's register kernel on `sorted`'s 64-row tiles.
+	static func launchRegisters(
+		x: MLXArray, sorted: Qwen4ExpPrefillMoE.Sorted, rowMap: MLXArray?,
+		weight: MLXArray, scales: MLXArray, biases: MLXArray, swiGLU: Bool
+	) -> MLXArray {
+		let n = weight.dim(1)
+		let k = weight.dim(2) * 8
+		let gx = 32
+		return registerKernel(
+			[
+				x.reshaped([-1, k]), weight, scales, biases, sorted.tiles, sorted.tileCount,
+				MLXArray([Int32(n), Int32(k)]), rowMap ?? sorted.ids,
+			],
+			template: [
+				("T", x.dtype), ("DB", false), ("ROW_MAP", rowMap != nil), ("EPI", swiGLU),
+				("GX", gx),
+			],
+			grid: (gx * 32, ((sorted.maxTiles + gx - 1) / gx) * (n / 64) * 2, 1),
+			threadGroup: (32, 2, 1),
+			outputShapes: [[sorted.ids.size, 1, swiGLU ? n / 2 : n]], outputDTypes: [x.dtype])[0]
+	}
 }

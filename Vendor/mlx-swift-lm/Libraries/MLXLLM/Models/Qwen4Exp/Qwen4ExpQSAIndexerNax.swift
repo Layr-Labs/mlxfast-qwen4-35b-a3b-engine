@@ -17,58 +17,58 @@ import MLX
 import MLXLMCommon
 
 public enum Qwen4ExpQSAIndexerNaxInvocation: Sendable {
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var calls = 0
+	private static let lock = NSLock()
+	nonisolated(unsafe) private static var calls = 0
 
-    static func record() { lock.withLock { calls += 1 } }
-    public static func snapshot() -> Int { lock.withLock { calls } }
+	static func record() { lock.withLock { calls += 1 } }
+	public static func snapshot() -> Int { lock.withLock { calls } }
 }
 
 enum Qwen4ExpQSAIndexerNax {
-    static let envFlag = "DARKBLOOM_QWEN4_QSA_INDEXER_NAX"
-    static let minimumQueries = 32
+	static let envFlag = "DARKBLOOM_QWEN4_QSA_INDEXER_NAX"
+	static let minimumQueries = 32
 
-    static func isEnabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Bool {
-        Qwen4ExpInexactOptIn.isEnabled(envFlag, environment: environment)
-    }
+	static func isEnabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Bool {
+		Qwen4ExpInexactOptIn.isEnabled(envFlag, environment: environment)
+	}
 
-    /// `[1, M, N]` fp32 for queries `[1, 4, M, 128]` and pooled keys
-    /// `[1, 1, N, 128]` of one 16-bit dtype; nil where it does not apply.
-    static func scores(queries: MLXArray, pooled: MLXArray, maskQOffset: MLXArray)
-        -> MLXArray?
-    {
-        guard isEnabled(), Qwen4ExpHCPrefillNax.available,
-            queries.ndim == 4, queries.dim(0) == 1, queries.dim(1) == 4, queries.dim(3) == 128,
-            pooled.ndim == 4, pooled.dim(0) == 1, pooled.dim(1) == 1, pooled.dim(3) == 128,
-            queries.dtype == pooled.dtype,
-            queries.dtype == .bfloat16 || queries.dtype == .float16,
-            queries.dim(2) >= minimumQueries, pooled.dim(2) > 0
-        else { return nil }
-        let m = queries.dim(2)
-        let n = pooled.dim(2)
-        let output = kernel(
-            [queries, pooled, maskQOffset],
-            template: [("T", queries.dtype)],
-            grid: (((m + 63) / 64) * 128, (n + 63) / 64, 1),
-            threadGroup: (128, 1, 1),
-            outputShapes: [[1, m, n]],
-            outputDTypes: [.float32])[0]
-        Qwen4ExpQSAIndexerNaxInvocation.record()
-        return output
-    }
+	/// `[1, M, N]` fp32 for queries `[1, 4, M, 128]` and pooled keys
+	/// `[1, 1, N, 128]` of one 16-bit dtype; nil where it does not apply.
+	static func scores(queries: MLXArray, pooled: MLXArray, maskQOffset: MLXArray)
+		-> MLXArray?
+	{
+		guard isEnabled(), Qwen4ExpHCPrefillNax.available,
+			queries.ndim == 4, queries.dim(0) == 1, queries.dim(1) == 4, queries.dim(3) == 128,
+			pooled.ndim == 4, pooled.dim(0) == 1, pooled.dim(1) == 1, pooled.dim(3) == 128,
+			queries.dtype == pooled.dtype,
+			queries.dtype == .bfloat16 || queries.dtype == .float16,
+			queries.dim(2) >= minimumQueries, pooled.dim(2) > 0
+		else { return nil }
+		let m = queries.dim(2)
+		let n = pooled.dim(2)
+		let output = kernel(
+			[queries, pooled, maskQOffset],
+			template: [("T", queries.dtype)],
+			grid: (((m + 63) / 64) * 128, (n + 63) / 64, 1),
+			threadGroup: (128, 1, 1),
+			outputShapes: [[1, m, n]],
+			outputDTypes: [.float32])[0]
+		Qwen4ExpQSAIndexerNaxInvocation.record()
+		return output
+	}
 
-    private static let kernel = MLXFast.metalKernel(
-        name: "darkbloom_qwen4_qsa_indexer_score_nax",
-        inputNames: ["queries", "pooled", "mask_q_offset"],
-        outputNames: ["scores"],
-        source: source,
-        // Ends in a newline (MLX appends the template line after it).
-        header: Qwen4ExpHCPrefillNax.header,
-        ensureRowContiguous: true)
+	private static let kernel = MLXFast.metalKernel(
+		name: "darkbloom_qwen4_qsa_indexer_score_nax",
+		inputNames: ["queries", "pooled", "mask_q_offset"],
+		outputNames: ["scores"],
+		source: source,
+		// Ends in a newline (MLX appends the template line after it).
+		header: Qwen4ExpHCPrefillNax.header,
+		ensureRowContiguous: true)
 
-    // Threadgroup (query tile x, key tile y): 64 queries x 64 blocks, 2x2
-    // simdgroups of 32x32. The key tile is staged once for the four heads.
-    private static let source = #"""
+	// Threadgroup (query tile x, key tile y): 64 queries x 64 blocks, 2x2
+	// simdgroups of 32x32. The key tile is staged once for the four heads.
+	private static let source = #"""
         constexpr int D = 128;
         constexpr int KLD = D + 8;
         const float kInvSqrtD = 0.08838834764831845f;

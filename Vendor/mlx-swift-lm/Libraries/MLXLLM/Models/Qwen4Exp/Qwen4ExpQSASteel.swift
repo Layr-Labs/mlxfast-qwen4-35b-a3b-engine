@@ -18,46 +18,46 @@ import MLX
 import MLXLMCommon
 
 extension Qwen4ExpNativeSparseGQA {
-    static let steelEnvFlag = "DARKBLOOM_QWEN4_QSA_STEEL"
-    /// Fusion `qsa_fast` production is BK=64 DC=64. The C++ ABI default is
-    /// 128/32. Lab: `DARKBLOOM_QWEN4_QSA_STEEL_BK128=1`. Do not default on
-    /// until official 8K+128K beat 64/64.
-    static let steelBK128EnvFlag = "DARKBLOOM_QWEN4_QSA_STEEL_BK128"
-    static let fusionKeyTile = 64
-    static let fusionDimensionTile = 64
-    static let labKeyTile = 128
-    static let labDimensionTile = 32
-    static let steelSimdWidth = 32
-    static let steelWarps = 2
-    static var steelThreads: Int { steelSimdWidth * steelWarps }
+	static let steelEnvFlag = "DARKBLOOM_QWEN4_QSA_STEEL"
+	/// Fusion `qsa_fast` production is BK=64 DC=64. The C++ ABI default is
+	/// 128/32. Lab: `DARKBLOOM_QWEN4_QSA_STEEL_BK128=1`. Do not default on
+	/// until official 8K+128K beat 64/64.
+	static let steelBK128EnvFlag = "DARKBLOOM_QWEN4_QSA_STEEL_BK128"
+	static let fusionKeyTile = 64
+	static let fusionDimensionTile = 64
+	static let labKeyTile = 128
+	static let labDimensionTile = 32
+	static let steelSimdWidth = 32
+	static let steelWarps = 2
+	static var steelThreads: Int { steelSimdWidth * steelWarps }
 
-    static func steelEnabled(
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
-    ) -> Bool {
-        let raw = environment[steelEnvFlag]?.trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        if raw == "0" || raw == "false" || raw == "no" || raw == "off" {
-            return false
-        }
-        return true
-    }
+	static func steelEnabled(
+		environment: [String: String] = Qwen4ExpEnvironment.snapshot
+	) -> Bool {
+		let raw = environment[steelEnvFlag]?.trimmingCharacters(in: .whitespacesAndNewlines)
+			.lowercased()
+		if raw == "0" || raw == "false" || raw == "no" || raw == "off" {
+			return false
+		}
+		return true
+	}
 
-    static func steelBK128Enabled(
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
-    ) -> Bool {
-        let raw = environment[steelBK128EnvFlag]?.trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        return raw == "1" || raw == "true" || raw == "yes" || raw == "on"
-    }
+	static func steelBK128Enabled(
+		environment: [String: String] = Qwen4ExpEnvironment.snapshot
+	) -> Bool {
+		let raw = environment[steelBK128EnvFlag]?.trimmingCharacters(in: .whitespacesAndNewlines)
+			.lowercased()
+		return raw == "1" || raw == "true" || raw == "yes" || raw == "on"
+	}
 
-    static func resolvedSteelTiles(
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
-    ) -> (keyTile: Int, dimensionTile: Int) {
-        if steelBK128Enabled(environment: environment) {
-            return (labKeyTile, labDimensionTile)
-        }
-        return (fusionKeyTile, fusionDimensionTile)
-    }
+	static func resolvedSteelTiles(
+		environment: [String: String] = Qwen4ExpEnvironment.snapshot
+	) -> (keyTile: Int, dimensionTile: Int) {
+		if steelBK128Enabled(environment: environment) {
+			return (labKeyTile, labDimensionTile)
+		}
+		return (fusionKeyTile, fusionDimensionTile)
+	}
 }
 
 /// Minimal Steel 8×8 MMA (Fusion `steel/attn/mma.h` subset).
@@ -312,11 +312,11 @@ let qwen4SparseGQAGroups = [8, 12]
 /// Flash-Next (GQA 12) keeps its kernel names and source text; any other
 /// group gets a suffix because MLX caches compiled kernels by name.
 func qwen4SparseGQAKernelName(_ base: String, gqa: Int) -> String {
-    gqa == 12 ? base : "\(base)_gqa\(gqa)"
+	gqa == 12 ? base : "\(base)_gqa\(gqa)"
 }
 
 func qwen4SparseGQASteelPrefix(qkOnly: Bool = false, gqa: Int = 12) -> String {
-    """
+	"""
     uint simd_lane_id = thread_index_in_simdgroup;
     uint simd_group_id = simdgroup_index_in_threadgroup;
     uint3 tid = threadgroup_position_in_grid;
@@ -649,13 +649,13 @@ let qwen4SparseGQASteelDotSourceKeyMajor = """
 
 /// The GQA 8 Steel kernel with key-major K staging (prefill tiles).
 func qwen4SparseGQASteelKeyMajorSource(gqa: Int) -> String {
-    qwen4SparseGQASteelPrefix(gqa: gqa) + qwen4SparseGQASteelDotSourceKeyMajor
-        + qwen4SparseGQASteelValueSource
+	qwen4SparseGQASteelPrefix(gqa: gqa) + qwen4SparseGQASteelDotSourceKeyMajor
+		+ qwen4SparseGQASteelValueSource
 }
 
 func qwen4SparseGQASteelSource(gqa: Int) -> String {
-    qwen4SparseGQASteelPrefix(gqa: gqa) + qwen4SparseGQASteelDotSource
-        + qwen4SparseGQASteelValueSource
+	qwen4SparseGQASteelPrefix(gqa: gqa) + qwen4SparseGQASteelDotSource
+		+ qwen4SparseGQASteelValueSource
 }
 
 /// Raw loads preserve FP16/BF16 payload bits at arbitrary element alignment.
@@ -689,54 +689,54 @@ inline uint4 qsa_load_raw_kv_bits(const device T* base, int64_t start, int64_t s
 """
 
 func qwen4SparseGQASteelKernelName(preserveKVStrides: Bool, gqa: Int) -> String {
-    qwen4SparseGQAKernelName(
-        preserveKVStrides
-            ? "darkbloom_qwen4_qsa_sparse_gqa_s64_strided" : "darkbloom_qwen4_qsa_sparse_gqa_s64",
-        gqa: gqa)
+	qwen4SparseGQAKernelName(
+		preserveKVStrides
+			? "darkbloom_qwen4_qsa_sparse_gqa_s64_strided" : "darkbloom_qwen4_qsa_sparse_gqa_s64",
+		gqa: gqa)
 }
 
 private func makeQwen4SparseGQASteelKernel(
-    preserveKVStrides: Bool, gqa: Int, keyMajor: Bool = false
+	preserveKVStrides: Bool, gqa: Int, keyMajor: Bool = false
 )
-    -> MLXFast.MLXFastKernel
+	-> MLXFast.MLXFastKernel
 {
-    MLXFast.metalKernel(
-        name: qwen4SparseGQASteelKernelName(preserveKVStrides: preserveKVStrides, gqa: gqa)
-            + (keyMajor ? "_kmajor" : ""),
-        inputNames: ["queries", "keys", "values", "selected", "q_offset"],
-        outputNames: ["output"],
-        source: keyMajor
-            ? qwen4SparseGQASteelKeyMajorSource(gqa: gqa) : qwen4SparseGQASteelSource(gqa: gqa),
-        header: qwen4SparseGQASteelHeader + "\n" + qwen4SparseGQAStridedLoadHeader,
-        ensureRowContiguous: !preserveKVStrides)
+	MLXFast.metalKernel(
+		name: qwen4SparseGQASteelKernelName(preserveKVStrides: preserveKVStrides, gqa: gqa)
+			+ (keyMajor ? "_kmajor" : ""),
+		inputNames: ["queries", "keys", "values", "selected", "q_offset"],
+		outputNames: ["output"],
+		source: keyMajor
+			? qwen4SparseGQASteelKeyMajorSource(gqa: gqa) : qwen4SparseGQASteelSource(gqa: gqa),
+		header: qwen4SparseGQASteelHeader + "\n" + qwen4SparseGQAStridedLoadHeader,
+		ensureRowContiguous: !preserveKVStrides)
 }
 
 private let qwen4SparseGQASteelGQA12 = makeQwen4SparseGQASteelKernel(
-    preserveKVStrides: false, gqa: 12)
+	preserveKVStrides: false, gqa: 12)
 private let qwen4SparseGQASteelStridedGQA12 = makeQwen4SparseGQASteelKernel(
-    preserveKVStrides: true, gqa: 12)
+	preserveKVStrides: true, gqa: 12)
 private let qwen4SparseGQASteelGQA8 = makeQwen4SparseGQASteelKernel(
-    preserveKVStrides: false, gqa: 8)
+	preserveKVStrides: false, gqa: 8)
 private let qwen4SparseGQASteelStridedGQA8 = makeQwen4SparseGQASteelKernel(
-    preserveKVStrides: true, gqa: 8)
+	preserveKVStrides: true, gqa: 8)
 
 private let qwen4SparseGQASteelKeyMajorGQA8 = makeQwen4SparseGQASteelKernel(
-    preserveKVStrides: false, gqa: 8, keyMajor: true)
+	preserveKVStrides: false, gqa: 8, keyMajor: true)
 private let qwen4SparseGQASteelStridedKeyMajorGQA8 = makeQwen4SparseGQASteelKernel(
-    preserveKVStrides: true, gqa: 8, keyMajor: true)
+	preserveKVStrides: true, gqa: 8, keyMajor: true)
 
 /// GQA 8 (A3B) prefill tiles with key-major K staging, same bits.
 func qwen4SparseGQASteelKeyMajor(preserveKVStrides: Bool) -> MLXFast.MLXFastKernel {
-    preserveKVStrides ? qwen4SparseGQASteelStridedKeyMajorGQA8 : qwen4SparseGQASteelKeyMajorGQA8
+	preserveKVStrides ? qwen4SparseGQASteelStridedKeyMajorGQA8 : qwen4SparseGQASteelKeyMajorGQA8
 }
 
 /// The Steel kernel for `gqa` query heads per KV head (8 or 12).
 func qwen4SparseGQASteel(gqa: Int, preserveKVStrides: Bool) -> MLXFast.MLXFastKernel {
-    switch (gqa, preserveKVStrides) {
-    case (8, false): return qwen4SparseGQASteelGQA8
-    case (8, true): return qwen4SparseGQASteelStridedGQA8
-    case (12, false): return qwen4SparseGQASteelGQA12
-    case (12, true): return qwen4SparseGQASteelStridedGQA12
-    default: preconditionFailure("Qwen4 sparse GQA has no Steel kernel for GQA \(gqa)")
-    }
+	switch (gqa, preserveKVStrides) {
+	case (8, false): return qwen4SparseGQASteelGQA8
+	case (8, true): return qwen4SparseGQASteelStridedGQA8
+	case (12, false): return qwen4SparseGQASteelGQA12
+	case (12, true): return qwen4SparseGQASteelStridedGQA12
+	default: preconditionFailure("Qwen4 sparse GQA has no Steel kernel for GQA \(gqa)")
+	}
 }

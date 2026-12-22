@@ -17,32 +17,32 @@ import Foundation
 import MLX
 
 package enum CBv2Qwen4HCInjectDirect {
-    /// `qmm_splitk`'s partitions for `rows` x 4 outputs (`quantized.cpp`).
-    package static func partitions(rows: Int, inputs k: Int) -> Int {
-        var split = min(max(1, 512 / ((rows + 31) / 32)), k / 64)
-        while split > 1, k % (split * 64) != 0 { split -= 1 }
-        return split
-    }
+	/// `qmm_splitk`'s partitions for `rows` x 4 outputs (`quantized.cpp`).
+	package static func partitions(rows: Int, inputs k: Int) -> Int {
+		var split = min(max(1, 512 / ((rows + 31) / 32)), k / 64)
+		while split > 1, k % (split * 64) != 0 { split -= 1 }
+		return split
+	}
 
-    package static func launch(
-        x: MLXArray, weight: MLXArray, scales: MLXArray, biases: MLXArray, partitions: Int,
-        simdGroups: Int = 8
-    ) -> MLXArray? {
-        let (m, k) = (x.dim(0), x.dim(1))
-        precondition(partitions % simdGroups == 0 && weight.dim(0) == 4)
-        return kernel(
-            [x, weight, scales, biases],
-            template: [
-                ("T", x.dtype), ("P", partitions), ("S", simdGroups), ("K", k),
-            ],
-            grid: ((m + 7) / 8 * 32 * simdGroups, 1, 1), threadGroup: (32 * simdGroups, 1, 1),
-            outputShapes: [[m, 4]], outputDTypes: [x.dtype]).first
-    }
+	package static func launch(
+		x: MLXArray, weight: MLXArray, scales: MLXArray, biases: MLXArray, partitions: Int,
+		simdGroups: Int = 8
+	) -> MLXArray? {
+		let (m, k) = (x.dim(0), x.dim(1))
+		precondition(partitions % simdGroups == 0 && weight.dim(0) == 4)
+		return kernel(
+			[x, weight, scales, biases],
+			template: [
+				("T", x.dtype), ("P", partitions), ("S", simdGroups), ("K", k),
+			],
+			grid: ((m + 7) / 8 * 32 * simdGroups, 1, 1), threadGroup: (32 * simdGroups, 1, 1),
+			outputShapes: [[m, 4]], outputDTypes: [x.dtype]).first
+	}
 
-    private static let kernel = MLXFast.metalKernel(
-        name: "qwen4_hc_inject_direct", inputNames: ["x", "w", "scales", "biases"],
-        outputNames: ["y"],
-        source: """
+	private static let kernel = MLXFast.metalKernel(
+		name: "qwen4_hc_inject_direct", inputNames: ["x", "w", "scales", "biases"],
+		outputNames: ["y"],
+		source: """
 typedef metal::simdgroup_matrix<float, 8, 8> mat_t;
 const int M = int(x_shape[0]);
 const int row0 = int(threadgroup_position_in_grid.x) * 8;
@@ -109,6 +109,6 @@ if (sg == 0) {
     }
 }
 """,
-        header: "#include <metal_simdgroup_matrix>\nusing namespace metal;\n",
-        ensureRowContiguous: true)
+		header: "#include <metal_simdgroup_matrix>\nusing namespace metal;\n",
+		ensureRowContiguous: true)
 }

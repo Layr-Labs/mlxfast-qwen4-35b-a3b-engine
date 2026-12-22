@@ -39,39 +39,39 @@ import MLXLMCommon
 /// `DARKBLOOM_QWEN4_SPARSE_SELECT_WIDE` = an on word (`1/true/yes/on`, read
 /// once) takes it wherever stage B selects (A3B).
 enum Qwen4ExpWideSelect {
-    static let environmentKey = "DARKBLOOM_QWEN4_SPARSE_SELECT_WIDE"
+	static let environmentKey = "DARKBLOOM_QWEN4_SPARSE_SELECT_WIDE"
 
-    /// Tests only: the switch for models built in this scope (nil: the
-    /// environment's).
-    @TaskLocal static var enabledOverride: Bool?
+	/// Tests only: the switch for models built in this scope (nil: the
+	/// environment's).
+	@TaskLocal static var enabledOverride: Bool?
 
-    /// Whether a model of `modelType` that batches its sparse rows' selection
-    /// (`Qwen4ExpBatchedSparseSelect.applies`, checked by the caller) takes
-    /// the wide kernels: an on word only.
-    static func applies(
-        modelType: String?, environment: [String: String] = Qwen4ExpEnvironment.snapshot
-    ) -> Bool {
-        guard let modelType, modelType.hasPrefix("qwen4_") else { return false }
-        if let enabledOverride { return enabledOverride }
-        let raw = environment[environmentKey]?.trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        return ["1", "true", "yes", "on"].contains(raw ?? "")
-    }
+	/// Whether a model of `modelType` that batches its sparse rows' selection
+	/// (`Qwen4ExpBatchedSparseSelect.applies`, checked by the caller) takes
+	/// the wide kernels: an on word only.
+	static func applies(
+		modelType: String?, environment: [String: String] = Qwen4ExpEnvironment.snapshot
+	) -> Bool {
+		guard let modelType, modelType.hasPrefix("qwen4_") else { return false }
+		if let enabledOverride { return enabledOverride }
+		let raw = environment[environmentKey]?.trimmingCharacters(in: .whitespacesAndNewlines)
+			.lowercased()
+		return ["1", "true", "yes", "on"].contains(raw ?? "")
+	}
 
-    /// Blocks per SIMD-group subtile.
-    static let subtileBlocks = 32
-    /// SIMD groups per score threadgroup.
-    static let simdgroups = 4
-    static let scoreThreads = 32 * simdgroups
-    /// Subtiles each SIMD group takes (the grid's width per row follows).
-    static let defaultSubtilesPerSimdgroup = 2
-    static let topKThreads = 1_024
+	/// Blocks per SIMD-group subtile.
+	static let subtileBlocks = 32
+	/// SIMD groups per score threadgroup.
+	static let simdgroups = 4
+	static let scoreThreads = 32 * simdgroups
+	/// Subtiles each SIMD group takes (the grid's width per row follows).
+	static let defaultSubtilesPerSimdgroup = 2
+	static let topKThreads = 1_024
 
-    // MARK: Kernels
+	// MARK: Kernels
 
-    /// The wide score kernel, one batch row per threadgroup y (stage B's
-    /// row operands: `pooled0 ...`, `row_params`).
-    static let scoreSource = """
+	/// The wide score kernel, one batch row per threadgroup y (stage B's
+	/// row operands: `pooled0 ...`, `row_params`).
+	static let scoreSource = """
     constexpr int BN = 32;
     constexpr int SGS = 4;
     constexpr int H = 4;
@@ -197,237 +197,237 @@ SELECT_ROW_BINDING
     }
 """
 
-    /// The score source for `bindings` pooled bindings: threadgroup y picks
-    /// its row's binding (stage B's selection lines).
-    static func scoresSource(bindings: Int) -> String {
-        let anchor = "SELECT_ROW_BINDING"
-        precondition(
-            scoreSource.components(separatedBy: anchor).count == 2,
-            "Qwen4 wide select: the score source moved")
-        let select = (1 ..< bindings).map {
-            "        if (batch_row == \($0)u) pooled = pooled\($0);"
-        }.joined(separator: "\n")
-        return scoreSource.replacingOccurrences(of: anchor, with: select)
-    }
+	/// The score source for `bindings` pooled bindings: threadgroup y picks
+	/// its row's binding (stage B's selection lines).
+	static func scoresSource(bindings: Int) -> String {
+		let anchor = "SELECT_ROW_BINDING"
+		precondition(
+			scoreSource.components(separatedBy: anchor).count == 2,
+			"Qwen4 wide select: the score source moved")
+		let select = (1 ..< bindings).map {
+			"        if (batch_row == \($0)u) pooled = pooled\($0);"
+		}.joined(separator: "\n")
+		return scoreSource.replacingOccurrences(of: anchor, with: select)
+	}
 
-    /// Stage B's ascending top-k (each row's block count) with 1,024 threads:
-    /// the bucket walk on the first 256 threads, everything else unchanged.
-    static let topKSource: String = {
-        var text = Qwen4ExpBatchedSparseSelect.topKSource
-        func replace(_ old: String, _ new: String) {
-            precondition(
-                text.components(separatedBy: old).count == 2,
-                "Qwen4 wide select: the top-k source moved")
-            text = text.replacingOccurrences(of: old, with: new)
-        }
-        replace("constexpr int THREADS = 256;", "constexpr int THREADS = 1024;")
-        replace(
-            "atomic_store_explicit(&hist[tid], 0, memory_order_relaxed);",
-            """
+	/// Stage B's ascending top-k (each row's block count) with 1,024 threads:
+	/// the bucket walk on the first 256 threads, everything else unchanged.
+	static let topKSource: String = {
+		var text = Qwen4ExpBatchedSparseSelect.topKSource
+		func replace(_ old: String, _ new: String) {
+			precondition(
+				text.components(separatedBy: old).count == 2,
+				"Qwen4 wide select: the top-k source moved")
+			text = text.replacingOccurrences(of: old, with: new)
+		}
+		replace("constexpr int THREADS = 256;", "constexpr int THREADS = 1024;")
+		replace(
+			"atomic_store_explicit(&hist[tid], 0, memory_order_relaxed);",
+			"""
 if (tid < 256u) {
                 atomic_store_explicit(&hist[tid], 0, memory_order_relaxed);
             }
 """)
-        replace(
-            "const uint byte = 255u - tid;",
-            """
+		replace(
+			"const uint byte = 255u - tid;",
+			"""
 const bool walker = tid < 256u;
             const uint byte = walker ? 255u - tid : 0u;
 """)
-        replace(
-            "const uint bucket = atomic_load_explicit(&hist[byte], memory_order_relaxed);",
-            "const uint bucket = walker ? atomic_load_explicit(&hist[byte], memory_order_relaxed) : 0u;"
-        )
-        replace(
-            "partial_a[simd] = above + bucket;",
-            "if (walker) { partial_a[simd] = above + bucket; }")
-        replace("for (uint s = 0; s < simd; ++s) {", "for (uint s = 0; walker && s < simd; ++s) {")
-        replace(
-            "if (greater_before + above < uint(TOPK)",
-            "if (walker && greater_before + above < uint(TOPK)")
-        replace("} else if (tid == uint(THREADS) - 1u", "} else if (tid == 255u")
-        return text
-    }()
+		replace(
+			"const uint bucket = atomic_load_explicit(&hist[byte], memory_order_relaxed);",
+			"const uint bucket = walker ? atomic_load_explicit(&hist[byte], memory_order_relaxed) : 0u;"
+		)
+		replace(
+			"partial_a[simd] = above + bucket;",
+			"if (walker) { partial_a[simd] = above + bucket; }")
+		replace("for (uint s = 0; s < simd; ++s) {", "for (uint s = 0; walker && s < simd; ++s) {")
+		replace(
+			"if (greater_before + above < uint(TOPK)",
+			"if (walker && greater_before + above < uint(TOPK)")
+		replace("} else if (tid == uint(THREADS) - 1u", "} else if (tid == 255u")
+		return text
+	}()
 
-    private static let kernelLock = NSLock()
-    nonisolated(unsafe) private static var scoreKernels: [Int: MLXFast.MLXFastKernel] = [:]
+	private static let kernelLock = NSLock()
+	nonisolated(unsafe) private static var scoreKernels: [Int: MLXFast.MLXFastKernel] = [:]
 
-    private static func scoreKernel(bindings: Int) -> MLXFast.MLXFastKernel {
-        kernelLock.withLock {
-            if let cached = scoreKernels[bindings] { return cached }
-            let kernel = MLXFast.metalKernel(
-                name: "darkbloom_qwen4_qsa_indexer_score_wide_rows\(bindings)",
-                inputNames: ["queries"] + (0 ..< bindings).map { "pooled\($0)" } + ["row_params"],
-                outputNames: ["scores"], source: scoresSource(bindings: bindings),
-                header: qwen4IndexerScoreHeader, ensureRowContiguous: true)
-            scoreKernels[bindings] = kernel
-            return kernel
-        }
-    }
+	private static func scoreKernel(bindings: Int) -> MLXFast.MLXFastKernel {
+		kernelLock.withLock {
+			if let cached = scoreKernels[bindings] { return cached }
+			let kernel = MLXFast.metalKernel(
+				name: "darkbloom_qwen4_qsa_indexer_score_wide_rows\(bindings)",
+				inputNames: ["queries"] + (0 ..< bindings).map { "pooled\($0)" } + ["row_params"],
+				outputNames: ["scores"], source: scoresSource(bindings: bindings),
+				header: qwen4IndexerScoreHeader, ensureRowContiguous: true)
+			scoreKernels[bindings] = kernel
+			return kernel
+		}
+	}
 
-    private static let topKKernel = MLXFast.metalKernel(
-        name: "darkbloom_qwen4_qsa_topk_ascending_wide_rows",
-        inputNames: ["scores", "row_blocks"], outputNames: ["indices"], source: topKSource,
-        header: qwen4IndexerScoreHeader, ensureRowContiguous: true)
+	private static let topKKernel = MLXFast.metalKernel(
+		name: "darkbloom_qwen4_qsa_topk_ascending_wide_rows",
+		inputNames: ["scores", "row_blocks"], outputNames: ["indices"], source: topKSource,
+		header: qwen4IndexerScoreHeader, ensureRowContiguous: true)
 
-    /// Score threadgroups per row for rows of at most `maxBlocks` blocks.
-    static func threadgroupsPerRow(maxBlocks: Int, subtilesPerSimdgroup: Int) -> Int {
-        let subtiles = (maxBlocks + subtileBlocks - 1) / subtileBlocks
-        let perThreadgroup = simdgroups * max(1, subtilesPerSimdgroup)
-        return max(1, (subtiles + perThreadgroup - 1) / perThreadgroup)
-    }
+	/// Score threadgroups per row for rows of at most `maxBlocks` blocks.
+	static func threadgroupsPerRow(maxBlocks: Int, subtilesPerSimdgroup: Int) -> Int {
+		let subtiles = (maxBlocks + subtileBlocks - 1) / subtileBlocks
+		let perThreadgroup = simdgroups * max(1, subtilesPerSimdgroup)
+		return max(1, (subtiles + perThreadgroup - 1) / perThreadgroup)
+	}
 
-    /// Stage B's selection (`Qwen4ExpBatchedSparseSelect.select`) on the
-    /// wide kernels: every row's scores `[1, rows, maxBlocks]` fp32 (row r's
-    /// first `N_r` columns) and its 512 blocks `[1, rows, 512]` int32
-    /// ascending, from stage B's operands.
-    static func select(
-        _ operands: Qwen4ExpBatchedSparseSelect.Operands,
-        subtilesPerSimdgroup: Int = defaultSubtilesPerSimdgroup
-    ) -> (scores: MLXArray, selected: MLXArray) {
-        let groups = threadgroupsPerRow(
-            maxBlocks: operands.maxBlocks, subtilesPerSimdgroup: subtilesPerSimdgroup)
-        let scores = scoreKernel(bindings: operands.bindings)(
-            [operands.queries] + operands.keys + [operands.params],
-            template: [("T", operands.dtype)],
-            grid: (groups * scoreThreads, operands.rows, 1),
-            threadGroup: (scoreThreads, 1, 1),
-            outputShapes: [[1, operands.rows, operands.maxBlocks]],
-            outputDTypes: [.float32])[0]
-        let selected = topKKernel(
-            [scores, operands.rowBlocks],
-            grid: (topKThreads * operands.rows, 1, 1),
-            threadGroup: (topKThreads, 1, 1),
-            outputShapes: [[1, operands.rows, Qwen4ExpBatchedSparseSelect.topK]],
-            outputDTypes: [.int32])[0]
-        return (scores, selected)
-    }
+	/// Stage B's selection (`Qwen4ExpBatchedSparseSelect.select`) on the
+	/// wide kernels: every row's scores `[1, rows, maxBlocks]` fp32 (row r's
+	/// first `N_r` columns) and its 512 blocks `[1, rows, 512]` int32
+	/// ascending, from stage B's operands.
+	static func select(
+		_ operands: Qwen4ExpBatchedSparseSelect.Operands,
+		subtilesPerSimdgroup: Int = defaultSubtilesPerSimdgroup
+	) -> (scores: MLXArray, selected: MLXArray) {
+		let groups = threadgroupsPerRow(
+			maxBlocks: operands.maxBlocks, subtilesPerSimdgroup: subtilesPerSimdgroup)
+		let scores = scoreKernel(bindings: operands.bindings)(
+			[operands.queries] + operands.keys + [operands.params],
+			template: [("T", operands.dtype)],
+			grid: (groups * scoreThreads, operands.rows, 1),
+			threadGroup: (scoreThreads, 1, 1),
+			outputShapes: [[1, operands.rows, operands.maxBlocks]],
+			outputDTypes: [.float32])[0]
+		let selected = topKKernel(
+			[scores, operands.rowBlocks],
+			grid: (topKThreads * operands.rows, 1, 1),
+			threadGroup: (topKThreads, 1, 1),
+			outputShapes: [[1, operands.rows, Qwen4ExpBatchedSparseSelect.topK]],
+			outputDTypes: [.int32])[0]
+		return (scores, selected)
+	}
 
-    /// `select` from the rows' selection inputs (tests and the self-check).
-    static func select(
-        indexQueries: [MLXArray], pooled: [MLXArray], maskQOffsets: [Int],
-        subtilesPerSimdgroup: Int = defaultSubtilesPerSimdgroup
-    ) -> (scores: MLXArray, selected: MLXArray) {
-        select(
-            Qwen4ExpBatchedSparseSelect.operands(
-                indexQueries: indexQueries, pooled: pooled, maskQOffsets: maskQOffsets),
-            subtilesPerSimdgroup: subtilesPerSimdgroup)
-    }
+	/// `select` from the rows' selection inputs (tests and the self-check).
+	static func select(
+		indexQueries: [MLXArray], pooled: [MLXArray], maskQOffsets: [Int],
+		subtilesPerSimdgroup: Int = defaultSubtilesPerSimdgroup
+	) -> (scores: MLXArray, selected: MLXArray) {
+		select(
+			Qwen4ExpBatchedSparseSelect.operands(
+				indexQueries: indexQueries, pooled: pooled, maskQOffsets: maskQOffsets),
+			subtilesPerSimdgroup: subtilesPerSimdgroup)
+	}
 
-    // MARK: Self-check
+	// MARK: Self-check
 
-    typealias Kind = Qwen4ExpBatchedSparseSelect.Kind
+	typealias Kind = Qwen4ExpBatchedSparseSelect.Kind
 
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var verdicts: [Kind: Bool] = [:]
+	private static let lock = NSLock()
+	nonisolated(unsafe) private static var verdicts: [Kind: Bool] = [:]
 
-    /// A kind's verdict (nil: not checked in this process; serving never
-    /// checks on first use).
-    static func verdict(_ kind: Kind) -> Bool? { lock.withLock { verdicts[kind] } }
+	/// A kind's verdict (nil: not checked in this process; serving never
+	/// checks on first use).
+	static func verdict(_ kind: Kind) -> Bool? { lock.withLock { verdicts[kind] } }
 
-    /// Tests only.
-    static func resetVerdictsForTesting() { lock.withLock { verdicts = [:] } }
+	/// Tests only.
+	static func resetVerdictsForTesting() { lock.withLock { verdicts = [:] } }
 
-    /// Whether the wide kernels serve this binding class at `dtype`.
-    static func verified(dtype: DType, bindings: Int) -> Bool {
-        verdict(Kind(dtype: String(describing: dtype), bindings: bindings)) == true
-    }
+	/// Whether the wide kernels serve this binding class at `dtype`.
+	static func verified(dtype: DType, bindings: Int) -> Bool {
+		verdict(Kind(dtype: String(describing: dtype), bindings: bindings)) == true
+	}
 
-    /// The wide kernels against the one-row ones (`Qwen4ExpDecodeSelector
-    /// .scores` then `.ascendingTopK`), bit for bit (each row's scores and
-    /// blocks), on the given rows.
-    static func check(
-        queries: [MLXArray], pooled: [MLXArray], offsets: [Int],
-        subtilesPerSimdgroup: Int = defaultSubtilesPerSimdgroup
-    ) -> Bool {
-        let wide = select(
-            indexQueries: queries, pooled: pooled, maskQOffsets: offsets,
-            subtilesPerSimdgroup: subtilesPerSimdgroup)
-        var references: [(MLXArray, MLXArray)] = []
-        for row in queries.indices {
-            guard
-                let scores = Qwen4ExpDecodeSelector.scores(
-                    queries: queries[row], pooledKeys: pooled[row], maskQOffset: offsets[row]),
-                let selected = Qwen4ExpDecodeSelector.ascendingTopK(scores)
-            else { return false }
-            references.append((scores, selected))
-        }
-        eval(wide.scores, wide.selected)
-        for reference in references { eval(reference.0, reference.1) }
-        for row in queries.indices {
-            let count = pooled[row].dim(1)
-            guard
-                wide.scores[0, row, 0 ..< count].asArray(Float.self).map(\.bitPattern)
-                    == references[row].0.asArray(Float.self).map(\.bitPattern),
-                wide.selected[0, row].asArray(Int32.self)
-                    == references[row].1.asArray(Int32.self)
-            else { return false }
-        }
-        return true
-    }
+	/// The wide kernels against the one-row ones (`Qwen4ExpDecodeSelector
+	/// .scores` then `.ascendingTopK`), bit for bit (each row's scores and
+	/// blocks), on the given rows.
+	static func check(
+		queries: [MLXArray], pooled: [MLXArray], offsets: [Int],
+		subtilesPerSimdgroup: Int = defaultSubtilesPerSimdgroup
+	) -> Bool {
+		let wide = select(
+			indexQueries: queries, pooled: pooled, maskQOffsets: offsets,
+			subtilesPerSimdgroup: subtilesPerSimdgroup)
+		var references: [(MLXArray, MLXArray)] = []
+		for row in queries.indices {
+			guard
+				let scores = Qwen4ExpDecodeSelector.scores(
+					queries: queries[row], pooledKeys: pooled[row], maskQOffset: offsets[row]),
+				let selected = Qwen4ExpDecodeSelector.ascendingTopK(scores)
+			else { return false }
+			references.append((scores, selected))
+		}
+		eval(wide.scores, wide.selected)
+		for reference in references { eval(reference.0, reference.1) }
+		for row in queries.indices {
+			let count = pooled[row].dim(1)
+			guard
+				wide.scores[0, row, 0 ..< count].asArray(Float.self).map(\.bitPattern)
+					== references[row].0.asArray(Float.self).map(\.bitPattern),
+				wide.selected[0, row].asArray(Int32.self)
+					== references[row].1.asArray(Int32.self)
+			else { return false }
+		}
+		return true
+	}
 
-    /// `check` on fixed random rows of the given block counts (and tails).
-    static func check(
-        dtype: DType, blocks: [Int], seed: UInt64,
-        subtilesPerSimdgroup: Int = defaultSubtilesPerSimdgroup
-    ) -> Bool {
-        var queries: [MLXArray] = []
-        var pooled: [MLXArray] = []
-        var offsets: [Int] = []
-        for (row, count) in blocks.enumerated() {
-            let key = seed + UInt64(row) * 3
-            queries.append(
-                MLXRandom.normal(
-                    [1, 1, Qwen4ExpBatchedSparseSelect.heads, Qwen4ExpBatchedSparseSelect.headDim],
-                    key: MLXRandom.key(key)
-                ).asType(dtype))
-            pooled.append(
-                MLXRandom.normal(
-                    [1, count, Qwen4ExpBatchedSparseSelect.headDim], key: MLXRandom.key(key + 1)
-                ).asType(dtype))
-            offsets.append(count * 4 - 1 + row % 4)
-        }
-        return check(
-            queries: queries, pooled: pooled, offsets: offsets,
-            subtilesPerSimdgroup: subtilesPerSimdgroup)
-    }
+	/// `check` on fixed random rows of the given block counts (and tails).
+	static func check(
+		dtype: DType, blocks: [Int], seed: UInt64,
+		subtilesPerSimdgroup: Int = defaultSubtilesPerSimdgroup
+	) -> Bool {
+		var queries: [MLXArray] = []
+		var pooled: [MLXArray] = []
+		var offsets: [Int] = []
+		for (row, count) in blocks.enumerated() {
+			let key = seed + UInt64(row) * 3
+			queries.append(
+				MLXRandom.normal(
+					[1, 1, Qwen4ExpBatchedSparseSelect.heads, Qwen4ExpBatchedSparseSelect.headDim],
+					key: MLXRandom.key(key)
+				).asType(dtype))
+			pooled.append(
+				MLXRandom.normal(
+					[1, count, Qwen4ExpBatchedSparseSelect.headDim], key: MLXRandom.key(key + 1)
+				).asType(dtype))
+			offsets.append(count * 4 - 1 + row % 4)
+		}
+		return check(
+			queries: queries, pooled: pooled, offsets: offsets,
+			subtilesPerSimdgroup: subtilesPerSimdgroup)
+	}
 
-    /// Load-time self-check of every binding class at `dtypes` (stage B's
-    /// row counts per class, block counts past one SIMD group's loop).
-    /// Returns (kinds checked, failed); nothing on another GPU.
-    static func preCheck(dtypes: [DType]) -> (checked: Int, failed: Int) {
-        guard Qwen4ExpBatchedSparseQSA.architectureVerified,
-            Device.defaultDevice().deviceType == .gpu
-        else { return (0, 0) }
-        let counts = [513, 9_217, 700, 2_049, 4_100, 1_024, 2_047, 600]
-        var checked = 0
-        var failed = 0
-        for dtype in dtypes {
-            for bindings in Qwen4ExpBatchedSparseSelect.bindingClasses {
-                let kind = Kind(dtype: String(describing: dtype), bindings: bindings)
-                checked += 1
-                if let known = verdict(kind) {
-                    if !known { failed += 1 }
-                    continue
-                }
-                let same = Qwen4ExpBatchedSparseSelect.checkRows(bindings: bindings).allSatisfy {
-                    rows in
-                    check(
-                        dtype: dtype, blocks: Array(counts.prefix(rows)),
-                        seed: 59 + UInt64(bindings * 10 + rows))
-                }
-                lock.withLock { verdicts[kind] = same }
-                if !same { failed += 1 }
-            }
-        }
-        return (checked, failed)
-    }
+	/// Load-time self-check of every binding class at `dtypes` (stage B's
+	/// row counts per class, block counts past one SIMD group's loop).
+	/// Returns (kinds checked, failed); nothing on another GPU.
+	static func preCheck(dtypes: [DType]) -> (checked: Int, failed: Int) {
+		guard Qwen4ExpBatchedSparseQSA.architectureVerified,
+			Device.defaultDevice().deviceType == .gpu
+		else { return (0, 0) }
+		let counts = [513, 9_217, 700, 2_049, 4_100, 1_024, 2_047, 600]
+		var checked = 0
+		var failed = 0
+		for dtype in dtypes {
+			for bindings in Qwen4ExpBatchedSparseSelect.bindingClasses {
+				let kind = Kind(dtype: String(describing: dtype), bindings: bindings)
+				checked += 1
+				if let known = verdict(kind) {
+					if !known { failed += 1 }
+					continue
+				}
+				let same = Qwen4ExpBatchedSparseSelect.checkRows(bindings: bindings).allSatisfy {
+					rows in
+					check(
+						dtype: dtype, blocks: Array(counts.prefix(rows)),
+						seed: 59 + UInt64(bindings * 10 + rows))
+				}
+				lock.withLock { verdicts[kind] = same }
+				if !same { failed += 1 }
+			}
+		}
+		return (checked, failed)
+	}
 }
 
 /// Selections the wide kernels served (tests).
 enum Qwen4ExpWideSelectInvocation {
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var calls = 0
-    static func record() { lock.withLock { calls += 1 } }
-    static func snapshot() -> Int { lock.withLock { calls } }
+	private static let lock = NSLock()
+	nonisolated(unsafe) private static var calls = 0
+	static func record() { lock.withLock { calls += 1 } }
+	static func snapshot() -> Int { lock.withLock { calls } }
 }

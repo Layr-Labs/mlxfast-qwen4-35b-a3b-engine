@@ -15,149 +15,149 @@ import Foundation
 import MLX
 
 package enum CBv2Qwen4SharedGateUp {
-    package typealias Bank = (weight: MLXArray, scales: MLXArray, biases: MLXArray)
+	package typealias Bank = (weight: MLXArray, scales: MLXArray, biases: MLXArray)
 
-    /// MLX's split of K for its tensor-unit quantized matmul (`quantized.cpp`,
-    /// `use_qmm_nax_splitk` and `qmm_nax_k_partitions`), 1 where it does not split.
-    package static func partitions(rows m: Int, outputs n: Int, inputs k: Int, groupSize: Int)
-        -> Int
-    {
-        let tiles32 = (n / 64) * ((m + (m <= 32 ? 31 : 63)) / (m <= 32 ? 32 : 64))
-        guard n % 64 == 0, k % 64 == 0, k % groupSize == 0, tiles32 * 2 <= 256,
-            k % (2 * max(64, groupSize)) == 0
-        else { return 1 }
-        let tiles = (n / 64) * ((m + 63) / 64)
-        var split = 1
-        while split < 4, tiles * split * 2 <= 256, k % (split * 2 * max(64, groupSize)) == 0,
-            k / (split * 2) >= 256
-        { split *= 2 }
-        return split
-    }
+	/// MLX's split of K for its tensor-unit quantized matmul (`quantized.cpp`,
+	/// `use_qmm_nax_splitk` and `qmm_nax_k_partitions`), 1 where it does not split.
+	package static func partitions(rows m: Int, outputs n: Int, inputs k: Int, groupSize: Int)
+		-> Int
+	{
+		let tiles32 = (n / 64) * ((m + (m <= 32 ? 31 : 63)) / (m <= 32 ? 32 : 64))
+		guard n % 64 == 0, k % 64 == 0, k % groupSize == 0, tiles32 * 2 <= 256,
+			k % (2 * max(64, groupSize)) == 0
+		else { return 1 }
+		let tiles = (n / 64) * ((m + 63) / 64)
+		var split = 1
+		while split < 4, tiles * split * 2 <= 256, k % (split * 2 * max(64, groupSize)) == 0,
+			k / (split * 2) >= 256
+		{ split *= 2 }
+		return split
+	}
 
-    /// `x` `[M, K]`, two 8-bit banks `[N, K / 4]`; `[M, N]`.
-    package static func launch(
-        x: MLXArray, gate: Bank, up: Bank, groupSize: Int, partitions: Int, tileRows: Int
-    ) -> MLXArray? {
-        let (m, k) = (x.dim(0), x.dim(1))
-        let n = gate.weight.dim(0)
-        precondition(n % 16 == 0 && k % (64 * partitions) == 0 && tileRows % 16 == 0)
-        return kernel(
-            [x, gate.weight, gate.scales, gate.biases, up.weight, up.scales, up.biases],
-            template: [
-                ("T", x.dtype), ("TM", tileRows / 16), ("P", partitions), ("N", n), ("K", k),
-                ("GS", groupSize),
-            ],
-            grid: (n / 16 * 32 * partitions, (m + tileRows - 1) / tileRows, 1),
-            threadGroup: (32 * partitions, 1, 1),
-            outputShapes: [[m, n]], outputDTypes: [x.dtype]).first
-    }
+	/// `x` `[M, K]`, two 8-bit banks `[N, K / 4]`; `[M, N]`.
+	package static func launch(
+		x: MLXArray, gate: Bank, up: Bank, groupSize: Int, partitions: Int, tileRows: Int
+	) -> MLXArray? {
+		let (m, k) = (x.dim(0), x.dim(1))
+		let n = gate.weight.dim(0)
+		precondition(n % 16 == 0 && k % (64 * partitions) == 0 && tileRows % 16 == 0)
+		return kernel(
+			[x, gate.weight, gate.scales, gate.biases, up.weight, up.scales, up.biases],
+			template: [
+				("T", x.dtype), ("TM", tileRows / 16), ("P", partitions), ("N", n), ("K", k),
+				("GS", groupSize),
+			],
+			grid: (n / 16 * 32 * partitions, (m + tileRows - 1) / tileRows, 1),
+			threadGroup: (32 * partitions, 1, 1),
+			outputShapes: [[m, n]], outputDTypes: [x.dtype]).first
+	}
 
-    /// Expand an 8-bit affine weight `[rows, cols / 4]` (`groupSize` 64 or 128)
-    /// into resident BF16 `[rows, cols]` with the exact per-element dequantization.
-    package static func expandBytes(
-        weight: MLXArray, scales: MLXArray, biases: MLXArray,
-        rows: Int, cols: Int, groupSize: Int
-    ) -> MLXArray? {
-        guard groupSize == 64 || groupSize == 128, cols > 0, cols % groupSize == 0,
-            rows > 0, weight.dtype == .uint32, scales.dtype == .bfloat16,
-            biases.dtype == .bfloat16
-        else { return nil }
-        let gShift: Int = groupSize == 128 ? 5 : 4
-        let words: Int = rows * (cols / 4)
-        let gridX: Int = ((words + 255) / 256) * 256
-        return expandKernel(
-            [weight, scales, biases],
-            template: [("T", DType.bfloat16), ("GSHIFT", gShift), ("WORDS", words)],
-            grid: (gridX, 1, 1), threadGroup: (256, 1, 1),
-            outputShapes: [[rows, cols]], outputDTypes: [.bfloat16]
-        ).first
-    }
+	/// Expand an 8-bit affine weight `[rows, cols / 4]` (`groupSize` 64 or 128)
+	/// into resident BF16 `[rows, cols]` with the exact per-element dequantization.
+	package static func expandBytes(
+		weight: MLXArray, scales: MLXArray, biases: MLXArray,
+		rows: Int, cols: Int, groupSize: Int
+	) -> MLXArray? {
+		guard groupSize == 64 || groupSize == 128, cols > 0, cols % groupSize == 0,
+			rows > 0, weight.dtype == .uint32, scales.dtype == .bfloat16,
+			biases.dtype == .bfloat16
+		else { return nil }
+		let gShift: Int = groupSize == 128 ? 5 : 4
+		let words: Int = rows * (cols / 4)
+		let gridX: Int = ((words + 255) / 256) * 256
+		return expandKernel(
+			[weight, scales, biases],
+			template: [("T", DType.bfloat16), ("GSHIFT", gShift), ("WORDS", words)],
+			grid: (gridX, 1, 1), threadGroup: (256, 1, 1),
+			outputShapes: [[rows, cols]], outputDTypes: [.bfloat16]
+		).first
+	}
 
-    /// Resident BF16 `silu(gate(x)) * up(x)`: `x` `[M, K]`, `gateBF16`/`upBF16`
-    /// `[N, K]` -> `[M, N]`. ~64 live 32-bit GPRs (`TM=2`), 12 KiB TGP, 1 barrier.
-    package static func launchBF16(
-        x: MLXArray, gateBF16: MLXArray, upBF16: MLXArray, partitions: Int, tileRows: Int
-    ) -> MLXArray? {
-        let m: Int = x.dim(0)
-        let k: Int = x.dim(1)
-        let n: Int = gateBF16.dim(0)
-        guard n > 0, n % 16 == 0, k > 0, k % (64 * partitions) == 0,
-            tileRows > 0, tileRows % 16 == 0
-        else { return nil }
-        let tm: Int = tileRows / 16
-        let tgX: Int = (n / 16) * 32 * partitions
-        let tgY: Int = (m + tileRows - 1) / tileRows
-        return bf16Kernel(
-            [x, gateBF16, upBF16],
-            template: [
-                ("T", x.dtype), ("TM", tm), ("P", partitions), ("N", n), ("K", k),
-            ],
-            grid: (tgX, tgY, 1),
-            threadGroup: (32 * partitions, 1, 1),
-            outputShapes: [[m, n]], outputDTypes: [x.dtype]
-        ).first
-    }
+	/// Resident BF16 `silu(gate(x)) * up(x)`: `x` `[M, K]`, `gateBF16`/`upBF16`
+	/// `[N, K]` -> `[M, N]`. ~64 live 32-bit GPRs (`TM=2`), 12 KiB TGP, 1 barrier.
+	package static func launchBF16(
+		x: MLXArray, gateBF16: MLXArray, upBF16: MLXArray, partitions: Int, tileRows: Int
+	) -> MLXArray? {
+		let m: Int = x.dim(0)
+		let k: Int = x.dim(1)
+		let n: Int = gateBF16.dim(0)
+		guard n > 0, n % 16 == 0, k > 0, k % (64 * partitions) == 0,
+			tileRows > 0, tileRows % 16 == 0
+		else { return nil }
+		let tm: Int = tileRows / 16
+		let tgX: Int = (n / 16) * 32 * partitions
+		let tgY: Int = (m + tileRows - 1) / tileRows
+		return bf16Kernel(
+			[x, gateBF16, upBF16],
+			template: [
+				("T", x.dtype), ("TM", tm), ("P", partitions), ("N", n), ("K", k),
+			],
+			grid: (tgX, tgY, 1),
+			threadGroup: (32 * partitions, 1, 1),
+			outputShapes: [[m, n]], outputDTypes: [x.dtype]
+		).first
+	}
 
-    /// Resident BF16 `silu(gate(x)) * up(x)` fused with `shared_expert_gate(x)`
-    /// (`[M, 2048] x [1, 2048]^T`, 32 split-K partitions of 64) in one launch.
-    /// Gate/up branch: ~64 GPRs; sgate branch: ~22 GPRs; 12 KiB shared TGP, 1 barrier.
-    package static func launchBF16WithSGate(
-        x: MLXArray, gateBF16: MLXArray, upBF16: MLXArray, sgateBF16: MLXArray,
-        partitions: Int, tileRows: Int
-    ) -> (act: MLXArray, gate: MLXArray)? {
-        let m: Int = x.dim(0)
-        let k: Int = x.dim(1)
-        let n: Int = gateBF16.dim(0)
-        guard n > 0, n % 16 == 0, k == 2048, partitions == 4,
-            tileRows > 0, tileRows % 16 == 0, sgateBF16.shape == [1, k]
-        else { return nil }
-        let tm: Int = tileRows / 16
-        let sgateGroupsPerRowTile: Int = 2 * tm
-        let totalGroupsX: Int = (n / 16) + sgateGroupsPerRowTile
-        let tgX: Int = totalGroupsX * 32 * partitions
-        let tgY: Int = (m + tileRows - 1) / tileRows
-        let outs: [MLXArray] = bf16WithSGateKernel(
-            [x, gateBF16, upBF16, sgateBF16],
-            template: [
-                ("T", x.dtype), ("TM", tm), ("P", partitions), ("N", n), ("K", k),
-            ],
-            grid: (tgX, tgY, 1),
-            threadGroup: (32 * partitions, 1, 1),
-            outputShapes: [[m, n], [m, 1]], outputDTypes: [x.dtype, x.dtype]
-        )
-        guard outs.count == 2 else { return nil }
-        return (outs[0], outs[1])
-    }
+	/// Resident BF16 `silu(gate(x)) * up(x)` fused with `shared_expert_gate(x)`
+	/// (`[M, 2048] x [1, 2048]^T`, 32 split-K partitions of 64) in one launch.
+	/// Gate/up branch: ~64 GPRs; sgate branch: ~22 GPRs; 12 KiB shared TGP, 1 barrier.
+	package static func launchBF16WithSGate(
+		x: MLXArray, gateBF16: MLXArray, upBF16: MLXArray, sgateBF16: MLXArray,
+		partitions: Int, tileRows: Int
+	) -> (act: MLXArray, gate: MLXArray)? {
+		let m: Int = x.dim(0)
+		let k: Int = x.dim(1)
+		let n: Int = gateBF16.dim(0)
+		guard n > 0, n % 16 == 0, k == 2048, partitions == 4,
+			tileRows > 0, tileRows % 16 == 0, sgateBF16.shape == [1, k]
+		else { return nil }
+		let tm: Int = tileRows / 16
+		let sgateGroupsPerRowTile: Int = 2 * tm
+		let totalGroupsX: Int = (n / 16) + sgateGroupsPerRowTile
+		let tgX: Int = totalGroupsX * 32 * partitions
+		let tgY: Int = (m + tileRows - 1) / tileRows
+		let outs: [MLXArray] = bf16WithSGateKernel(
+			[x, gateBF16, upBF16, sgateBF16],
+			template: [
+				("T", x.dtype), ("TM", tm), ("P", partitions), ("N", n), ("K", k),
+			],
+			grid: (tgX, tgY, 1),
+			threadGroup: (32 * partitions, 1, 1),
+			outputShapes: [[m, n], [m, 1]], outputDTypes: [x.dtype, x.dtype]
+		)
+		guard outs.count == 2 else { return nil }
+		return (outs[0], outs[1])
+	}
 
-    /// Resident BF16 shared-expert down projection `[M, K] x [N, K]^T` -> `[M, N]`
-    /// (unsplit `P = 1` NAX). ~58 live 32-bit GPRs, 0 B TGP, 0 barriers.
-    package static func launchBF16Down(x: MLXArray, downBF16: MLXArray) -> MLXArray? {
-        let m: Int = x.dim(0)
-        let k: Int = x.dim(1)
-        let n: Int = downBF16.dim(0)
-        let sm: Int = 32
-        let sn: Int = 32
-        let sg: Int = 2
-        let bm: Int = sm * sg
-        guard m > 0, m % bm == 0, n > 0, n % sn == 0, k > 0, k % 16 == 0 else { return nil }
-        let tgX: Int = 32 * sg * (n / sn)
-        let tgY: Int = m / bm
-        return bf16DownKernel(
-            [x, downBF16],
-            template: [
-                ("T", x.dtype), ("K", k), ("N", n), ("SM", sm), ("SN", sn), ("SG", sg),
-            ],
-            grid: (tgX, tgY, 1),
-            threadGroup: (32 * sg, 1, 1),
-            outputShapes: [[m, n]], outputDTypes: [x.dtype]
-        ).first
-    }
+	/// Resident BF16 shared-expert down projection `[M, K] x [N, K]^T` -> `[M, N]`
+	/// (unsplit `P = 1` NAX). ~58 live 32-bit GPRs, 0 B TGP, 0 barriers.
+	package static func launchBF16Down(x: MLXArray, downBF16: MLXArray) -> MLXArray? {
+		let m: Int = x.dim(0)
+		let k: Int = x.dim(1)
+		let n: Int = downBF16.dim(0)
+		let sm: Int = 32
+		let sn: Int = 32
+		let sg: Int = 2
+		let bm: Int = sm * sg
+		guard m > 0, m % bm == 0, n > 0, n % sn == 0, k > 0, k % 16 == 0 else { return nil }
+		let tgX: Int = 32 * sg * (n / sn)
+		let tgY: Int = m / bm
+		return bf16DownKernel(
+			[x, downBF16],
+			template: [
+				("T", x.dtype), ("K", k), ("N", n), ("SM", sm), ("SN", sn), ("SG", sg),
+			],
+			grid: (tgX, tgY, 1),
+			threadGroup: (32 * sg, 1, 1),
+			outputShapes: [[m, n]], outputDTypes: [x.dtype]
+		).first
+	}
 
-    private static let expandKernel = MLXFast.metalKernel(
-        name: "qwen4_shared_expand_bytes",
-        inputNames: ["w", "s", "b"],
-        outputNames: ["d"],
-        source: """
+	private static let expandKernel = MLXFast.metalKernel(
+		name: "qwen4_shared_expand_bytes",
+		inputNames: ["w", "s", "b"],
+		outputNames: ["d"],
+		source: """
 const uint i = thread_position_in_grid.x;
 if (i >= uint(WORDS)) return;
 const uint gi = i >> GSHIFT;
@@ -168,43 +168,43 @@ for (int j = 0; j < 4; ++j) {
   d[4u * i + uint(j)] = T(scale * float(bytes[j]) + bias);
 }
 """,
-        header: "using namespace metal;\n",
-        ensureRowContiguous: true)
+		header: "using namespace metal;\n",
+		ensureRowContiguous: true)
 
-    private static let bf16Kernel = MLXFast.metalKernel(
-        name: "qwen4_shared_gate_up_bf16",
-        inputNames: ["x", "gw", "uw"],
-        outputNames: ["y"],
-        source: bf16Source,
-        header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header + "\n",
-        ensureRowContiguous: true)
+	private static let bf16Kernel = MLXFast.metalKernel(
+		name: "qwen4_shared_gate_up_bf16",
+		inputNames: ["x", "gw", "uw"],
+		outputNames: ["y"],
+		source: bf16Source,
+		header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header + "\n",
+		ensureRowContiguous: true)
 
-    private static let bf16WithSGateKernel = MLXFast.metalKernel(
-        name: "qwen4_shared_gate_up_sgate_bf16",
-        inputNames: ["x", "gw", "uw", "sgw"],
-        outputNames: ["y", "sgate"],
-        source: bf16WithSGateSource,
-        header: MiMoV26NAXMetalSources.mlxHeader
-            + "\n#include <metal_simdgroup_matrix>\n" + header + "\n",
-        ensureRowContiguous: true)
+	private static let bf16WithSGateKernel = MLXFast.metalKernel(
+		name: "qwen4_shared_gate_up_sgate_bf16",
+		inputNames: ["x", "gw", "uw", "sgw"],
+		outputNames: ["y", "sgate"],
+		source: bf16WithSGateSource,
+		header: MiMoV26NAXMetalSources.mlxHeader
+			+ "\n#include <metal_simdgroup_matrix>\n" + header + "\n",
+		ensureRowContiguous: true)
 
-    private static let bf16DownKernel = MLXFast.metalKernel(
-        name: "qwen4_shared_down_bf16",
-        inputNames: ["x", "w"],
-        outputNames: ["y"],
-        source: bf16DownSource,
-        header: MiMoV26NAXMetalSources.mlxHeader
-            + "\nusing namespace metal;\nusing namespace mlx::steel;\n",
-        ensureRowContiguous: true)
+	private static let bf16DownKernel = MLXFast.metalKernel(
+		name: "qwen4_shared_down_bf16",
+		inputNames: ["x", "w"],
+		outputNames: ["y"],
+		source: bf16DownSource,
+		header: MiMoV26NAXMetalSources.mlxHeader
+			+ "\nusing namespace metal;\nusing namespace mlx::steel;\n",
+		ensureRowContiguous: true)
 
-    private static let kernel = MLXFast.metalKernel(
-        name: "qwen4_shared_gate_up_direct",
-        inputNames: ["x", "gw", "gs", "gb", "uw", "us", "ub"],
-        outputNames: ["y"], source: source,
-        header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header + "\n",
-        ensureRowContiguous: true)
+	private static let kernel = MLXFast.metalKernel(
+		name: "qwen4_shared_gate_up_direct",
+		inputNames: ["x", "gw", "gs", "gb", "uw", "us", "ub"],
+		outputNames: ["y"], source: source,
+		header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header + "\n",
+		ensureRowContiguous: true)
 
-    private static let header = #"""
+	private static let header = #"""
 using namespace metal;
 using namespace mlx::steel;
 
@@ -217,7 +217,7 @@ struct HCDownSigmoid {
 };
 """#
 
-    private static let source = #"""
+	private static let source = #"""
 typedef typename BaseNAXFrag::template dtype_frag_t<T> frag_t;
 const int M = int(x_shape[0]);
 const int col = int(threadgroup_position_in_grid.x) * 16;
@@ -352,7 +352,7 @@ if (part == 0) {
 }
 """#
 
-    private static let bf16Source = #"""
+	private static let bf16Source = #"""
 typedef typename BaseNAXFrag::template dtype_frag_t<T> frag_t;
 const int M = int(x_shape[0]);
 const int col = int(threadgroup_position_in_grid.x) * 16;
@@ -459,7 +459,7 @@ if (part == 0) {
 }
 """#
 
-    private static let bf16WithSGateSource = #"""
+	private static let bf16WithSGateSource = #"""
 constexpr int E = TM * 2 * 8;
 constexpr int PARK_MAIN = (P > 1 ? (P - 1) * 32 * E : 1);
 constexpr int PARK_LEN = (PARK_MAIN > 256 ? PARK_MAIN : 256);
@@ -628,7 +628,7 @@ if (part == 0) {
 }
 """#
 
-    private static let bf16DownSource = #"""
+	private static let bf16DownSource = #"""
 typedef typename BaseNAXFrag::template dtype_frag_t<T> frag_t;
 constexpr uint BM = uint(SM * SG);
 const uint gy = threadgroup_position_in_grid.y;
