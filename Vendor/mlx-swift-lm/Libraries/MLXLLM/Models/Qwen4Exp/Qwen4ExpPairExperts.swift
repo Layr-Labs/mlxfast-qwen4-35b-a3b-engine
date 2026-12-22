@@ -1292,6 +1292,7 @@ extension Qwen4ExpPairExperts {
                         Qwen4ExpWideGroupTail.accelerate(experts, rows: rows, cut: own ?? route, tables: &accelTailTables)
                         Qwen4ExpWideGroupTail.settleSlotSum(experts, rows: rows, cut: own ?? route, tables: &slotSumTables)
                         if Qwen4ExpWideGroupTail.served(rows: rows)?.accel != nil { Qwen4ExpWideGroupFront.setTailRoute(own, rows: rows) }
+                        Qwen4ExpWideGroupFront.closeOnTiles(experts, rows: rows)
                     }
                     if Qwen4ExpWideGroupFront.served(rows: rows) != nil {
                         for l in model.layers { l.wideExperts.reset(windows: n) }

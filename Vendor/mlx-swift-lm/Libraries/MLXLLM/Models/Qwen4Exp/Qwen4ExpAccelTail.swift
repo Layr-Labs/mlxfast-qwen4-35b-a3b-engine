@@ -20,6 +20,17 @@ enum Qwen4ExpAccelTail {
 
     static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_TAIL_ACCEL")
     static let tilesFirst = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_TAIL_TILES_FIRST")
+    /// From `deb1f9f2` (akki-rock05): how many threadgroups of packets and of tiles alternate in the interleaved tail: 4 at 128 rows, 2 at 104,
+    /// 32 elsewhere and before. Only the order of dispatch changes. `DARKBLOOM_QWEN4_WIDE_TAIL_RUN`: one number for every width (32: as before).
+    private static let runOverride: Int? = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_TAIL_RUN"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let raw, let value = Int(raw), [1, 2, 4, 8, 16, 32].contains(value) else { return nil }
+        return value
+    }()
+    static func run(rows w: Int) -> Int {
+        if let runOverride { return runOverride }
+        return w == 128 ? 4 : (w == 104 ? 2 : 32)
+    }
     /// From `fe3935ed` (akki-rock05): the rows pass tests a packet slot's exponents once, instead of each of the packets' 32 strips by itself.
     /// `DARKBLOOM_QWEN4_WIDE_TAIL_SLOT_TEST=0`: the strips do.
     private static let slotTest = "#define SLOT_TEST \(Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_TAIL_SLOT_TEST") ? 1 : 0)\n"
@@ -168,7 +179,7 @@ enum Qwen4ExpAccelTail {
     private static func launch(_ kernel: MLXFast.MLXFastKernel, rows w: Int, _ tables: Tables, tilesFirst: Bool) -> Launch {
         let s = 8 * w, threads = interleave ? 128 : 64
         return kernel.prepare(
-            template: [("VEC", tables.columnsPerLane), ("TILES_FIRST", tilesFirst ? 1 : 0)],
+            template: [("VEC", tables.columnsPerLane), ("TILES_FIRST", tilesFirst ? 1 : 0), ("RUN", run(rows: w))],
             grid: (threads * 4 * (s + 768), 1, 1), threadGroup: (threads, 1, 1),
             outputShapes: [[s, 2048]], outputDTypes: [.bfloat16])
     }
@@ -476,20 +487,20 @@ enum Qwen4ExpAccelTail {
         const uint idx = threadgroup_position_in_grid.x;
         if (idx >= P + items) return;
         // idx is in dispatch order. at indexes the original packet-then-tile list.
-        const uint blocks = min(P / 32u, items / 32u);
-        const uint i = idx / 64u, j = idx % 64u;
+        const uint blocks = min(P / uint(RUN), items / uint(RUN));
+        const uint i = idx / (2u * uint(RUN)), j = idx % (2u * uint(RUN));
         uint at;
         if (TILES_FIRST != 0) {
           // Tile blocks first, then packet blocks, alternating; remaining tiles, then remaining packets.
           if (i < blocks) {
-            at = j < 32u ? P + i * 32u + j : i * 32u + (j - 32u);
+            at = j < uint(RUN) ? P + i * uint(RUN) + j : i * uint(RUN) + (j - uint(RUN));
           } else {
-            const uint rest = idx - 64u * blocks, remTiles = items - 32u * blocks;
-            at = rest < remTiles ? P + 32u * blocks + rest : 32u * blocks + (rest - remTiles);
+            const uint rest = idx - 2u * uint(RUN) * blocks, remTiles = items - uint(RUN) * blocks;
+            at = rest < remTiles ? P + uint(RUN) * blocks + rest : uint(RUN) * blocks + (rest - remTiles);
           }
         } else {
-          at = i < blocks ? (j < 32u ? i * 32u + j : P + i * 32u + j - 32u)
-            : (idx < P + blocks * 32u ? idx - blocks * 32u : idx);
+          at = i < blocks ? (j < uint(RUN) ? i * uint(RUN) + j : P + i * uint(RUN) + j - uint(RUN))
+            : (idx < P + blocks * uint(RUN) ? idx - blocks * uint(RUN) : idx);
         }
         const bool is_pkt = at < P;
         const uint tat = at - P;
