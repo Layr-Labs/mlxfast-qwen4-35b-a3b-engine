@@ -49,6 +49,9 @@ enum Qwen4ExpAccelQ8 {
     /// `redo` with the octet sums from `rows` and a shorter form of its products; `DARKBLOOM_QWEN4_WIDE_Q8_BRIEF_REDO=0`: as before.
     static let brief = !["0", "false", "off", "no"].contains(
         (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_Q8_BRIEF_REDO"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    /// `DARKBLOOM_QWEN4_LIST_REDO_2048=0`: the K=2048 single-product redo stays on `briefKernel`.
+    static let listRedo2048 = !["0", "false", "off", "no"].contains(
+        (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_LIST_REDO_2048"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
 
     /// One projection's immutable tables, made once at load.
     struct Table {
@@ -422,6 +425,14 @@ enum Qwen4ExpAccelQ8 {
                     if single && !(ts.map { singleTileChecked[$0] == true } ?? checkedSixteen) { continue }
                     guard let direct = makePlan(w: w, k: k, n: n, tile: ts, direct: true, single: single) else { continue }
                     let prior = winner
+                    // At the 104-row GDN input (2048 x 12352) the 64x32x2 single tile only has to be no
+                    // slower than the 16x32 tile: the 0.97 race measured 0.975..0.986 there and kept
+                    // 16x32, while forcing the tile was 0.8 ms faster on both 24+104-row prompts.
+                    // DARKBLOOM_QWEN4_WIDE_Q8_SINGLE_EVEN=0 keeps the 0.97 cutoff everywhere.
+                    let singleEven = !["0", "false", "off", "no"].contains(
+                        (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_Q8_SINGLE_EVEN"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+                    let even64 = singleEven && single && ts == TileSpec(mt: 64, nt: 32, sg: 2) && w == 104 && k == 2048 && n == 12_352 && prior.single && prior.label == "single 16x32x1"
+                    let margin = even64 ? 1.0 : 0.97
                     let faster = (try? withError { fault -> Bool in
                         guard try direct.placesAgree(xs[0], first.table) else { return false }
                         func parts(_ candidate: Plan, _ i: Int, _ x: MLXArray) -> [MLXArray] {
@@ -446,7 +457,7 @@ enum Qwen4ExpAccelQ8 {
                         }
                         return try Qwen4ExpKernelChoice.preferAlternative(
                             "wide Q8 direct \(w) \(k)x\(n) \(direct.label) vs \(prior.label)", outputs: 4 * plan.parts.count,
-                            timeGraphConstruction: false, trials: 16, cutoff: 0.97
+                            timeGraphConstruction: false, trials: 16, cutoff: margin
                         ) { alt, t in
                             (0 ..< 4).flatMap { j in
                                 parts(alt ? direct : prior, (4 * t + j) % all.count, xs[j % 2])
@@ -706,9 +717,11 @@ enum Qwen4ExpAccelQ8 {
                 outputShapes: [[1, p, part.count], [p, part.count / 4]], outputDTypes: [.bfloat16, .uint8])
         }
         func redo(_ part: Cut) -> Launch {
-            if k == 4096 {
-                // Four outputs at once, four SIMD groups, 512 outputs a threadgroup, of which some 70 are open. On recorded inputs with the
-                // rows pass and the product 163 us at 128 rows and 149 at 104; the fragments take 198 and 167, `briefKernel` 260 and 230.
+            if k == 4096 || (k == 2048 && single && listRedo2048) {
+                // Four outputs at once, four SIMD groups, 512 outputs a threadgroup. At K=4096 some 70 of the span's outputs are open; on
+                // recorded inputs with the rows pass and the product 163 us at 128 rows and 149 at 104; the fragments take 198 and 167,
+                // `briefKernel` 260 and 230. At K=2048 (single-product plans only) the row is half as long (P=8, row[256]) and the list
+                // redo is offered beside `briefKernel` through the existing single-form race.
                 let groups = 4, columns = 512
                 return listKernel.prepare(
                     template: [("K", k), ("N", part.count), ("W", w), ("LOW", part.low), ("SKIP", part.skip), ("GAP", part.gap),

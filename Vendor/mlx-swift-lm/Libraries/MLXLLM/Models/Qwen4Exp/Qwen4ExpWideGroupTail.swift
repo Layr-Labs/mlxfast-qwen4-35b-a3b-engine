@@ -445,7 +445,8 @@ enum Qwen4ExpWideGroupTail {
         // wait for routed output. Compare the whole tail on the selected shape.
         let allowFolded = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_FOLDED_FINISH")
         for folded in allowFolded ? [false, true] : [false] {
-            if let incumbent = best, incumbent.sharedProj != nil, rows >= 64, rows % 8 == 0,
+            if let incumbent = best, incumbent.sharedProj != nil,
+                (rows == 24 || rows >= 64), rows % 8 == 0,
                 Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_SHARED_REDUCE")
             {
                 let name = folded ? "folded finish" : "shared reduction"
@@ -548,9 +549,11 @@ enum Qwen4ExpWideGroupTail {
                 notes.append("paired routed rows selected")
             }
         }
-        if (rows == 104 || rows == 128), let current = best, let pair = current.pairs,
+        if (rows == 24 || rows == 104 || rows == 128),
+            let current = best, let pair = current.pairs,
             pair.bank.canShift, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_FRACTION"),
-            let alt = splitLaunches(rows: rows, form: 1, r: 2, s: 4, nr: 32,
+            let alt = splitLaunches(rows: rows, form: 1, r: 2, s: 4,
+                nr: rows == 24 ? 16 : 32,
                 packetBand: true, rowPairs: true, fraction: true)
         {
             var trial = current
@@ -668,8 +671,38 @@ enum Qwen4ExpWideGroupTail {
                 }
                 try fault.check()
                 let shape = Qwen4ExpAccelFront.tailCut
-                note = "cut \(shape.least)/\(shape.split), bit-exact on \(all.count) layers, \(won ? "selected" : "slower")"
-                return won ? candidate : nil
+                var chosen = candidate
+                var orderNote = ""
+                if won, Qwen4ExpAccelTail.tilesFirst,
+                    let planTF = Qwen4ExpAccelTail.makePlan(rows: rows, tables: tables, tilesFirst: true)
+                {
+                    var candidateTF = chosen
+                    candidateTF.accel = planTF
+                    var exactTF = true
+                    for idx in [0, cases.count - 1] {
+                        let (a, r) = cases[idx]
+                        guard let want = run(chosen, a, packets: r.all, routed: r),
+                            let got = run(candidateTF, a, packets: r.all, routed: r),
+                            try Qwen4ExpExpertFront.matches([want], [got])
+                        else { exactTF = false; break }
+                    }
+                    try fault.check()
+                    if exactTF {
+                        let tfWon = try Qwen4ExpKernelChoice.preferAlternative(
+                            "routed down tiles-first \(rows)", outputs: 1, timeGraphConstruction: false, trials: 16, cutoff: 0.992
+                        ) { alt, i in
+                            let (a, r) = cases[i % cases.count]
+                            return run(alt ? candidateTF : chosen, a, packets: r.all, routed: r).map { [$0] } ?? []
+                        }
+                        try fault.check()
+                        if tfWon {
+                            chosen = candidateTF
+                            orderNote = ", tiles-first selected"
+                        }
+                    }
+                }
+                note = "cut \(shape.least)/\(shape.split), bit-exact on \(all.count) layers, \(won ? "selected" : "slower")\(orderNote)"
+                return won ? chosen : nil
             }
         } catch {
             note = "error: \(String(describing: error).prefix(300))"
