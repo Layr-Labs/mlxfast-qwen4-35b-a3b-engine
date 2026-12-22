@@ -356,45 +356,45 @@ enum Qwen4ExpPrefillDense {
     private static let expandBytes = MLXFast.metalKernel(
         name: "qwen4_prompt_decode_bytes", inputNames: ["w", "s", "b"], outputNames: ["d"],
         source: """
-            const uint i = thread_position_in_grid.x;
-            const float scale = float(s[i >> 4]), bias = float(b[i >> 4]);
-            const uchar4 bytes = as_type<uchar4>(w[i]);
-            for (int j = 0; j < 4; ++j) d[4u * i + j] = T(scale * float(bytes[j]) + bias);
-            """, header: "using namespace metal;\n", ensureRowContiguous: true)
+const uint i = thread_position_in_grid.x;
+const float scale = float(s[i >> 4]), bias = float(b[i >> 4]);
+const uchar4 bytes = as_type<uchar4>(w[i]);
+for (int j = 0; j < 4; ++j) d[4u * i + j] = T(scale * float(bytes[j]) + bias);
+""", header: "using namespace metal;\n", ensureRowContiguous: true)
 
     private static let directSource = """
-            using Frag=typename BaseNAXFrag::template dtype_frag_t<T>;
-            constexpr int BM=SM*SG;
-            const uint gy=threadgroup_position_in_grid.y, gx=threadgroup_position_in_grid.x;
-            const uint m0 = gy * BM + simdgroup_index_in_threadgroup * SM;
-            const uint n0 = gx * SN;
-            const short2 co = BaseNAXFrag::get_coord();
-            NAXTile<float, SM / 16, SN / 16> tile;
-            tile.clear();
-            #pragma clang loop unroll_count(4)
-            for (uint off=0; off<uint(K); off+=16u) {
-              Frag a[SM/16];
-              _Pragma("clang loop unroll(full)") for(int i=0;i<SM/16;i++) {
-                _Pragma("clang loop unroll(full)") for(int v=0;v<2;v++){
-                  const uint base=(m0 + i*16u+uint(co.y)+v*8u)*K+off+uint(co.x);
-                  const vec<T,4> av=*(const device vec<T,4>*)(x+base);
-                  for(int t=0;t<4;t++)a[i][4*v+t]=av[t];
-                }
-              }
-              _Pragma("clang loop unroll(full)") for(int j=0;j<SN/16;j+=2) {
-                Frag b[2];
-                _Pragma("clang loop unroll(full)") for(int l=0;l<2;l++)
-                _Pragma("clang loop unroll(full)") for(int v=0;v<2;v++){
-                  const uint base=(n0 + (j+l)*16u+uint(co.y)+v*8u)*K+off+uint(co.x);
-                  const vec<T,4> bv=*(const device vec<T,4>*)(w+base);
-                  for(int t=0;t<4;t++)b[l][4*v+t]=bv[t];
-                }
-                _Pragma("clang loop unroll(full)") for(int i=0;i<SM/16;i++)
-                  BaseNAXFrag::mma(tile.frag_at(i,j),tile.frag_at(i,j+1),a[i], metal::bool_constant<false>{},b[0],b[1],metal::bool_constant<true>{});
-              }
-            }
-            tile.store(y+m0*N+n0,N);
-            """
+using Frag=typename BaseNAXFrag::template dtype_frag_t<T>;
+constexpr int BM=SM*SG;
+const uint gy=threadgroup_position_in_grid.y, gx=threadgroup_position_in_grid.x;
+const uint m0 = gy * BM + simdgroup_index_in_threadgroup * SM;
+const uint n0 = gx * SN;
+const short2 co = BaseNAXFrag::get_coord();
+NAXTile<float, SM / 16, SN / 16> tile;
+tile.clear();
+#pragma clang loop unroll_count(4)
+for (uint off=0; off<uint(K); off+=16u) {
+  Frag a[SM/16];
+  _Pragma("clang loop unroll(full)") for(int i=0;i<SM/16;i++) {
+    _Pragma("clang loop unroll(full)") for(int v=0;v<2;v++){
+      const uint base=(m0 + i*16u+uint(co.y)+v*8u)*K+off+uint(co.x);
+      const vec<T,4> av=*(const device vec<T,4>*)(x+base);
+      for(int t=0;t<4;t++)a[i][4*v+t]=av[t];
+    }
+  }
+  _Pragma("clang loop unroll(full)") for(int j=0;j<SN/16;j+=2) {
+    Frag b[2];
+    _Pragma("clang loop unroll(full)") for(int l=0;l<2;l++)
+    _Pragma("clang loop unroll(full)") for(int v=0;v<2;v++){
+      const uint base=(n0 + (j+l)*16u+uint(co.y)+v*8u)*K+off+uint(co.x);
+      const vec<T,4> bv=*(const device vec<T,4>*)(w+base);
+      for(int t=0;t<4;t++)b[l][4*v+t]=bv[t];
+    }
+    _Pragma("clang loop unroll(full)") for(int i=0;i<SM/16;i++)
+      BaseNAXFrag::mma(tile.frag_at(i,j),tile.frag_at(i,j+1),a[i], metal::bool_constant<false>{},b[0],b[1],metal::bool_constant<true>{});
+  }
+}
+tile.store(y+m0*N+n0,N);
+"""
 
     private static let direct = MLXFast.metalKernel(
         name: "qwen4_prompt_dense_direct", inputNames: ["x", "w"], outputNames: ["y"],
@@ -422,17 +422,17 @@ enum Qwen4ExpPrefillDense {
     private static let directBanded = MLXFast.metalKernel(
         name: "qwen4_prompt_dense_qsa_banded", inputNames: ["x", "w"], outputNames: ["y"],
         source: directSource.replacingOccurrences(of: bandAnchor, with: """
-            uint gx=threadgroup_position_in_grid.x, gy=threadgroup_position_in_grid.y;
-            if constexpr (BAND > 0) {
-              const uint nx=threadgroups_per_grid.x, ny=threadgroups_per_grid.y;
-              const uint idx=gy*nx+gx;
-              const uint first=idx/(uint(BAND)*ny)*uint(BAND);
-              const uint width=min(uint(BAND), nx-first);
-              const uint rem=idx-first*ny;
-              gx=first+rem%width;
-              gy=rem/width;
-            }
-            """),
+uint gx=threadgroup_position_in_grid.x, gy=threadgroup_position_in_grid.y;
+if constexpr (BAND > 0) {
+  const uint nx=threadgroups_per_grid.x, ny=threadgroups_per_grid.y;
+  const uint idx=gy*nx+gx;
+  const uint first=idx/(uint(BAND)*ny)*uint(BAND);
+  const uint width=min(uint(BAND), nx-first);
+  const uint rem=idx-first*ny;
+  gx=first+rem%width;
+  gy=rem/width;
+}
+"""),
         header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n",
         ensureRowContiguous: true)
 
@@ -595,47 +595,47 @@ enum Qwen4ExpPrefillDense {
     }
 
     private static let directPanelSource = """
-            using Frag=typename BaseNAXFrag::template dtype_frag_t<T>;
-            constexpr int BM=SM*SG;
-            uint gx=threadgroup_position_in_grid.x, gy=threadgroup_position_in_grid.y;
-            if constexpr (BAND > 0) {
-              const uint nx=threadgroups_per_grid.x, ny=threadgroups_per_grid.y;
-              const uint idx=gy*nx+gx;
-              const uint first=idx/(uint(BAND)*ny)*uint(BAND);
-              const uint width=min(uint(BAND), nx-first);
-              const uint rem=idx-first*ny;
-              gx=first+rem%width;
-              gy=rem/width;
-            }
-            const uint m0 = gy * BM + simdgroup_index_in_threadgroup * SM;
-            const uint n0 = gx * SN;
-            const short2 co = BaseNAXFrag::get_coord();
-            NAXTile<float, SM / 16, SN / 16> tile;
-            tile.clear();
-            #pragma clang loop unroll_count(16)
-            for (uint off=0; off<uint(K); off+=16u) {
-              Frag a[SM/16];
-              _Pragma("clang loop unroll(full)") for(int i=0;i<SM/16;i++) {
-                _Pragma("clang loop unroll(full)") for(int v=0;v<2;v++){
-                  const uint base=(m0 + i*16u+uint(co.y)+v*8u)*K+off+uint(co.x);
-                  const vec<T,4> av=*(const device vec<T,4>*)(x+base);
-                  for(int t=0;t<4;t++)a[i][4*v+t]=av[t];
-                }
-              }
-              _Pragma("clang loop unroll(full)") for(int j=0;j<SN/16;j+=2) {
-                Frag b[2];
-                const uint lane = thread_index_in_simdgroup;
-                _Pragma("clang loop unroll(full)") for (int l=0; l<2; ++l) {
-                  const uint base=(n0+(j+l)*16u)*K+off*16u+lane*8u;
-                  const vec<T,8> bv=*(const device vec<T,8>*)(w+base);
-                  for (int t=0; t<8; ++t) b[l][t]=bv[t];
-                }
-                _Pragma("clang loop unroll(full)") for(int i=0;i<SM/16;i++)
-                  BaseNAXFrag::mma(tile.frag_at(i,j),tile.frag_at(i,j+1),a[i], metal::bool_constant<false>{},b[0],b[1],metal::bool_constant<true>{});
-              }
-            }
-            tile.store(y+m0*N+n0,N);
-            """
+using Frag=typename BaseNAXFrag::template dtype_frag_t<T>;
+constexpr int BM=SM*SG;
+uint gx=threadgroup_position_in_grid.x, gy=threadgroup_position_in_grid.y;
+if constexpr (BAND > 0) {
+  const uint nx=threadgroups_per_grid.x, ny=threadgroups_per_grid.y;
+  const uint idx=gy*nx+gx;
+  const uint first=idx/(uint(BAND)*ny)*uint(BAND);
+  const uint width=min(uint(BAND), nx-first);
+  const uint rem=idx-first*ny;
+  gx=first+rem%width;
+  gy=rem/width;
+}
+const uint m0 = gy * BM + simdgroup_index_in_threadgroup * SM;
+const uint n0 = gx * SN;
+const short2 co = BaseNAXFrag::get_coord();
+NAXTile<float, SM / 16, SN / 16> tile;
+tile.clear();
+#pragma clang loop unroll_count(16)
+for (uint off=0; off<uint(K); off+=16u) {
+  Frag a[SM/16];
+  _Pragma("clang loop unroll(full)") for(int i=0;i<SM/16;i++) {
+    _Pragma("clang loop unroll(full)") for(int v=0;v<2;v++){
+      const uint base=(m0 + i*16u+uint(co.y)+v*8u)*K+off+uint(co.x);
+      const vec<T,4> av=*(const device vec<T,4>*)(x+base);
+      for(int t=0;t<4;t++)a[i][4*v+t]=av[t];
+    }
+  }
+  _Pragma("clang loop unroll(full)") for(int j=0;j<SN/16;j+=2) {
+    Frag b[2];
+    const uint lane = thread_index_in_simdgroup;
+    _Pragma("clang loop unroll(full)") for (int l=0; l<2; ++l) {
+      const uint base=(n0+(j+l)*16u)*K+off*16u+lane*8u;
+      const vec<T,8> bv=*(const device vec<T,8>*)(w+base);
+      for (int t=0; t<8; ++t) b[l][t]=bv[t];
+    }
+    _Pragma("clang loop unroll(full)") for(int i=0;i<SM/16;i++)
+      BaseNAXFrag::mma(tile.frag_at(i,j),tile.frag_at(i,j+1),a[i], metal::bool_constant<false>{},b[0],b[1],metal::bool_constant<true>{});
+  }
+}
+tile.store(y+m0*N+n0,N);
+"""
 
     private static let directPanel = MLXFast.metalKernel(
         name: "qwen4_prompt_dense_panel", inputNames: ["x", "w"], outputNames: ["y"],
@@ -649,19 +649,19 @@ enum Qwen4ExpPrefillDense {
     private static func phasedKernel(panel: Bool) -> MLXFast.MLXFastKernel {
         let source = (panel ? directPanelSource : directSource)
             .replacingOccurrences(of: "const uint n0 = gx * SN;", with: """
-                static_assert(SN==32 || SN==64, "whole column groups");
-                const uint col = gx * SN;
-                const uint n0 = PHASE == 0 ? (col < 8192u ? col : col+4096u)
-                    : PHASE == 1 ? col : col+8192u;
-                const bool z = n0 >= 8192u && n0 < 12288u;
-                const uint offset = (PHASE == 0 || (PHASE == 1 && z)) ? 0u : 256u*K;
-                """)
+static_assert(SN==32 || SN==64, "whole column groups");
+const uint col = gx * SN;
+const uint n0 = PHASE == 0 ? (col < 8192u ? col : col+4096u)
+    : PHASE == 1 ? col : col+8192u;
+const bool z = n0 >= 8192u && n0 < 12288u;
+const uint offset = (PHASE == 0 || (PHASE == 1 && z)) ? 0u : 256u*K;
+""")
             .replacingOccurrences(of: "(x+base)", with: "(x+offset+base)")
             .replacingOccurrences(of: "tile.store(y+m0*N+n0,N);", with: """
-                if (n0 < 8192u) tile.store(y+m0*8192u+n0,8192);
-                else if (z) tile.store(y+(PHASE==2 ? 0u : 256u*8192u)+m0*4096u+(n0-8192u),4096);
-                else tile.store(y+256u*(N-64u)+m0*64u+(n0-12288u),64);
-                """)
+if (n0 < 8192u) tile.store(y+m0*8192u+n0,8192);
+else if (z) tile.store(y+(PHASE==2 ? 0u : 256u*8192u)+m0*4096u+(n0-8192u),4096);
+else tile.store(y+256u*(N-64u)+m0*64u+(n0-12288u),64);
+""")
         return MLXFast.metalKernel(
             name: panel ? "qwen4_prefill_gdn_phase_panel" : "qwen4_prefill_gdn_phase_direct",
             inputNames: ["x", "w"], outputNames: ["y"], source: source,
@@ -791,22 +791,22 @@ enum Qwen4ExpPrefillDense {
         inputNames: ["x", "w", "scales", "biases"],
         outputNames: ["y"],
         source: """
-            threadgroup T Ws[2 * 64 * (64 + 16 / sizeof(T))];
-            uint3 tid = threadgroup_position_in_grid;
-            // Cell i of the grid, counted along x: bands of `width` columns,
-            // row-major inside a band. The last band may be narrower.
-            const uint gx = threadgroups_per_grid.x;
-            const uint gy = threadgroups_per_grid.y;
-            const uint i = tid.y * gx + tid.x;
-            const uint first = i / (uint(BAND) * gy) * uint(BAND);
-            const uint width = min(uint(BAND), gx - first);
-            const uint j = i - first * gy;
-            tid.x = first + j % width;
-            tid.y = j / width;
-            qmm_t_nax_staged_impl<T, 64, 8, T, 64, 64, 64, 16>(
-                w, scales, biases, x, y, Ws, K, N, int(x_shape[0]), K,
-                tid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
-            """,
+threadgroup T Ws[2 * 64 * (64 + 16 / sizeof(T))];
+uint3 tid = threadgroup_position_in_grid;
+// Cell i of the grid, counted along x: bands of `width` columns,
+// row-major inside a band. The last band may be narrower.
+const uint gx = threadgroups_per_grid.x;
+const uint gy = threadgroups_per_grid.y;
+const uint i = tid.y * gx + tid.x;
+const uint first = i / (uint(BAND) * gy) * uint(BAND);
+const uint width = min(uint(BAND), gx - first);
+const uint j = i - first * gy;
+tid.x = first + j % width;
+tid.y = j / width;
+qmm_t_nax_staged_impl<T, 64, 8, T, 64, 64, 64, 16>(
+    w, scales, biases, x, y, Ws, K, N, int(x_shape[0]), K,
+    tid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+""",
         header: MiMoV26NAXMetalSources.mlxHeader
             + "\nusing namespace metal;\nusing namespace mlx::steel;\n"
             + Qwen4ExpGDNHalfOut.staged + "\n",
@@ -819,76 +819,76 @@ enum Qwen4ExpPrefillDense {
         inputNames: ["x", "w", "scales", "biases"],
         outputNames: ["y"],
         source: #"""
-            static_assert(sizeof(T) == 2 && (K % 64) == 0 && (N % 64) == 0, "W8 dense 64x64");
-            constexpr int tile = 64 * 64;
-            threadgroup T Ws[(DB ? 2 : 1) * tile];
-            uint3 tid = threadgroup_position_in_grid;
-            const uint gx = threadgroups_per_grid.x;
-            const uint gy = threadgroups_per_grid.y;
-            const uint i = tid.y * gx + tid.x;
-            const uint first = i / (uint(BAND) * gy) * uint(BAND);
-            const uint width = min(uint(BAND), gx - first);
-            const uint j = i - first * gy;
-            tid.x = first + j % width;
-            tid.y = j / width;
-            const uint t = thread_index_in_threadgroup;
-            const uint sg = simdgroup_index_in_threadgroup;
-            const short2 fc = hcn_frag_coord(ushort(thread_index_in_simdgroup));
-            const int lane_off = hcn_bcf_lane_off(fc);
-            const int y0 = int(tid.y) * 64;
-            const int n0 = int(tid.x) * 64;
-            const int m = y0 + int(sg) * 16;
-            const int M = int(x_shape[0]);
-            const device T* xa = x + size_t(m) * size_t(K);
-            const int bi = int(t) >> 1, bj = int(t) & 1;
-            const int row = n0 + bi;
-            const int g = row * (K / 64);
-            const device uint32_t* src = w + size_t(row) * size_t(K / 4) + bj * 8;
-            const int off0 = ((bi >> 2) & 1) * 32, off1 = off0 ^ 32;
-            threadgroup T* dst = Ws + bj * 2048 + (bi >> 2) * 64 + (bi & 3) * 8;
-            HcnStage8BCF loader;
-            loader.fetch(src, float(scales[g]), float(biases[g]));
-            if (DB) loader.store(dst, off0, off1);
-            hcn_acc C[4] = {hcn_acc(0), hcn_acc(0), hcn_acc(0), hcn_acc(0)};
-            const bool full_m = (m + 16) <= M;
-            const int m_rem = M - m;
-            _Pragma("clang loop unroll(disable)")
-            for (int step = 0; step < K / 64; step++) {
-              if (!DB) loader.store(dst, off0, off1);
-              threadgroup_barrier(mem_flags::mem_threadgroup);
-              const int next = step + 1;
-              const bool more = next < K / 64;
-              if (more) loader.fetch(src + next * 16, float(scales[g + next]), float(biases[g + next]));
-              const threadgroup T* wcur = Ws + (DB ? (step & 1) * tile : 0) + lane_off;
-              _Pragma("clang loop unroll(disable)")
-              for (short s = 0; s < 4; s++) {
-                const vec<T, 8> av = full_m
-                    ? hcn_load_a<T, true>(xa + step * 64 + s * 16, K, fc, 16)
-                    : hcn_load_a<T, false>(xa + step * 64 + s * 16, K, fc, m_rem);
-                const threadgroup T* ps = wcur + s * 1024;
-                hcn_mma<T>(C[0], C[1], av, hcn_load_b_bcf<T>(ps), hcn_load_b_bcf<T>(ps + 256));
-                hcn_mma<T>(C[2], C[3], av, hcn_load_b_bcf<T>(ps + 512), hcn_load_b_bcf<T>(ps + 768));
-              }
-              if (more) {
-                if (DB) loader.store(dst + (next & 1) * tile, off0, off1);
-                else threadgroup_barrier(mem_flags::mem_threadgroup);
-              }
-            }
-            _Pragma("clang loop unroll(full)")
-            for (short q = 0; q < 4; q++) {
-              const int col = n0 + int(q) * 16 + int(fc.x);
-              _Pragma("clang loop unroll(full)")
-              for (short r = 0; r < 2; r++) {
-                const int outRow = m + int(fc.y) + int(r) * 8;
-                if (full_m || outRow < M) {
-                  vec<T, 4> out;
-                  _Pragma("clang loop unroll(full)")
-                  for (short c = 0; c < 4; c++) out[c] = static_cast<T>(C[q][r * 4 + c]);
-                  *(device vec<T, 4>*)(y + size_t(outRow) * size_t(N) + col) = out;
-                }
-              }
-            }
-            """#,
+static_assert(sizeof(T) == 2 && (K % 64) == 0 && (N % 64) == 0, "W8 dense 64x64");
+constexpr int tile = 64 * 64;
+threadgroup T Ws[(DB ? 2 : 1) * tile];
+uint3 tid = threadgroup_position_in_grid;
+const uint gx = threadgroups_per_grid.x;
+const uint gy = threadgroups_per_grid.y;
+const uint i = tid.y * gx + tid.x;
+const uint first = i / (uint(BAND) * gy) * uint(BAND);
+const uint width = min(uint(BAND), gx - first);
+const uint j = i - first * gy;
+tid.x = first + j % width;
+tid.y = j / width;
+const uint t = thread_index_in_threadgroup;
+const uint sg = simdgroup_index_in_threadgroup;
+const short2 fc = hcn_frag_coord(ushort(thread_index_in_simdgroup));
+const int lane_off = hcn_bcf_lane_off(fc);
+const int y0 = int(tid.y) * 64;
+const int n0 = int(tid.x) * 64;
+const int m = y0 + int(sg) * 16;
+const int M = int(x_shape[0]);
+const device T* xa = x + size_t(m) * size_t(K);
+const int bi = int(t) >> 1, bj = int(t) & 1;
+const int row = n0 + bi;
+const int g = row * (K / 64);
+const device uint32_t* src = w + size_t(row) * size_t(K / 4) + bj * 8;
+const int off0 = ((bi >> 2) & 1) * 32, off1 = off0 ^ 32;
+threadgroup T* dst = Ws + bj * 2048 + (bi >> 2) * 64 + (bi & 3) * 8;
+HcnStage8BCF loader;
+loader.fetch(src, float(scales[g]), float(biases[g]));
+if (DB) loader.store(dst, off0, off1);
+hcn_acc C[4] = {hcn_acc(0), hcn_acc(0), hcn_acc(0), hcn_acc(0)};
+const bool full_m = (m + 16) <= M;
+const int m_rem = M - m;
+_Pragma("clang loop unroll(disable)")
+for (int step = 0; step < K / 64; step++) {
+  if (!DB) loader.store(dst, off0, off1);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int next = step + 1;
+  const bool more = next < K / 64;
+  if (more) loader.fetch(src + next * 16, float(scales[g + next]), float(biases[g + next]));
+  const threadgroup T* wcur = Ws + (DB ? (step & 1) * tile : 0) + lane_off;
+  _Pragma("clang loop unroll(disable)")
+  for (short s = 0; s < 4; s++) {
+    const vec<T, 8> av = full_m
+        ? hcn_load_a<T, true>(xa + step * 64 + s * 16, K, fc, 16)
+        : hcn_load_a<T, false>(xa + step * 64 + s * 16, K, fc, m_rem);
+    const threadgroup T* ps = wcur + s * 1024;
+    hcn_mma<T>(C[0], C[1], av, hcn_load_b_bcf<T>(ps), hcn_load_b_bcf<T>(ps + 256));
+    hcn_mma<T>(C[2], C[3], av, hcn_load_b_bcf<T>(ps + 512), hcn_load_b_bcf<T>(ps + 768));
+  }
+  if (more) {
+    if (DB) loader.store(dst + (next & 1) * tile, off0, off1);
+    else threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+_Pragma("clang loop unroll(full)")
+for (short q = 0; q < 4; q++) {
+  const int col = n0 + int(q) * 16 + int(fc.x);
+  _Pragma("clang loop unroll(full)")
+  for (short r = 0; r < 2; r++) {
+    const int outRow = m + int(fc.y) + int(r) * 8;
+    if (full_m || outRow < M) {
+      vec<T, 4> out;
+      _Pragma("clang loop unroll(full)")
+      for (short c = 0; c < 4; c++) out[c] = static_cast<T>(C[q][r * 4 + c]);
+      *(device vec<T, 4>*)(y + size_t(outRow) * size_t(N) + col) = out;
+    }
+  }
+}
+"""#,
         header: Qwen4ExpHCPrefillNax.header + Qwen4ExpHCPrefillNax.stagedHeader,
         ensureRowContiguous: true)
 }

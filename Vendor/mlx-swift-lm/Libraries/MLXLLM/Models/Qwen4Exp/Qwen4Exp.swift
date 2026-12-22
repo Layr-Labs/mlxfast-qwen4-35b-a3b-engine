@@ -3584,7 +3584,11 @@ final class Qwen4ExpDecoderLayer: Module {
                 return mlpInput
             }
             if Qwen4ExpWideWindow.rows > 8, P.dumpDirectory == nil, Qwen4ExpStageRepeat.spec == nil,
-                let wide = Qwen4ExpWideWindow.experts(self, mlpInput)
+                // The next injection reads this branch and nothing else does: its bits may differ where that injection's do not.
+                let wide = Qwen4ExpWideWindow.experts(
+                    self, mlpInput,
+                    sink: captureRecurrentWindow && selectOutputRow == nil && !promptTail && !P.evaluatingHooksArmed
+                        && Qwen4ExpWideGroupTail.absorbs(mlpInput.dim(1)) ? .init(hyper: mlpHyper, injection: mlpInject) : nil)
             {
                 return wide
             }
@@ -7321,10 +7325,10 @@ enum Qwen4ExpCopyPrefix {
     private static let leadMarkKernel = MLXFast.metalKernel(
         name: "qwen4_pair_lead_mark", inputNames: ["x"], outputNames: ["y"],
         source: """
-            if (thread_position_in_grid.x == 0) {
-              y[0] = T(x[0]);
-            }
-            """)
+if (thread_position_in_grid.x == 0) {
+  y[0] = T(x[0]);
+}
+""")
 
     /// The mark launch for lead layer `layer`, or nothing.
     static func leadMarks(_ layer: Int) -> [MLXArray] {
@@ -8375,10 +8379,10 @@ enum Qwen4ExpStageRepeat {
     private static let emptyKernel = MLXFast.metalKernel(
         name: "qwen4_stage_empty", inputNames: ["x"], outputNames: ["y"],
         source: """
-            if (thread_position_in_grid.x == 0 && thread_position_in_grid.y == 0) {
-              y[0] = T(0);
-            }
-            """)
+if (thread_position_in_grid.x == 0 && thread_position_in_grid.y == 0) {
+  y[0] = T(0);
+}
+""")
 
     /// `x` after `count - 1` chained extra calls of `body` (or `x` itself).
     /// Each extra output's first element (times zero) feeds the next input.

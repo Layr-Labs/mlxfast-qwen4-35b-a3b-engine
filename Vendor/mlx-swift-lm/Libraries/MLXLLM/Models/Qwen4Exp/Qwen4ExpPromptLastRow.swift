@@ -432,73 +432,73 @@ enum Qwen4ExpPromptLastRow {
         name: "qwen4_prompt_last_row", inputNames: ["x", "w", "scales", "biases"],
         outputNames: ["y"],
         source: """
-            using Frag = typename BaseNAXFrag::template dtype_frag_t<T>;
-            constexpr uint Q = uint(K / PARTS), H = uint(SM * TM), W = uint(32 * TN), FM = uint(SM / 16);
-            const uint sg = simdgroup_index_in_threadgroup;
-            const uint t = sg / uint(PARTS), part = sg % uint(PARTS);
-            const uint dm = (t / uint(TN)) * uint(SM), dn = (t % uint(TN)) * 32u;
-            const uint m0 = threadgroup_position_in_grid.y * H + dm;
-            const uint n0 = threadgroup_position_in_grid.x * W + dn;
-            const short2 co = BaseNAXFrag::get_coord();
-            const uint cx = uint(co.x), cy = uint(co.y);
-            const device uchar* bytes = (const device uchar*)w;
-            NAXTile<float, SM / 16, 2> tile;
-            tile.clear();
-            const uint from = part * Q;
-            float4 s = 0.0f, b = 0.0f;
-            #pragma clang loop unroll_count(4)
-            for (uint off = from; off < from + Q; off += 16u) {
-              if (off % uint(G) == 0u) {
-                _Pragma("clang loop unroll(full)") for (uint q = 0; q < 4u; ++q) {
-                  const uint g = (n0 + (q >> 1u) * 16u + (q & 1u) * 8u + cy) * uint(K / G) + off / uint(G);
-                  s[q] = float(scales[g]);
-                  b[q] = float(biases[g]);
-                }
-              }
-              Frag right[2];
-              _Pragma("clang loop unroll(full)") for (uint q = 0; q < 4u; ++q) {
-                const uint at = (n0 + (q >> 1u) * 16u + (q & 1u) * 8u + cy) * uint(K) + off + cx;
-                const float4 code = float4(*(const device uchar4*)(bytes + at));
-                for (uint c = 0; c < 4u; ++c) right[q >> 1u][4u * (q & 1u) + c] = static_cast<T>(s[q] * code[c] + b[q]);
-              }
-              _Pragma("clang loop unroll(full)") for (uint i = 0; i < FM; ++i) {
-                Frag left;
-                _Pragma("clang loop unroll(full)") for (uint v = 0; v < 2u; ++v) {
-                  const vec<T, 4> row = *(const device vec<T, 4>*)(x + (m0 + i * 16u + cy + v * 8u) * uint(K) + off + cx);
-                  for (uint c = 0; c < 4u; ++c) left[4u * v + c] = row[c];
-                }
-                BaseNAXFrag::mma(tile.frag_at(i, 0), tile.frag_at(i, 1), left, metal::bool_constant<false>{},
-                    right[0], right[1], metal::bool_constant<true>{});
-              }
-            }
-            threadgroup float park[PARTS > 1 ? (PARTS - 1) * SM * TM * 32 * TN : 1];
-            if (PARTS > 1) {
-              if (part > 0u) {
-                _Pragma("clang loop unroll(full)") for (uint i = 0; i < FM; ++i)
-                _Pragma("clang loop unroll(full)") for (uint q = 0; q < 4u; ++q) {
-                  const uint at = ((part - 1u) * H + dm + i * 16u + cy + (q & 1u) * 8u) * W + dn + (q >> 1u) * 16u + cx;
-                  thread const auto& f = tile.frag_at(i, q >> 1u);
-                  const uint o = 4u * (q & 1u);
-                  *(threadgroup float4*)(park + at) = float4(f[o], f[o + 1u], f[o + 2u], f[o + 3u]);
-                }
-              }
-              threadgroup_barrier(mem_flags::mem_threadgroup);
-            }
-            if (part == 0u) {
-              _Pragma("clang loop unroll(full)") for (uint i = 0; i < FM; ++i)
-              _Pragma("clang loop unroll(full)") for (uint q = 0; q < 4u; ++q) {
-                const uint r = i * 16u + cy + (q & 1u) * 8u, c = (q >> 1u) * 16u + cx, o = 4u * (q & 1u);
-                thread const auto& f = tile.frag_at(i, q >> 1u);
-                float4 sum = float4(f[o], f[o + 1u], f[o + 2u], f[o + 3u]);
-                if (PARTS > 1) {
-                  sum = 0.0f + sum;
-                  _Pragma("clang loop unroll(full)") for (uint p = 0; p + 1u < uint(PARTS); ++p)
-                    sum += *(const threadgroup float4*)(park + (p * H + dm + r) * W + dn + c);
-                }
-                *(device vec<T, 4>*)(y + (m0 + r) * uint(N) + n0 + c) = vec<T, 4>(sum);
-              }
-            }
-            """,
+using Frag = typename BaseNAXFrag::template dtype_frag_t<T>;
+constexpr uint Q = uint(K / PARTS), H = uint(SM * TM), W = uint(32 * TN), FM = uint(SM / 16);
+const uint sg = simdgroup_index_in_threadgroup;
+const uint t = sg / uint(PARTS), part = sg % uint(PARTS);
+const uint dm = (t / uint(TN)) * uint(SM), dn = (t % uint(TN)) * 32u;
+const uint m0 = threadgroup_position_in_grid.y * H + dm;
+const uint n0 = threadgroup_position_in_grid.x * W + dn;
+const short2 co = BaseNAXFrag::get_coord();
+const uint cx = uint(co.x), cy = uint(co.y);
+const device uchar* bytes = (const device uchar*)w;
+NAXTile<float, SM / 16, 2> tile;
+tile.clear();
+const uint from = part * Q;
+float4 s = 0.0f, b = 0.0f;
+#pragma clang loop unroll_count(4)
+for (uint off = from; off < from + Q; off += 16u) {
+  if (off % uint(G) == 0u) {
+    _Pragma("clang loop unroll(full)") for (uint q = 0; q < 4u; ++q) {
+      const uint g = (n0 + (q >> 1u) * 16u + (q & 1u) * 8u + cy) * uint(K / G) + off / uint(G);
+      s[q] = float(scales[g]);
+      b[q] = float(biases[g]);
+    }
+  }
+  Frag right[2];
+  _Pragma("clang loop unroll(full)") for (uint q = 0; q < 4u; ++q) {
+    const uint at = (n0 + (q >> 1u) * 16u + (q & 1u) * 8u + cy) * uint(K) + off + cx;
+    const float4 code = float4(*(const device uchar4*)(bytes + at));
+    for (uint c = 0; c < 4u; ++c) right[q >> 1u][4u * (q & 1u) + c] = static_cast<T>(s[q] * code[c] + b[q]);
+  }
+  _Pragma("clang loop unroll(full)") for (uint i = 0; i < FM; ++i) {
+    Frag left;
+    _Pragma("clang loop unroll(full)") for (uint v = 0; v < 2u; ++v) {
+      const vec<T, 4> row = *(const device vec<T, 4>*)(x + (m0 + i * 16u + cy + v * 8u) * uint(K) + off + cx);
+      for (uint c = 0; c < 4u; ++c) left[4u * v + c] = row[c];
+    }
+    BaseNAXFrag::mma(tile.frag_at(i, 0), tile.frag_at(i, 1), left, metal::bool_constant<false>{},
+        right[0], right[1], metal::bool_constant<true>{});
+  }
+}
+threadgroup float park[PARTS > 1 ? (PARTS - 1) * SM * TM * 32 * TN : 1];
+if (PARTS > 1) {
+  if (part > 0u) {
+    _Pragma("clang loop unroll(full)") for (uint i = 0; i < FM; ++i)
+    _Pragma("clang loop unroll(full)") for (uint q = 0; q < 4u; ++q) {
+      const uint at = ((part - 1u) * H + dm + i * 16u + cy + (q & 1u) * 8u) * W + dn + (q >> 1u) * 16u + cx;
+      thread const auto& f = tile.frag_at(i, q >> 1u);
+      const uint o = 4u * (q & 1u);
+      *(threadgroup float4*)(park + at) = float4(f[o], f[o + 1u], f[o + 2u], f[o + 3u]);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+if (part == 0u) {
+  _Pragma("clang loop unroll(full)") for (uint i = 0; i < FM; ++i)
+  _Pragma("clang loop unroll(full)") for (uint q = 0; q < 4u; ++q) {
+    const uint r = i * 16u + cy + (q & 1u) * 8u, c = (q >> 1u) * 16u + cx, o = 4u * (q & 1u);
+    thread const auto& f = tile.frag_at(i, q >> 1u);
+    float4 sum = float4(f[o], f[o + 1u], f[o + 2u], f[o + 3u]);
+    if (PARTS > 1) {
+      sum = 0.0f + sum;
+      _Pragma("clang loop unroll(full)") for (uint p = 0; p + 1u < uint(PARTS); ++p)
+        sum += *(const threadgroup float4*)(park + (p * H + dm + r) * W + dn + c);
+    }
+    *(device vec<T, 4>*)(y + (m0 + r) * uint(N) + n0 + c) = vec<T, 4>(sum);
+  }
+}
+""",
         header: MiMoV26NAXMetalSources.mlxHeader
             + "\nusing namespace metal;\nusing namespace mlx::steel;\n",
         ensureRowContiguous: true)
@@ -508,17 +508,17 @@ enum Qwen4ExpPromptLastRow {
         name: "qwen4_prompt_last_row_experts", inputNames: ["experts"],
         outputNames: ["ids", "tiles", "tile_count"],
         source: """
-            const uint i = thread_position_in_grid.x, e = i / uint(C);
-            const uint id = experts[e];
-            ids[i] = id;
-            if (i == e * uint(C)) {
-              tiles[4u * e] = i;
-              tiles[4u * e + 1u] = id;
-              tiles[4u * e + 2u] = uint(C);
-              tiles[4u * e + 3u] = 0u;
-            }
-            if (i == 0u) tile_count[0] = 8u;
-            """,
+const uint i = thread_position_in_grid.x, e = i / uint(C);
+const uint id = experts[e];
+ids[i] = id;
+if (i == e * uint(C)) {
+  tiles[4u * e] = i;
+  tiles[4u * e + 1u] = id;
+  tiles[4u * e + 2u] = uint(C);
+  tiles[4u * e + 3u] = 0u;
+}
+if (i == 0u) tile_count[0] = 8u;
+""",
         header: "",
         ensureRowContiguous: true)
 }

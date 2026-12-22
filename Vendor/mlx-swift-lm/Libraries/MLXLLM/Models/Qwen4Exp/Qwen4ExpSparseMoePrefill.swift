@@ -399,8 +399,14 @@ enum Qwen4ExpSparseMoePrefill {
         if sharedLast {
             early = Qwen4ExpPrefillShared.early(
                 block, depends(input: x, dependencies: [activated]))
-            // The routed down waits for this stage, the shared down for the routed one.
-            if let early {
+            // The routed down waits for this stage, and the shared down for the
+            // routed one, or that for the shared one (`sharedDownFirst`).
+            if let first = early, Qwen4ExpPromptExpertForms.sharedDownFirst {
+                let output = Qwen4ExpPrefillShared.down(
+                    block.sharedExpert, depends(input: first.act, dependencies: [first.gate]))
+                early = (first.act, output, first.gate)
+                activated = depends(input: activated, dependencies: [output])
+            } else if let early {
                 activated = depends(input: activated, dependencies: [early.act, early.gate])
             }
         }
@@ -421,7 +427,7 @@ enum Qwen4ExpSparseMoePrefill {
         } else {
             down = P.substage("moe.down") { gatherQMM(activated, banks.down) }
         }
-        if sharedLast, let first = early {
+        if sharedLast, !Qwen4ExpPromptExpertForms.sharedDownFirst, let first = early {
             early = (
                 first.act,
                 Qwen4ExpPrefillShared.down(
@@ -528,13 +534,13 @@ enum Qwen4ExpMoESortTail {
         inputNames: ["flat", "order"],
         outputNames: ["ids", "inv", "rm"],
         source: """
-            const uint i = thread_position_in_grid.x;
-            if (i >= uint(order_shape[0])) { return; }
-            const uint o = order[i];
-            ids[i] = flat[o];
-            inv[o] = i;
-            rm[i] = o / uint(K);
-            """)
+const uint i = thread_position_in_grid.x;
+if (i >= uint(order_shape[0])) { return; }
+const uint o = order[i];
+ids[i] = flat[o];
+inv[o] = i;
+rm[i] = o / uint(K);
+""")
 }
 
 /// Prompt windows route with the row-owned top-8 kernel
@@ -619,48 +625,48 @@ enum Qwen4ExpMoECountSort {
         inputNames: ["flat"],
         outputNames: ["ids", "inv", "rm"],
         source: """
-            constexpr uint TPG = 256;
-            const uint tid = thread_position_in_threadgroup.x;
-            const uint i0 = threadgroup_position_in_grid.x * TPG;
-            const uint n = uint(flat_shape[0]);
-            const uint i = i0 + tid;
-            threadgroup uint total[E + 1];
-            threadgroup uint before[E + 1];
-            threadgroup uint base[E + 1];
-            threadgroup uint keys[TPG];
-            for (uint b = tid; b <= uint(E); b += TPG) {
-              total[b] = 0;
-              before[b] = 0;
-            }
-            keys[tid] = i < n ? min(uint(flat[i]), uint(E)) : uint(E);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint j = tid; j < n; j += TPG) {
-              const uint key = min(uint(flat[j]), uint(E));
-              atomic_fetch_add_explicit(
-                  (threadgroup atomic_uint*)&total[key], 1u, memory_order_relaxed);
-              if (j < i0) {
-                atomic_fetch_add_explicit(
-                    (threadgroup atomic_uint*)&before[key], 1u, memory_order_relaxed);
-              }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint b = tid; b <= uint(E); b += TPG) {
-              uint s = before[b];
-              for (uint k = 0; k < b; ++k) {
-                s += total[k];
-              }
-              base[b] = s;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (i < n) {
-              const uint mine = keys[tid];
-              uint r = base[mine];
-              for (uint t = 0; t < tid; ++t) {
-                r += keys[t] == mine ? 1u : 0u;
-              }
-              ids[r] = flat[i];
-              inv[i] = r;
-              rm[r] = i / uint(K);
-            }
-            """)
+constexpr uint TPG = 256;
+const uint tid = thread_position_in_threadgroup.x;
+const uint i0 = threadgroup_position_in_grid.x * TPG;
+const uint n = uint(flat_shape[0]);
+const uint i = i0 + tid;
+threadgroup uint total[E + 1];
+threadgroup uint before[E + 1];
+threadgroup uint base[E + 1];
+threadgroup uint keys[TPG];
+for (uint b = tid; b <= uint(E); b += TPG) {
+  total[b] = 0;
+  before[b] = 0;
+}
+keys[tid] = i < n ? min(uint(flat[i]), uint(E)) : uint(E);
+threadgroup_barrier(mem_flags::mem_threadgroup);
+for (uint j = tid; j < n; j += TPG) {
+  const uint key = min(uint(flat[j]), uint(E));
+  atomic_fetch_add_explicit(
+      (threadgroup atomic_uint*)&total[key], 1u, memory_order_relaxed);
+  if (j < i0) {
+    atomic_fetch_add_explicit(
+        (threadgroup atomic_uint*)&before[key], 1u, memory_order_relaxed);
+  }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+for (uint b = tid; b <= uint(E); b += TPG) {
+  uint s = before[b];
+  for (uint k = 0; k < b; ++k) {
+    s += total[k];
+  }
+  base[b] = s;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (i < n) {
+  const uint mine = keys[tid];
+  uint r = base[mine];
+  for (uint t = 0; t < tid; ++t) {
+    r += keys[t] == mine ? 1u : 0u;
+  }
+  ids[r] = flat[i];
+  inv[i] = r;
+  rm[r] = i / uint(K);
+}
+""")
 }

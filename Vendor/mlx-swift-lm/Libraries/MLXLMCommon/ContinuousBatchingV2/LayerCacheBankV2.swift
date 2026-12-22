@@ -249,9 +249,8 @@ public final class CBv2LayerCacheBank: CBv2LayerCacheProvider, CBv2CompositionIn
         }
         if !hasBound || identity != boundRowIdentity {
             // A standalone stepper pool's deferred segment prefill, encoded
-            // here at its first forward (`PagedKVPool.flushLazyStepperPrefill`),
-            // or by that forward itself (`PagedKVPool.stepperFillAfter`).
-            for cache in caches where PagedKVPool.stepperFillAfter == 0 {
+            // here at its first forward (`PagedKVPool.flushLazyStepperPrefill`).
+            for cache in caches {
                 if let paged = cache as? PagedLayerCache, paged.pool.lazyStepperPrefillPending {
                     paged.pool.flushLazyStepperPrefill()
                 }

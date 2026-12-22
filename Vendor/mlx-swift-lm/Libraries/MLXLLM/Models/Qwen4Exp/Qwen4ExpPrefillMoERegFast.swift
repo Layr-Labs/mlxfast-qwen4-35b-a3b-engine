@@ -114,21 +114,21 @@ enum Qwen4ExpPrefillMoERegFast {
             ("  uint32_t raw[kWords];\n  float s;\n  float b;", "  uint4 r0, r1;\n  uint sb;"),
             (
                 """
-                    const device uint32_t* p = src + kb * (kBK / 8);
-                    STEEL_PRAGMA_UNROLL
-                    for (short i = 0; i < kWords; i++) {
-                      raw[i] = p[i];
-                    }
-                    const int g = (kb * kBK + col) / kGS;
-                    s = float(scales[g]);
-                    b = float(biases[g]);
-                """,
+    const device uint32_t* p = src + kb * (kBK / 8);
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < kWords; i++) {
+      raw[i] = p[i];
+    }
+    const int g = (kb * kBK + col) / kGS;
+    s = float(scales[g]);
+    b = float(biases[g]);
+""",
                 """
-                    const device packed_uint4* p4 = (const device packed_uint4*)(src + kb * (kBK / 8));
-                    r0 = uint4(p4[0]); r1 = uint4(p4[1]);
-                    const int g = (kb * kBK + col) / kGS;
-                    sb = as_type<uint>(ushort2(as_type<ushort>(scales[g]), as_type<ushort>(biases[g])));
-                """
+    const device packed_uint4* p4 = (const device packed_uint4*)(src + kb * (kBK / 8));
+    r0 = uint4(p4[0]); r1 = uint4(p4[1]);
+    const int g = (kb * kBK + col) / kGS;
+    sb = as_type<uint>(ushort2(as_type<ushort>(scales[g]), as_type<ushort>(biases[g])));
+"""
             ),
         ]
         for (old, new) in loaderEdits {
@@ -149,18 +149,18 @@ enum Qwen4ExpPrefillMoERegFast {
         header.replaceSubrange(
             s0.lowerBound ..< s1.lowerBound,
             with: """
-                  METAL_FUNC void fetch_lo(const int kb) thread {
-                    const device packed_uint4* p4 = (const device packed_uint4*)(src + kb * (kBK / 8));
-                    r0 = uint4(p4[0]);
-                    const int g = (kb * kBK + col) / kGS;
-                    sb = as_type<uint>(ushort2(as_type<ushort>(scales[g]), as_type<ushort>(biases[g])));
-                  }
-                  METAL_FUNC void fetch_hi(const int kb) thread {
-                    const device packed_uint4* p4 = (const device packed_uint4*)(src + kb * (kBK / 8));
-                    r1 = uint4(p4[1]);
-                  }
+  METAL_FUNC void fetch_lo(const int kb) thread {
+    const device packed_uint4* p4 = (const device packed_uint4*)(src + kb * (kBK / 8));
+    r0 = uint4(p4[0]);
+    const int g = (kb * kBK + col) / kGS;
+    sb = as_type<uint>(ushort2(as_type<ushort>(scales[g]), as_type<ushort>(biases[g])));
+  }
+  METAL_FUNC void fetch_hi(const int kb) thread {
+    const device packed_uint4* p4 = (const device packed_uint4*)(src + kb * (kBK / 8));
+    r1 = uint4(p4[1]);
+  }
 
-                """)
+""")
         let kStepAnchor = "  auto k_step = [&](const threadgroup T* wb, const int kb) {"
         let loopAnchor = "  #if QWEN4_PFMOE_REGISTERS\n  for (int kb = 0; kb < K_it; kb++) {"
         guard let k0 = header.range(of: kStepAnchor), let k1 = header.range(of: loopAnchor),
@@ -172,15 +172,15 @@ enum Qwen4ExpPrefillMoERegFast {
         header.replaceSubrange(k0.lowerBound ..< k1.lowerBound, with: splitEarlyKStep)
         let oldLoop = "  for (int kb = 0; kb < K_it; kb++) {\n    k_step(Ws, kb);\n  }"
         let newLoop = """
-          loader.fetch(0);
-          if (m_frags <= 1) {
-            STEEL_PRAGMA_NO_UNROLL for (int kb = 0; kb < K_it; kb++)
-              k_step(Ws, kb, metal::integral_constant<short, 1>{});
-          } else {
-            STEEL_PRAGMA_NO_UNROLL for (int kb = 0; kb < K_it; kb++)
-              k_step(Ws, kb, metal::integral_constant<short, kTM>{});
-          }
-        """
+  loader.fetch(0);
+  if (m_frags <= 1) {
+    STEEL_PRAGMA_NO_UNROLL for (int kb = 0; kb < K_it; kb++)
+      k_step(Ws, kb, metal::integral_constant<short, 1>{});
+  } else {
+    STEEL_PRAGMA_NO_UNROLL for (int kb = 0; kb < K_it; kb++)
+      k_step(Ws, kb, metal::integral_constant<short, kTM>{});
+  }
+"""
         guard header.components(separatedBy: oldLoop).count == 2 else {
             log("splitEarly: loop pattern not found once: off")
             return nil
@@ -242,14 +242,14 @@ enum Qwen4ExpPrefillMoERegFast {
             (
                 "    loader.fetch(kb);\n    float4 scale, bias;",
                 """
-                    // Step kb's weights were loaded during step kb - 1.
-                    uint32_t cur[kWords];
-                    STEEL_PRAGMA_UNROLL
-                    for (short i = 0; i < kWords; i++) cur[i] = loader.raw[i];
-                    const float cur_s = loader.s, cur_b = loader.b;
-                    if (kb + 1 < K_it) loader.fetch(kb + 1);
-                    float4 scale, bias;
-                """
+    // Step kb's weights were loaded during step kb - 1.
+    uint32_t cur[kWords];
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < kWords; i++) cur[i] = loader.raw[i];
+    const float cur_s = loader.s, cur_b = loader.b;
+    if (kb + 1 < K_it) loader.fetch(kb + 1);
+    float4 scale, bias;
+"""
             ),
             (
                 "scale[r] = simd_shuffle(loader.s, src);",
@@ -274,11 +274,11 @@ enum Qwen4ExpPrefillMoERegFast {
                 (
                     "s = float(scales[g]);\n    b = float(biases[g]);",
                     """
-                        const vec<T, 2> factors(scales[g], biases[g]);
-                        factor_bits = as_type<uint>(factors);
-                        s = float(factors.x);
-                        b = float(factors.y);
-                    """
+    const vec<T, 2> factors(scales[g], biases[g]);
+    factor_bits = as_type<uint>(factors);
+    s = float(factors.x);
+    b = float(factors.y);
+"""
                 ),
                 (
                     "const float cur_s = loader.s, cur_b = loader.b;",
@@ -287,10 +287,10 @@ enum Qwen4ExpPrefillMoERegFast {
                 (
                     "scale[r] = simd_shuffle(cur_s, src);\n      bias[r] = simd_shuffle(cur_b, src);",
                     """
-                          const auto factors = as_type<vec<T, 2>>(simd_shuffle(cur_factors, src));
-                          scale[r] = float(factors.x);
-                          bias[r] = float(factors.y);
-                    """
+      const auto factors = as_type<vec<T, 2>>(simd_shuffle(cur_factors, src));
+      scale[r] = float(factors.x);
+      bias[r] = float(factors.y);
+"""
                 ),
             ]
         }
@@ -303,27 +303,27 @@ enum Qwen4ExpPrefillMoERegFast {
         }
         if vecLoad {
             let scalarFetch = """
-                    const device uint32_t* p = src + kb * (kBK / 8);
-                    STEEL_PRAGMA_UNROLL
-                    for (short i = 0; i < kWords; i++) {
-                      raw[i] = p[i];
-                    }
-                """
+    const device uint32_t* p = src + kb * (kBK / 8);
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < kWords; i++) {
+      raw[i] = p[i];
+    }
+"""
             let vecFetch = """
-                    if constexpr (kWords == 8) {
-                      const device uint4* p4 = (const device uint4*)(src + kb * (kBK / 8));
-                      const uint4 r0 = p4[0];
-                      const uint4 r1 = p4[1];
-                      raw[0] = r0.x; raw[1] = r0.y; raw[2] = r0.z; raw[3] = r0.w;
-                      raw[4] = r1.x; raw[5] = r1.y; raw[6] = r1.z; raw[7] = r1.w;
-                    } else {
-                      const device uint32_t* p = src + kb * (kBK / 8);
-                      STEEL_PRAGMA_UNROLL
-                      for (short i = 0; i < kWords; i++) {
-                        raw[i] = p[i];
-                      }
-                    }
-                """
+    if constexpr (kWords == 8) {
+      const device uint4* p4 = (const device uint4*)(src + kb * (kBK / 8));
+      const uint4 r0 = p4[0];
+      const uint4 r1 = p4[1];
+      raw[0] = r0.x; raw[1] = r0.y; raw[2] = r0.z; raw[3] = r0.w;
+      raw[4] = r1.x; raw[5] = r1.y; raw[6] = r1.z; raw[7] = r1.w;
+    } else {
+      const device uint32_t* p = src + kb * (kBK / 8);
+      STEEL_PRAGMA_UNROLL
+      for (short i = 0; i < kWords; i++) {
+        raw[i] = p[i];
+      }
+    }
+"""
             if header.components(separatedBy: scalarFetch).count == 2 {
                 header = header.replacingOccurrences(of: scalarFetch, with: vecFetch)
             } else {
@@ -338,9 +338,9 @@ enum Qwen4ExpPrefillMoERegFast {
                 (
                     "auto k_step = [&](const threadgroup T* wb, const int kb) {",
                     """
-                    auto k_step = [&](const threadgroup T* wb, const int kb, auto frags) {
-                        constexpr short kF = decltype(frags)::value;
-                    """
+auto k_step = [&](const threadgroup T* wb, const int kb, auto frags) {
+    constexpr short kF = decltype(frags)::value;
+"""
                 ),
                 (
                     "for (short i = 0; i < kTM; i++) {\n        if (i < m_frags) {",
@@ -349,13 +349,13 @@ enum Qwen4ExpPrefillMoERegFast {
                 (
                     "  for (int kb = 0; kb < K_it; kb++) {\n    k_step(Ws, kb);",
                     """
-                      if (m_frags <= 1) {
-                        for (int kb = 0; kb < K_it; kb++) {
-                          k_step(Ws, kb, metal::integral_constant<short, 1>{});
-                        }
-                      } else for (int kb = 0; kb < K_it; kb++) {
-                        k_step(Ws, kb, metal::integral_constant<short, kTM>{});
-                    """
+  if (m_frags <= 1) {
+    for (int kb = 0; kb < K_it; kb++) {
+      k_step(Ws, kb, metal::integral_constant<short, 1>{});
+    }
+  } else for (int kb = 0; kb < K_it; kb++) {
+    k_step(Ws, kb, metal::integral_constant<short, kTM>{});
+"""
                 ),
             ]
             if split.allSatisfy({ header.components(separatedBy: $0.0).count == 2 }) {
@@ -467,26 +467,26 @@ enum Qwen4ExpPrefillMoERegFast {
     }
 
     private static let earlyLoads = """
-            NAXTile<T, 1, 2> Aall[kBK / kSK][kF];
-            STEEL_PRAGMA_UNROLL
-            for (short q = 0; q < kBK / kSK; q++) {
-              STEEL_PRAGMA_UNROLL
-              for (short i = 0; i < kF; i++) {
-                STEEL_PRAGMA_UNROLL
-                for (short h = 0; h < 2; h++) {
-                  const device T* xp = x + x_off[i][h] + kb * kBK + q * kSK;
-                  const vec<T, 4> a0 = *(const device vec<T, 4>*)(xp);
-                  const vec<T, 4> a1 = *(const device vec<T, 4>*)(xp + 16);
-                  STEEL_PRAGMA_UNROLL
-                  for (short c = 0; c < 4; c++) {
-                    Aall[q][i].frag_at(0, 0)[h * 4 + c] = a0[c];
-                    Aall[q][i].frag_at(0, 1)[h * 4 + c] = a1[c];
-                  }
-                }
-              }
-            }
+    NAXTile<T, 1, 2> Aall[kBK / kSK][kF];
+    STEEL_PRAGMA_UNROLL
+    for (short q = 0; q < kBK / kSK; q++) {
+      STEEL_PRAGMA_UNROLL
+      for (short i = 0; i < kF; i++) {
+        STEEL_PRAGMA_UNROLL
+        for (short h = 0; h < 2; h++) {
+          const device T* xp = x + x_off[i][h] + kb * kBK + q * kSK;
+          const vec<T, 4> a0 = *(const device vec<T, 4>*)(xp);
+          const vec<T, 4> a1 = *(const device vec<T, 4>*)(xp + 16);
+          STEEL_PRAGMA_UNROLL
+          for (short c = 0; c < 4; c++) {
+            Aall[q][i].frag_at(0, 0)[h * 4 + c] = a0[c];
+            Aall[q][i].frag_at(0, 1)[h * 4 + c] = a1[c];
+          }
+        }
+      }
+    }
 
-        """
+"""
 
     static func supports(
         x: MLXArray, sorted: Qwen4ExpPrefillMoE.Sorted, rowMap: MLXArray?,

@@ -110,117 +110,117 @@ enum Qwen4ExpPairAttention {
     /// rows it repeats. `SHUF`: a lane loads one factor pair a row and the owner
     /// hands it round; else every lane loads its own.
     private static let header = Qwen4ExpLaneSums.header + """
-        using namespace metal;
-        template <typename T, int K, int TC, int R, bool SHUF, bool HAS_SUMS = false>
-        inline void er_project(
-            const device T* xa, const device T* xb, const device float* sums,
-            const device uint* w, const device T* scales, const device T* biases, device T* y,
-            uint n_size, uint start, uint token0, uint lane) {
-          static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2,
-                        "packed loads need only scalar alignment");
-          static_assert(K % 2048 == 0, "whole factor strips");
-          constexpr int NV = TC * R;
-          static_assert(NV <= 32, "lane sums: at most 32 values");
-          if (start >= n_size) return;
-          const uint base = min(start, n_size - uint(R));
-          float result[TC][R] = {};
-          for (uint strip = 0; strip < uint(K); strip += 2048) {
-            uint factors[R] = {};
-            if (SHUF) {
-              _Pragma("clang loop unroll(full)")
-              for (int r = 0; r < R; ++r) {
-                const uint gi = (base + r) * (K / 64) + strip / 64 + lane;
-                factors[r] = as_type<uint>(ushort2(
-                    as_type<ushort>(scales[gi]), as_type<ushort>(biases[gi])));
-              }
-            }
-            for (uint step = 0; step < 8; ++step) {
-              const uint col = strip + step * 256 + lane * 8;
-              const ushort owner = ushort(step * 4 + lane / 8);
-              uint2 pw[R];
-              T s_raw[R], b_raw[R];
-              _Pragma("clang loop unroll(full)")
-              for (int r = 0; r < R; ++r) {
-                pw[r] = uint2(*(const device packed_uint2*)(w + (base + r) * (K / 4) + col / 4));
-                if (!SHUF) {
-                  const uint gi = (base + r) * (K / 64) + col / 64;
-                  s_raw[r] = scales[gi];
-                  b_raw[r] = biases[gi];
-                }
-              }
-              half4 lo[R], hi[R];
-              float s[R], b[R];
-              _Pragma("clang loop unroll(full)")
-              for (int r = 0; r < R; ++r) {
-                const half4 ev = as_type<half4>((pw[r] & 0x00ff00ffu) | 0x64006400u) - half(1024);
-                const half4 od = as_type<half4>(((pw[r] >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
-                lo[r] = half4(ev.x, od.x, ev.y, od.y);
-                hi[r] = half4(ev.z, od.z, ev.w, od.w);
-                if (SHUF) {
-                  const ushort2 sb = as_type<ushort2>(simd_shuffle(factors[r], owner));
-                  s[r] = float(as_type<T>(sb.x));
-                  b[r] = float(as_type<T>(sb.y));
-                } else {
-                  s[r] = float(s_raw[r]);
-                  b[r] = float(b_raw[r]);
-                }
-              }
-              _Pragma("clang loop unroll(full)")
-              for (int t = 0; t < TC; ++t) {
-                const device packed_ushort4* a = (const device packed_ushort4*)(
-                    (t < 4 ? xa : xb) + (t % 4) * K + col);
-                const float4 u = float4(as_type<vec<T, 4>>(ushort4(a[0])));
-                const float4 v = float4(as_type<vec<T, 4>>(ushort4(a[1])));
-                float sum;
-                if (HAS_SUMS) {
-                  sum = sums[(token0 + uint(t)) * (uint(K) / 8u) + (col >> 3u)];
-                } else {
-                  sum = 0.0f;
-                  for (int j = 0; j < 4; ++j) sum += u[j];
-                  for (int j = 0; j < 4; ++j) sum += v[j];
-                }
-                _Pragma("clang loop unroll(full)")
-                for (int r = 0; r < R; ++r) {
-                  float dot8 = 0.0f;
-                  for (int j = 0; j < 4; ++j) dot8 += u[j] * float(lo[r][j]);
-                  for (int j = 0; j < 4; ++j) dot8 += v[j] * float(hi[r][j]);
-                  const float term = s[r] * dot8 + sum * b[r];
-                  result[t][r] += term;
-                }
-              }
-            }
-          }
-          constexpr int NA0 = NV < 16 ? NV : 16;
-          constexpr int NP = NA0 <= 8 ? 8 : 16;
-          float flat[NP];
-          _Pragma("clang loop unroll(full)")
-          for (int i = 0; i < NP; ++i) flat[i] = i < NA0 ? result[i / R][i % R] : 0.0f;
-          const float value = qwen4_lane_sum<NP>(flat, lane);
-          if (lane < uint(NA0)) {
-            const uint r = lane % uint(R);
-            if (base + r >= start) {
-              y[(token0 + lane / uint(R)) * n_size + base + r] = T(value);
-            }
-          }
-          if (NV > 16) {
-            constexpr int NR = NV > 16 ? NV - 16 : 1;
-            constexpr int NQ = NR <= 8 ? 8 : 16;
-            float rest[NQ];
-            _Pragma("clang loop unroll(full)")
-            for (int i = 0; i < NQ; ++i) {
-              rest[i] = i < (NV - 16) ? result[(16 + i) / R][(16 + i) % R] : 0.0f;
-            }
-            const float tail = qwen4_lane_sum<NQ>(rest, lane);
-            if (lane < uint(NV - 16)) {
-              const uint r = (16u + lane) % uint(R);
-              if (base + r >= start) {
-                y[(token0 + (16u + lane) / uint(R)) * n_size + base + r] = T(tail);
-              }
-            }
-          }
+using namespace metal;
+template <typename T, int K, int TC, int R, bool SHUF, bool HAS_SUMS = false>
+inline void er_project(
+    const device T* xa, const device T* xb, const device float* sums,
+    const device uint* w, const device T* scales, const device T* biases, device T* y,
+    uint n_size, uint start, uint token0, uint lane) {
+  static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2,
+                "packed loads need only scalar alignment");
+  static_assert(K % 2048 == 0, "whole factor strips");
+  constexpr int NV = TC * R;
+  static_assert(NV <= 32, "lane sums: at most 32 values");
+  if (start >= n_size) return;
+  const uint base = min(start, n_size - uint(R));
+  float result[TC][R] = {};
+  for (uint strip = 0; strip < uint(K); strip += 2048) {
+    uint factors[R] = {};
+    if (SHUF) {
+      _Pragma("clang loop unroll(full)")
+      for (int r = 0; r < R; ++r) {
+        const uint gi = (base + r) * (K / 64) + strip / 64 + lane;
+        factors[r] = as_type<uint>(ushort2(
+            as_type<ushort>(scales[gi]), as_type<ushort>(biases[gi])));
+      }
+    }
+    for (uint step = 0; step < 8; ++step) {
+      const uint col = strip + step * 256 + lane * 8;
+      const ushort owner = ushort(step * 4 + lane / 8);
+      uint2 pw[R];
+      T s_raw[R], b_raw[R];
+      _Pragma("clang loop unroll(full)")
+      for (int r = 0; r < R; ++r) {
+        pw[r] = uint2(*(const device packed_uint2*)(w + (base + r) * (K / 4) + col / 4));
+        if (!SHUF) {
+          const uint gi = (base + r) * (K / 64) + col / 64;
+          s_raw[r] = scales[gi];
+          b_raw[r] = biases[gi];
         }
+      }
+      half4 lo[R], hi[R];
+      float s[R], b[R];
+      _Pragma("clang loop unroll(full)")
+      for (int r = 0; r < R; ++r) {
+        const half4 ev = as_type<half4>((pw[r] & 0x00ff00ffu) | 0x64006400u) - half(1024);
+        const half4 od = as_type<half4>(((pw[r] >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+        lo[r] = half4(ev.x, od.x, ev.y, od.y);
+        hi[r] = half4(ev.z, od.z, ev.w, od.w);
+        if (SHUF) {
+          const ushort2 sb = as_type<ushort2>(simd_shuffle(factors[r], owner));
+          s[r] = float(as_type<T>(sb.x));
+          b[r] = float(as_type<T>(sb.y));
+        } else {
+          s[r] = float(s_raw[r]);
+          b[r] = float(b_raw[r]);
+        }
+      }
+      _Pragma("clang loop unroll(full)")
+      for (int t = 0; t < TC; ++t) {
+        const device packed_ushort4* a = (const device packed_ushort4*)(
+            (t < 4 ? xa : xb) + (t % 4) * K + col);
+        const float4 u = float4(as_type<vec<T, 4>>(ushort4(a[0])));
+        const float4 v = float4(as_type<vec<T, 4>>(ushort4(a[1])));
+        float sum;
+        if (HAS_SUMS) {
+          sum = sums[(token0 + uint(t)) * (uint(K) / 8u) + (col >> 3u)];
+        } else {
+          sum = 0.0f;
+          for (int j = 0; j < 4; ++j) sum += u[j];
+          for (int j = 0; j < 4; ++j) sum += v[j];
+        }
+        _Pragma("clang loop unroll(full)")
+        for (int r = 0; r < R; ++r) {
+          float dot8 = 0.0f;
+          for (int j = 0; j < 4; ++j) dot8 += u[j] * float(lo[r][j]);
+          for (int j = 0; j < 4; ++j) dot8 += v[j] * float(hi[r][j]);
+          const float term = s[r] * dot8 + sum * b[r];
+          result[t][r] += term;
+        }
+      }
+    }
+  }
+  constexpr int NA0 = NV < 16 ? NV : 16;
+  constexpr int NP = NA0 <= 8 ? 8 : 16;
+  float flat[NP];
+  _Pragma("clang loop unroll(full)")
+  for (int i = 0; i < NP; ++i) flat[i] = i < NA0 ? result[i / R][i % R] : 0.0f;
+  const float value = qwen4_lane_sum<NP>(flat, lane);
+  if (lane < uint(NA0)) {
+    const uint r = lane % uint(R);
+    if (base + r >= start) {
+      y[(token0 + lane / uint(R)) * n_size + base + r] = T(value);
+    }
+  }
+  if (NV > 16) {
+    constexpr int NR = NV > 16 ? NV - 16 : 1;
+    constexpr int NQ = NR <= 8 ? 8 : 16;
+    float rest[NQ];
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < NQ; ++i) {
+      rest[i] = i < (NV - 16) ? result[(16 + i) / R][(16 + i) % R] : 0.0f;
+    }
+    const float tail = qwen4_lane_sum<NQ>(rest, lane);
+    if (lane < uint(NV - 16)) {
+      const uint r = (16u + lane) % uint(R);
+      if (base + r >= start) {
+        y[(token0 + (16u + lane) / uint(R)) * n_size + base + r] = T(tail);
+      }
+    }
+  }
+}
 
-        """
+"""
 
     // MARK: The attention's input projections
 
@@ -408,18 +408,18 @@ enum Qwen4ExpPairAttention {
         inputNames: ["x", "x2"],
         outputNames: ["sums"],
         source: """
-            const uint i = thread_position_in_grid.x;
-            if (i >= 2048u) return;
-            const uint t = i >> 8u, c = i & 255u;
-            const device packed_ushort4* a = (const device packed_ushort4*)(
-                (t < 4u ? x : x2) + (t & 3u) * 2048u + c * 8u);
-            const float4 u = float4(as_type<vec<T, 4>>(ushort4(a[0])));
-            const float4 v = float4(as_type<vec<T, 4>>(ushort4(a[1])));
-            float sum = 0.0f;
-            for (int j = 0; j < 4; ++j) sum += u[j];
-            for (int j = 0; j < 4; ++j) sum += v[j];
-            sums[i] = sum;
-            """,
+const uint i = thread_position_in_grid.x;
+if (i >= 2048u) return;
+const uint t = i >> 8u, c = i & 255u;
+const device packed_ushort4* a = (const device packed_ushort4*)(
+    (t < 4u ? x : x2) + (t & 3u) * 2048u + c * 8u);
+const float4 u = float4(as_type<vec<T, 4>>(ushort4(a[0])));
+const float4 v = float4(as_type<vec<T, 4>>(ushort4(a[1])));
+float sum = 0.0f;
+for (int j = 0; j < 4; ++j) sum += u[j];
+for (int j = 0; j < 4; ++j) sum += v[j];
+sums[i] = sum;
+""",
         ensureRowContiguous: true)
 
     private static func attentionSource(hasSums: Bool, shuffle: Bool = true) -> String {
@@ -427,28 +427,28 @@ enum Qwen4ExpPairAttention {
         let flag = hasSums ? "true" : "false"
         let shuf = shuffle ? "true" : "false"
         return """
-            const uint sg = simdgroup_index_in_threadgroup;
-            const uint lane = thread_index_in_simdgroup;
-            const uint z = threadgroup_position_in_grid.z;
-            const uint per = TC == 8 ? SGS : SGS / 2;
-            const uint own = TC == 8 ? sg : sg / 2;
-            const bool second = TC == 4 && sg % 2 == 1;
-            const device T* xa = second ? x2 : x;
-            const uint token0 = second ? 4u : 0u;
-            if (z < uint(T1)) {
-              er_project<T, 2048, TC, ROWS, \(shuf), \(flag)>(xa, x2, \(sumArg), w0, scales0, biases0, y0, 8192u,
-                  (z * per + own) * uint(ROWS), token0, lane);
-            } else if (z < uint(T2)) {
-              er_project<T, 2048, TC, ROWS, \(shuf), \(flag)>(xa, x2, \(sumArg), w1, scales1, biases1, y1, 512u,
-                  ((z - uint(T1)) * per + own) * uint(ROWS), token0, lane);
-            } else if (z < uint(T3)) {
-              er_project<T, 2048, TC, ROWS, \(shuf), \(flag)>(xa, x2, \(sumArg), w2, scales2, biases2, y2, 512u,
-                  ((z - uint(T2)) * per + own) * uint(ROWS), token0, lane);
-            } else {
-              er_project<T, 2048, TC, ROWS, \(shuf), \(flag)>(xa, x2, \(sumArg), w3, scales3, biases3, y3, 128u,
-                  ((z - uint(T3)) * per + own) * uint(ROWS), token0, lane);
-            }
-            """
+const uint sg = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const uint z = threadgroup_position_in_grid.z;
+const uint per = TC == 8 ? SGS : SGS / 2;
+const uint own = TC == 8 ? sg : sg / 2;
+const bool second = TC == 4 && sg % 2 == 1;
+const device T* xa = second ? x2 : x;
+const uint token0 = second ? 4u : 0u;
+if (z < uint(T1)) {
+  er_project<T, 2048, TC, ROWS, \(shuf), \(flag)>(xa, x2, \(sumArg), w0, scales0, biases0, y0, 8192u,
+      (z * per + own) * uint(ROWS), token0, lane);
+} else if (z < uint(T2)) {
+  er_project<T, 2048, TC, ROWS, \(shuf), \(flag)>(xa, x2, \(sumArg), w1, scales1, biases1, y1, 512u,
+      ((z - uint(T1)) * per + own) * uint(ROWS), token0, lane);
+} else if (z < uint(T3)) {
+  er_project<T, 2048, TC, ROWS, \(shuf), \(flag)>(xa, x2, \(sumArg), w2, scales2, biases2, y2, 512u,
+      ((z - uint(T2)) * per + own) * uint(ROWS), token0, lane);
+} else {
+  er_project<T, 2048, TC, ROWS, \(shuf), \(flag)>(xa, x2, \(sumArg), w3, scales3, biases3, y3, 128u,
+      ((z - uint(T3)) * per + own) * uint(ROWS), token0, lane);
+}
+"""
     }
 
     private static let attentionKernel = MLXFast.metalKernel(

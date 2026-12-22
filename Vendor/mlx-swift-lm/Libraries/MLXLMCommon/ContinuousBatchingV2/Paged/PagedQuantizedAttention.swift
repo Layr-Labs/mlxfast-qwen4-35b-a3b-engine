@@ -38,28 +38,28 @@ enum PagedQuantizedAttention {
     static func partBody(bindings: Int) -> String {
         let pointers = (0 ..< bindings).map { "segment\($0)" }.joined(separator: ", ")
         return """
-            const device int32_t* record = records + threadgroup_position_in_grid.y * STRIDE;
-            const int query = int(threadgroup_position_in_grid.z);
-            const cbv2::PagedMixedQuantizedSegmentAccessor<NT, SEGMENTS, D, S, G, KB, VB> cache{
-                {\(pointers)}, value_offsets, record, KVH,
-                native_keys, native_values, int(native_info[0]), int(native_info[1]),
-                native_info[2], native_info[3], native_info[4],
-                native_info[8], native_info[9], native_info[10]};
-            const uint3 position(threadgroup_position_in_grid.x, query, record[1]);
-            if (thread_position_in_grid.x == 0 && thread_position_in_grid.y == 0 && thread_position_in_grid.z == 0) {
-                fence[0] = previous[0] + 1;
-            }
-            threadgroup float q_smem[HPT * D];
-            threadgroup float native_q_smem[HPT * D];
-            threadgroup float red_smem[NSG * HPT * (D + 2)];
-            cbv2::paged_attention_part_cached_impl<T, D, S, GQA, HPT, NSG, PTOK, false, HAS_SOFTCAP>(
-                q, q, q, cache, seqinfo, seqinfo, params, KVH, 0, int(native_info[5]),
-                q_smem, red_smem, partials, meta, position,
-                thread_position_in_threadgroup, simdgroup_index_in_threadgroup,
-                thread_index_in_simdgroup, q_strides[2], q_strides[1], seqinfo[query * 8 + 5],
-                R, q_strides[3], true, native_q_smem, true,
-                HAS_MASK ? bool_mask : nullptr, native_info[6], native_info[7]);
-            """
+const device int32_t* record = records + threadgroup_position_in_grid.y * STRIDE;
+const int query = int(threadgroup_position_in_grid.z);
+const cbv2::PagedMixedQuantizedSegmentAccessor<NT, SEGMENTS, D, S, G, KB, VB> cache{
+    {\(pointers)}, value_offsets, record, KVH,
+    native_keys, native_values, int(native_info[0]), int(native_info[1]),
+    native_info[2], native_info[3], native_info[4],
+    native_info[8], native_info[9], native_info[10]};
+const uint3 position(threadgroup_position_in_grid.x, query, record[1]);
+if (thread_position_in_grid.x == 0 && thread_position_in_grid.y == 0 && thread_position_in_grid.z == 0) {
+    fence[0] = previous[0] + 1;
+}
+threadgroup float q_smem[HPT * D];
+threadgroup float native_q_smem[HPT * D];
+threadgroup float red_smem[NSG * HPT * (D + 2)];
+cbv2::paged_attention_part_cached_impl<T, D, S, GQA, HPT, NSG, PTOK, false, HAS_SOFTCAP>(
+    q, q, q, cache, seqinfo, seqinfo, params, KVH, 0, int(native_info[5]),
+    q_smem, red_smem, partials, meta, position,
+    thread_position_in_threadgroup, simdgroup_index_in_threadgroup,
+    thread_index_in_simdgroup, q_strides[2], q_strides[1], seqinfo[query * 8 + 5],
+    R, q_strides[3], true, native_q_smem, true,
+    HAS_MASK ? bool_mask : nullptr, native_info[6], native_info[7]);
+"""
     }
 
     /// MLX appends one Metal buffer for each referenced shape/stride vector.
@@ -71,14 +71,14 @@ enum PagedQuantizedAttention {
         inputNames: ["native_keys", "native_values", "bool_mask", "bounds"],
         outputNames: ["layout"],
         source: """
-            const int i = int(thread_position_in_grid.x);
-            const int64_t fields[\(nativeLayoutFieldCount)] = {
-                bounds[0], int64_t(native_keys_shape[1]),
-                native_keys_strides[0], native_keys_strides[1], native_keys_strides[2],
-                bounds[1], bool_mask_strides[2], bool_mask_strides[3],
-                native_values_strides[0], native_values_strides[1], native_values_strides[2]};
-            layout[i] = fields[i];
-            """, ensureRowContiguous: false)
+const int i = int(thread_position_in_grid.x);
+const int64_t fields[\(nativeLayoutFieldCount)] = {
+    bounds[0], int64_t(native_keys_shape[1]),
+    native_keys_strides[0], native_keys_strides[1], native_keys_strides[2],
+    bounds[1], bool_mask_strides[2], bool_mask_strides[3],
+    native_values_strides[0], native_values_strides[1], native_values_strides[2]};
+layout[i] = fields[i];
+""", ensureRowContiguous: false)
 
     private static func partKernel(
         key: PagedAttentionKernelKey, group: PagedKVGroup,
@@ -116,13 +116,13 @@ enum PagedQuantizedAttention {
                 inputNames: ["partials", "meta", "seqinfo", "sinks", "previous", "destination"],
                 outputNames: ["fence"],
                 source: """
-                    const int heads = partials_shape[1];
-                    const int maxpart = partials_shape[2];
-                    cbv2::paged_attention_merge_impl<T, D, PTOK, HAS_SINKS>(
-                        partials, meta, seqinfo, sinks, heads, maxpart, destination,
-                        threadgroup_position_in_grid, thread_index_in_simdgroup, destination_shape[2]);
-                    if (thread_position_in_grid.x == 0 && thread_position_in_grid.y == 0) fence[0] = previous[0] + 1;
-                    """, header: source, ensureRowContiguous: false, mutableInputs: ["destination"])
+const int heads = partials_shape[1];
+const int maxpart = partials_shape[2];
+cbv2::paged_attention_merge_impl<T, D, PTOK, HAS_SINKS>(
+    partials, meta, seqinfo, sinks, heads, maxpart, destination,
+    threadgroup_position_in_grid, thread_index_in_simdgroup, destination_shape[2]);
+if (thread_position_in_grid.x == 0 && thread_position_in_grid.y == 0) fence[0] = previous[0] + 1;
+""", header: source, ensureRowContiguous: false, mutableInputs: ["destination"])
             kernels[name] = kernel
             return kernel
         }

@@ -130,76 +130,76 @@ public enum CBv2ParallelArgMax {
     }
 
     private static let header = """
-        // MLX ArgMax's `reduce` (arg_reduce.metal): whether `(cv, ci)`
-        // replaces the best `(bv, bi)`.
-        inline bool qwen4_pick_takes(float bv, uint bi, float cv, uint ci) {
-          return (metal::isnan(cv) && (!metal::isnan(bv) || bi > ci))
-              || (!metal::isnan(bv) && (bv < cv || (bv == cv && bi > ci)));
-        }
-        inline void qwen4_pick_simd(thread float& bv, thread uint& bi) {
-          for (ushort offset = 16; offset > 0; offset /= 2) {
-            const float nv = simd_shuffle_down(bv, offset);
-            const uint ni = simd_shuffle_down(bi, offset);
-            if (qwen4_pick_takes(bv, bi, nv, ni)) {
-              bv = nv;
-              bi = ni;
-            }
-          }
-        }
-        """
+// MLX ArgMax's `reduce` (arg_reduce.metal): whether `(cv, ci)`
+// replaces the best `(bv, bi)`.
+inline bool qwen4_pick_takes(float bv, uint bi, float cv, uint ci) {
+  return (metal::isnan(cv) && (!metal::isnan(bv) || bi > ci))
+      || (!metal::isnan(bv) && (bv < cv || (bv == cv && bi > ci)));
+}
+inline void qwen4_pick_simd(thread float& bv, thread uint& bi) {
+  for (ushort offset = 16; offset > 0; offset /= 2) {
+    const float nv = simd_shuffle_down(bv, offset);
+    const uint ni = simd_shuffle_down(bi, offset);
+    if (qwen4_pick_takes(bv, bi, nv, ni)) {
+      bv = nv;
+      bi = ni;
+    }
+  }
+}
+"""
 
     private static let partialSource = """
-            constexpr uint EMPTY = 0xFFFFFFFFu;
-            constexpr uint NSG = uint(TPB) / 32;
-            threadgroup float tg_v[NSG];
-            threadgroup uint tg_i[NSG];
-            threadgroup int tg_bad[NSG];
-            const uint tid = thread_position_in_threadgroup.x;
-            const uint lane = thread_index_in_simdgroup;
-            const uint sg = simdgroup_index_in_threadgroup;
-            const uint part = threadgroup_position_in_grid.y;
-            const uint parts = threadgroups_per_grid.y;
-            const uint row = threadgroup_position_in_grid.z;
-            const uint stride = uint(dims[0]);
-            const uint limit = uint(dims[1]);
-            const uint start = part * uint(CHUNK);
-            const uint stop = metal::min(limit, start + uint(CHUNK));
-            // `auto`: logits of fewer than eight values are bound in the
-            // constant address space.
-            auto xr = x + size_t(row) * size_t(stride);
-            float bv = -metal::numeric_limits<float>::infinity();
-            uint bi = EMPTY;
-            int bad = 0;
-            for (uint i = start + tid; i < stop; i += uint(TPB)) {
-              const float v = static_cast<float>(xr[i]);
-              bad |= metal::isfinite(v) ? 0 : 1;
-              if (qwen4_pick_takes(bv, bi, v, i)) {
-                bv = v;
-                bi = i;
-              }
-            }
-            qwen4_pick_simd(bv, bi);
-            bad = simd_max(bad);
-            if (lane == 0) {
-              tg_v[sg] = bv;
-              tg_i[sg] = bi;
-              tg_bad[sg] = bad;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (sg == 0) {
-              bv = lane < NSG ? tg_v[lane] : -metal::numeric_limits<float>::infinity();
-              bi = lane < NSG ? tg_i[lane] : EMPTY;
-              bad = lane < NSG ? tg_bad[lane] : 0;
-              qwen4_pick_simd(bv, bi);
-              bad = simd_max(bad);
-              if (lane == 0) {
-                const size_t out = size_t(row) * parts + part;
-                pidx[out] = bi;
-                pval[out] = bv;
-                pbad[out] = bad;
-              }
-            }
-            """
+constexpr uint EMPTY = 0xFFFFFFFFu;
+constexpr uint NSG = uint(TPB) / 32;
+threadgroup float tg_v[NSG];
+threadgroup uint tg_i[NSG];
+threadgroup int tg_bad[NSG];
+const uint tid = thread_position_in_threadgroup.x;
+const uint lane = thread_index_in_simdgroup;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint part = threadgroup_position_in_grid.y;
+const uint parts = threadgroups_per_grid.y;
+const uint row = threadgroup_position_in_grid.z;
+const uint stride = uint(dims[0]);
+const uint limit = uint(dims[1]);
+const uint start = part * uint(CHUNK);
+const uint stop = metal::min(limit, start + uint(CHUNK));
+// `auto`: logits of fewer than eight values are bound in the
+// constant address space.
+auto xr = x + size_t(row) * size_t(stride);
+float bv = -metal::numeric_limits<float>::infinity();
+uint bi = EMPTY;
+int bad = 0;
+for (uint i = start + tid; i < stop; i += uint(TPB)) {
+  const float v = static_cast<float>(xr[i]);
+  bad |= metal::isfinite(v) ? 0 : 1;
+  if (qwen4_pick_takes(bv, bi, v, i)) {
+    bv = v;
+    bi = i;
+  }
+}
+qwen4_pick_simd(bv, bi);
+bad = simd_max(bad);
+if (lane == 0) {
+  tg_v[sg] = bv;
+  tg_i[sg] = bi;
+  tg_bad[sg] = bad;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (sg == 0) {
+  bv = lane < NSG ? tg_v[lane] : -metal::numeric_limits<float>::infinity();
+  bi = lane < NSG ? tg_i[lane] : EMPTY;
+  bad = lane < NSG ? tg_bad[lane] : 0;
+  qwen4_pick_simd(bv, bi);
+  bad = simd_max(bad);
+  if (lane == 0) {
+    const size_t out = size_t(row) * parts + part;
+    pidx[out] = bi;
+    pval[out] = bv;
+    pbad[out] = bad;
+  }
+}
+"""
 
     private static let partialKernel = MLXFast.metalKernel(
         name: "qwen4_greedy_pick_partial",
@@ -227,15 +227,15 @@ public enum CBv2ParallelArgMax {
     nonisolated(unsafe) private static var vectorVerified = false
     private static let vectorKernel: MLXFast.MLXFastKernel? = {
         let old = """
-            for (uint i = start + tid; i < stop; i += uint(TPB)) {
-              const float v = static_cast<float>(xr[i]);
-              bad |= metal::isfinite(v) ? 0 : 1;
-              if (qwen4_pick_takes(bv, bi, v, i)) {
-                bv = v;
-                bi = i;
-              }
-            }
-            """
+for (uint i = start + tid; i < stop; i += uint(TPB)) {
+  const float v = static_cast<float>(xr[i]);
+  bad |= metal::isfinite(v) ? 0 : 1;
+  if (qwen4_pick_takes(bv, bi, v, i)) {
+    bv = v;
+    bi = i;
+  }
+}
+"""
         guard partialSource.components(separatedBy: old).count == 2 else { return nil }
         return MLXFast.metalKernel(
             name: "qwen4_greedy_pick_partial_vec",
@@ -244,40 +244,40 @@ public enum CBv2ParallelArgMax {
             source: partialSource.replacingOccurrences(
                 of: old,
                 with: """
-                const bool wide = (reinterpret_cast<ulong>(xr) & 15ul) == 0;
-                for (uint i0 = start + tid * 8u; wide && i0 < stop; i0 += uint(TPB) * 8u) {
-                  if (i0 + 8u <= stop) {
-                    const uint4 w = *(const device uint4*)(xr + i0);
-                    const ushort2 h[4] = {
-                        as_type<ushort2>(w.x), as_type<ushort2>(w.y), as_type<ushort2>(w.z), as_type<ushort2>(w.w)};
-                    for (uint k = 0; k < 8u; ++k) {
-                      const float v = static_cast<float>(as_type<T>(k % 2u == 0u ? h[k / 2u].x : h[k / 2u].y));
-                      bad |= metal::isfinite(v) ? 0 : 1;
-                      if (qwen4_pick_takes(bv, bi, v, i0 + k)) {
-                        bv = v;
-                        bi = i0 + k;
-                      }
-                    }
-                  } else {
-                    for (uint i = i0; i < stop; ++i) {
-                      const float v = static_cast<float>(xr[i]);
-                      bad |= metal::isfinite(v) ? 0 : 1;
-                      if (qwen4_pick_takes(bv, bi, v, i)) {
-                        bv = v;
-                        bi = i;
-                      }
-                    }
-                  }
-                }
-                for (uint i = start + tid; !wide && i < stop; i += uint(TPB)) {
-                  const float v = static_cast<float>(xr[i]);
-                  bad |= metal::isfinite(v) ? 0 : 1;
-                  if (qwen4_pick_takes(bv, bi, v, i)) {
-                    bv = v;
-                    bi = i;
-                  }
-                }
-                """),
+const bool wide = (reinterpret_cast<ulong>(xr) & 15ul) == 0;
+for (uint i0 = start + tid * 8u; wide && i0 < stop; i0 += uint(TPB) * 8u) {
+  if (i0 + 8u <= stop) {
+    const uint4 w = *(const device uint4*)(xr + i0);
+    const ushort2 h[4] = {
+        as_type<ushort2>(w.x), as_type<ushort2>(w.y), as_type<ushort2>(w.z), as_type<ushort2>(w.w)};
+    for (uint k = 0; k < 8u; ++k) {
+      const float v = static_cast<float>(as_type<T>(k % 2u == 0u ? h[k / 2u].x : h[k / 2u].y));
+      bad |= metal::isfinite(v) ? 0 : 1;
+      if (qwen4_pick_takes(bv, bi, v, i0 + k)) {
+        bv = v;
+        bi = i0 + k;
+      }
+    }
+  } else {
+    for (uint i = i0; i < stop; ++i) {
+      const float v = static_cast<float>(xr[i]);
+      bad |= metal::isfinite(v) ? 0 : 1;
+      if (qwen4_pick_takes(bv, bi, v, i)) {
+        bv = v;
+        bi = i;
+      }
+    }
+  }
+}
+for (uint i = start + tid; !wide && i < stop; i += uint(TPB)) {
+  const float v = static_cast<float>(xr[i]);
+  bad |= metal::isfinite(v) ? 0 : 1;
+  if (qwen4_pick_takes(bv, bi, v, i)) {
+    bv = v;
+    bi = i;
+  }
+}
+"""),
             header: header,
             ensureRowContiguous: true)
     }()
@@ -333,28 +333,28 @@ public enum CBv2ParallelArgMax {
         inputNames: ["pidx", "pval", "pbad", "dims"],
         outputNames: ["tokens", "flags"],
         source: """
-            constexpr uint EMPTY = 0xFFFFFFFFu;
-            const uint lane = thread_index_in_simdgroup;
-            const uint row = threadgroup_position_in_grid.z;
-            const uint parts = uint(dims[0]);
-            float bv = -metal::numeric_limits<float>::infinity();
-            uint bi = EMPTY;
-            int bad = 0;
-            for (uint p = lane; p < parts; p += 32) {
-              const size_t at = size_t(row) * parts + p;
-              bad |= pbad[at];
-              if (qwen4_pick_takes(bv, bi, pval[at], pidx[at])) {
-                bv = pval[at];
-                bi = pidx[at];
-              }
-            }
-            qwen4_pick_simd(bv, bi);
-            bad = simd_max(bad);
-            if (lane == 0) {
-              tokens[row] = int(bi);
-              flags[row] = bad;
-            }
-            """,
+constexpr uint EMPTY = 0xFFFFFFFFu;
+const uint lane = thread_index_in_simdgroup;
+const uint row = threadgroup_position_in_grid.z;
+const uint parts = uint(dims[0]);
+float bv = -metal::numeric_limits<float>::infinity();
+uint bi = EMPTY;
+int bad = 0;
+for (uint p = lane; p < parts; p += 32) {
+  const size_t at = size_t(row) * parts + p;
+  bad |= pbad[at];
+  if (qwen4_pick_takes(bv, bi, pval[at], pidx[at])) {
+    bv = pval[at];
+    bi = pidx[at];
+  }
+}
+qwen4_pick_simd(bv, bi);
+bad = simd_max(bad);
+if (lane == 0) {
+  tokens[row] = int(bi);
+  flags[row] = bad;
+}
+""",
         header: header,
         ensureRowContiguous: true)
 }
@@ -400,47 +400,47 @@ extension CBv2ParallelArgMax {
         inputNames: ["pidx", "pval", "pbad", "dims", "window_ids"],
         outputNames: ["packet", "targets", "safe_ids", "position"],
         source: """
-            constexpr uint EMPTY = 0xFFFFFFFFu;
-            const uint lane = thread_index_in_simdgroup;
-            const uint row = simdgroup_index_in_threadgroup;
-            const uint parts = uint(dims[0]);
-            threadgroup int mismatch[WIDTH];
-            float bv = -metal::numeric_limits<float>::infinity();
-            uint bi = EMPTY;
-            int bad = 0;
-            for (uint p = lane; p < parts; p += 32) {
-              const size_t at = size_t(row) * parts + p;
-              bad |= pbad[at];
-              if (qwen4_pick_takes(bv, bi, pval[at], pidx[at])) {
-                bv = pval[at];
-                bi = pidx[at];
-              }
-            }
-            qwen4_pick_simd(bv, bi);
-            bad = simd_max(bad);
-            if (lane == 0) {
-              const int target = bad ? \(CBv2NonFiniteLogits.invalidTarget) : int(bi);
-              const int safe = metal::max(0, target);
-              targets[row] = target;
-              packet[WIDTH - 1 + row] = target;
-              safe_ids[row] = safe;
-              int miss = WIDTH - 1;
-              if (row + 1 < uint(WIDTH)) {
-                const int draft = window_ids[row + 1];
-                packet[row] = draft;
-                if (draft != safe) { miss = int(row); }
-              }
-              mismatch[row] = miss;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (row == 0 && lane == 0) {
-              int first = WIDTH - 1;
-              for (int j = 0; j < WIDTH - 1; ++j) {
-                first = metal::min(first, mismatch[j]);
-              }
-              position[0] = first;
-            }
-            """,
+constexpr uint EMPTY = 0xFFFFFFFFu;
+const uint lane = thread_index_in_simdgroup;
+const uint row = simdgroup_index_in_threadgroup;
+const uint parts = uint(dims[0]);
+threadgroup int mismatch[WIDTH];
+float bv = -metal::numeric_limits<float>::infinity();
+uint bi = EMPTY;
+int bad = 0;
+for (uint p = lane; p < parts; p += 32) {
+  const size_t at = size_t(row) * parts + p;
+  bad |= pbad[at];
+  if (qwen4_pick_takes(bv, bi, pval[at], pidx[at])) {
+    bv = pval[at];
+    bi = pidx[at];
+  }
+}
+qwen4_pick_simd(bv, bi);
+bad = simd_max(bad);
+if (lane == 0) {
+  const int target = bad ? \(CBv2NonFiniteLogits.invalidTarget) : int(bi);
+  const int safe = metal::max(0, target);
+  targets[row] = target;
+  packet[WIDTH - 1 + row] = target;
+  safe_ids[row] = safe;
+  int miss = WIDTH - 1;
+  if (row + 1 < uint(WIDTH)) {
+    const int draft = window_ids[row + 1];
+    packet[row] = draft;
+    if (draft != safe) { miss = int(row); }
+  }
+  mismatch[row] = miss;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (row == 0 && lane == 0) {
+  int first = WIDTH - 1;
+  for (int j = 0; j < WIDTH - 1; ++j) {
+    first = metal::min(first, mismatch[j]);
+  }
+  position[0] = first;
+}
+""",
         header: header, ensureRowContiguous: true)
 
     /// Qualify each width with synthetic partial results at model load.

@@ -144,32 +144,32 @@ enum Qwen4ExpMoEPrefillCombine {
         inputNames: ["sorted_outputs", "inverse_order", "weights", "gate", "shared"],
         outputNames: ["output"],
         source: """
-            uint feature = thread_position_in_grid.x;
-            uint token = thread_position_in_grid.y;
+uint feature = thread_position_in_grid.x;
+uint token = thread_position_in_grid.y;
 
-            T accumulator = (T)0;
-            const uint assignment_base = token * (uint)K;
-            for (uint slot = 0; slot < (uint)K; ++slot) {
-                const uint assignment = assignment_base + slot;
-                const uint sorted_row = (uint)inverse_order[assignment];
-                const T weighted = (T)(
-                    (float)sorted_outputs[sorted_row * threads_per_grid.x + feature]
-                    * (float)weights[assignment]);
-                accumulator = accumulator + weighted;
-            }
-            const T g = gate[token];
-            const T s = Qwen4PrefillCombineSigmoid()(g);
-            const T weighted_shared = s * shared[token * threads_per_grid.x + feature];
-            output[token * threads_per_grid.x + feature] = accumulator + weighted_shared;
-            """,
+T accumulator = (T)0;
+const uint assignment_base = token * (uint)K;
+for (uint slot = 0; slot < (uint)K; ++slot) {
+    const uint assignment = assignment_base + slot;
+    const uint sorted_row = (uint)inverse_order[assignment];
+    const T weighted = (T)(
+        (float)sorted_outputs[sorted_row * threads_per_grid.x + feature]
+        * (float)weights[assignment]);
+    accumulator = accumulator + weighted;
+}
+const T g = gate[token];
+const T s = Qwen4PrefillCombineSigmoid()(g);
+const T weighted_shared = s * shared[token * threads_per_grid.x + feature];
+output[token * threads_per_grid.x + feature] = accumulator + weighted_shared;
+""",
         header: """
-            struct Qwen4PrefillCombineSigmoid {
-              template <typename U>
-              U operator()(U x) thread {
-                auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
-                return (x < 0) ? y : 1 - y;
-              }
-            };
-            """,
+struct Qwen4PrefillCombineSigmoid {
+  template <typename U>
+  U operator()(U x) thread {
+    auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
+    return (x < 0) ? y : 1 - y;
+  }
+};
+""",
         ensureRowContiguous: true)
 }

@@ -1140,58 +1140,58 @@ func qwen4HCUpmixActDerived(_ source: String) -> String? {
 // One threadgroup per token. Keep the four values of branch in registers
 // across streams and repeat normSource's two reductions for each stream.
 private let sharedBranchSource = """
-    const uint lid = thread_position_in_threadgroup.x;
-    const uint gid = simdgroup_index_in_threadgroup;
-    const uint lane = thread_index_in_simdgroup;
-    const uint tok = threadgroup_position_in_grid.z;
-    const size_t base = size_t(tok) * 4 * H + lid * 4;
-    T b[4];
-    float xs[4][4];
-    threadgroup float partials[4 * 16];
-    threadgroup float rms[4];
+const uint lid = thread_position_in_threadgroup.x;
+const uint gid = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const uint tok = threadgroup_position_in_grid.z;
+const size_t base = size_t(tok) * 4 * H + lid * 4;
+T b[4];
+float xs[4][4];
+threadgroup float partials[4 * 16];
+threadgroup float rms[4];
+_Pragma("clang loop unroll(full)")
+for (short i = 0; i < 4; ++i) b[i] = branch[size_t(tok) * H + lid * 4 + i];
+_Pragma("clang loop unroll(full)")
+for (short s = 0; s < 4; ++s) {
+    const size_t offset = base + s * H;
+    T g = inject[tok * 4 + s];
+    float total = 0.0f;
     _Pragma("clang loop unroll(full)")
-    for (short i = 0; i < 4; ++i) b[i] = branch[size_t(tok) * H + lid * 4 + i];
+    for (short i = 0; i < 4; ++i) {
+        T weighted = b[i] * g;
+        T h = hyper[offset + i] + weighted;
+        hidden[offset + i] = h;
+        float y = static_cast<float>(h);
+        xs[s][i] = y;
+        float sq = y * y;
+        total = sq + total;
+    }
+    float partial = simd_sum(total);
+    if (lane == 0) partials[s * 16 + gid] = partial;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (gid < 4) {
+    float value = lane < 16 ? partials[gid * 16 + lane] : 0.0f;
+    float sum = simd_sum(value);
+    if (lane == 0) {
+        float mean = sum * inv[0];
+        float shifted = mean + eps[0];
+        rms[gid] = metal::precise::rsqrt(shifted);
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+_Pragma("clang loop unroll(full)")
+for (short s = 0; s < 4; ++s) {
+    float r = rms[s];
     _Pragma("clang loop unroll(full)")
-    for (short s = 0; s < 4; ++s) {
-        const size_t offset = base + s * H;
-        T g = inject[tok * 4 + s];
-        float total = 0.0f;
-        _Pragma("clang loop unroll(full)")
-        for (short i = 0; i < 4; ++i) {
-            T weighted = b[i] * g;
-            T h = hyper[offset + i] + weighted;
-            hidden[offset + i] = h;
-            float y = static_cast<float>(h);
-            xs[s][i] = y;
-            float sq = y * y;
-            total = sq + total;
-        }
-        float partial = simd_sum(total);
-        if (lane == 0) partials[s * 16 + gid] = partial;
+    for (short i = 0; i < 4; ++i) {
+        float scaled = xs[s][i] * r;
+        float factor = 1.0f + static_cast<float>(weight[s * H + lid * 4 + i]);
+        float out = scaled * factor;
+        normed[base + s * H + i] = static_cast<T>(out);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (gid < 4) {
-        float value = lane < 16 ? partials[gid * 16 + lane] : 0.0f;
-        float sum = simd_sum(value);
-        if (lane == 0) {
-            float mean = sum * inv[0];
-            float shifted = mean + eps[0];
-            rms[gid] = metal::precise::rsqrt(shifted);
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    _Pragma("clang loop unroll(full)")
-    for (short s = 0; s < 4; ++s) {
-        float r = rms[s];
-        _Pragma("clang loop unroll(full)")
-        for (short i = 0; i < 4; ++i) {
-            float scaled = xs[s][i] * r;
-            float factor = 1.0f + static_cast<float>(weight[s * H + lid * 4 + i]);
-            float out = scaled * factor;
-            normed[base + s * H + i] = static_cast<T>(out);
-        }
-    }
-    """
+}
+"""
 
 // Same as `sharedBranchSource` without writing the intermediate 8 MiB `hidden`
 // stream (consumed directly in registers by `doubleInjectSource`).
@@ -1201,366 +1201,366 @@ private let sharedBranchNormOnlySource = sharedBranchSource.replacingOccurrences
 // Two sequential BF16 injections in exact rounding order
 // `T(T(hyper + T(b1 * g1)) + T(b2 * g2))`, writing the final stream + norm.
 private let doubleInjectSource = """
-    const uint lid = thread_position_in_threadgroup.x;
-    const uint gid = simdgroup_index_in_threadgroup;
-    const uint lane = thread_index_in_simdgroup;
-    const uint tok = threadgroup_position_in_grid.z;
-    const size_t base = size_t(tok) * 4 * H + lid * 4;
+const uint lid = thread_position_in_threadgroup.x;
+const uint gid = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const uint tok = threadgroup_position_in_grid.z;
+const size_t base = size_t(tok) * 4 * H + lid * 4;
+#ifdef HC_SPLIT_GDN_OUTPUT
+const bool second = tok >= uint(HALF_ROWS);
+const device T* attention = second ? second_half : branch2;
+const uint attention_row = second ? tok - uint(HALF_ROWS) : tok;
+#endif
+T b1[4];
+T b2[4];
+float xs[4][4];
+threadgroup float partials[4 * 16];
+threadgroup float rms[4];
+_Pragma("clang loop unroll(full)")
+for (short i = 0; i < 4; ++i) {
+    const size_t boff = size_t(tok) * H + lid * 4 + i;
+    b1[i] = branch1[boff];
     #ifdef HC_SPLIT_GDN_OUTPUT
-    const bool second = tok >= uint(HALF_ROWS);
-    const device T* attention = second ? second_half : branch2;
-    const uint attention_row = second ? tok - uint(HALF_ROWS) : tok;
+    b2[i] = attention[size_t(attention_row) * H + lid * 4 + i];
+    #else
+    b2[i] = branch2[boff];
     #endif
-    T b1[4];
-    T b2[4];
-    float xs[4][4];
-    threadgroup float partials[4 * 16];
-    threadgroup float rms[4];
+}
+_Pragma("clang loop unroll(full)")
+for (short s = 0; s < 4; ++s) {
+    const size_t offset = base + s * H;
+    T g1 = inject1[tok * 4 + s];
+    T g2 = inject2[tok * 4 + s];
+    float total = 0.0f;
     _Pragma("clang loop unroll(full)")
     for (short i = 0; i < 4; ++i) {
-        const size_t boff = size_t(tok) * H + lid * 4 + i;
-        b1[i] = branch1[boff];
-        #ifdef HC_SPLIT_GDN_OUTPUT
-        b2[i] = attention[size_t(attention_row) * H + lid * 4 + i];
-        #else
-        b2[i] = branch2[boff];
-        #endif
-    }
-    _Pragma("clang loop unroll(full)")
-    for (short s = 0; s < 4; ++s) {
-        const size_t offset = base + s * H;
-        T g1 = inject1[tok * 4 + s];
-        T g2 = inject2[tok * 4 + s];
-        float total = 0.0f;
-        _Pragma("clang loop unroll(full)")
-        for (short i = 0; i < 4; ++i) {
-            T w1 = b1[i] * g1;
-            T h1 = hyper[offset + i] + w1;
-            T w2 = b2[i] * g2;
-            T h = h1 + w2;
-            hidden[offset + i] = h;
-            float y = static_cast<float>(h);
-            xs[s][i] = y;
-            float sq = y * y;
-            total = sq + total;
-        }
-        float partial = simd_sum(total);
-        if (lane == 0) partials[s * 16 + gid] = partial;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (gid < 4) {
-        float value = lane < 16 ? partials[gid * 16 + lane] : 0.0f;
-        float sum = simd_sum(value);
-        if (lane == 0) {
-            float mean = sum * inv[0];
-            float shifted = mean + eps[0];
-            rms[gid] = metal::precise::rsqrt(shifted);
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    _Pragma("clang loop unroll(full)")
-    for (short s = 0; s < 4; ++s) {
-        float r = rms[s];
-        _Pragma("clang loop unroll(full)")
-        for (short i = 0; i < 4; ++i) {
-            float scaled = xs[s][i] * r;
-            float factor = 1.0f + static_cast<float>(weight[s * H + lid * 4 + i]);
-            float out = scaled * factor;
-            normed[base + s * H + i] = static_cast<T>(out);
-        }
-    }
-    """
-
-// One threadgroup per (token, stream); thread t owns values [4t, 4t + 4).
-private let normSource = """
-    const uint lid = thread_position_in_threadgroup.x;
-    const uint nthreads = threads_per_threadgroup.x;
-    const uint stream = threadgroup_position_in_grid.y;
-    const uint tok = threadgroup_position_in_grid.z;
-    const uint simd_gid = simdgroup_index_in_threadgroup;
-    const uint lane = thread_index_in_simdgroup;
-    const uint nsimd = nthreads / 32;
-    const size_t base = (size_t(tok) * 4 + stream) * H + lid * 4;
-    const size_t branch_base = size_t(tok) * H + lid * 4;
-    // Each thread also owns four adjacent gains. Make these independent
-    // reads visible before the threadgroup waits on the row reduction.
-    WT gamma[4];
-    for (int i = 0; i < 4; ++i) gamma[i] = weight[stream * H + lid * 4 + i];
-    float xs[4];
-    float total = 0.0f;
-    for (int i = 0; i < 4; ++i) {
-        T h;
-        if (RESIDUAL) {
-            T b = branch[branch_base + i];
-            T g = inject[tok * 4 + stream];
-            T weighted = b * g;
-            h = hyper[base + i] + weighted;
-            hidden[base + i] = h;
-        } else {
-            h = hyper[base + i];
-        }
+        T w1 = b1[i] * g1;
+        T h1 = hyper[offset + i] + w1;
+        T w2 = b2[i] * g2;
+        T h = h1 + w2;
+        hidden[offset + i] = h;
         float y = static_cast<float>(h);
-        xs[i] = y;
+        xs[s][i] = y;
         float sq = y * y;
         total = sq + total;
     }
-    threadgroup float shared[32];
     float partial = simd_sum(total);
-    if (lane == 0) {
-        shared[simd_gid] = partial;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    // Each SIMD group can reconstruct the same sum locally. The 32
-    // inputs and their lane order are identical to those of group zero.
-    float value = (lane < nsimd) ? shared[lane] : 0.0f;
+    if (lane == 0) partials[s * 16 + gid] = partial;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (gid < 4) {
+    float value = lane < 16 ? partials[gid * 16 + lane] : 0.0f;
     float sum = simd_sum(value);
-    float mean = sum * inv[0];
-    float shifted = mean + eps[0];
-    float r = metal::precise::rsqrt(shifted);
-    #ifdef HC_WIDE_SUMS
-    vec<T, 4> rounded;
-    #endif
-    for (int i = 0; i < 4; ++i) {
-        float scaled = xs[i] * r;
-        float factor = 1.0f + static_cast<float>(gamma[i]);
+    if (lane == 0) {
+        float mean = sum * inv[0];
+        float shifted = mean + eps[0];
+        rms[gid] = metal::precise::rsqrt(shifted);
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+_Pragma("clang loop unroll(full)")
+for (short s = 0; s < 4; ++s) {
+    float r = rms[s];
+    _Pragma("clang loop unroll(full)")
+    for (short i = 0; i < 4; ++i) {
+        float scaled = xs[s][i] * r;
+        float factor = 1.0f + static_cast<float>(weight[s * H + lid * 4 + i]);
         float out = scaled * factor;
-        normed[base + i] = static_cast<T>(out);
-    #ifdef HC_WIDE_SUMS
-        rounded[i] = T(out);
-    #endif
+        normed[base + s * H + i] = static_cast<T>(out);
     }
-    #ifdef HC_WIDE_SUMS
-    // Two adjacent lanes supply the eight rounded inputs. Reproduce
-    // the affine projection's eight additions in channel order.
-    const uint2 pair = as_type<uint2>(rounded);
-    const uint2 other = simd_shuffle_xor(pair, ushort(1));
-    if ((lane & 1u) == 0u) {
-        const auto next = as_type<vec<T, 4>>(other);
-        float total8 = 0.0f;
-        for (int i = 0; i < 4; ++i) total8 += float(rounded[i]);
-        for (int i = 0; i < 4; ++i) total8 += float(next[i]);
-        norm_sums[base / 8u] = total8;
+}
+"""
+
+// One threadgroup per (token, stream); thread t owns values [4t, 4t + 4).
+private let normSource = """
+const uint lid = thread_position_in_threadgroup.x;
+const uint nthreads = threads_per_threadgroup.x;
+const uint stream = threadgroup_position_in_grid.y;
+const uint tok = threadgroup_position_in_grid.z;
+const uint simd_gid = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const uint nsimd = nthreads / 32;
+const size_t base = (size_t(tok) * 4 + stream) * H + lid * 4;
+const size_t branch_base = size_t(tok) * H + lid * 4;
+// Each thread also owns four adjacent gains. Make these independent
+// reads visible before the threadgroup waits on the row reduction.
+WT gamma[4];
+for (int i = 0; i < 4; ++i) gamma[i] = weight[stream * H + lid * 4 + i];
+float xs[4];
+float total = 0.0f;
+for (int i = 0; i < 4; ++i) {
+    T h;
+    if (RESIDUAL) {
+        T b = branch[branch_base + i];
+        T g = inject[tok * 4 + stream];
+        T weighted = b * g;
+        h = hyper[base + i] + weighted;
+        hidden[base + i] = h;
+    } else {
+        h = hyper[base + i];
     }
-    #endif
-    """
+    float y = static_cast<float>(h);
+    xs[i] = y;
+    float sq = y * y;
+    total = sq + total;
+}
+threadgroup float shared[32];
+float partial = simd_sum(total);
+if (lane == 0) {
+    shared[simd_gid] = partial;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+// Each SIMD group can reconstruct the same sum locally. The 32
+// inputs and their lane order are identical to those of group zero.
+float value = (lane < nsimd) ? shared[lane] : 0.0f;
+float sum = simd_sum(value);
+float mean = sum * inv[0];
+float shifted = mean + eps[0];
+float r = metal::precise::rsqrt(shifted);
+#ifdef HC_WIDE_SUMS
+vec<T, 4> rounded;
+#endif
+for (int i = 0; i < 4; ++i) {
+    float scaled = xs[i] * r;
+    float factor = 1.0f + static_cast<float>(gamma[i]);
+    float out = scaled * factor;
+    normed[base + i] = static_cast<T>(out);
+#ifdef HC_WIDE_SUMS
+    rounded[i] = T(out);
+#endif
+}
+#ifdef HC_WIDE_SUMS
+// Two adjacent lanes supply the eight rounded inputs. Reproduce
+// the affine projection's eight additions in channel order.
+const uint2 pair = as_type<uint2>(rounded);
+const uint2 other = simd_shuffle_xor(pair, ushort(1));
+if ((lane & 1u) == 0u) {
+    const auto next = as_type<vec<T, 4>>(other);
+    float total8 = 0.0f;
+    for (int i = 0; i < 4; ++i) total8 += float(rounded[i]);
+    for (int i = 0; i < 4; ++i) total8 += float(next[i]);
+    norm_sums[base / 8u] = total8;
+}
+#endif
+"""
 
 // MLX is Copyright © 2023 Apple Inc. and licensed under the MIT License.
 // The QMV helpers are `Qwen4ExpAffineQMV`'s, reading x from registers.
 let upmixHeader = """
-    using namespace metal;
+using namespace metal;
 
-    template <int bits>
-    inline constexpr short hcu_pack_factor() {
-        return bits == 5 ? 8 : (bits == 6 ? 4 : 32 / bits);
-    }
+template <int bits>
+inline constexpr short hcu_pack_factor() {
+    return bits == 5 ? 8 : (bits == 6 ? 4 : 32 / bits);
+}
 
-    template <int bits>
-    inline constexpr short hcu_bytes_per_pack() {
-        constexpr int power_of_2_bits = (bits & (bits - 1)) == 0;
-        return power_of_2_bits ? 4 : (bits == 5 ? 5 : 3);
-    }
+template <int bits>
+inline constexpr short hcu_bytes_per_pack() {
+    constexpr int power_of_2_bits = (bits & (bits - 1)) == 0;
+    return power_of_2_bits ? 4 : (bits == 5 ? 5 : 3);
+}
 
-    template <typename T>
-    inline T hcu_sigmoid(T x) {
-        auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
-        return (x < 0) ? y : 1 - y;
-    }
+template <typename T>
+inline T hcu_sigmoid(T x) {
+    auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
+    return (x < 0) ? y : 1 - y;
+}
 
-    template <typename T, int N, int bits>
-    inline float hcu_load_vector(const thread T* x, thread float* xt) {
-        float sum = 0.0f;
-        if (bits == 4) {
-            for (int i = 0; i < N; i += 4) {
-                sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
-                xt[i] = x[i];
-                xt[i + 1] = x[i + 1] / 16.0f;
-                xt[i + 2] = x[i + 2] / 256.0f;
-                xt[i + 3] = x[i + 3] / 4096.0f;
-            }
-        } else if (bits == 5) {
-            for (int i = 0; i < N; i += 8) {
-                sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3]
-                    + x[i + 4] + x[i + 5] + x[i + 6] + x[i + 7];
-                xt[i] = x[i];
-                xt[i + 1] = x[i + 1] / 32.0f;
-                xt[i + 2] = x[i + 2] / 4.0f;
-                xt[i + 3] = x[i + 3] / 128.0f;
-                xt[i + 4] = x[i + 4] / 16.0f;
-                xt[i + 5] = x[i + 5] / 2.0f;
-                xt[i + 6] = x[i + 6] / 64.0f;
-                xt[i + 7] = x[i + 7] / 8.0f;
-            }
-        } else if (bits == 6) {
-            for (int i = 0; i < N; i += 4) {
-                sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
-                xt[i] = x[i];
-                xt[i + 1] = x[i + 1] / 64.0f;
-                xt[i + 2] = x[i + 2] / 16.0f;
-                xt[i + 3] = x[i + 3] / 4.0f;
-            }
-        } else if (bits == 8) {
-            for (int i = 0; i < N; ++i) {
-                sum += x[i];
-                xt[i] = x[i];
-            }
+template <typename T, int N, int bits>
+inline float hcu_load_vector(const thread T* x, thread float* xt) {
+    float sum = 0.0f;
+    if (bits == 4) {
+        for (int i = 0; i < N; i += 4) {
+            sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
+            xt[i] = x[i];
+            xt[i + 1] = x[i + 1] / 16.0f;
+            xt[i + 2] = x[i + 2] / 256.0f;
+            xt[i + 3] = x[i + 3] / 4096.0f;
         }
-        return sum;
-    }
-
-    template <int N, int bits>
-    inline float hcu_qdot(
-        const device uint8_t* w,
-        const thread float* xt,
-        float scale,
-        float bias,
-        float sum) {
-        float accum = 0.0f;
-        if (bits == 4) {
-            const device uint16_t* ws = (const device uint16_t*)w;
-            for (int i = 0; i < N / 4; ++i) {
-                accum +=
-                    (xt[4 * i] * (ws[i] & 0x000f)
-                     + xt[4 * i + 1] * (ws[i] & 0x00f0)
-                     + xt[4 * i + 2] * (ws[i] & 0x0f00)
-                     + xt[4 * i + 3] * (ws[i] & 0xf000));
-            }
-        } else if (bits == 5) {
-            for (int i = 0; i < N / 8; ++i) {
-                const thread float* x8 = xt + 8 * i;
-                const device uint8_t* wb = w + 5 * i;
-                accum += (wb[0] & 0x1f) * x8[0];
-                accum += (wb[0] & 0xe0) * x8[1];
-                accum += (wb[1] & 0x3) * (x8[1] * 256.0f);
-                accum += (wb[1] & 0x7c) * x8[2];
-                accum += (wb[1] & 0x80) * x8[3];
-                accum += (wb[2] & 0xf) * (x8[3] * 256.0f);
-                accum += (wb[2] & 0xf0) * x8[4];
-                accum += (wb[3] & 0x1) * (x8[4] * 256.0f);
-                accum += (wb[3] & 0x3e) * x8[5];
-                accum += (wb[3] & 0xc0) * x8[6];
-                accum += (wb[4] & 0x7) * (x8[6] * 256.0f);
-                accum += (wb[4] & 0xf8) * x8[7];
-            }
-        } else if (bits == 6) {
-            for (int i = 0; i < N / 4; ++i) {
-                const thread float* x4 = xt + 4 * i;
-                const device uint8_t* wb = w + 3 * i;
-                accum += (wb[0] & 0x3f) * x4[0];
-                accum += (wb[0] & 0xc0) * x4[1];
-                accum += (wb[1] & 0x0f) * (x4[1] * 256.0f);
-                accum += (wb[1] & 0xf0) * x4[2];
-                accum += (wb[2] & 0x03) * (x4[2] * 256.0f);
-                accum += (wb[2] & 0xfc) * x4[3];
-            }
-        } else if (bits == 8) {
-            for (int i = 0; i < N; ++i) accum += xt[i] * w[i];
+    } else if (bits == 5) {
+        for (int i = 0; i < N; i += 8) {
+            sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3]
+                + x[i + 4] + x[i + 5] + x[i + 6] + x[i + 7];
+            xt[i] = x[i];
+            xt[i + 1] = x[i + 1] / 32.0f;
+            xt[i + 2] = x[i + 2] / 4.0f;
+            xt[i + 3] = x[i + 3] / 128.0f;
+            xt[i + 4] = x[i + 4] / 16.0f;
+            xt[i + 5] = x[i + 5] / 2.0f;
+            xt[i + 6] = x[i + 6] / 64.0f;
+            xt[i + 7] = x[i + 7] / 8.0f;
         }
-        return scale * accum + sum * bias;
+    } else if (bits == 6) {
+        for (int i = 0; i < N; i += 4) {
+            sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
+            xt[i] = x[i];
+            xt[i + 1] = x[i + 1] / 64.0f;
+            xt[i + 2] = x[i + 2] / 16.0f;
+            xt[i + 3] = x[i + 3] / 4.0f;
+        }
+    } else if (bits == 8) {
+        for (int i = 0; i < N; ++i) {
+            sum += x[i];
+            xt[i] = x[i];
+        }
     }
+    return sum;
+}
 
-    /// x = silu(mix / hc) in T, exactly as the trace's elementwise ops.
-    template <typename T>
-    inline T hcu_input(const device T* mix, int index) {
-        T scaled = mix[index] / T(4.0f);
-        T gate = hcu_sigmoid(scaled);
-        T activated = scaled * gate;
-        return activated;
+template <int N, int bits>
+inline float hcu_qdot(
+    const device uint8_t* w,
+    const thread float* xt,
+    float scale,
+    float bias,
+    float sum) {
+    float accum = 0.0f;
+    if (bits == 4) {
+        const device uint16_t* ws = (const device uint16_t*)w;
+        for (int i = 0; i < N / 4; ++i) {
+            accum +=
+                (xt[4 * i] * (ws[i] & 0x000f)
+                 + xt[4 * i + 1] * (ws[i] & 0x00f0)
+                 + xt[4 * i + 2] * (ws[i] & 0x0f00)
+                 + xt[4 * i + 3] * (ws[i] & 0xf000));
+        }
+    } else if (bits == 5) {
+        for (int i = 0; i < N / 8; ++i) {
+            const thread float* x8 = xt + 8 * i;
+            const device uint8_t* wb = w + 5 * i;
+            accum += (wb[0] & 0x1f) * x8[0];
+            accum += (wb[0] & 0xe0) * x8[1];
+            accum += (wb[1] & 0x3) * (x8[1] * 256.0f);
+            accum += (wb[1] & 0x7c) * x8[2];
+            accum += (wb[1] & 0x80) * x8[3];
+            accum += (wb[2] & 0xf) * (x8[3] * 256.0f);
+            accum += (wb[2] & 0xf0) * x8[4];
+            accum += (wb[3] & 0x1) * (x8[4] * 256.0f);
+            accum += (wb[3] & 0x3e) * x8[5];
+            accum += (wb[3] & 0xc0) * x8[6];
+            accum += (wb[4] & 0x7) * (x8[6] * 256.0f);
+            accum += (wb[4] & 0xf8) * x8[7];
+        }
+    } else if (bits == 6) {
+        for (int i = 0; i < N / 4; ++i) {
+            const thread float* x4 = xt + 4 * i;
+            const device uint8_t* wb = w + 3 * i;
+            accum += (wb[0] & 0x3f) * x4[0];
+            accum += (wb[0] & 0xc0) * x4[1];
+            accum += (wb[1] & 0x0f) * (x4[1] * 256.0f);
+            accum += (wb[1] & 0xf0) * x4[2];
+            accum += (wb[2] & 0x03) * (x4[2] * 256.0f);
+            accum += (wb[2] & 0xfc) * x4[3];
+        }
+    } else if (bits == 8) {
+        for (int i = 0; i < N; ++i) accum += xt[i] * w[i];
     }
-    """
+    return scale * accum + sum * bias;
+}
+
+/// x = silu(mix / hc) in T, exactly as the trace's elementwise ops.
+template <typename T>
+inline T hcu_input(const device T* mix, int index) {
+    T scaled = mix[index] / T(4.0f);
+    T gate = hcu_sigmoid(scaled);
+    T activated = scaled * gate;
+    return activated;
+}
+"""
 
 // Simdgroup (tg, sg) owns column c = 2·tg + sg: up rows c + s·H, s < 4.
 // Threadgroup H/2 writes the injection tail.
 let upmixSource = """
-    constexpr int PF = hcu_pack_factor<BITS>();
-    constexpr int BP = hcu_bytes_per_pack<BITS>();
-    constexpr int PPT = PACKS_PER_THREAD;
-    constexpr int VPT = PF * PPT;
-    constexpr int BLOCK = VPT * 32;
-    constexpr int SCALE_STEP = GS / VPT;
-    constexpr int ROWS_OUT = 4 * H;
-    const uint tg = threadgroup_position_in_grid.y;
-    const uint sg = simdgroup_index_in_threadgroup;
-    const uint lane = thread_index_in_simdgroup;
-    const uint tok = threadgroup_position_in_grid.z;
-    const device T* mix = combined + size_t(tok) * (K_SIZE + 4);
+constexpr int PF = hcu_pack_factor<BITS>();
+constexpr int BP = hcu_bytes_per_pack<BITS>();
+constexpr int PPT = PACKS_PER_THREAD;
+constexpr int VPT = PF * PPT;
+constexpr int BLOCK = VPT * 32;
+constexpr int SCALE_STEP = GS / VPT;
+constexpr int ROWS_OUT = 4 * H;
+const uint tg = threadgroup_position_in_grid.y;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const uint tok = threadgroup_position_in_grid.z;
+const device T* mix = combined + size_t(tok) * (K_SIZE + 4);
 
-    if (tg == uint(H / 2)) {
-        if (sg == 0 && lane < 4) {
-            T raw = mix[K_SIZE + lane];
-            T scaled = raw / T(4.0f);
-            T gate = hcu_sigmoid(scaled);
-            T doubled = T(2.0f) * gate;
-            injection[tok * 4 + lane] = doubled;
-        }
-        return;
+if (tg == uint(H / 2)) {
+    if (sg == 0 && lane < 4) {
+        T raw = mix[K_SIZE + lane];
+        T scaled = raw / T(4.0f);
+        T gate = hcu_sigmoid(scaled);
+        T doubled = T(2.0f) * gate;
+        injection[tok * 4 + lane] = doubled;
     }
+    return;
+}
 
-    const int column = int(tg) * 2 + int(sg);
-    // The stream values the mix reads at the end, loaded before the
-    // projection so their latency overlaps it.
-    T stream_pre[4];
-    for (int s = 0; s < 4; ++s) {
-        stream_pre[s] = normed[size_t(tok) * ROWS_OUT + column + s * H];
+const int column = int(tg) * 2 + int(sg);
+// The stream values the mix reads at the end, loaded before the
+// projection so their latency overlaps it.
+T stream_pre[4];
+for (int s = 0; s < 4; ++s) {
+    stream_pre[s] = normed[size_t(tok) * ROWS_OUT + column + s * H];
+}
+const int in_vec_size_w = K_SIZE * BP / PF;
+const int in_vec_size_g = K_SIZE / GS;
+const device uint8_t* ws[4];
+const device T* sc[4];
+const device T* bs[4];
+for (int s = 0; s < 4; ++s) {
+    const int n = column + s * H;
+    ws[s] = (const device uint8_t*)w + n * in_vec_size_w + int(lane) * PPT * BP;
+    sc[s] = scales + n * in_vec_size_g + int(lane) / SCALE_STEP;
+    bs[s] = biases + n * in_vec_size_g + int(lane) / SCALE_STEP;
+}
+float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+float xv[VPT];
+T xb[VPT];
+int k = 0;
+for (; k + BLOCK <= K_SIZE; k += BLOCK) {
+    const int col = k + int(lane) * VPT;
+    for (int i = 0; i < VPT; ++i) {
+        xb[i] = hcu_input(mix, col + i);
     }
-    const int in_vec_size_w = K_SIZE * BP / PF;
-    const int in_vec_size_g = K_SIZE / GS;
-    const device uint8_t* ws[4];
-    const device T* sc[4];
-    const device T* bs[4];
+    float sum = hcu_load_vector<T, VPT, BITS>(xb, xv);
     for (int s = 0; s < 4; ++s) {
-        const int n = column + s * H;
-        ws[s] = (const device uint8_t*)w + n * in_vec_size_w + int(lane) * PPT * BP;
-        sc[s] = scales + n * in_vec_size_g + int(lane) / SCALE_STEP;
-        bs[s] = biases + n * in_vec_size_g + int(lane) / SCALE_STEP;
+        result[s] += hcu_qdot<VPT, BITS>(
+            ws[s], xv, float(sc[s][0]), float(bs[s][0]), sum);
+        ws[s] += BLOCK * BP / PF;
+        sc[s] += BLOCK / GS;
+        bs[s] += BLOCK / GS;
     }
-    float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float xv[VPT];
-    T xb[VPT];
-    int k = 0;
-    for (; k + BLOCK <= K_SIZE; k += BLOCK) {
-        const int col = k + int(lane) * VPT;
+}
+if (k < K_SIZE) {
+    const int col = k + int(lane) * VPT;
+    if (col < K_SIZE) {
         for (int i = 0; i < VPT; ++i) {
-            xb[i] = hcu_input(mix, col + i);
+            xb[i] = (col + i < K_SIZE) ? hcu_input(mix, col + i) : T(0);
         }
         float sum = hcu_load_vector<T, VPT, BITS>(xb, xv);
         for (int s = 0; s < 4; ++s) {
             result[s] += hcu_qdot<VPT, BITS>(
                 ws[s], xv, float(sc[s][0]), float(bs[s][0]), sum);
-            ws[s] += BLOCK * BP / PF;
-            sc[s] += BLOCK / GS;
-            bs[s] += BLOCK / GS;
         }
     }
-    if (k < K_SIZE) {
-        const int col = k + int(lane) * VPT;
-        if (col < K_SIZE) {
-            for (int i = 0; i < VPT; ++i) {
-                xb[i] = (col + i < K_SIZE) ? hcu_input(mix, col + i) : T(0);
-            }
-            float sum = hcu_load_vector<T, VPT, BITS>(xb, xv);
-            for (int s = 0; s < 4; ++s) {
-                result[s] += hcu_qdot<VPT, BITS>(
-                    ws[s], xv, float(sc[s][0]), float(bs[s][0]), sum);
-            }
-        }
-    }
-    T up[4];
+}
+T up[4];
+for (int s = 0; s < 4; ++s) {
+    up[s] = T(simd_sum(result[s]));
+}
+if (lane == 0) {
+    T zero = T(0);
+    T total = zero;
     for (int s = 0; s < 4; ++s) {
-        up[s] = T(simd_sum(result[s]));
+        T gate = hcu_sigmoid(up[s]);
+        T product = gate * stream_pre[s];
+        T lifted = product + zero;
+        total = s == 0 ? lifted : lifted + total;
     }
-    if (lane == 0) {
-        T zero = T(0);
-        T total = zero;
-        for (int s = 0; s < 4; ++s) {
-            T gate = hcu_sigmoid(up[s]);
-            T product = gate * stream_pre[s];
-            T lifted = product + zero;
-            total = s == 0 ? lifted : lifted + total;
-        }
-        T mean = total * T(0.25f);
-        mixed[size_t(tok) * H + column] = mean;
-    }
-    """
+    T mean = total * T(0.25f);
+    mixed[size_t(tok) * H + column] = mean;
+}
+"""
 
 // MARK: - Two launches: the norm folded into the hybrid projection
 
@@ -2183,92 +2183,92 @@ extension Qwen4ExpHCFused {
 
 private let qwen4HCNormHybridHeader = """
 
-    template <typename T, int N, int bits>
-    inline float hc_load_vector_regs(const thread T* x, thread float* xt) {
-        float sum = 0.0f;
-        if (bits == 4) {
-            for (int i = 0; i < N; i += 4) {
-                sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
-                xt[i] = x[i];
-                xt[i + 1] = x[i + 1] / 16.0f;
-                xt[i + 2] = x[i + 2] / 256.0f;
-                xt[i + 3] = x[i + 3] / 4096.0f;
-            }
-        } else if (bits == 5) {
-            for (int i = 0; i < N; i += 8) {
-                sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3]
-                    + x[i + 4] + x[i + 5] + x[i + 6] + x[i + 7];
-                xt[i] = x[i];
-                xt[i + 1] = x[i + 1] / 32.0f;
-                xt[i + 2] = x[i + 2] / 4.0f;
-                xt[i + 3] = x[i + 3] / 128.0f;
-                xt[i + 4] = x[i + 4] / 16.0f;
-                xt[i + 5] = x[i + 5] / 2.0f;
-                xt[i + 6] = x[i + 6] / 64.0f;
-                xt[i + 7] = x[i + 7] / 8.0f;
-            }
-        } else if (bits == 6) {
-            for (int i = 0; i < N; i += 4) {
-                sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
-                xt[i] = x[i];
-                xt[i + 1] = x[i + 1] / 64.0f;
-                xt[i + 2] = x[i + 2] / 16.0f;
-                xt[i + 3] = x[i + 3] / 4.0f;
-            }
-        } else if (bits == 8) {
-            for (int i = 0; i < N; i++) {
-                sum += x[i];
-                xt[i] = x[i];
-            }
+template <typename T, int N, int bits>
+inline float hc_load_vector_regs(const thread T* x, thread float* xt) {
+    float sum = 0.0f;
+    if (bits == 4) {
+        for (int i = 0; i < N; i += 4) {
+            sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
+            xt[i] = x[i];
+            xt[i + 1] = x[i + 1] / 16.0f;
+            xt[i + 2] = x[i + 2] / 256.0f;
+            xt[i + 3] = x[i + 3] / 4096.0f;
         }
-        return sum;
-    }
-
-    /// Stream s, value j of the (pending-injected) hyper row: `qwen4_hc_norm`'s
-    /// `hyper + branch * inject` in T.
-    template <typename T, bool RES>
-    inline T hc_stream_value(
-        const device T* hyper_row, const device T* branch_row, const thread T* gates,
-        int hidden, int s, int j) {
-        if (RES) {
-            T b = branch_row[j];
-            T g = gates[s];
-            T weighted = b * g;
-            T h = hyper_row[s * hidden + j] + weighted;
-            return h;
+    } else if (bits == 5) {
+        for (int i = 0; i < N; i += 8) {
+            sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3]
+                + x[i + 4] + x[i + 5] + x[i + 6] + x[i + 7];
+            xt[i] = x[i];
+            xt[i + 1] = x[i + 1] / 32.0f;
+            xt[i + 2] = x[i + 2] / 4.0f;
+            xt[i + 3] = x[i + 3] / 128.0f;
+            xt[i + 4] = x[i + 4] / 16.0f;
+            xt[i + 5] = x[i + 5] / 2.0f;
+            xt[i + 6] = x[i + 6] / 64.0f;
+            xt[i + 7] = x[i + 7] / 8.0f;
         }
-        return hyper_row[s * hidden + j];
+    } else if (bits == 6) {
+        for (int i = 0; i < N; i += 4) {
+            sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
+            xt[i] = x[i];
+            xt[i + 1] = x[i + 1] / 64.0f;
+            xt[i + 2] = x[i + 2] / 16.0f;
+            xt[i + 3] = x[i + 3] / 4.0f;
+        }
+    } else if (bits == 8) {
+        for (int i = 0; i < N; i++) {
+            sum += x[i];
+            xt[i] = x[i];
+        }
     }
+    return sum;
+}
 
-    /// `qwen4_hc_norm`'s output value.
-    template <typename T, typename WT>
-    inline T hc_normed_value(T h, float r, const device WT* weight, int p) {
-        float y = static_cast<float>(h);
-        float scaled = y * r;
-        float factor = 1.0f + static_cast<float>(weight[p]);
-        float out = scaled * factor;
-        return static_cast<T>(out);
+/// Stream s, value j of the (pending-injected) hyper row: `qwen4_hc_norm`'s
+/// `hyper + branch * inject` in T.
+template <typename T, bool RES>
+inline T hc_stream_value(
+    const device T* hyper_row, const device T* branch_row, const thread T* gates,
+    int hidden, int s, int j) {
+    if (RES) {
+        T b = branch_row[j];
+        T g = gates[s];
+        T weighted = b * g;
+        T h = hyper_row[s * hidden + j] + weighted;
+        return h;
     }
-    """
+    return hyper_row[s * hidden + j];
+}
+
+/// `qwen4_hc_norm`'s output value.
+template <typename T, typename WT>
+inline T hc_normed_value(T h, float r, const device WT* weight, int p) {
+    float y = static_cast<float>(h);
+    float scaled = y * r;
+    float factor = 1.0f + static_cast<float>(weight[p]);
+    float out = scaled * factor;
+    return static_cast<T>(out);
+}
+"""
 
 /// `hcu_sigmoid` and `hcu_input`'s ops on a value: the up-mix input
 /// silu(v / hc) in T, written once per down row by the act-once launch A.
 let qwen4HCActHeader = """
 
-    template <typename T>
-    inline T hca_sigmoid(T x) {
-        auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
-        return (x < 0) ? y : 1 - y;
-    }
+template <typename T>
+inline T hca_sigmoid(T x) {
+    auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
+    return (x < 0) ? y : 1 - y;
+}
 
-    template <typename T>
-    inline T hca_activate(T value) {
-        T scaled = value / T(4.0f);
-        T gate = hca_sigmoid(scaled);
-        T activated = scaled * gate;
-        return activated;
-    }
-    """
+template <typename T>
+inline T hca_activate(T value) {
+    T scaled = value / T(4.0f);
+    T gate = hca_sigmoid(scaled);
+    T activated = scaled * gate;
+    return activated;
+}
+"""
 
 /// `qwen4HCNormHybridWideSource` in token-major or token-minor dispatch order.
 func qwen4HCNormHybridWideOrderedSource(
@@ -2303,12 +2303,12 @@ func qwen4HCNormHybridWideActSource(
     return source.replacingOccurrences(
         of: writer,
         with: """
-            if (lane == 0) {
-                const T value = T(acc);
-                combined[size_t(tok) * \(rows + 4) + out_row + row] = value;
-                act[size_t(tok) * \(rows) + out_row + row] = hca_activate(value);
-            }
-            """)
+if (lane == 0) {
+    const T value = T(acc);
+    combined[size_t(tok) * \(rows + 4) + out_row + row] = value;
+    act[size_t(tok) * \(rows) + out_row + row] = hca_activate(value);
+}
+""")
 }
 
 /// The fused norm + hybrid body with sixteen SIMD groups a threadgroup: one
@@ -2319,194 +2319,129 @@ func qwen4HCNormHybridWideActSource(
 /// virtual SIMD groups (`qwen4_hc_norm`'s lane order).
 func qwen4HCNormHybridWideSource(rows: Int) -> String {
     """
-    const uint tg = threadgroup_position_in_grid.y;
-    const uint tok = threadgroup_position_in_grid.z;
-    const uint sg = simdgroup_index_in_threadgroup;
-    const uint lane = thread_index_in_simdgroup;
-    const uint tid = thread_index_in_threadgroup;
-    constexpr int NSIMD = H / 128;
-    constexpr int QUARTER_NSIMD = NSIMD / 4;
-    constexpr int QUADS = \(rows / 4);
-    // SPLIT SIMD groups a threadgroup (16 or 32) share each row's K blocks;
-    // the inject rows run IRPT to a threadgroup (4 / IRPT threadgroups).
-    constexpr int TPT = SPLIT * 32;
-    const int irow0 = (int(tg) - QUADS) * IRPT;
-    const device T* hyper_row = hyper + size_t(tok) * K;
-    const device T* branch_row = branch + size_t(tok) * H;
-    T inject_row[4];
-    for (int s = 0; s < 4; ++s) {
-        inject_row[s] = RESIDUAL ? T(inject[size_t(tok) * 4 + s]) : T(0);
-    }
-    threadgroup float hc_part[4 * NSIMD];
-    threadgroup float staged_q[STAGED * 32];
-    threadgroup float lead_q[4 * 32];
-    threadgroup uint warm_sink[1];
+const uint tg = threadgroup_position_in_grid.y;
+const uint tok = threadgroup_position_in_grid.z;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const uint tid = thread_index_in_threadgroup;
+constexpr int NSIMD = H / 128;
+constexpr int QUARTER_NSIMD = NSIMD / 4;
+constexpr int QUADS = \(rows / 4);
+// SPLIT SIMD groups a threadgroup (16 or 32) share each row's K blocks;
+// the inject rows run IRPT to a threadgroup (4 / IRPT threadgroups).
+constexpr int TPT = SPLIT * 32;
+const int irow0 = (int(tg) - QUADS) * IRPT;
+const device T* hyper_row = hyper + size_t(tok) * K;
+const device T* branch_row = branch + size_t(tok) * H;
+T inject_row[4];
+for (int s = 0; s < 4; ++s) {
+    inject_row[s] = RESIDUAL ? T(inject[size_t(tok) * 4 + s]) : T(0);
+}
+threadgroup float hc_part[4 * NSIMD];
+threadgroup float staged_q[STAGED * 32];
+threadgroup float lead_q[4 * 32];
+threadgroup uint warm_sink[1];
 
-    // WARM: touch this SIMD group's packed weight words before the norm so
-    // the lines are cached when the qdots read them (one register; the
-    // values and the arithmetic are unchanged).
-    if (WARM) {
-        uint warm = 0u;
-        if (tg < uint(QUADS)) {
-            constexpr int WPF = hc_pack_factor<DOWN_BITS>();
-            constexpr int WBP = hc_bytes_per_pack<DOWN_BITS>();
-            constexpr int WROW = K * WBP / WPF;
-            constexpr int WBLOCK = WPF * 2 * 32;
-            constexpr int WNQ = (K / WBLOCK) / SPLIT;
-            for (int b = int(sg) * WNQ; b < (int(sg) + 1) * WNQ; ++b) {
-                for (int row = 0; row < 4; ++row) {
-                    const device uint8_t* wp = (const device uint8_t*)down_w
-                        + (int(tg) * 4 + row) * WROW + int(lane) * 2 * WBP
-                        + b * WBLOCK * WBP / WPF;
-                    warm ^= uint(wp[0]);
-                }
-            }
-        } else {
-            constexpr int WPF = hc_pack_factor<INJECT_BITS>();
-            constexpr int WBP = hc_bytes_per_pack<INJECT_BITS>();
-            constexpr int WROW = K * WBP / WPF;
-            constexpr int WBLOCK = WPF * 32;
-            constexpr int WNE = (K / WBLOCK) / SPLIT;
-            for (int b = int(sg) * WNE; b < (int(sg) + 1) * WNE; ++b) {
-                for (int row = 0; row < IRPT; ++row) {
-                    const device uint8_t* wp = (const device uint8_t*)inject_w
-                        + (irow0 + row) * WROW + int(lane) * WBP + b * WBLOCK * WBP / WPF;
-                    warm ^= uint(wp[0]);
-                }
-            }
-        }
-        if (lane == 0) {
-            warm_sink[0] = warm;
-        }
-    }
-
-    // The stream sums of squares: 16 SIMD groups, four a stream.
-    if (sg < 16u) {
-        const int s = int(sg) / 4;
-        for (int vv = 0; vv < QUARTER_NSIMD; ++vv) {
-            const int v = (int(sg) % 4) * QUARTER_NSIMD + vv;
-            const int t = v * 32 + int(lane);
-            float total = 0.0f;
-            for (int i = 0; i < 4; ++i) {
-                T h = hc_stream_value<T, RESIDUAL>(
-                    hyper_row, branch_row, inject_row, H, s, t * 4 + i);
-                float y = static_cast<float>(h);
-                float sq = y * y;
-                total = sq + total;
-            }
-            float partial = simd_sum(total);
-            if (lane == 0) {
-                hc_part[s * NSIMD + v] = partial;
-            }
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float r[4];
-    for (int s = 0; s < 4; ++s) {
-        float value = (lane < uint(NSIMD)) ? hc_part[s * NSIMD + int(lane)] : 0.0f;
-        float sum = simd_sum(value);
-        float mean = sum * inv[0];
-        float shifted = mean + eps[0];
-        r[s] = metal::precise::rsqrt(shifted);
-    }
-
-    constexpr int GROUPS = K / 64;
-
+// WARM: touch this SIMD group's packed weight words before the norm so
+// the lines are cached when the qdots read them (one register; the
+// values and the arithmetic are unchanged).
+if (WARM) {
+    uint warm = 0u;
     if (tg < uint(QUADS)) {
-        for (int p = int(tg) * TPT + int(tid); p < K; p += QUADS * TPT) {
-            const int s = p / H;
-            const int j = p - s * H;
-            T h = hc_stream_value<T, RESIDUAL>(hyper_row, branch_row, inject_row, H, s, j);
-            if (RESIDUAL) {
-                hidden[size_t(tok) * K + p] = h;
+        constexpr int WPF = hc_pack_factor<DOWN_BITS>();
+        constexpr int WBP = hc_bytes_per_pack<DOWN_BITS>();
+        constexpr int WROW = K * WBP / WPF;
+        constexpr int WBLOCK = WPF * 2 * 32;
+        constexpr int WNQ = (K / WBLOCK) / SPLIT;
+        for (int b = int(sg) * WNQ; b < (int(sg) + 1) * WNQ; ++b) {
+            for (int row = 0; row < 4; ++row) {
+                const device uint8_t* wp = (const device uint8_t*)down_w
+                    + (int(tg) * 4 + row) * WROW + int(lane) * 2 * WBP
+                    + b * WBLOCK * WBP / WPF;
+                warm ^= uint(wp[0]);
             }
-            normed[size_t(tok) * K + p] = hc_normed_value<T, WT>(h, r[s], weight, p);
         }
+    } else {
+        constexpr int WPF = hc_pack_factor<INJECT_BITS>();
+        constexpr int WBP = hc_bytes_per_pack<INJECT_BITS>();
+        constexpr int WROW = K * WBP / WPF;
+        constexpr int WBLOCK = WPF * 32;
+        constexpr int WNE = (K / WBLOCK) / SPLIT;
+        for (int b = int(sg) * WNE; b < (int(sg) + 1) * WNE; ++b) {
+            for (int row = 0; row < IRPT; ++row) {
+                const device uint8_t* wp = (const device uint8_t*)inject_w
+                    + (irow0 + row) * WROW + int(lane) * WBP + b * WBLOCK * WBP / WPF;
+                warm ^= uint(wp[0]);
+            }
+        }
+    }
+    if (lane == 0) {
+        warm_sink[0] = warm;
+    }
+}
 
-        constexpr int PF = hc_pack_factor<DOWN_BITS>();
-        constexpr int BP = hc_bytes_per_pack<DOWN_BITS>();
-        constexpr int ROW_BYTES = K * BP / PF;
-        constexpr int PPT = 2;
-        constexpr int VPT = PF * PPT;
-        constexpr int BLOCK = VPT * 32;
-        constexpr int SCALE_STEP = 64 / VPT;
-        constexpr int NB = K / BLOCK;
-        constexpr int NQ = NB / SPLIT;
-        const int out_row = int(tg) * 4;
-        float result[4] = {0.0f};
-        float xv[VPT];
-        T xb[VPT];
-        for (int b = int(sg) * NQ; b < (int(sg) + 1) * NQ; ++b) {
-            const int k = b * BLOCK;
-            const device uint8_t* wp = (const device uint8_t*)down_w
-                + out_row * ROW_BYTES + int(lane) * PPT * BP + k * BP / PF;
-            const device T* sp = down_s + out_row * GROUPS + int(lane) / SCALE_STEP + k / 64;
-            const device T* bp = down_b + out_row * GROUPS + int(lane) / SCALE_STEP + k / 64;
-            for (int i = 0; i < VPT; ++i) {
-                const int p = k + int(lane) * VPT + i;
-                const int s = p / H;
-                T h = hc_stream_value<T, RESIDUAL>(
-                    hyper_row, branch_row, inject_row, H, s, p - s * H);
-                xb[i] = hc_normed_value<T, WT>(h, r[s], weight, p);
-            }
-            float sum = hc_load_vector_regs<T, VPT, DOWN_BITS>(xb, xv);
-            for (int row = 0; row < 4; ++row) {
-                if (sg == 0) {
-                    result[row] += hc_qdot<VPT, DOWN_BITS>(
-                        wp + row * ROW_BYTES,
-                        xv,
-                        float(sp[row * GROUPS]),
-                        float(bp[row * GROUPS]),
-                        sum);
-                } else {
-                    staged_q[(row * (NB - NQ) + (b - NQ)) * 32 + int(lane)] =
-                        hc_qdot<VPT, DOWN_BITS>(
-                            wp + row * ROW_BYTES,
-                            xv,
-                            float(sp[row * GROUPS]),
-                            float(bp[row * GROUPS]),
-                            sum);
-                }
-            }
+// The stream sums of squares: 16 SIMD groups, four a stream.
+if (sg < 16u) {
+    const int s = int(sg) / 4;
+    for (int vv = 0; vv < QUARTER_NSIMD; ++vv) {
+        const int v = (int(sg) % 4) * QUARTER_NSIMD + vv;
+        const int t = v * 32 + int(lane);
+        float total = 0.0f;
+        for (int i = 0; i < 4; ++i) {
+            T h = hc_stream_value<T, RESIDUAL>(
+                hyper_row, branch_row, inject_row, H, s, t * 4 + i);
+            float y = static_cast<float>(h);
+            float sq = y * y;
+            total = sq + total;
         }
-        // SIMD group 0's running lane chains; SIMD group r (r < 4) then
-        // finishes row r with the staged blocks in block order.
-        if (sg == 0) {
-            for (int row = 0; row < 4; ++row) {
-                lead_q[row * 32 + int(lane)] = result[row];
-            }
+        float partial = simd_sum(total);
+        if (lane == 0) {
+            hc_part[s * NSIMD + v] = partial;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg >= 4) return;
-        {
-            const int row = int(sg);
-            float acc = lead_q[row * 32 + int(lane)];
-            for (int b = NQ; b < NB; ++b) {
-                acc += staged_q[(row * (NB - NQ) + (b - NQ)) * 32 + int(lane)];
-            }
-            acc = simd_sum(acc);
-            if (lane == 0) combined[size_t(tok) * \(rows + 4) + out_row + row] = T(acc);
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+float r[4];
+for (int s = 0; s < 4; ++s) {
+    float value = (lane < uint(NSIMD)) ? hc_part[s * NSIMD + int(lane)] : 0.0f;
+    float sum = simd_sum(value);
+    float mean = sum * inv[0];
+    float shifted = mean + eps[0];
+    r[s] = metal::precise::rsqrt(shifted);
+}
+
+constexpr int GROUPS = K / 64;
+
+if (tg < uint(QUADS)) {
+    for (int p = int(tg) * TPT + int(tid); p < K; p += QUADS * TPT) {
+        const int s = p / H;
+        const int j = p - s * H;
+        T h = hc_stream_value<T, RESIDUAL>(hyper_row, branch_row, inject_row, H, s, j);
+        if (RESIDUAL) {
+            hidden[size_t(tok) * K + p] = h;
         }
-        return;
+        normed[size_t(tok) * K + p] = hc_normed_value<T, WT>(h, r[s], weight, p);
     }
 
-    constexpr int IPF = hc_pack_factor<INJECT_BITS>();
-    constexpr int IBP = hc_bytes_per_pack<INJECT_BITS>();
-    constexpr int IROW_BYTES = K * IBP / IPF;
-    constexpr int VPT = IPF;
+    constexpr int PF = hc_pack_factor<DOWN_BITS>();
+    constexpr int BP = hc_bytes_per_pack<DOWN_BITS>();
+    constexpr int ROW_BYTES = K * BP / PF;
+    constexpr int PPT = 2;
+    constexpr int VPT = PF * PPT;
     constexpr int BLOCK = VPT * 32;
     constexpr int SCALE_STEP = 64 / VPT;
     constexpr int NB = K / BLOCK;
-    constexpr int NE = NB / SPLIT;
+    constexpr int NQ = NB / SPLIT;
+    const int out_row = int(tg) * 4;
     float result[4] = {0.0f};
     float xv[VPT];
     T xb[VPT];
-    for (int b = int(sg) * NE; b < (int(sg) + 1) * NE; ++b) {
+    for (int b = int(sg) * NQ; b < (int(sg) + 1) * NQ; ++b) {
         const int k = b * BLOCK;
-        const device uint8_t* wp = (const device uint8_t*)inject_w
-            + int(lane) * IBP + k * IBP / IPF;
-        const device T* sp = inject_s + int(lane) / SCALE_STEP + k / 64;
-        const device T* bp = inject_b + int(lane) / SCALE_STEP + k / 64;
+        const device uint8_t* wp = (const device uint8_t*)down_w
+            + out_row * ROW_BYTES + int(lane) * PPT * BP + k * BP / PF;
+        const device T* sp = down_s + out_row * GROUPS + int(lane) / SCALE_STEP + k / 64;
+        const device T* bp = down_b + out_row * GROUPS + int(lane) / SCALE_STEP + k / 64;
         for (int i = 0; i < VPT; ++i) {
             const int p = k + int(lane) * VPT + i;
             const int s = p / H;
@@ -2514,199 +2449,206 @@ func qwen4HCNormHybridWideSource(rows: Int) -> String {
                 hyper_row, branch_row, inject_row, H, s, p - s * H);
             xb[i] = hc_normed_value<T, WT>(h, r[s], weight, p);
         }
-        float sum = hc_load_vector_regs<T, VPT, INJECT_BITS>(xb, xv);
-        for (int row = 0; row < IRPT; ++row) {
-            float q;
-            if (b < NB - 1) {
-                q = hc_qdot<VPT, INJECT_BITS>(
-                    wp + (irow0 + row) * IROW_BYTES,
-                    xv,
-                    float(sp[(irow0 + row) * GROUPS]),
-                    float(bp[(irow0 + row) * GROUPS]),
-                    sum);
-            } else {
-                q = hc_qdot_safe<VPT, INJECT_BITS>(
-                    wp + (irow0 + row) * IROW_BYTES,
-                    xv,
-                    float(sp[(irow0 + row) * GROUPS]),
-                    float(bp[(irow0 + row) * GROUPS]),
-                    sum);
-            }
+        float sum = hc_load_vector_regs<T, VPT, DOWN_BITS>(xb, xv);
+        for (int row = 0; row < 4; ++row) {
             if (sg == 0) {
-                result[row] += q;
+                result[row] += hc_qdot<VPT, DOWN_BITS>(
+                    wp + row * ROW_BYTES,
+                    xv,
+                    float(sp[row * GROUPS]),
+                    float(bp[row * GROUPS]),
+                    sum);
             } else {
-                staged_q[(row * (NB - NE) + (b - NE)) * 32 + int(lane)] = q;
+                staged_q[(row * (NB - NQ) + (b - NQ)) * 32 + int(lane)] =
+                    hc_qdot<VPT, DOWN_BITS>(
+                        wp + row * ROW_BYTES,
+                        xv,
+                        float(sp[row * GROUPS]),
+                        float(bp[row * GROUPS]),
+                        sum);
             }
         }
     }
+    // SIMD group 0's running lane chains; SIMD group r (r < 4) then
+    // finishes row r with the staged blocks in block order.
     if (sg == 0) {
-        for (int row = 0; row < IRPT; ++row) {
+        for (int row = 0; row < 4; ++row) {
             lead_q[row * 32 + int(lane)] = result[row];
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg >= uint(IRPT)) return;
+    if (sg >= 4) return;
     {
         const int row = int(sg);
         float acc = lead_q[row * 32 + int(lane)];
-        for (int b = NE; b < NB; ++b) {
-            acc += staged_q[(row * (NB - NE) + (b - NE)) * 32 + int(lane)];
+        for (int b = NQ; b < NB; ++b) {
+            acc += staged_q[(row * (NB - NQ) + (b - NQ)) * 32 + int(lane)];
         }
         acc = simd_sum(acc);
-        if (lane == 0) combined[size_t(tok) * \(rows + 4) + \(rows) + irow0 + row] = T(acc);
+        if (lane == 0) combined[size_t(tok) * \(rows + 4) + out_row + row] = T(acc);
     }
-    """
+    return;
+}
+
+constexpr int IPF = hc_pack_factor<INJECT_BITS>();
+constexpr int IBP = hc_bytes_per_pack<INJECT_BITS>();
+constexpr int IROW_BYTES = K * IBP / IPF;
+constexpr int VPT = IPF;
+constexpr int BLOCK = VPT * 32;
+constexpr int SCALE_STEP = 64 / VPT;
+constexpr int NB = K / BLOCK;
+constexpr int NE = NB / SPLIT;
+float result[4] = {0.0f};
+float xv[VPT];
+T xb[VPT];
+for (int b = int(sg) * NE; b < (int(sg) + 1) * NE; ++b) {
+    const int k = b * BLOCK;
+    const device uint8_t* wp = (const device uint8_t*)inject_w
+        + int(lane) * IBP + k * IBP / IPF;
+    const device T* sp = inject_s + int(lane) / SCALE_STEP + k / 64;
+    const device T* bp = inject_b + int(lane) / SCALE_STEP + k / 64;
+    for (int i = 0; i < VPT; ++i) {
+        const int p = k + int(lane) * VPT + i;
+        const int s = p / H;
+        T h = hc_stream_value<T, RESIDUAL>(
+            hyper_row, branch_row, inject_row, H, s, p - s * H);
+        xb[i] = hc_normed_value<T, WT>(h, r[s], weight, p);
+    }
+    float sum = hc_load_vector_regs<T, VPT, INJECT_BITS>(xb, xv);
+    for (int row = 0; row < IRPT; ++row) {
+        float q;
+        if (b < NB - 1) {
+            q = hc_qdot<VPT, INJECT_BITS>(
+                wp + (irow0 + row) * IROW_BYTES,
+                xv,
+                float(sp[(irow0 + row) * GROUPS]),
+                float(bp[(irow0 + row) * GROUPS]),
+                sum);
+        } else {
+            q = hc_qdot_safe<VPT, INJECT_BITS>(
+                wp + (irow0 + row) * IROW_BYTES,
+                xv,
+                float(sp[(irow0 + row) * GROUPS]),
+                float(bp[(irow0 + row) * GROUPS]),
+                sum);
+        }
+        if (sg == 0) {
+            result[row] += q;
+        } else {
+            staged_q[(row * (NB - NE) + (b - NE)) * 32 + int(lane)] = q;
+        }
+    }
+}
+if (sg == 0) {
+    for (int row = 0; row < IRPT; ++row) {
+        lead_q[row * 32 + int(lane)] = result[row];
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (sg >= uint(IRPT)) return;
+{
+    const int row = int(sg);
+    float acc = lead_q[row * 32 + int(lane)];
+    for (int b = NE; b < NB; ++b) {
+        acc += staged_q[(row * (NB - NE) + (b - NE)) * 32 + int(lane)];
+    }
+    acc = simd_sum(acc);
+    if (lane == 0) combined[size_t(tok) * \(rows + 4) + \(rows) + irow0 + row] = T(acc);
+}
+"""
 }
 
 /// The fused norm + split hybrid body for a `rows`-row down bank.
 func qwen4HCNormHybridSource(rows: Int) -> String {
     """
-    const uint tg = threadgroup_position_in_grid.y;
-    const uint tok = threadgroup_position_in_grid.z;
-    const uint sg = simdgroup_index_in_threadgroup;
-    const uint lane = thread_index_in_simdgroup;
-    const uint tid = thread_index_in_threadgroup;
-    constexpr int NSIMD = H / 128;
-    constexpr int HALF_NSIMD = NSIMD / 2;
-    constexpr int TILES = \(rows / 8);
-    const device T* hyper_row = hyper + size_t(tok) * K;
-    const device T* branch_row = branch + size_t(tok) * H;
-    // The four injection gates (a small input MLX may bind in constant
-    // memory), read once as the norm launch reads them.
-    T inject_row[4];
-    for (int s = 0; s < 4; ++s) {
-        inject_row[s] = RESIDUAL ? T(inject[size_t(tok) * 4 + s]) : T(0);
-    }
-    threadgroup float hc_part[4 * NSIMD];
-    threadgroup float staged_q[STAGED * 32];
+const uint tg = threadgroup_position_in_grid.y;
+const uint tok = threadgroup_position_in_grid.z;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const uint tid = thread_index_in_threadgroup;
+constexpr int NSIMD = H / 128;
+constexpr int HALF_NSIMD = NSIMD / 2;
+constexpr int TILES = \(rows / 8);
+const device T* hyper_row = hyper + size_t(tok) * K;
+const device T* branch_row = branch + size_t(tok) * H;
+// The four injection gates (a small input MLX may bind in constant
+// memory), read once as the norm launch reads them.
+T inject_row[4];
+for (int s = 0; s < 4; ++s) {
+    inject_row[s] = RESIDUAL ? T(inject[size_t(tok) * 4 + s]) : T(0);
+}
+threadgroup float hc_part[4 * NSIMD];
+threadgroup float staged_q[STAGED * 32];
 
-    // 1. qwen4_hc_norm's sums of squares: SIMD group sg takes stream sg / 2,
-    //    virtual SIMD groups [(sg % 2) * NSIMD / 2, ...); lane l plays thread
-    //    32v + l of virtual SIMD group v.
-    {
-        const int s = int(sg) / 2;
-        for (int vv = 0; vv < HALF_NSIMD; ++vv) {
-            const int v = (int(sg) % 2) * HALF_NSIMD + vv;
-            const int t = v * 32 + int(lane);
-            float total = 0.0f;
-            for (int i = 0; i < 4; ++i) {
-                T h = hc_stream_value<T, RESIDUAL>(
-                    hyper_row, branch_row, inject_row, H, s, t * 4 + i);
-                float y = static_cast<float>(h);
-                float sq = y * y;
-                total = sq + total;
-            }
-            float partial = simd_sum(total);
-            if (lane == 0) {
-                hc_part[s * NSIMD + v] = partial;
-            }
+// 1. qwen4_hc_norm's sums of squares: SIMD group sg takes stream sg / 2,
+//    virtual SIMD groups [(sg % 2) * NSIMD / 2, ...); lane l plays thread
+//    32v + l of virtual SIMD group v.
+{
+    const int s = int(sg) / 2;
+    for (int vv = 0; vv < HALF_NSIMD; ++vv) {
+        const int v = (int(sg) % 2) * HALF_NSIMD + vv;
+        const int t = v * 32 + int(lane);
+        float total = 0.0f;
+        for (int i = 0; i < 4; ++i) {
+            T h = hc_stream_value<T, RESIDUAL>(
+                hyper_row, branch_row, inject_row, H, s, t * 4 + i);
+            float y = static_cast<float>(h);
+            float sq = y * y;
+            total = sq + total;
+        }
+        float partial = simd_sum(total);
+        if (lane == 0) {
+            hc_part[s * NSIMD + v] = partial;
         }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float r[4];
-    for (int s = 0; s < 4; ++s) {
-        float value = (lane < uint(NSIMD)) ? hc_part[s * NSIMD + int(lane)] : 0.0f;
-        float sum = simd_sum(value);
-        float mean = sum * inv[0];
-        float shifted = mean + eps[0];
-        r[s] = metal::precise::rsqrt(shifted);
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+float r[4];
+for (int s = 0; s < 4; ++s) {
+    float value = (lane < uint(NSIMD)) ? hc_part[s * NSIMD + int(lane)] : 0.0f;
+    float sum = simd_sum(value);
+    float mean = sum * inv[0];
+    float shifted = mean + eps[0];
+    r[s] = metal::precise::rsqrt(shifted);
+}
+
+constexpr int GROUPS = K / 64;
+
+if (tg < uint(TILES)) {
+    // 2. This tile's share of the hidden and normed streams.
+    for (int p = int(tg) * 256 + int(tid); p < K; p += TILES * 256) {
+        const int s = p / H;
+        const int j = p - s * H;
+        T h = hc_stream_value<T, RESIDUAL>(hyper_row, branch_row, inject_row, H, s, j);
+        if (RESIDUAL) {
+            hidden[size_t(tok) * K + p] = h;
+        }
+        normed[size_t(tok) * K + p] = hc_normed_value<T, WT>(h, r[s], weight, p);
     }
 
-    constexpr int GROUPS = K / 64;
-
-    if (tg < uint(TILES)) {
-        // 2. This tile's share of the hidden and normed streams.
-        for (int p = int(tg) * 256 + int(tid); p < K; p += TILES * 256) {
-            const int s = p / H;
-            const int j = p - s * H;
-            T h = hc_stream_value<T, RESIDUAL>(hyper_row, branch_row, inject_row, H, s, j);
-            if (RESIDUAL) {
-                hidden[size_t(tok) * K + p] = h;
-            }
-            normed[size_t(tok) * K + p] = hc_normed_value<T, WT>(h, r[s], weight, p);
-        }
-
-        // 3. Down rows: quad rq (4 rows) of this tile; SIMD group sg takes
-        //    the blocks [kq * NQ, (kq + 1) * NQ) of the quad's lane chains.
-        constexpr int PF = hc_pack_factor<DOWN_BITS>();
-        constexpr int BP = hc_bytes_per_pack<DOWN_BITS>();
-        constexpr int ROW_BYTES = K * BP / PF;
-        constexpr int PPT = 2;
-        constexpr int VPT = PF * PPT;
-        constexpr int BLOCK = VPT * 32;
-        constexpr int SCALE_STEP = 64 / VPT;
-        constexpr int NB = K / BLOCK;
-        constexpr int NQ = NB / 4;
-        const int rq = int(sg) / 4;
-        const int kq = int(sg) % 4;
-        const int out_row = int(tg) * 8 + rq * 4;
-        float result[4] = {0.0f};
-        float xv[VPT];
-        T xb[VPT];
-        for (int b = kq * NQ; b < (kq + 1) * NQ; ++b) {
-            const int k = b * BLOCK;
-            const device uint8_t* wp = (const device uint8_t*)down_w
-                + out_row * ROW_BYTES + int(lane) * PPT * BP + k * BP / PF;
-            const device T* sp = down_s + out_row * GROUPS + int(lane) / SCALE_STEP + k / 64;
-            const device T* bp = down_b + out_row * GROUPS + int(lane) / SCALE_STEP + k / 64;
-            for (int i = 0; i < VPT; ++i) {
-                const int p = k + int(lane) * VPT + i;
-                const int s = p / H;
-                T h = hc_stream_value<T, RESIDUAL>(
-                    hyper_row, branch_row, inject_row, H, s, p - s * H);
-                xb[i] = hc_normed_value<T, WT>(h, r[s], weight, p);
-            }
-            float sum = hc_load_vector_regs<T, VPT, DOWN_BITS>(xb, xv);
-            for (int row = 0; row < 4; ++row) {
-                if (kq == 0) {
-                    result[row] += hc_qdot<VPT, DOWN_BITS>(
-                        wp + row * ROW_BYTES,
-                        xv,
-                        float(sp[row * GROUPS]),
-                        float(bp[row * GROUPS]),
-                        sum);
-                } else {
-                    staged_q[((rq * 4 + row) * (NB - NQ) + (b - NQ)) * 32 + int(lane)] =
-                        hc_qdot<VPT, DOWN_BITS>(
-                            wp + row * ROW_BYTES,
-                            xv,
-                            float(sp[row * GROUPS]),
-                            float(bp[row * GROUPS]),
-                            sum);
-                }
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (kq != 0) return;
-        for (int row = 0; row < 4; ++row) {
-            for (int b = NQ; b < NB; ++b) {
-                result[row] += staged_q[((rq * 4 + row) * (NB - NQ) + (b - NQ)) * 32 + int(lane)];
-            }
-            result[row] = simd_sum(result[row]);
-            if (lane == 0) combined[size_t(tok) * \(rows + 4) + out_row + row] = T(result[row]);
-        }
-        return;
-    }
-
-    // 4. Inject rows (standalone N = 4 qmv): SIMD group sg takes the blocks
-    //    [sg * NE, (sg + 1) * NE) of the 4 rows' lane chains.
-    constexpr int IPF = hc_pack_factor<INJECT_BITS>();
-    constexpr int IBP = hc_bytes_per_pack<INJECT_BITS>();
-    constexpr int IROW_BYTES = K * IBP / IPF;
-    constexpr int VPT = IPF;
+    // 3. Down rows: quad rq (4 rows) of this tile; SIMD group sg takes
+    //    the blocks [kq * NQ, (kq + 1) * NQ) of the quad's lane chains.
+    constexpr int PF = hc_pack_factor<DOWN_BITS>();
+    constexpr int BP = hc_bytes_per_pack<DOWN_BITS>();
+    constexpr int ROW_BYTES = K * BP / PF;
+    constexpr int PPT = 2;
+    constexpr int VPT = PF * PPT;
     constexpr int BLOCK = VPT * 32;
     constexpr int SCALE_STEP = 64 / VPT;
     constexpr int NB = K / BLOCK;
-    constexpr int NE = NB / 8;
+    constexpr int NQ = NB / 4;
+    const int rq = int(sg) / 4;
+    const int kq = int(sg) % 4;
+    const int out_row = int(tg) * 8 + rq * 4;
     float result[4] = {0.0f};
     float xv[VPT];
     T xb[VPT];
-    for (int b = int(sg) * NE; b < (int(sg) + 1) * NE; ++b) {
+    for (int b = kq * NQ; b < (kq + 1) * NQ; ++b) {
         const int k = b * BLOCK;
-        const device uint8_t* wp = (const device uint8_t*)inject_w
-            + int(lane) * IBP + k * IBP / IPF;
-        const device T* sp = inject_s + int(lane) / SCALE_STEP + k / 64;
-        const device T* bp = inject_b + int(lane) / SCALE_STEP + k / 64;
+        const device uint8_t* wp = (const device uint8_t*)down_w
+            + out_row * ROW_BYTES + int(lane) * PPT * BP + k * BP / PF;
+        const device T* sp = down_s + out_row * GROUPS + int(lane) / SCALE_STEP + k / 64;
+        const device T* bp = down_b + out_row * GROUPS + int(lane) / SCALE_STEP + k / 64;
         for (int i = 0; i < VPT; ++i) {
             const int p = k + int(lane) * VPT + i;
             const int s = p / H;
@@ -2714,336 +2656,483 @@ func qwen4HCNormHybridSource(rows: Int) -> String {
                 hyper_row, branch_row, inject_row, H, s, p - s * H);
             xb[i] = hc_normed_value<T, WT>(h, r[s], weight, p);
         }
-        float sum = hc_load_vector_regs<T, VPT, INJECT_BITS>(xb, xv);
+        float sum = hc_load_vector_regs<T, VPT, DOWN_BITS>(xb, xv);
         for (int row = 0; row < 4; ++row) {
-            float q;
-            if (b < NB - 1) {
-                q = hc_qdot<VPT, INJECT_BITS>(
-                    wp + row * IROW_BYTES,
+            if (kq == 0) {
+                result[row] += hc_qdot<VPT, DOWN_BITS>(
+                    wp + row * ROW_BYTES,
                     xv,
                     float(sp[row * GROUPS]),
                     float(bp[row * GROUPS]),
                     sum);
             } else {
-                q = hc_qdot_safe<VPT, INJECT_BITS>(
-                    wp + row * IROW_BYTES,
-                    xv,
-                    float(sp[row * GROUPS]),
-                    float(bp[row * GROUPS]),
-                    sum);
-            }
-            if (sg == 0) {
-                result[row] += q;
-            } else {
-                staged_q[(row * (NB - NE) + (b - NE)) * 32 + int(lane)] = q;
+                staged_q[((rq * 4 + row) * (NB - NQ) + (b - NQ)) * 32 + int(lane)] =
+                    hc_qdot<VPT, DOWN_BITS>(
+                        wp + row * ROW_BYTES,
+                        xv,
+                        float(sp[row * GROUPS]),
+                        float(bp[row * GROUPS]),
+                        sum);
             }
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg != 0) return;
+    if (kq != 0) return;
     for (int row = 0; row < 4; ++row) {
-        for (int b = NE; b < NB; ++b) {
-            result[row] += staged_q[(row * (NB - NE) + (b - NE)) * 32 + int(lane)];
+        for (int b = NQ; b < NB; ++b) {
+            result[row] += staged_q[((rq * 4 + row) * (NB - NQ) + (b - NQ)) * 32 + int(lane)];
         }
         result[row] = simd_sum(result[row]);
-        if (lane == 0) combined[size_t(tok) * \(rows + 4) + \(rows) + row] = T(result[row]);
+        if (lane == 0) combined[size_t(tok) * \(rows + 4) + out_row + row] = T(result[row]);
     }
-    """
+    return;
+}
+
+// 4. Inject rows (standalone N = 4 qmv): SIMD group sg takes the blocks
+//    [sg * NE, (sg + 1) * NE) of the 4 rows' lane chains.
+constexpr int IPF = hc_pack_factor<INJECT_BITS>();
+constexpr int IBP = hc_bytes_per_pack<INJECT_BITS>();
+constexpr int IROW_BYTES = K * IBP / IPF;
+constexpr int VPT = IPF;
+constexpr int BLOCK = VPT * 32;
+constexpr int SCALE_STEP = 64 / VPT;
+constexpr int NB = K / BLOCK;
+constexpr int NE = NB / 8;
+float result[4] = {0.0f};
+float xv[VPT];
+T xb[VPT];
+for (int b = int(sg) * NE; b < (int(sg) + 1) * NE; ++b) {
+    const int k = b * BLOCK;
+    const device uint8_t* wp = (const device uint8_t*)inject_w
+        + int(lane) * IBP + k * IBP / IPF;
+    const device T* sp = inject_s + int(lane) / SCALE_STEP + k / 64;
+    const device T* bp = inject_b + int(lane) / SCALE_STEP + k / 64;
+    for (int i = 0; i < VPT; ++i) {
+        const int p = k + int(lane) * VPT + i;
+        const int s = p / H;
+        T h = hc_stream_value<T, RESIDUAL>(
+            hyper_row, branch_row, inject_row, H, s, p - s * H);
+        xb[i] = hc_normed_value<T, WT>(h, r[s], weight, p);
+    }
+    float sum = hc_load_vector_regs<T, VPT, INJECT_BITS>(xb, xv);
+    for (int row = 0; row < 4; ++row) {
+        float q;
+        if (b < NB - 1) {
+            q = hc_qdot<VPT, INJECT_BITS>(
+                wp + row * IROW_BYTES,
+                xv,
+                float(sp[row * GROUPS]),
+                float(bp[row * GROUPS]),
+                sum);
+        } else {
+            q = hc_qdot_safe<VPT, INJECT_BITS>(
+                wp + row * IROW_BYTES,
+                xv,
+                float(sp[row * GROUPS]),
+                float(bp[row * GROUPS]),
+                sum);
+        }
+        if (sg == 0) {
+            result[row] += q;
+        } else {
+            staged_q[(row * (NB - NE) + (b - NE)) * 32 + int(lane)] = q;
+        }
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (sg != 0) return;
+for (int row = 0; row < 4; ++row) {
+    for (int b = NE; b < NB; ++b) {
+        result[row] += staged_q[(row * (NB - NE) + (b - NE)) * 32 + int(lane)];
+    }
+    result[row] = simd_sum(result[row]);
+    if (lane == 0) combined[size_t(tok) * \(rows + 4) + \(rows) + row] = T(result[row]);
+}
+"""
 }
 
 private let tailHeader = """
-    template <typename T>
-    inline T hct_sigmoid(T x) {
-        auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
-        return (x < 0) ? y : 1 - y;
-    }
-    """
+template <typename T>
+inline T hct_sigmoid(T x) {
+    auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
+    return (x < 0) ? y : 1 - y;
+}
+"""
 
 // Thread (c, tok): mixed[tok, c] from up and normed rows c + s·H, s < 4, in
 // `qwen4_hc_upmix`'s epilogue order; threads c < 4 also write injection c.
 private let tailSource = """
-    const uint column = thread_position_in_grid.x;
-    const uint tok = thread_position_in_grid.y;
-    const device T* gates = up + size_t(tok) * 4 * H;
-    const device T* streams = normed + size_t(tok) * 4 * H;
-    T zero = T(0);
-    T total = zero;
-    for (int s = 0; s < 4; ++s) {
-        T gate = hct_sigmoid(gates[column + s * H]);
-        T product = gate * streams[column + s * H];
-        T lifted = product + zero;
-        total = s == 0 ? lifted : lifted + total;
-    }
-    T mean = total * T(0.25f);
-    mixed[size_t(tok) * H + column] = mean;
-    if (INJECT && column < 4) {
-        T value = raw[size_t(tok) * 4 + column];
-        T scaled = value / T(4.0f);
-        T gate = hct_sigmoid(scaled);
-        T doubled = T(2.0f) * gate;
-        injection[size_t(tok) * 4 + column] = doubled;
-    }
-    """
+const uint column = thread_position_in_grid.x;
+const uint tok = thread_position_in_grid.y;
+const device T* gates = up + size_t(tok) * 4 * H;
+const device T* streams = normed + size_t(tok) * 4 * H;
+T zero = T(0);
+T total = zero;
+for (int s = 0; s < 4; ++s) {
+    T gate = hct_sigmoid(gates[column + s * H]);
+    T product = gate * streams[column + s * H];
+    T lifted = product + zero;
+    total = s == 0 ? lifted : lifted + total;
+}
+T mean = total * T(0.25f);
+mixed[size_t(tok) * H + column] = mean;
+if (INJECT && column < 4) {
+    T value = raw[size_t(tok) * 4 + column];
+    T scaled = value / T(4.0f);
+    T gate = hct_sigmoid(scaled);
+    T doubled = T(2.0f) * gate;
+    injection[size_t(tok) * 4 + column] = doubled;
+}
+"""
 
 /// `quadUpmixSource` with every weight, scale and bias read issued before the
 /// first product, whole-word loads, and quad broadcasts for the last sum. The
 /// same products, `simd_sum`s, roundings and order.
 private let readsFirstUpmixSource = """
-    const uint tg = threadgroup_position_in_grid.y;
-    const uint sg = simdgroup_index_in_threadgroup;
-    const uint lane = thread_index_in_simdgroup;
-    if (tg == 512) {
-        if (sg == 0 && lane < TOKENS * 4) {
-            T raw = combined[(lane / 4) * 260 + 256 + lane % 4];
-            T scaled = raw / T(4.0f);
-            T gate = hcu_sigmoid(scaled);
-            injection[lane] = T(2.0f) * gate;
-        }
-        return;
+const uint tg = threadgroup_position_in_grid.y;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+if (tg == 512) {
+    if (sg == 0 && lane < TOKENS * 4) {
+        T raw = combined[(lane / 4) * 260 + 256 + lane % 4];
+        T scaled = raw / T(4.0f);
+        T gate = hcu_sigmoid(scaled);
+        injection[lane] = T(2.0f) * gate;
     }
-    const uint column = tg * 4 + sg;
-    const uint lt = (lane / 4) % 4;
-    const uint ls = lane % 4;
-    // Every read first.
-    half4 lo[4], hi[4];
-    float scale[4], bias[4];
+    return;
+}
+const uint column = tg * 4 + sg;
+const uint lt = (lane / 4) % 4;
+const uint ls = lane % 4;
+// Every read first.
+half4 lo[4], hi[4];
+float scale[4], bias[4];
+_Pragma("clang loop unroll(full)")
+for (int s = 0; s < 4; ++s) {
+    const uint row = column + s * 2048;
+    const uint2 words = uint2(*(const device packed_uint2*)(w + row * 64 + lane * 2));
+    const half4 ev = as_type<half4>((words & 0x00ff00ffu) | 0x64006400u) - half(1024);
+    const half4 od = as_type<half4>(((words >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+    lo[s] = half4(ev.x, od.x, ev.y, od.y);
+    hi[s] = half4(ev.z, od.z, ev.w, od.w);
+    scale[s] = float(scales[row * 4 + lane / 8]);
+    bias[s] = float(biases[row * 4 + lane / 8]);
+}
+T stream_v = T(0);
+if (lt < uint(TOKENS)) stream_v = normed[lt * 8192 + column + ls * 2048];
+// v[4t + s]: this lane's term of token t, stream s.
+float v[16] = {};
+_Pragma("clang loop unroll(full)")
+for (int t = 0; t < TOKENS; ++t) {
+    const device packed_ushort4* a = (const device packed_ushort4*)(act + t * 256 + lane * 8);
+    const float4 a0 = float4(as_type<vec<T, 4>>(ushort4(a[0])));
+    const float4 a1 = float4(as_type<vec<T, 4>>(ushort4(a[1])));
+    float sum = 0.0f;
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < 4; ++i) sum += a0[i];
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < 4; ++i) sum += a1[i];
     _Pragma("clang loop unroll(full)")
     for (int s = 0; s < 4; ++s) {
-        const uint row = column + s * 2048;
-        const uint2 words = uint2(*(const device packed_uint2*)(w + row * 64 + lane * 2));
-        const half4 ev = as_type<half4>((words & 0x00ff00ffu) | 0x64006400u) - half(1024);
-        const half4 od = as_type<half4>(((words >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
-        lo[s] = half4(ev.x, od.x, ev.y, od.y);
-        hi[s] = half4(ev.z, od.z, ev.w, od.w);
-        scale[s] = float(scales[row * 4 + lane / 8]);
-        bias[s] = float(biases[row * 4 + lane / 8]);
+        float accum = 0.0f;
+        for (int i = 0; i < 4; ++i) accum += a0[i] * float(lo[s][i]);
+        for (int i = 0; i < 4; ++i) accum += a1[i] * float(hi[s][i]);
+        v[t * 4 + s] = scale[s] * accum + sum * bias[s];
     }
-    T stream_v = T(0);
-    if (lt < uint(TOKENS)) stream_v = normed[lt * 8192 + column + ls * 2048];
-    // v[4t + s]: this lane's term of token t, stream s.
-    float v[16] = {};
-    _Pragma("clang loop unroll(full)")
-    for (int t = 0; t < TOKENS; ++t) {
-        const device packed_ushort4* a = (const device packed_ushort4*)(act + t * 256 + lane * 8);
-        const float4 a0 = float4(as_type<vec<T, 4>>(ushort4(a[0])));
-        const float4 a1 = float4(as_type<vec<T, 4>>(ushort4(a[1])));
-        float sum = 0.0f;
-        _Pragma("clang loop unroll(full)")
-        for (int i = 0; i < 4; ++i) sum += a0[i];
-        _Pragma("clang loop unroll(full)")
-        for (int i = 0; i < 4; ++i) sum += a1[i];
-        _Pragma("clang loop unroll(full)")
-        for (int s = 0; s < 4; ++s) {
-            float accum = 0.0f;
-            for (int i = 0; i < 4; ++i) accum += a0[i] * float(lo[s][i]);
-            for (int i = 0; i < 4; ++i) accum += a1[i] * float(hi[s][i]);
-            v[t * 4 + s] = scale[s] * accum + sum * bias[s];
-        }
-    }
-    T mine = T(0);
-    _Pragma("clang loop unroll(full)")
-    for (int i = 0; i < TOKENS * 4; ++i) { const T up = T(simd_sum(v[i])); mine = lane == uint(i) ? up : mine; }
-    v[0] = float(mine);
-    const T gate = hcu_sigmoid(T(v[0]));
-    const T product = gate * stream_v;
-    const T lifted = product + T(0);
-    const float l1 = quad_broadcast(float(lifted), ushort(1));
-    const float l2 = quad_broadcast(float(lifted), ushort(2));
-    const float l3 = quad_broadcast(float(lifted), ushort(3));
-    if (ls == 0 && lane < uint(TOKENS) * 4) {
-        T total = lifted;
-        total = T(l1) + total;
-        total = T(l2) + total;
-        total = T(l3) + total;
-        mixed[lt * 2048 + column] = total * T(0.25f);
-    }
-    """
+}
+T mine = T(0);
+_Pragma("clang loop unroll(full)")
+for (int i = 0; i < TOKENS * 4; ++i) { const T up = T(simd_sum(v[i])); mine = lane == uint(i) ? up : mine; }
+v[0] = float(mine);
+const T gate = hcu_sigmoid(T(v[0]));
+const T product = gate * stream_v;
+const T lifted = product + T(0);
+const float l1 = quad_broadcast(float(lifted), ushort(1));
+const float l2 = quad_broadcast(float(lifted), ushort(2));
+const float l3 = quad_broadcast(float(lifted), ushort(3));
+if (ls == 0 && lane < uint(TOKENS) * 4) {
+    T total = lifted;
+    total = T(l1) + total;
+    total = T(l2) + total;
+    total = T(l3) + total;
+    mixed[lt * 2048 + column] = total * T(0.25f);
+}
+"""
 
 // W8 g64, K=256. Each SIMD group owns one column and every token of the window
 // (TOKENS <= 4); lane 4t + s gates stream s of token t. Native uint words as in
 // the paired kernel below.
 private let quadUpmixSource = """
-    const uint tg = threadgroup_position_in_grid.y;
-    const uint sg = simdgroup_index_in_threadgroup;
-    const uint lane = thread_index_in_simdgroup;
-    if (tg == 512) {
-        if (sg == 0 && lane < TOKENS * 4) {
-            T raw = combined[(lane / 4) * 260 + 256 + lane % 4];
-            T scaled = raw / T(4.0f);
-            T gate = hcu_sigmoid(scaled);
-            T doubled = T(2.0f) * gate;
-            injection[lane] = doubled;
-        }
-        return;
+const uint tg = threadgroup_position_in_grid.y;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+if (tg == 512) {
+    if (sg == 0 && lane < TOKENS * 4) {
+        T raw = combined[(lane / 4) * 260 + 256 + lane % 4];
+        T scaled = raw / T(4.0f);
+        T gate = hcu_sigmoid(scaled);
+        T doubled = T(2.0f) * gate;
+        injection[lane] = doubled;
     }
-    const uint column = tg * 4 + sg;
-    float xv[TOKENS][8];
-    float sum[TOKENS];
+    return;
+}
+const uint column = tg * 4 + sg;
+float xv[TOKENS][8];
+float sum[TOKENS];
+_Pragma("clang loop unroll(full)")
+for (int t = 0; t < TOKENS; ++t) {
+    T xb[8];
+    for (int i = 0; i < 8; ++i) xb[i] = act[t * 256 + lane * 8 + i];
+    sum[t] = hcu_load_vector<T, 8, 8>(xb, xv[t]);
+}
+const uint lt = lane / 4;
+const uint ls = lane % 4;
+T stream_v = T(0);
+if (lane < uint(TOKENS * 4)) {
+    stream_v = normed[lt * 8192 + column + ls * 2048];
+}
+T mine = T(0);
+_Pragma("clang loop unroll(full)")
+for (int s = 0; s < 4; ++s) {
+    const uint row = column + s * 2048;
+    const uint off = row * 64 + lane * 2;
+    const uint2 pw = uint2(w[off], w[off + 1]);
+    const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
+    const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+    const float4 lof(float(ev.x), float(od.x), float(ev.y), float(od.y));
+    const float4 hif(float(ev.z), float(od.z), float(ev.w), float(od.w));
+    const float scale = float(scales[row * 4 + lane / 8]);
+    const float bias = float(biases[row * 4 + lane / 8]);
     _Pragma("clang loop unroll(full)")
     for (int t = 0; t < TOKENS; ++t) {
-        T xb[8];
-        for (int i = 0; i < 8; ++i) xb[i] = act[t * 256 + lane * 8 + i];
-        sum[t] = hcu_load_vector<T, 8, 8>(xb, xv[t]);
+        // hcu_qdot<8, 8>, then the original one-block accumulation.
+        float accum = 0.0f;
+        for (int i = 0; i < 4; ++i) accum += xv[t][i] * lof[i];
+        for (int i = 0; i < 4; ++i) accum += xv[t][4 + i] * hif[i];
+        float result = 0.0f;
+        result += scale * accum + sum[t] * bias;
+        const T up = T(simd_sum(result));
+        mine = (lt == uint(t) && ls == uint(s)) ? up : mine;
     }
-    const uint lt = lane / 4;
-    const uint ls = lane % 4;
-    T stream_v = T(0);
-    if (lane < uint(TOKENS * 4)) {
-        stream_v = normed[lt * 8192 + column + ls * 2048];
-    }
-    T mine = T(0);
-    _Pragma("clang loop unroll(full)")
-    for (int s = 0; s < 4; ++s) {
-        const uint row = column + s * 2048;
-        const uint off = row * 64 + lane * 2;
-        const uint2 pw = uint2(w[off], w[off + 1]);
-        const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
-        const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
-        const float4 lof(float(ev.x), float(od.x), float(ev.y), float(od.y));
-        const float4 hif(float(ev.z), float(od.z), float(ev.w), float(od.w));
-        const float scale = float(scales[row * 4 + lane / 8]);
-        const float bias = float(biases[row * 4 + lane / 8]);
-        _Pragma("clang loop unroll(full)")
-        for (int t = 0; t < TOKENS; ++t) {
-            // hcu_qdot<8, 8>, then the original one-block accumulation.
-            float accum = 0.0f;
-            for (int i = 0; i < 4; ++i) accum += xv[t][i] * lof[i];
-            for (int i = 0; i < 4; ++i) accum += xv[t][4 + i] * hif[i];
-            float result = 0.0f;
-            result += scale * accum + sum[t] * bias;
-            const T up = T(simd_sum(result));
-            mine = (lt == uint(t) && ls == uint(s)) ? up : mine;
-        }
-    }
-    // Lane 4t + s takes stream s of token t: its gate and product, then lane
-    // 4t adds the four in the stream order.
-    T gate = hcu_sigmoid(mine);
-    T product = gate * stream_v;
-    T lifted = product + T(0);
-    const float l1 = simd_shuffle_down(float(lifted), ushort(1));
-    const float l2 = simd_shuffle_down(float(lifted), ushort(2));
-    const float l3 = simd_shuffle_down(float(lifted), ushort(3));
-    if (ls == 0 && lt < uint(TOKENS)) {
-        T total = lifted;
-        total = T(l1) + total;
-        total = T(l2) + total;
-        total = T(l3) + total;
-        mixed[lt * 2048 + column] = total * T(0.25f);
-    }
-    """
+}
+// Lane 4t + s takes stream s of token t: its gate and product, then lane
+// 4t adds the four in the stream order.
+T gate = hcu_sigmoid(mine);
+T product = gate * stream_v;
+T lifted = product + T(0);
+const float l1 = simd_shuffle_down(float(lifted), ushort(1));
+const float l2 = simd_shuffle_down(float(lifted), ushort(2));
+const float l3 = simd_shuffle_down(float(lifted), ushort(3));
+if (ls == 0 && lt < uint(TOKENS)) {
+    T total = lifted;
+    total = T(l1) + total;
+    total = T(l2) + total;
+    total = T(l3) + total;
+    mixed[lt * 2048 + column] = total * T(0.25f);
+}
+"""
 
 // W8 g64, K=256. Each SIMD group owns one column and up to two tokens.
 // Read the two native uint words independently. A row-contiguous view can
 // begin four bytes from a buffer boundary, so uint2* would over-align it.
 private let pairedUpmixSource = """
-    const uint tg = threadgroup_position_in_grid.y;
-    const uint sg = simdgroup_index_in_threadgroup;
-    const uint lane = thread_index_in_simdgroup;
-    if (tg == 1024) {
-        if (sg == 0 && lane < TOKENS * 4) {
-            T raw = combined[(lane / 4) * 260 + 256 + lane % 4];
-            T scaled = raw / T(4.0f);
-            T gate = hcu_sigmoid(scaled);
-            T doubled = T(2.0f) * gate;
-            injection[lane] = doubled;
-        }
-        return;
+const uint tg = threadgroup_position_in_grid.y;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+if (tg == 1024) {
+    if (sg == 0 && lane < TOKENS * 4) {
+        T raw = combined[(lane / 4) * 260 + 256 + lane % 4];
+        T scaled = raw / T(4.0f);
+        T gate = hcu_sigmoid(scaled);
+        T doubled = T(2.0f) * gate;
+        injection[lane] = doubled;
     }
-    const uint column = tg * 2 + sg % 2;
-    const uint first = (sg / 2) * 2;
-    float xv[2][8];
-    float sum[2];
-    T up[2][4];
+    return;
+}
+const uint column = tg * 2 + sg % 2;
+const uint first = (sg / 2) * 2;
+float xv[2][8];
+float sum[2];
+T up[2][4];
+_Pragma("clang loop unroll(full)")
+for (int t = 0; t < 2; ++t) {
+    if (first + t >= TOKENS) continue;
+    T xb[8];
+    for (int i = 0; i < 8; ++i) xb[i] = act[(first + t) * 256 + lane * 8 + i];
+    sum[t] = hcu_load_vector<T, 8, 8>(xb, xv[t]);
+}
+_Pragma("clang loop unroll(full)")
+for (int s = 0; s < 4; ++s) {
+    const uint row = column + s * 2048;
+    const uint off = row * 64 + lane * 2;
+    const uint2 pw = uint2(w[off], w[off + 1]);
+    const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
+    const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+    const float4 lof(float(ev.x), float(od.x), float(ev.y), float(od.y));
+    const float4 hif(float(ev.z), float(od.z), float(ev.w), float(od.w));
+    const float scale = float(scales[row * 4 + lane / 8]);
+    const float bias = float(biases[row * 4 + lane / 8]);
     _Pragma("clang loop unroll(full)")
     for (int t = 0; t < 2; ++t) {
         if (first + t >= TOKENS) continue;
-        T xb[8];
-        for (int i = 0; i < 8; ++i) xb[i] = act[(first + t) * 256 + lane * 8 + i];
-        sum[t] = hcu_load_vector<T, 8, 8>(xb, xv[t]);
+        // hcu_qdot<8, 8>, then the original one-block accumulation.
+        float accum = 0.0f;
+        for (int i = 0; i < 4; ++i) accum += xv[t][i] * lof[i];
+        for (int i = 0; i < 4; ++i) accum += xv[t][4 + i] * hif[i];
+        float result = 0.0f;
+        result += scale * accum + sum[t] * bias;
+        up[t][s] = T(simd_sum(result));
     }
+}
+if (lane == 0) {
     _Pragma("clang loop unroll(full)")
-    for (int s = 0; s < 4; ++s) {
-        const uint row = column + s * 2048;
-        const uint off = row * 64 + lane * 2;
-        const uint2 pw = uint2(w[off], w[off + 1]);
-        const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
-        const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
-        const float4 lof(float(ev.x), float(od.x), float(ev.y), float(od.y));
-        const float4 hif(float(ev.z), float(od.z), float(ev.w), float(od.w));
-        const float scale = float(scales[row * 4 + lane / 8]);
-        const float bias = float(biases[row * 4 + lane / 8]);
-        _Pragma("clang loop unroll(full)")
-        for (int t = 0; t < 2; ++t) {
-            if (first + t >= TOKENS) continue;
-            // hcu_qdot<8, 8>, then the original one-block accumulation.
-            float accum = 0.0f;
-            for (int i = 0; i < 4; ++i) accum += xv[t][i] * lof[i];
-            for (int i = 0; i < 4; ++i) accum += xv[t][4 + i] * hif[i];
-            float result = 0.0f;
-            result += scale * accum + sum[t] * bias;
-            up[t][s] = T(simd_sum(result));
+    for (int t = 0; t < 2; ++t) {
+        if (first + t >= TOKENS) continue;
+        T zero = T(0);
+        T total = zero;
+        for (int s = 0; s < 4; ++s) {
+            T gate = hcu_sigmoid(up[t][s]);
+            T product = gate * normed[(first + t) * 8192 + column + s * 2048];
+            T lifted = product + zero;
+            total = s == 0 ? lifted : lifted + total;
         }
+        mixed[(first + t) * 2048 + column] = total * T(0.25f);
     }
-    if (lane == 0) {
-        _Pragma("clang loop unroll(full)")
-        for (int t = 0; t < 2; ++t) {
-            if (first + t >= TOKENS) continue;
-            T zero = T(0);
-            T total = zero;
-            for (int s = 0; s < 4; ++s) {
-                T gate = hcu_sigmoid(up[t][s]);
-                T product = gate * normed[(first + t) * 8192 + column + s * 2048];
-                T lifted = product + zero;
-                total = s == 0 ? lifted : lifted + total;
-            }
-            mixed[(first + t) * 2048 + column] = total * T(0.25f);
-        }
-    }
-    """
+}
+"""
 
 // W8 g64. Split each row over 16 SIMD groups. For each token, two
 // down rows stage 2 x 31 lane vectors and one inject row stages 61.
 // Reuse each packed weight fragment across tokens before advancing K.
 private let windowProjectionStockHeader = """
 
-    using namespace metal;
-    template <typename T, int W, int N, int R>
-    inline void hc_window_project(
-        const device T* x, const device uint* w, const device T* scales,
-        const device T* biases, device T* combined, device T* act,
-        threadgroup float* partial, uint row0, uint sg, uint lane) {
-        constexpr int blocks = 8192 / (32 * N);
-        constexpr int step = blocks / 16;
-        constexpr int pitch = blocks - step + 1;
-        static_assert(W >= 2 && W <= 4 && R * pitch <= 62, "HC window staging");
-        static_assert(alignof(packed_ushort4) == 2, "unaligned BF16 views");
-        float lead[W * R] = {};
-        for (int u = 0; u < step; ++u) {
-            const uint b = sg * step + u;
-            const uint col = (b * 32 + lane) * N;
-            float4 q[R][N / 4];
-            float s[R], bias[R];
+using namespace metal;
+template <typename T, int W, int N, int R>
+inline void hc_window_project(
+    const device T* x, const device uint* w, const device T* scales,
+    const device T* biases, device T* combined, device T* act,
+    threadgroup float* partial, uint row0, uint sg, uint lane) {
+    constexpr int blocks = 8192 / (32 * N);
+    constexpr int step = blocks / 16;
+    constexpr int pitch = blocks - step + 1;
+    static_assert(W >= 2 && W <= 4 && R * pitch <= 62, "HC window staging");
+    static_assert(alignof(packed_ushort4) == 2, "unaligned BF16 views");
+    float lead[W * R] = {};
+    for (int u = 0; u < step; ++u) {
+        const uint b = sg * step + u;
+        const uint col = (b * 32 + lane) * N;
+        float4 q[R][N / 4];
+        float s[R], bias[R];
+        for (int r = 0; r < R; ++r) {
+            const uint p = (row0 + r) * 8192 + col;
+            if (N == 8) {
+                const uint2 pw = uint2(*(const device packed_uint2*)(w + (p >> 2u)));
+                const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                q[r][0] = float4(float(ev.x), float(od.x), float(ev.y), float(od.y));
+                q[r][N / 4 - 1] = float4(float(ev.z), float(od.z), float(ev.w), float(od.w));
+            } else {
+                const uint pw1 = w[p >> 2u];
+                const half2 ev = as_type<half2>((pw1 & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+                const half2 od = as_type<half2>(((pw1 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+                q[r][0] = float4(float(ev.x), float(od.x), float(ev.y), float(od.y));
+            }
+            s[r] = float(scales[p / 64]);
+            bias[r] = float(biases[p / 64]);
+        }
+        _Pragma("clang loop unroll(full)")
+        for (int t = 0; t < W; ++t) {
+            const device packed_ushort4* a =
+                (const device packed_ushort4*)(x + t * 8192 + col);
+            float4 xv[N / 4];
+            float sum = 0.0f;
+            for (int j = 0; j < N / 4; ++j) {
+                xv[j] = float4(as_type<vec<T, 4>>(ushort4(a[j])));
+                for (int k = 0; k < 4; ++k) sum += xv[j][k];
+            }
             for (int r = 0; r < R; ++r) {
-                const uint p = (row0 + r) * 8192 + col;
+                float dot = 0.0f;
+                for (int j = 0; j < N / 4; ++j) {
+                    for (int k = 0; k < 4; ++k) dot += xv[j][k] * q[r][j][k];
+                }
+                const float value = s[r] * dot + sum * bias[r];
+                const int output = t * R + r;
+                if (sg == 0) lead[output] += value;
+                else partial[(output * pitch + b - step + 1) * 32 + lane] = value;
+            }
+        }
+    }
+    if (sg == 0) {
+        for (int i = 0; i < W * R; ++i) partial[i * pitch * 32 + lane] = lead[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg >= W * R) return;
+    // The lead contains blocks [0, step). Append individual block terms
+    // in increasing K order before the one lane reduction, as in the fold.
+    float acc = partial[sg * pitch * 32 + lane];
+    for (int i = 1; i < pitch; ++i) acc += partial[(sg * pitch + i) * 32 + lane];
+    acc = simd_sum(acc);
+    if (lane == 0) {
+        const uint token = sg / R;
+        const uint row = row0 + sg % R;
+        const T value = T(acc);
+        combined[token * 260 + (N == 8 ? 0 : 256) + row] = value;
+        if (N == 8) act[token * 256 + row] = hca_activate(value);
+    }
+}
+"""
+
+// `hc_window_project` over four left-to-right K passes with 8 SIMD groups and two down rows a
+// threadgroup (the pair launch's layout, one window): `W * 16 * 32` floats of staging instead of
+// `W * 62 * 32`. Each output adds the same block terms from zero in increasing K order.
+private let windowProjection4PHeader = """
+
+using namespace metal;
+template <typename T, int W, int N, int R>
+inline void hc_window_project_4p(
+    const device T* x, const device uint* w, const device T* scales,
+    const device T* biases, device T* combined, device T* act,
+    threadgroup float* partial, uint row0, uint sg, uint lane) {
+    constexpr int PASSES = 4;
+    constexpr int blocks = 8192 / (32 * N);
+    constexpr int PBLOCKS = blocks / PASSES;
+    constexpr int STEP = PBLOCKS / 8;
+    constexpr int OUTS = W * R;
+    static_assert(STEP * 8 * PASSES == blocks && OUTS * PBLOCKS <= W * 16, "HC 4p staging");
+    static_assert(alignof(packed_ushort4) == 2 && alignof(packed_uint2) == 4, "unaligned views");
+    float acc[OUTS] = {};
+    for (int p = 0; p < PASSES; ++p) {
+        half4 qh[STEP][R][N / 4];
+        float sa[STEP][R], ba[STEP][R];
+        _Pragma("clang loop unroll(full)")
+        for (int u = 0; u < STEP; ++u) {
+            const uint col = (uint(p * PBLOCKS + int(sg) * STEP + u) * 32u + lane) * uint(N);
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < R; ++r) {
+                const uint pos = (row0 + uint(r)) * 8192u + col;
                 if (N == 8) {
-                    const uint2 pw = uint2(*(const device packed_uint2*)(w + (p >> 2u)));
+                    const uint2 pw = uint2(*(const device packed_uint2*)(w + (pos >> 2u)));
                     const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
                     const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
-                    q[r][0] = float4(float(ev.x), float(od.x), float(ev.y), float(od.y));
-                    q[r][N / 4 - 1] = float4(float(ev.z), float(od.z), float(ev.w), float(od.w));
+                    qh[u][r][0] = half4(ev.x, od.x, ev.y, od.y);
+                    qh[u][r][N / 4 - 1] = half4(ev.z, od.z, ev.w, od.w);
                 } else {
-                    const uint pw1 = w[p >> 2u];
+                    const uint pw1 = w[pos >> 2u];
                     const half2 ev = as_type<half2>((pw1 & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
                     const half2 od = as_type<half2>(((pw1 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
-                    q[r][0] = float4(float(ev.x), float(od.x), float(ev.y), float(od.y));
+                    qh[u][r][0] = half4(ev.x, od.x, ev.y, od.y);
                 }
-                s[r] = float(scales[p / 64]);
-                bias[r] = float(biases[p / 64]);
+                sa[u][r] = float(scales[pos >> 6u]);
+                ba[u][r] = float(biases[pos >> 6u]);
             }
+        }
+        _Pragma("clang loop unroll(full)")
+        for (int u = 0; u < STEP; ++u) {
+            const uint lb = sg * uint(STEP) + uint(u);
+            const uint col = ((uint(p * PBLOCKS) + lb) * 32u + lane) * uint(N);
             _Pragma("clang loop unroll(full)")
             for (int t = 0; t < W; ++t) {
-                const device packed_ushort4* a =
-                    (const device packed_ushort4*)(x + t * 8192 + col);
+                const device packed_ushort4* a = (const device packed_ushort4*)(x + t * 8192 + col);
                 float4 xv[N / 4];
                 float sum = 0.0f;
                 for (int j = 0; j < N / 4; ++j) {
@@ -3053,151 +3142,62 @@ private let windowProjectionStockHeader = """
                 for (int r = 0; r < R; ++r) {
                     float dot = 0.0f;
                     for (int j = 0; j < N / 4; ++j) {
-                        for (int k = 0; k < 4; ++k) dot += xv[j][k] * q[r][j][k];
+                        for (int k = 0; k < 4; ++k) dot += xv[j][k] * float(qh[u][r][j][k]);
                     }
-                    const float value = s[r] * dot + sum * bias[r];
-                    const int output = t * R + r;
-                    if (sg == 0) lead[output] += value;
-                    else partial[(output * pitch + b - step + 1) * 32 + lane] = value;
+                    partial[(uint(t * R + r) * uint(PBLOCKS) + lb) * 32u + lane] =
+                        sa[u][r] * dot + sum * ba[u][r];
                 }
             }
         }
-        if (sg == 0) {
-            for (int i = 0; i < W * R; ++i) partial[i * pitch * 32 + lane] = lead[i];
-        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg >= W * R) return;
-        // The lead contains blocks [0, step). Append individual block terms
-        // in increasing K order before the one lane reduction, as in the fold.
-        float acc = partial[sg * pitch * 32 + lane];
-        for (int i = 1; i < pitch; ++i) acc += partial[(sg * pitch + i) * 32 + lane];
-        acc = simd_sum(acc);
-        if (lane == 0) {
-            const uint token = sg / R;
-            const uint row = row0 + sg % R;
-            const T value = T(acc);
+        for (uint out = sg; out < uint(OUTS); out += 8u) {
+            for (int i = 0; i < PBLOCKS; ++i) {
+                acc[out] += partial[(out * uint(PBLOCKS) + uint(i)) * 32u + lane];
+            }
+        }
+        if (p + 1 < PASSES) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint out = sg; out < uint(OUTS); out += 8u) {
+        const float v = simd_sum(acc[out]);
+        if (lane == 0u) {
+            const uint token = out / uint(R);
+            const uint row = row0 + out % uint(R);
+            const T value = T(v);
             combined[token * 260 + (N == 8 ? 0 : 256) + row] = value;
             if (N == 8) act[token * 256 + row] = hca_activate(value);
         }
     }
-    """
-
-// `hc_window_project` over four left-to-right K passes with 8 SIMD groups and two down rows a
-// threadgroup (the pair launch's layout, one window): `W * 16 * 32` floats of staging instead of
-// `W * 62 * 32`. Each output adds the same block terms from zero in increasing K order.
-private let windowProjection4PHeader = """
-
-    using namespace metal;
-    template <typename T, int W, int N, int R>
-    inline void hc_window_project_4p(
-        const device T* x, const device uint* w, const device T* scales,
-        const device T* biases, device T* combined, device T* act,
-        threadgroup float* partial, uint row0, uint sg, uint lane) {
-        constexpr int PASSES = 4;
-        constexpr int blocks = 8192 / (32 * N);
-        constexpr int PBLOCKS = blocks / PASSES;
-        constexpr int STEP = PBLOCKS / 8;
-        constexpr int OUTS = W * R;
-        static_assert(STEP * 8 * PASSES == blocks && OUTS * PBLOCKS <= W * 16, "HC 4p staging");
-        static_assert(alignof(packed_ushort4) == 2 && alignof(packed_uint2) == 4, "unaligned views");
-        float acc[OUTS] = {};
-        for (int p = 0; p < PASSES; ++p) {
-            half4 qh[STEP][R][N / 4];
-            float sa[STEP][R], ba[STEP][R];
-            _Pragma("clang loop unroll(full)")
-            for (int u = 0; u < STEP; ++u) {
-                const uint col = (uint(p * PBLOCKS + int(sg) * STEP + u) * 32u + lane) * uint(N);
-                _Pragma("clang loop unroll(full)")
-                for (int r = 0; r < R; ++r) {
-                    const uint pos = (row0 + uint(r)) * 8192u + col;
-                    if (N == 8) {
-                        const uint2 pw = uint2(*(const device packed_uint2*)(w + (pos >> 2u)));
-                        const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
-                        const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
-                        qh[u][r][0] = half4(ev.x, od.x, ev.y, od.y);
-                        qh[u][r][N / 4 - 1] = half4(ev.z, od.z, ev.w, od.w);
-                    } else {
-                        const uint pw1 = w[pos >> 2u];
-                        const half2 ev = as_type<half2>((pw1 & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
-                        const half2 od = as_type<half2>(((pw1 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
-                        qh[u][r][0] = half4(ev.x, od.x, ev.y, od.y);
-                    }
-                    sa[u][r] = float(scales[pos >> 6u]);
-                    ba[u][r] = float(biases[pos >> 6u]);
-                }
-            }
-            _Pragma("clang loop unroll(full)")
-            for (int u = 0; u < STEP; ++u) {
-                const uint lb = sg * uint(STEP) + uint(u);
-                const uint col = ((uint(p * PBLOCKS) + lb) * 32u + lane) * uint(N);
-                _Pragma("clang loop unroll(full)")
-                for (int t = 0; t < W; ++t) {
-                    const device packed_ushort4* a = (const device packed_ushort4*)(x + t * 8192 + col);
-                    float4 xv[N / 4];
-                    float sum = 0.0f;
-                    for (int j = 0; j < N / 4; ++j) {
-                        xv[j] = float4(as_type<vec<T, 4>>(ushort4(a[j])));
-                        for (int k = 0; k < 4; ++k) sum += xv[j][k];
-                    }
-                    for (int r = 0; r < R; ++r) {
-                        float dot = 0.0f;
-                        for (int j = 0; j < N / 4; ++j) {
-                            for (int k = 0; k < 4; ++k) dot += xv[j][k] * float(qh[u][r][j][k]);
-                        }
-                        partial[(uint(t * R + r) * uint(PBLOCKS) + lb) * 32u + lane] =
-                            sa[u][r] * dot + sum * ba[u][r];
-                    }
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint out = sg; out < uint(OUTS); out += 8u) {
-                for (int i = 0; i < PBLOCKS; ++i) {
-                    acc[out] += partial[(out * uint(PBLOCKS) + uint(i)) * 32u + lane];
-                }
-            }
-            if (p + 1 < PASSES) threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        for (uint out = sg; out < uint(OUTS); out += 8u) {
-            const float v = simd_sum(acc[out]);
-            if (lane == 0u) {
-                const uint token = out / uint(R);
-                const uint row = row0 + out % uint(R);
-                const T value = T(v);
-                combined[token * 260 + (N == 8 ? 0 : 256) + row] = value;
-                if (N == 8) act[token * 256 + row] = hca_activate(value);
-            }
-        }
-    }
-    """
+}
+"""
 
 private let windowProjection4PSource = """
-    const uint tg = threadgroup_position_in_grid.y;
-    const uint sg = simdgroup_index_in_threadgroup;
-    const uint lane = thread_index_in_simdgroup;
-    threadgroup float partial[TOKENS * 16 * 32];
-    if (tg < 4) {
-        hc_window_project_4p<T, TOKENS, 4, 1>(x, inject_w, inject_s, inject_b,
-            combined, act, partial, tg, sg, lane);
-    } else {
-        hc_window_project_4p<T, TOKENS, 8, 2>(x, down_w, down_s, down_b,
-            combined, act, partial, 2 * (tg - 4), sg, lane);
-    }
-    """
+const uint tg = threadgroup_position_in_grid.y;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+threadgroup float partial[TOKENS * 16 * 32];
+if (tg < 4) {
+    hc_window_project_4p<T, TOKENS, 4, 1>(x, inject_w, inject_s, inject_b,
+        combined, act, partial, tg, sg, lane);
+} else {
+    hc_window_project_4p<T, TOKENS, 8, 2>(x, down_w, down_s, down_b,
+        combined, act, partial, 2 * (tg - 4), sg, lane);
+}
+"""
 
 private let windowProjectionSource = """
-    const uint tg = threadgroup_position_in_grid.y;
-    const uint sg = simdgroup_index_in_threadgroup;
-    const uint lane = thread_index_in_simdgroup;
-    threadgroup float partial[TOKENS * 62 * 32];
-    // Give the four longer, 64-block chains the first group indices.
-    if (tg < 4) {
-        hc_window_project<T, TOKENS, 4, 1>(x, inject_w, inject_s, inject_b,
-            combined, act, partial, tg, sg, lane);
-    } else {
-        hc_window_project<T, TOKENS, 8, 2>(x, down_w, down_s, down_b,
-            combined, act, partial, 2 * (tg - 4), sg, lane);
-    }
-    """
+const uint tg = threadgroup_position_in_grid.y;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+threadgroup float partial[TOKENS * 62 * 32];
+// Give the four longer, 64-block chains the first group indices.
+if (tg < 4) {
+    hc_window_project<T, TOKENS, 4, 1>(x, inject_w, inject_s, inject_b,
+        combined, act, partial, tg, sg, lane);
+} else {
+    hc_window_project<T, TOKENS, 8, 2>(x, down_w, down_s, down_b,
+        combined, act, partial, 2 * (tg - 4), sg, lane);
+}
+"""
 
 /// `windowProjectionStockHeader` with each SIMD group's weight words, scales
 /// and biases for all its blocks loaded before any block's arithmetic (one
@@ -3217,88 +3217,88 @@ enum Qwen4ExpHCWindowHoist {
 
     static func source(_ stock: String) -> String? {
         let loads = """
-                float lead[W * R] = {};
-                for (int u = 0; u < step; ++u) {
-                    const uint b = sg * step + u;
-                    const uint col = (b * 32 + lane) * N;
-                    float4 q[R][N / 4];
-                    float s[R], bias[R];
-                    for (int r = 0; r < R; ++r) {
-                        const uint p = (row0 + r) * 8192 + col;
-                        if (N == 8) {
-                            const uint2 pw = uint2(*(const device packed_uint2*)(w + (p >> 2u)));
-                            const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
-                            const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
-                            q[r][0] = float4(float(ev.x), float(od.x), float(ev.y), float(od.y));
-                            q[r][N / 4 - 1] = float4(float(ev.z), float(od.z), float(ev.w), float(od.w));
-                        } else {
-                            const uint pw1 = w[p >> 2u];
-                            const half2 ev = as_type<half2>((pw1 & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
-                            const half2 od = as_type<half2>(((pw1 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
-                            q[r][0] = float4(float(ev.x), float(od.x), float(ev.y), float(od.y));
-                        }
-                        s[r] = float(scales[p / 64]);
-                        bias[r] = float(biases[p / 64]);
-                    }
-            """
+    float lead[W * R] = {};
+    for (int u = 0; u < step; ++u) {
+        const uint b = sg * step + u;
+        const uint col = (b * 32 + lane) * N;
+        float4 q[R][N / 4];
+        float s[R], bias[R];
+        for (int r = 0; r < R; ++r) {
+            const uint p = (row0 + r) * 8192 + col;
+            if (N == 8) {
+                const uint2 pw = uint2(*(const device packed_uint2*)(w + (p >> 2u)));
+                const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                q[r][0] = float4(float(ev.x), float(od.x), float(ev.y), float(od.y));
+                q[r][N / 4 - 1] = float4(float(ev.z), float(od.z), float(ev.w), float(od.w));
+            } else {
+                const uint pw1 = w[p >> 2u];
+                const half2 ev = as_type<half2>((pw1 & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+                const half2 od = as_type<half2>(((pw1 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+                q[r][0] = float4(float(ev.x), float(od.x), float(ev.y), float(od.y));
+            }
+            s[r] = float(scales[p / 64]);
+            bias[r] = float(biases[p / 64]);
+        }
+"""
         let reduction = """
-                for (int i = 1; i < pitch; ++i) acc += partial[(sg * pitch + i) * 32 + lane];
-            """
+    for (int i = 1; i < pitch; ++i) acc += partial[(sg * pitch + i) * 32 + lane];
+"""
         guard stock.components(separatedBy: loads).count == 2,
             stock.components(separatedBy: reduction).count == 2
         else { return nil }
         return stock.replacingOccurrences(
             of: loads,
             with: """
-                    float lead[W * R] = {};
-                    // Every block's weight words, scales and biases first: one memory round trip, not `step`.
-                    uint qa[step][R][N / 4];
-                    float sa[step][R], ba[step][R];
-                    _Pragma("clang loop unroll(full)")
-                    for (int u = 0; u < step; ++u) {
-                        const uint col = ((sg * step + u) * 32 + lane) * N;
-                        for (int r = 0; r < R; ++r) {
-                            const uint p = (row0 + r) * 8192 + col;
-                            if (N == 8) {
-                                const uint2 pw = uint2(*(const device packed_uint2*)(w + (p >> 2u)));
-                                qa[u][r][0] = pw.x;
-                                qa[u][r][N / 4 - 1] = pw.y;
-                            } else {
-                                qa[u][r][0] = w[p >> 2u];
-                            }
-                            sa[u][r] = float(scales[p / 64]);
-                            ba[u][r] = float(biases[p / 64]);
-                        }
-                    }
-                    _Pragma("clang loop unroll(full)")
-                    for (int u = 0; u < step; ++u) {
-                        const uint b = sg * step + u;
-                        const uint col = (b * 32 + lane) * N;
-                        float4 q[R][N / 4];
-                        float s[R], bias[R];
-                        for (int r = 0; r < R; ++r) {
-                            if (N == 8) {
-                                const uint2 pw = uint2(qa[u][r][0], qa[u][r][N / 4 - 1]);
-                                const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
-                                const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
-                                q[r][0] = float4(float(ev.x), float(od.x), float(ev.y), float(od.y));
-                                q[r][N / 4 - 1] = float4(float(ev.z), float(od.z), float(ev.w), float(od.w));
-                            } else {
-                                const uint pw1 = qa[u][r][0];
-                                const half2 ev = as_type<half2>((pw1 & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
-                                const half2 od = as_type<half2>(((pw1 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
-                                q[r][0] = float4(float(ev.x), float(od.x), float(ev.y), float(od.y));
-                            }
-                            s[r] = sa[u][r];
-                            bias[r] = ba[u][r];
-                        }
-                """
+    float lead[W * R] = {};
+    // Every block's weight words, scales and biases first: one memory round trip, not `step`.
+    uint qa[step][R][N / 4];
+    float sa[step][R], ba[step][R];
+    _Pragma("clang loop unroll(full)")
+    for (int u = 0; u < step; ++u) {
+        const uint col = ((sg * step + u) * 32 + lane) * N;
+        for (int r = 0; r < R; ++r) {
+            const uint p = (row0 + r) * 8192 + col;
+            if (N == 8) {
+                const uint2 pw = uint2(*(const device packed_uint2*)(w + (p >> 2u)));
+                qa[u][r][0] = pw.x;
+                qa[u][r][N / 4 - 1] = pw.y;
+            } else {
+                qa[u][r][0] = w[p >> 2u];
+            }
+            sa[u][r] = float(scales[p / 64]);
+            ba[u][r] = float(biases[p / 64]);
+        }
+    }
+    _Pragma("clang loop unroll(full)")
+    for (int u = 0; u < step; ++u) {
+        const uint b = sg * step + u;
+        const uint col = (b * 32 + lane) * N;
+        float4 q[R][N / 4];
+        float s[R], bias[R];
+        for (int r = 0; r < R; ++r) {
+            if (N == 8) {
+                const uint2 pw = uint2(qa[u][r][0], qa[u][r][N / 4 - 1]);
+                const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                q[r][0] = float4(float(ev.x), float(od.x), float(ev.y), float(od.y));
+                q[r][N / 4 - 1] = float4(float(ev.z), float(od.z), float(ev.w), float(od.w));
+            } else {
+                const uint pw1 = qa[u][r][0];
+                const half2 ev = as_type<half2>((pw1 & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+                const half2 od = as_type<half2>(((pw1 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+                q[r][0] = float4(float(ev.x), float(od.x), float(ev.y), float(od.y));
+            }
+            s[r] = sa[u][r];
+            bias[r] = ba[u][r];
+        }
+"""
         ).replacingOccurrences(
             of: reduction,
             with: """
-                    _Pragma("clang loop unroll(full)")
-                    for (int i = 1; i < pitch; ++i) acc += partial[(sg * pitch + i) * 32 + lane];
-                """)
+    _Pragma("clang loop unroll(full)")
+    for (int i = 1; i < pitch; ++i) acc += partial[(sg * pitch + i) * 32 + lane];
+""")
     }
 }
 
@@ -3419,19 +3419,19 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
         let per = downRows == 1 ? 1 : tokens
         let injects = 4 * tokens / per
         let source = """
-            const uint tg = threadgroup_position_in_grid.y;
-            const uint sg = simdgroup_index_in_threadgroup;
-            const uint lane = thread_index_in_simdgroup;
-            threadgroup float partial[\(tokens * downRows * 31) * 32];
-            if (tg < \(injects)) {
-                const uint token = tg / 4;
-                hc_window_project<T, \(per), 4, 1>(x + token * 8192, inject_w, inject_s, inject_b,
-                    combined + token * 260, act + token * 256, partial, tg % 4, sg, lane);
-            } else {
-                hc_window_project<T, \(tokens), 8, \(downRows)>(x, down_w, down_s, down_b,
-                    combined, act, partial, \(downRows) * (tg - \(injects)), sg, lane);
-            }
-            """
+const uint tg = threadgroup_position_in_grid.y;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+threadgroup float partial[\(tokens * downRows * 31) * 32];
+if (tg < \(injects)) {
+    const uint token = tg / 4;
+    hc_window_project<T, \(per), 4, 1>(x + token * 8192, inject_w, inject_s, inject_b,
+        combined + token * 260, act + token * 256, partial, tg % 4, sg, lane);
+} else {
+    hc_window_project<T, \(tokens), 8, \(downRows)>(x, down_w, down_s, down_b,
+        combined, act, partial, \(downRows) * (tg - \(injects)), sg, lane);
+}
+"""
         return MLXFast.metalKernel(
             name: "qwen4_hc_window_projection_t\(tokens)_r\(downRows)",
             inputNames: ["x", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"],
@@ -3595,144 +3595,144 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
 // Every output preserves `hc_window_project`'s exact left-to-right K sum order.
 private let windowPairProjectionHeader = """
 
-    using namespace metal;
-    template <typename T, int N, int R>
-    __attribute__((always_inline)) inline void hc_pair_load(
-        const device uint* w, const device T* scales, const device T* biases,
-        uint row0, uint col, thread half4 (&q)[R][N / 4], thread float (&s)[R], thread float (&b)[R]) {
-        _Pragma("clang loop unroll(full)")
-        for (int r = 0; r < R; ++r) {
-            const uint pos = (row0 + uint(r)) * 8192u + col;
-            if (N == 8) {
-                const uint2 pw = uint2(*(const device packed_uint2*)(w + pos / 4u));
-                const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
-                const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
-                q[r][0] = half4(ev.x, od.x, ev.y, od.y);
-                q[r][1] = half4(ev.z, od.z, ev.w, od.w);
-            } else {
-                const uint pw1 = w[pos / 4u];
-                const half2 ev = as_type<half2>((pw1 & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
-                const half2 od = as_type<half2>(((pw1 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
-                q[r][0] = half4(ev.x, od.x, ev.y, od.y);
-            }
-            s[r] = float(scales[pos / 64u]);
-            b[r] = float(biases[pos / 64u]);
+using namespace metal;
+template <typename T, int N, int R>
+__attribute__((always_inline)) inline void hc_pair_load(
+    const device uint* w, const device T* scales, const device T* biases,
+    uint row0, uint col, thread half4 (&q)[R][N / 4], thread float (&s)[R], thread float (&b)[R]) {
+    _Pragma("clang loop unroll(full)")
+    for (int r = 0; r < R; ++r) {
+        const uint pos = (row0 + uint(r)) * 8192u + col;
+        if (N == 8) {
+            const uint2 pw = uint2(*(const device packed_uint2*)(w + pos / 4u));
+            const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
+            const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+            q[r][0] = half4(ev.x, od.x, ev.y, od.y);
+            q[r][1] = half4(ev.z, od.z, ev.w, od.w);
+        } else {
+            const uint pw1 = w[pos / 4u];
+            const half2 ev = as_type<half2>((pw1 & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+            const half2 od = as_type<half2>(((pw1 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+            q[r][0] = half4(ev.x, od.x, ev.y, od.y);
         }
+        s[r] = float(scales[pos / 64u]);
+        b[r] = float(biases[pos / 64u]);
     }
-    template <typename T, int N, int R, bool HOIST>
-    inline void hc_window_project_pair(
-        const device T* x, const device T* x2, const device uint* w,
-        const device T* scales, const device T* biases, device T* combined,
-        device T* combined2, device T* act, device T* act2,
-        threadgroup float* partial, uint row0, uint sg, uint lane) {
-        constexpr int PASSES = 4;
-        constexpr int blocks = 8192 / (32 * N);
-        constexpr int PBLOCKS = blocks / PASSES;
-        constexpr int STEP = PBLOCKS / 8;
-        constexpr int OUTS = 8 * R;
-        constexpr int OWN = OUTS / 8;
-        static_assert(OUTS * PBLOCKS == 128, "HC pair 16 KiB staging");
-        static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2,
-                      "packed loads need only scalar alignment");
-        float acc[OWN];
-        _Pragma("clang loop unroll(full)")
-        for (int o = 0; o < OWN; ++o) acc[o] = 0.0f;
-        #pragma clang loop unroll(disable)
-        for (int p = 0; p < PASSES; ++p) {
-            if (p > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
-            half4 qa[HOIST ? STEP : 1][R][N / 4];
-            float sa[HOIST ? STEP : 1][R], ba[HOIST ? STEP : 1][R];
-            if (HOIST) {
-                _Pragma("clang loop unroll(full)")
-                for (int u = 0; u < STEP; ++u) {
-                    const uint b = uint(p * PBLOCKS) + sg * uint(STEP) + uint(u);
-                    hc_pair_load<T, N, R>(w, scales, biases, row0, (b * 32u + lane) * uint(N),
-                                          qa[u], sa[u], ba[u]);
-                }
-            }
+}
+template <typename T, int N, int R, bool HOIST>
+inline void hc_window_project_pair(
+    const device T* x, const device T* x2, const device uint* w,
+    const device T* scales, const device T* biases, device T* combined,
+    device T* combined2, device T* act, device T* act2,
+    threadgroup float* partial, uint row0, uint sg, uint lane) {
+    constexpr int PASSES = 4;
+    constexpr int blocks = 8192 / (32 * N);
+    constexpr int PBLOCKS = blocks / PASSES;
+    constexpr int STEP = PBLOCKS / 8;
+    constexpr int OUTS = 8 * R;
+    constexpr int OWN = OUTS / 8;
+    static_assert(OUTS * PBLOCKS == 128, "HC pair 16 KiB staging");
+    static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2,
+                  "packed loads need only scalar alignment");
+    float acc[OWN];
+    _Pragma("clang loop unroll(full)")
+    for (int o = 0; o < OWN; ++o) acc[o] = 0.0f;
+    #pragma clang loop unroll(disable)
+    for (int p = 0; p < PASSES; ++p) {
+        if (p > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+        half4 qa[HOIST ? STEP : 1][R][N / 4];
+        float sa[HOIST ? STEP : 1][R], ba[HOIST ? STEP : 1][R];
+        if (HOIST) {
             _Pragma("clang loop unroll(full)")
             for (int u = 0; u < STEP; ++u) {
-                const uint local_b = sg * uint(STEP) + uint(u);
-                const uint col = ((uint(p * PBLOCKS) + local_b) * 32u + lane) * uint(N);
-                half4 q[R][N / 4];
-                float s[R], bias[R];
-                if (HOIST) {
-                    _Pragma("clang loop unroll(full)")
-                    for (int r = 0; r < R; ++r) {
-                        for (int j = 0; j < N / 4; ++j) q[r][j] = qa[u][r][j];
-                        s[r] = sa[u][r];
-                        bias[r] = ba[u][r];
-                    }
-                } else {
-                    hc_pair_load<T, N, R>(w, scales, biases, row0, col, q, s, bias);
-                }
-                _Pragma("clang loop unroll(full)")
-                for (int t = 0; t < 8; ++t) {
-                    const device T* xt = t < 4 ? x + uint(t) * 8192u : x2 + uint(t - 4) * 8192u;
-                    const device packed_ushort4* a = (const device packed_ushort4*)(xt + col);
-                    float4 xv[N / 4];
-                    float sum = 0.0f;
-                    _Pragma("clang loop unroll(full)")
-                    for (int j = 0; j < N / 4; ++j) {
-                        xv[j] = float4(as_type<vec<T, 4>>(ushort4(a[j])));
-                        for (int k = 0; k < 4; ++k) sum += xv[j][k];
-                    }
-                    _Pragma("clang loop unroll(full)")
-                    for (int r = 0; r < R; ++r) {
-                        float dot = 0.0f;
-                        _Pragma("clang loop unroll(full)")
-                        for (int j = 0; j < N / 4; ++j) {
-                            for (int k = 0; k < 4; ++k) dot += xv[j][k] * float(q[r][j][k]);
-                        }
-                        const float value = s[r] * dot + sum * bias[r];
-                        partial[(uint(t * R + r) * uint(PBLOCKS) + local_b) * 32u + lane] = value;
-                    }
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            _Pragma("clang loop unroll(full)")
-            for (int o = 0; o < OWN; ++o) {
-                const uint out_idx = uint(o * 8) + sg;
-                _Pragma("clang loop unroll(full)")
-                for (int i = 0; i < PBLOCKS; ++i) {
-                    acc[o] += partial[(out_idx * uint(PBLOCKS) + uint(i)) * 32u + lane];
-                }
+                const uint b = uint(p * PBLOCKS) + sg * uint(STEP) + uint(u);
+                hc_pair_load<T, N, R>(w, scales, biases, row0, (b * 32u + lane) * uint(N),
+                                      qa[u], sa[u], ba[u]);
             }
         }
         _Pragma("clang loop unroll(full)")
+        for (int u = 0; u < STEP; ++u) {
+            const uint local_b = sg * uint(STEP) + uint(u);
+            const uint col = ((uint(p * PBLOCKS) + local_b) * 32u + lane) * uint(N);
+            half4 q[R][N / 4];
+            float s[R], bias[R];
+            if (HOIST) {
+                _Pragma("clang loop unroll(full)")
+                for (int r = 0; r < R; ++r) {
+                    for (int j = 0; j < N / 4; ++j) q[r][j] = qa[u][r][j];
+                    s[r] = sa[u][r];
+                    bias[r] = ba[u][r];
+                }
+            } else {
+                hc_pair_load<T, N, R>(w, scales, biases, row0, col, q, s, bias);
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int t = 0; t < 8; ++t) {
+                const device T* xt = t < 4 ? x + uint(t) * 8192u : x2 + uint(t - 4) * 8192u;
+                const device packed_ushort4* a = (const device packed_ushort4*)(xt + col);
+                float4 xv[N / 4];
+                float sum = 0.0f;
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < N / 4; ++j) {
+                    xv[j] = float4(as_type<vec<T, 4>>(ushort4(a[j])));
+                    for (int k = 0; k < 4; ++k) sum += xv[j][k];
+                }
+                _Pragma("clang loop unroll(full)")
+                for (int r = 0; r < R; ++r) {
+                    float dot = 0.0f;
+                    _Pragma("clang loop unroll(full)")
+                    for (int j = 0; j < N / 4; ++j) {
+                        for (int k = 0; k < 4; ++k) dot += xv[j][k] * float(q[r][j][k]);
+                    }
+                    const float value = s[r] * dot + sum * bias[r];
+                    partial[(uint(t * R + r) * uint(PBLOCKS) + local_b) * 32u + lane] = value;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        _Pragma("clang loop unroll(full)")
         for (int o = 0; o < OWN; ++o) {
-            const float reduced = simd_sum(acc[o]);
-            if (lane == 0u) {
-                const uint out_idx = uint(o * 8) + sg;
-                const uint token = out_idx / uint(R);
-                const uint row = row0 + out_idx % uint(R);
-                const T value = T(reduced);
-                device T* c = token < 4u ? combined : combined2;
-                device T* act_p = token < 4u ? act : act2;
-                const uint tk = token & 3u;
-                c[tk * 260u + (N == 8 ? 0u : 256u) + row] = value;
-                if (N == 8) act_p[tk * 256u + row] = hca_activate(value);
+            const uint out_idx = uint(o * 8) + sg;
+            _Pragma("clang loop unroll(full)")
+            for (int i = 0; i < PBLOCKS; ++i) {
+                acc[o] += partial[(out_idx * uint(PBLOCKS) + uint(i)) * 32u + lane];
             }
         }
     }
-    """
+    _Pragma("clang loop unroll(full)")
+    for (int o = 0; o < OWN; ++o) {
+        const float reduced = simd_sum(acc[o]);
+        if (lane == 0u) {
+            const uint out_idx = uint(o * 8) + sg;
+            const uint token = out_idx / uint(R);
+            const uint row = row0 + out_idx % uint(R);
+            const T value = T(reduced);
+            device T* c = token < 4u ? combined : combined2;
+            device T* act_p = token < 4u ? act : act2;
+            const uint tk = token & 3u;
+            c[tk * 260u + (N == 8 ? 0u : 256u) + row] = value;
+            if (N == 8) act_p[tk * 256u + row] = hca_activate(value);
+        }
+    }
+}
+"""
 
 // 4 inject threadgroups (all 8 tokens, 1x weight read) and 128 down
 // threadgroups (R=2 rows, all 8 tokens, 1x weight read). 8 SGs (256 threads),
 // staging 16 x 8 x 32 floats = 16,384 B (16 KiB exact).
 private let windowPairProjectionSource = """
-    const uint tg = threadgroup_position_in_grid.y;
-    const uint sg = simdgroup_index_in_threadgroup;
-    const uint lane = thread_index_in_simdgroup;
-    threadgroup float partial[16 * 8 * 32];
-    if (tg < 4u) {
-        hc_window_project_pair<T, 4, 1, HOIST>(x, x2, inject_w, inject_s, inject_b,
-            combined, combined2, act, act2, partial, tg, sg, lane);
-    } else {
-        hc_window_project_pair<T, 8, 2, HOIST>(x, x2, down_w, down_s, down_b,
-            combined, combined2, act, act2, partial, 2u * (tg - 4u), sg, lane);
-    }
-    """
+const uint tg = threadgroup_position_in_grid.y;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+threadgroup float partial[16 * 8 * 32];
+if (tg < 4u) {
+    hc_window_project_pair<T, 4, 1, HOIST>(x, x2, inject_w, inject_s, inject_b,
+        combined, combined2, act, act2, partial, tg, sg, lane);
+} else {
+    hc_window_project_pair<T, 8, 2, HOIST>(x, x2, down_w, down_s, down_b,
+        combined, combined2, act, act2, partial, 2u * (tg - 4u), sg, lane);
+}
+"""
 
 /// `normSource` over eight tokens, 0-3 from window A's arrays and 4-7 from
 /// window B's; nil if the stock text changed shape.
@@ -3750,15 +3750,15 @@ private let windowPairNormSource: String? = {
     return text.replacingOccurrences(
         of: head,
         with: """
-            const uint tok8 = threadgroup_position_in_grid.z;
-                const uint tok = tok8 % 4;
-                const bool second = tok8 >= 4;
-                const auto hyper_p = second ? hyper2 : hyper;
-                const auto branch_p = second ? branch2 : branch;
-                const auto inject_p = second ? inject2 : inject;
-                const auto hidden_p = second ? hidden2 : hidden;
-                const auto normed_p = second ? normed2 : normed;
-            """)
+const uint tok8 = threadgroup_position_in_grid.z;
+    const uint tok = tok8 % 4;
+    const bool second = tok8 >= 4;
+    const auto hyper_p = second ? hyper2 : hyper;
+    const auto branch_p = second ? branch2 : branch;
+    const auto inject_p = second ? inject2 : inject;
+    const auto hidden_p = second ? hidden2 : hidden;
+    const auto normed_p = second ? normed2 : normed;
+""")
 }()
 
 extension Qwen4ExpHCWindow {
@@ -4001,94 +4001,94 @@ extension Qwen4ExpHCFused {
     private static let pairUpmixReduce: String = Qwen4ExpLaneSums.on("quad")
         ? "const T up = T(qwen4_lane_sum<16>(v, lane));"
         : """
-          T up = T(0);
-          _Pragma("clang loop unroll(full)")
-          for (int i = 0; i < 16; ++i) {
-              const T r = T(simd_sum(v[i]));
-              up = lane == uint(i) ? r : up;
-          }
-          """
+T up = T(0);
+_Pragma("clang loop unroll(full)")
+for (int i = 0; i < 16; ++i) {
+    const T r = T(simd_sum(v[i]));
+    up = lane == uint(i) ? r : up;
+}
+"""
 
     private static let pairUpmixReuseSource = """
-        const uint tg = threadgroup_position_in_grid.y;
-        const uint sg = simdgroup_index_in_threadgroup;
-        const uint lane = thread_index_in_simdgroup;
-        if (tg == 512u) {
-            if (sg == 0u) {
-                const bool second = lane >= 16u;
-                const uint l = second ? lane - 16u : lane;
-                const device T* c_p = second ? combined2 : combined;
-                device T* inj_p = second ? injection2 : injection;
-                T raw = c_p[(l / 4u) * 260u + 256u + (l % 4u)];
-                T scaled = raw / T(4.0f);
-                T gate = hcu_sigmoid(scaled);
-                inj_p[l] = T(2.0f) * gate;
-            }
-            return;
-        }
-        const uint column = tg * 4u + sg;
-        const uint lt = (lane / 4u) % 4u;
-        const uint ls = lane % 4u;
-        half4 lo[4], hi[4];
-        float scale[4], bias[4];
+const uint tg = threadgroup_position_in_grid.y;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+if (tg == 512u) {
+    if (sg == 0u) {
+        const bool second = lane >= 16u;
+        const uint l = second ? lane - 16u : lane;
+        const device T* c_p = second ? combined2 : combined;
+        device T* inj_p = second ? injection2 : injection;
+        T raw = c_p[(l / 4u) * 260u + 256u + (l % 4u)];
+        T scaled = raw / T(4.0f);
+        T gate = hcu_sigmoid(scaled);
+        inj_p[l] = T(2.0f) * gate;
+    }
+    return;
+}
+const uint column = tg * 4u + sg;
+const uint lt = (lane / 4u) % 4u;
+const uint ls = lane % 4u;
+half4 lo[4], hi[4];
+float scale[4], bias[4];
+_Pragma("clang loop unroll(full)")
+for (int s = 0; s < 4; ++s) {
+    const uint row = column + uint(s) * 2048u;
+    const uint2 words = uint2(*(const device packed_uint2*)(w + row * 64u + lane * 2u));
+    const half4 ev = as_type<half4>((words & 0x00ff00ffu) | 0x64006400u) - half(1024);
+    const half4 od = as_type<half4>(((words >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+    lo[s] = half4(ev.x, od.x, ev.y, od.y);
+    hi[s] = half4(ev.z, od.z, ev.w, od.w);
+    scale[s] = float(scales[row * 4u + lane / 8u]);
+    bias[s] = float(biases[row * 4u + lane / 8u]);
+}
+T stream_a = T(0), stream_b = T(0);
+if (lane < 16u) {
+    const uint soff = lt * 8192u + column + ls * 2048u;
+    stream_a = normed[soff];
+    stream_b = normed2[soff];
+}
+#pragma clang loop unroll(disable)
+for (int half_idx = 0; half_idx < 2; ++half_idx) {
+    const device T* act_p = half_idx == 0 ? act : act2;
+    device T* mixed_p = half_idx == 0 ? mixed : mixed2;
+    const T stream_v = half_idx == 0 ? stream_a : stream_b;
+    float v[16];
+    _Pragma("clang loop unroll(full)")
+    for (int t = 0; t < 4; ++t) {
+        const device packed_ushort4* a =
+            (const device packed_ushort4*)(act_p + uint(t) * 256u + lane * 8u);
+        const float4 a0 = float4(as_type<vec<T, 4>>(ushort4(a[0])));
+        const float4 a1 = float4(as_type<vec<T, 4>>(ushort4(a[1])));
+        float sum = 0.0f;
+        _Pragma("clang loop unroll(full)")
+        for (int i = 0; i < 4; ++i) sum += a0[i];
+        _Pragma("clang loop unroll(full)")
+        for (int i = 0; i < 4; ++i) sum += a1[i];
         _Pragma("clang loop unroll(full)")
         for (int s = 0; s < 4; ++s) {
-            const uint row = column + uint(s) * 2048u;
-            const uint2 words = uint2(*(const device packed_uint2*)(w + row * 64u + lane * 2u));
-            const half4 ev = as_type<half4>((words & 0x00ff00ffu) | 0x64006400u) - half(1024);
-            const half4 od = as_type<half4>(((words >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
-            lo[s] = half4(ev.x, od.x, ev.y, od.y);
-            hi[s] = half4(ev.z, od.z, ev.w, od.w);
-            scale[s] = float(scales[row * 4u + lane / 8u]);
-            bias[s] = float(biases[row * 4u + lane / 8u]);
+            float accum = 0.0f;
+            for (int i = 0; i < 4; ++i) accum += a0[i] * float(lo[s][i]);
+            for (int i = 0; i < 4; ++i) accum += a1[i] * float(hi[s][i]);
+            v[t * 4 + s] = scale[s] * accum + sum * bias[s];
         }
-        T stream_a = T(0), stream_b = T(0);
-        if (lane < 16u) {
-            const uint soff = lt * 8192u + column + ls * 2048u;
-            stream_a = normed[soff];
-            stream_b = normed2[soff];
-        }
-        #pragma clang loop unroll(disable)
-        for (int half_idx = 0; half_idx < 2; ++half_idx) {
-            const device T* act_p = half_idx == 0 ? act : act2;
-            device T* mixed_p = half_idx == 0 ? mixed : mixed2;
-            const T stream_v = half_idx == 0 ? stream_a : stream_b;
-            float v[16];
-            _Pragma("clang loop unroll(full)")
-            for (int t = 0; t < 4; ++t) {
-                const device packed_ushort4* a =
-                    (const device packed_ushort4*)(act_p + uint(t) * 256u + lane * 8u);
-                const float4 a0 = float4(as_type<vec<T, 4>>(ushort4(a[0])));
-                const float4 a1 = float4(as_type<vec<T, 4>>(ushort4(a[1])));
-                float sum = 0.0f;
-                _Pragma("clang loop unroll(full)")
-                for (int i = 0; i < 4; ++i) sum += a0[i];
-                _Pragma("clang loop unroll(full)")
-                for (int i = 0; i < 4; ++i) sum += a1[i];
-                _Pragma("clang loop unroll(full)")
-                for (int s = 0; s < 4; ++s) {
-                    float accum = 0.0f;
-                    for (int i = 0; i < 4; ++i) accum += a0[i] * float(lo[s][i]);
-                    for (int i = 0; i < 4; ++i) accum += a1[i] * float(hi[s][i]);
-                    v[t * 4 + s] = scale[s] * accum + sum * bias[s];
-                }
-            }
-            \(pairUpmixReduce)
-            const T gate = hcu_sigmoid(up);
-            const T product = gate * stream_v;
-            const T lifted = product + T(0);
-            const float l1 = quad_broadcast(float(lifted), ushort(1));
-            const float l2 = quad_broadcast(float(lifted), ushort(2));
-            const float l3 = quad_broadcast(float(lifted), ushort(3));
-            if (ls == 0u && lane < 16u) {
-                T total = lifted;
-                total = T(l1) + total;
-                total = T(l2) + total;
-                total = T(l3) + total;
-                mixed_p[lt * 2048u + column] = total * T(0.25f);
-            }
-        }
-        """
+    }
+    \(pairUpmixReduce)
+    const T gate = hcu_sigmoid(up);
+    const T product = gate * stream_v;
+    const T lifted = product + T(0);
+    const float l1 = quad_broadcast(float(lifted), ushort(1));
+    const float l2 = quad_broadcast(float(lifted), ushort(2));
+    const float l3 = quad_broadcast(float(lifted), ushort(3));
+    if (ls == 0u && lane < 16u) {
+        T total = lifted;
+        total = T(l1) + total;
+        total = T(l2) + total;
+        total = T(l3) + total;
+        mixed_p[lt * 2048u + column] = total * T(0.25f);
+    }
+}
+"""
 
     private static let pairUpmixKernel = MLXFast.metalKernel(
         name: "qwen4_hc_upmix_act_quad_pair8_reuse",
@@ -4368,77 +4368,77 @@ extension Qwen4ExpHCFused {
         // sums. The tile's last threadgroup to arrive adds the eight group sums in the order of
         // `dotSource`, writes the outputs and sets the tile's counter back to zero.
         private static let splitHead = """
-            constexpr int Seg = 1, Out = P*Q, G = 8/S;
-            static_assert(W%(8*P)==0 && N%(8*Q)==0 && P*Q<=4 && K%256==0 && (S==2 || S==4 || S==8), "layout");
-            const uint lane = thread_index_in_simdgroup;
-            const uint sgi = simdgroup_index_in_threadgroup;
-            constexpr uint injectGroups = (W+4*G-1)/(4*G);
-            const uint group = threadgroup_position_in_grid.y;
-            if (group < injectGroups) {
-                const uint t = (group*uint(G) + sgi)*4u;
-                if (t < W) {
-                    hc_lane_project<T,4,256,4,4>(x, inject_w, inject_s, inject_b,
-                        combined, act, sums, act_sums, 0u, t, lane);
-                }
-                return;
-            }
-            const uint tile = (group - injectGroups) / uint(S);
-            const uint slice = (group - injectGroups) % uint(S);
-            const uint sid = slice*uint(G) + sgi;
-            const uint xi = (tile%(W/(8*P)))*P;
-            const uint wi = (tile/(W/(8*P)))*Q;
+constexpr int Seg = 1, Out = P*Q, G = 8/S;
+static_assert(W%(8*P)==0 && N%(8*Q)==0 && P*Q<=4 && K%256==0 && (S==2 || S==4 || S==8), "layout");
+const uint lane = thread_index_in_simdgroup;
+const uint sgi = simdgroup_index_in_threadgroup;
+constexpr uint injectGroups = (W+4*G-1)/(4*G);
+const uint group = threadgroup_position_in_grid.y;
+if (group < injectGroups) {
+    const uint t = (group*uint(G) + sgi)*4u;
+    if (t < W) {
+        hc_lane_project<T,4,256,4,4>(x, inject_w, inject_s, inject_b,
+            combined, act, sums, act_sums, 0u, t, lane);
+    }
+    return;
+}
+const uint tile = (group - injectGroups) / uint(S);
+const uint slice = (group - injectGroups) % uint(S);
+const uint sid = slice*uint(G) + sgi;
+const uint xi = (tile%(W/(8*P)))*P;
+const uint wi = (tile/(W/(8*P)))*Q;
 
-            """
+"""
         private static let splitJoin = """
 
-            threadgroup float2 parts[G*Out*32];
-            threadgroup uint tile_last;
-            coherent(device) device float2* partial = (coherent(device) device float2*)(scratch);
-            device atomic_uint* arrived = (device atomic_uint*)(counters);
-            #pragma clang loop unroll(full)
-            for (int o=0; o<Out; ++o) {
-                const float2 lo = acc[o][0] + acc[o][1];
-                const float2 hi = acc[o][2] + acc[o][3];
-                parts[(sgi*Out+o)*32+lane] = lo+hi;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            #pragma clang loop unroll(full)
-            for (int o=0; o<Out; ++o) {
-                if (uint(o) % uint(G) != sgi) continue;
-                float2 p[4];
-                #pragma clang loop unroll(full)
-                for (int g=0; g<G; g++) p[g] = parts[(g*Out+o)*32+lane];
-                float2 v = p[0];
-                if constexpr (G == 4) v = (p[0]+p[1]) + (p[2]+p[3]);
-                else if constexpr (G == 2) v = p[0]+p[1];
-                partial[((tile*uint(S) + slice)*uint(Out) + uint(o))*32u + lane] = v;
-            }
-            atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
-            threadgroup_barrier(mem_flags::mem_device);
-            if (sgi == 0u && lane == 0u)
-                tile_last = atomic_fetch_add_explicit(&arrived[tile], 1u, memory_order_relaxed) == uint(S-1) ? 1u : 0u;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tile_last == 0u) return;
-            atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
-            #pragma clang loop unroll(full)
-            for (int o=0; o<Out; ++o) {
-                if (uint(o) % uint(G) != sgi) continue;
-                float2 sv[8];
-                #pragma clang loop unroll(full)
-                for (int s=0; s<S; s++) sv[s] = partial[((tile*uint(S) + uint(s))*uint(Out) + uint(o))*32u + lane];
-                float2 lo, hi;
-                if constexpr (S == 2) { lo = sv[0]; hi = sv[1]; }
-                else if constexpr (S == 4) { lo = sv[0]+sv[1]; hi = sv[2]+sv[3]; }
-                else { lo = (sv[0]+sv[1]) + (sv[2]+sv[3]); hi = (sv[4]+sv[5]) + (sv[6]+sv[7]); }
-                const uint row = (xi+uint(o)/Q)*8u+i;
-                const uint col = (wi+uint(o)%Q)*8u+j;
+threadgroup float2 parts[G*Out*32];
+threadgroup uint tile_last;
+coherent(device) device float2* partial = (coherent(device) device float2*)(scratch);
+device atomic_uint* arrived = (device atomic_uint*)(counters);
+#pragma clang loop unroll(full)
+for (int o=0; o<Out; ++o) {
+    const float2 lo = acc[o][0] + acc[o][1];
+    const float2 hi = acc[o][2] + acc[o][3];
+    parts[(sgi*Out+o)*32+lane] = lo+hi;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+for (int o=0; o<Out; ++o) {
+    if (uint(o) % uint(G) != sgi) continue;
+    float2 p[4];
+    #pragma clang loop unroll(full)
+    for (int g=0; g<G; g++) p[g] = parts[(g*Out+o)*32+lane];
+    float2 v = p[0];
+    if constexpr (G == 4) v = (p[0]+p[1]) + (p[2]+p[3]);
+    else if constexpr (G == 2) v = p[0]+p[1];
+    partial[((tile*uint(S) + slice)*uint(Out) + uint(o))*32u + lane] = v;
+}
+atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+threadgroup_barrier(mem_flags::mem_device);
+if (sgi == 0u && lane == 0u)
+    tile_last = atomic_fetch_add_explicit(&arrived[tile], 1u, memory_order_relaxed) == uint(S-1) ? 1u : 0u;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (tile_last == 0u) return;
+atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+#pragma clang loop unroll(full)
+for (int o=0; o<Out; ++o) {
+    if (uint(o) % uint(G) != sgi) continue;
+    float2 sv[8];
+    #pragma clang loop unroll(full)
+    for (int s=0; s<S; s++) sv[s] = partial[((tile*uint(S) + uint(s))*uint(Out) + uint(o))*32u + lane];
+    float2 lo, hi;
+    if constexpr (S == 2) { lo = sv[0]; hi = sv[1]; }
+    else if constexpr (S == 4) { lo = sv[0]+sv[1]; hi = sv[2]+sv[3]; }
+    else { lo = (sv[0]+sv[1]) + (sv[2]+sv[3]); hi = (sv[4]+sv[5]) + (sv[6]+sv[7]); }
+    const uint row = (xi+uint(o)/Q)*8u+i;
+    const uint col = (wi+uint(o)%Q)*8u+j;
 
-            """
+"""
         private static let splitTail = """
 
-            }
-            if (sgi == 0u && lane == 0u) atomic_store_explicit(&arrived[tile], 0u, memory_order_relaxed);
-            """
+}
+if (sgi == 0u && lane == 0u) atomic_store_explicit(&arrived[tile], 0u, memory_order_relaxed);
+"""
         /// `dotSource`'s loop and output statements between the split's own lines; nil when
         /// either piece is missing.
         static let splitKernel: MLXFast.MLXFastKernel? = {
@@ -4592,43 +4592,43 @@ extension Qwen4ExpHCFused {
             ? [:] : [104: [(1, 2, 4), (1, 2, 8)], 128: [(1, 2, 4), (1, 2, 8)]]
 
         static let head = """
-            constexpr int Seg = 1, Out = P*Q, G = 8/S;
-            static_assert(W%(8*P)==0 && N%(8*Q)==0 && Out<=4 && K%256==0 && (S==2 || S==4 || S==8), "layout");
-            const uint lane = thread_index_in_simdgroup, sgi = simdgroup_index_in_threadgroup;
-            constexpr uint injectGroups = (W+4*G-1)/(4*G);
-            const uint group = threadgroup_position_in_grid.y;
-            if (group < injectGroups) {
-                // Four columns a lane: this form writes `combined` alone.
-                const uint t = (group*uint(G) + sgi)*4u;
-                if (t < uint(W)) hc_lane_project<T,4,256,4,4>(x, inject_w, inject_s, inject_b, combined, combined, sums, partial, 0u, t, lane);
-                return;
-            }
-            const uint tile = (group - injectGroups) / uint(S), slice = (group - injectGroups) % uint(S);
-            const uint sid = slice*uint(G) + sgi;
-            const uint xi = (tile%(W/(8*P)))*P, wi = (tile/(W/(8*P)))*Q;
+constexpr int Seg = 1, Out = P*Q, G = 8/S;
+static_assert(W%(8*P)==0 && N%(8*Q)==0 && Out<=4 && K%256==0 && (S==2 || S==4 || S==8), "layout");
+const uint lane = thread_index_in_simdgroup, sgi = simdgroup_index_in_threadgroup;
+constexpr uint injectGroups = (W+4*G-1)/(4*G);
+const uint group = threadgroup_position_in_grid.y;
+if (group < injectGroups) {
+    // Four columns a lane: this form writes `combined` alone.
+    const uint t = (group*uint(G) + sgi)*4u;
+    if (t < uint(W)) hc_lane_project<T,4,256,4,4>(x, inject_w, inject_s, inject_b, combined, combined, sums, partial, 0u, t, lane);
+    return;
+}
+const uint tile = (group - injectGroups) / uint(S), slice = (group - injectGroups) % uint(S);
+const uint sid = slice*uint(G) + sgi;
+const uint xi = (tile%(W/(8*P)))*P, wi = (tile/(W/(8*P)))*Q;
 
-            """
+"""
         static let tail = """
 
-            threadgroup float2 parts[G*Out*32];
-            #pragma clang loop unroll(full)
-            for (int o=0; o<Out; ++o) {
-                const float2 lo = acc[o][0] + acc[o][1];
-                const float2 hi = acc[o][2] + acc[o][3];
-                parts[(sgi*Out+o)*32+lane] = lo+hi;
-            }
-            if (G > 1) threadgroup_barrier(mem_flags::mem_threadgroup);
-            #pragma clang loop unroll(full)
-            for (int o=0; o<Out; ++o) {
-                if (uint(o) % uint(G) != sgi) continue;
-                float2 v[4] = {};
-                #pragma clang loop unroll(full)
-                for (int g=0; g<G; g++) v[g] = parts[(g*Out+o)*32+lane];
-                const float2 sum = G == 4 ? (v[0]+v[1]) + (v[2]+v[3]) : G == 2 ? v[0]+v[1] : v[0];
-                const uint row = (xi+uint(o)/Q)*8u+i, col = (wi+uint(o)%Q)*8u+j;
-                *(device float2*)(partial + (row*uint(S) + slice)*uint(N) + col) = sum;
-            }
-            """
+threadgroup float2 parts[G*Out*32];
+#pragma clang loop unroll(full)
+for (int o=0; o<Out; ++o) {
+    const float2 lo = acc[o][0] + acc[o][1];
+    const float2 hi = acc[o][2] + acc[o][3];
+    parts[(sgi*Out+o)*32+lane] = lo+hi;
+}
+if (G > 1) threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+for (int o=0; o<Out; ++o) {
+    if (uint(o) % uint(G) != sgi) continue;
+    float2 v[4] = {};
+    #pragma clang loop unroll(full)
+    for (int g=0; g<G; g++) v[g] = parts[(g*Out+o)*32+lane];
+    const float2 sum = G == 4 ? (v[0]+v[1]) + (v[2]+v[3]) : G == 2 ? v[0]+v[1] : v[0];
+    const uint row = (xi+uint(o)/Q)*8u+i, col = (wi+uint(o)%Q)*8u+j;
+    *(device float2*)(partial + (row*uint(S) + slice)*uint(N) + col) = sum;
+}
+"""
         /// `dotSource`'s loop between the two; nil when its marks are missing.
         static let source: String? = {
             let dot = Bank.dotSource
@@ -4713,114 +4713,114 @@ extension Qwen4ExpHCFused {
             name: expanded ? "qwen4_hc_up_bf16_codes" : "qwen4_hc_up_fragments",
             inputNames: ["combined", "w", "params", "normed", "act", "sums"],
             outputNames: ["mixed", "injection"], source: """
-                constexpr uint K=256u, OUT=4u, TS=W/(8*P), HALF_GROUPS=8u/SG;
-                static_assert(W%(8*P)==0 && P*Q==4, "tile");
-                const uint lane=thread_index_in_simdgroup;
-                const uint sid=simdgroup_index_in_threadgroup;
-                const uint tid=threadgroup_position_in_grid.y;
-                if (tid==0u) {
-                    for (uint a=sid*32u+lane; a<W*4u; a+=32u*SG) {
-                        const T v=combined[(a/4u)*260u+256u+a%4u];
-                        injection[a]=T(2.0f)*hcu_sigmoid(v/T(4.0f));
-                    }
-                    return;
-                }
-                const uint job=tid-1u;
-                const uint xi=(job%TS)*P, wi=(job/TS)*Q;
-                const uint i=((lane/4)&4)+((lane/2)%4);
-                const uint j=((lane/4)&2)*2+(lane%2)*2;
-                using Mat=simdgroup_matrix<float,8,8>;
-                // Each SIMD group processes either one or two consecutive half groups.
-                float2 per[OUT][HALF_GROUPS];
-                #pragma clang loop unroll(full)
-                for (int z=0; z<HALF_GROUPS; z++) {
-                    const uint halfGroup=sid*HALF_GROUPS+z;
-                    uint4 aa[P];
-                    float4 sm[P], coeff[Q];
-                    #if defined(Q8_EXPANDED)
-                    uint4 bb[Q];
-                    #else
-                    uint2 bb[Q];
-                    #endif
-                    _Pragma("clang loop unroll(full)")
-                    for (int u=0; u<P; u++) {
-                        const uint at=((xi+u)*8u+i)*K+halfGroup*32u;
-                        _Pragma("clang loop unroll(full)")
-                        for (uint r=0; r<4; r++) aa[u][r]=*(const device uint*)(act+at+r*8u+j);
-                        sm[u]=*(const device float4*)(sums+at/8u);
-                    }
-                    _Pragma("clang loop unroll(full)")
-                    for (int v=0; v<Q; v++) {
-                        const uint b=(wi+v)*8u+halfGroup;
-                        #if defined(Q8_EXPANDED)
-                        bb[v]=*(const device uint4*)(w+(b*32u+lane)*4u);
-                        #else
-                        bb[v]=*(const device uint2*)(w+(b*32u+lane)*2u);
-                        #endif
-                        coeff[v]=float4(as_type<bfloat4>(*(const device uint2*)(params+(b/2u)*8u+j)));
-                    }
-                    float2 vals[OUT][4];
-                    _Pragma("clang loop unroll(full)")
-                    for (int r=0; r<4; r++) {
-                        Mat A[P], B[Q];
-                        _Pragma("clang loop unroll(full)")
-                        for (int u=0; u<P; u++) {
-                            const float2 ax=float2(as_type<bfloat2>(aa[u][r]));
-                            A[u].thread_elements()[0]=ax.x;
-                            A[u].thread_elements()[1]=ax.y;
-                        }
-                        _Pragma("clang loop unroll(full)")
-                        for (int v=0; v<Q; v++) {
-                            #if defined(Q8_EXPANDED)
-                            const float2 wx=float2(as_type<bfloat2>(bb[v][r]));
-                            #else
-                            const uint bits=(bb[v][r/2]>>((r%2)*8))&0x00ff00ffu;
-                            const float2 wx=float2(as_type<half2>(bits|0x64006400u)-half(1024));
-                            #endif
-                            B[v].thread_elements()[0]=wx.x;
-                            B[v].thread_elements()[1]=wx.y;
-                        }
-                        _Pragma("clang loop unroll(full)")
-                        for (int u=0; u<P; u++) {
-                            _Pragma("clang loop unroll(full)")
-                            for (int v=0; v<Q; v++) {
-                                Mat D;
-                                simdgroup_multiply_accumulate(D,A[u],B[v],make_filled_simdgroup_matrix<float,8,8>(0.0f));
-                                const float2 part=float2(D.thread_elements()[0],D.thread_elements()[1]);
-                                vals[u*Q+v][r]=coeff[v].xz*part+sm[u][r]*coeff[v].yw;
-                            }
-                        }
-                    }
-                    _Pragma("clang loop unroll(full)")
-                    for (int v=0; v<OUT; v++) {
-                        per[v][z]=(vals[v][0]+vals[v][1])+(vals[v][2]+vals[v][3]);
-                    }
-                }
-                // Keep the same adjacent-pair reduction order in both layouts.
-                threadgroup float2 partials[SG*OUT*32];
-                #pragma clang loop unroll(full)
-                for (uint v=0; v<OUT; v++) {
-                    float2 pair=per[v][0];
-                    if constexpr (SG==4) pair+=per[v][1];
-                    partials[(sid*OUT+v)*32u+lane]=pair;
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (sid>=OUT) return;
-                float2 v[SG];
-                #pragma clang loop unroll(full)
-                for (uint g=0; g<SG; g++) v[g]=partials[(g*OUT+sid)*32u+lane];
-                float2 value=(v[0]+v[1])+(v[2]+v[3]);
-                if constexpr (SG==8) value+=(v[4]+v[5])+(v[6]+v[7]);
-                // Adjacent lanes own streams 0,1 and 2,3 for one column. Preserve
-                // the BF16 sigmoid, the explicit positive zero and all three additions.
-                const uint row=(xi+sid/Q)*8u+i, col=(wi+sid%Q)*2u+j/4u;
-                const uint at=row*8192u+col+(j%4u)*2048u;
-                const T a=hcu_sigmoid(T(value.x))*normed[at]+T(0);
-                const T b=hcu_sigmoid(T(value.y))*normed[at+2048u]+T(0);
-                const uint other=simd_shuffle_xor(as_type<uint>(bfloat2(a,b)),ushort(1));
-                const bfloat2 peer=as_type<bfloat2>(other);
-                if ((lane&1u)==0u) mixed[row*2048u+col]=(peer.y+(peer.x+(b+a)))*T(0.25f);
-                """, header: "#include <metal_simdgroup_matrix>\n"
+constexpr uint K=256u, OUT=4u, TS=W/(8*P), HALF_GROUPS=8u/SG;
+static_assert(W%(8*P)==0 && P*Q==4, "tile");
+const uint lane=thread_index_in_simdgroup;
+const uint sid=simdgroup_index_in_threadgroup;
+const uint tid=threadgroup_position_in_grid.y;
+if (tid==0u) {
+    for (uint a=sid*32u+lane; a<W*4u; a+=32u*SG) {
+        const T v=combined[(a/4u)*260u+256u+a%4u];
+        injection[a]=T(2.0f)*hcu_sigmoid(v/T(4.0f));
+    }
+    return;
+}
+const uint job=tid-1u;
+const uint xi=(job%TS)*P, wi=(job/TS)*Q;
+const uint i=((lane/4)&4)+((lane/2)%4);
+const uint j=((lane/4)&2)*2+(lane%2)*2;
+using Mat=simdgroup_matrix<float,8,8>;
+// Each SIMD group processes either one or two consecutive half groups.
+float2 per[OUT][HALF_GROUPS];
+#pragma clang loop unroll(full)
+for (int z=0; z<HALF_GROUPS; z++) {
+    const uint halfGroup=sid*HALF_GROUPS+z;
+    uint4 aa[P];
+    float4 sm[P], coeff[Q];
+    #if defined(Q8_EXPANDED)
+    uint4 bb[Q];
+    #else
+    uint2 bb[Q];
+    #endif
+    _Pragma("clang loop unroll(full)")
+    for (int u=0; u<P; u++) {
+        const uint at=((xi+u)*8u+i)*K+halfGroup*32u;
+        _Pragma("clang loop unroll(full)")
+        for (uint r=0; r<4; r++) aa[u][r]=*(const device uint*)(act+at+r*8u+j);
+        sm[u]=*(const device float4*)(sums+at/8u);
+    }
+    _Pragma("clang loop unroll(full)")
+    for (int v=0; v<Q; v++) {
+        const uint b=(wi+v)*8u+halfGroup;
+        #if defined(Q8_EXPANDED)
+        bb[v]=*(const device uint4*)(w+(b*32u+lane)*4u);
+        #else
+        bb[v]=*(const device uint2*)(w+(b*32u+lane)*2u);
+        #endif
+        coeff[v]=float4(as_type<bfloat4>(*(const device uint2*)(params+(b/2u)*8u+j)));
+    }
+    float2 vals[OUT][4];
+    _Pragma("clang loop unroll(full)")
+    for (int r=0; r<4; r++) {
+        Mat A[P], B[Q];
+        _Pragma("clang loop unroll(full)")
+        for (int u=0; u<P; u++) {
+            const float2 ax=float2(as_type<bfloat2>(aa[u][r]));
+            A[u].thread_elements()[0]=ax.x;
+            A[u].thread_elements()[1]=ax.y;
+        }
+        _Pragma("clang loop unroll(full)")
+        for (int v=0; v<Q; v++) {
+            #if defined(Q8_EXPANDED)
+            const float2 wx=float2(as_type<bfloat2>(bb[v][r]));
+            #else
+            const uint bits=(bb[v][r/2]>>((r%2)*8))&0x00ff00ffu;
+            const float2 wx=float2(as_type<half2>(bits|0x64006400u)-half(1024));
+            #endif
+            B[v].thread_elements()[0]=wx.x;
+            B[v].thread_elements()[1]=wx.y;
+        }
+        _Pragma("clang loop unroll(full)")
+        for (int u=0; u<P; u++) {
+            _Pragma("clang loop unroll(full)")
+            for (int v=0; v<Q; v++) {
+                Mat D;
+                simdgroup_multiply_accumulate(D,A[u],B[v],make_filled_simdgroup_matrix<float,8,8>(0.0f));
+                const float2 part=float2(D.thread_elements()[0],D.thread_elements()[1]);
+                vals[u*Q+v][r]=coeff[v].xz*part+sm[u][r]*coeff[v].yw;
+            }
+        }
+    }
+    _Pragma("clang loop unroll(full)")
+    for (int v=0; v<OUT; v++) {
+        per[v][z]=(vals[v][0]+vals[v][1])+(vals[v][2]+vals[v][3]);
+    }
+}
+// Keep the same adjacent-pair reduction order in both layouts.
+threadgroup float2 partials[SG*OUT*32];
+#pragma clang loop unroll(full)
+for (uint v=0; v<OUT; v++) {
+    float2 pair=per[v][0];
+    if constexpr (SG==4) pair+=per[v][1];
+    partials[(sid*OUT+v)*32u+lane]=pair;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (sid>=OUT) return;
+float2 v[SG];
+#pragma clang loop unroll(full)
+for (uint g=0; g<SG; g++) v[g]=partials[(g*OUT+sid)*32u+lane];
+float2 value=(v[0]+v[1])+(v[2]+v[3]);
+if constexpr (SG==8) value+=(v[4]+v[5])+(v[6]+v[7]);
+// Adjacent lanes own streams 0,1 and 2,3 for one column. Preserve
+// the BF16 sigmoid, the explicit positive zero and all three additions.
+const uint row=(xi+sid/Q)*8u+i, col=(wi+sid%Q)*2u+j/4u;
+const uint at=row*8192u+col+(j%4u)*2048u;
+const T a=hcu_sigmoid(T(value.x))*normed[at]+T(0);
+const T b=hcu_sigmoid(T(value.y))*normed[at+2048u]+T(0);
+const uint other=simd_shuffle_xor(as_type<uint>(bfloat2(a,b)),ushort(1));
+const bfloat2 peer=as_type<bfloat2>(other);
+if ((lane&1u)==0u) mixed[row*2048u+col]=(peer.y+(peer.x+(b+a)))*T(0.25f);
+""", header: "#include <metal_simdgroup_matrix>\n"
                     + (expanded ? "#define Q8_EXPANDED 1\n" : "") + upmixHeader,
                     ensureRowContiguous: true)
         }
