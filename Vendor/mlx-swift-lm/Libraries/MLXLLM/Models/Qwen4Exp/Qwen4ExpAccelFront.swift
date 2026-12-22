@@ -140,10 +140,18 @@ enum Qwen4ExpAccelFront {
         /// quarter more time than the present front, tiles first a tenth less. `depends` fixes it without a barrier: it hands on
         /// the packets' own buffer, which the tiles do not write. In the same way the rows wait for `ready`, what the packets
         /// and the shared expert read: made any later, it would put a barrier between the tiles and the packets.
-        func tiles(_ x: MLXArray, after ready: [MLXArray], w: MLXArray, _ r: Routed, _ t: Table) -> (done: [MLXArray], left: [MLXArray])? {
+        /// `first`: makes a launch to go before the tiles, given an output of the rows' launch to wait for.
+        func tiles(
+            _ x: MLXArray, after ready: [MLXArray], w: MLXArray, _ r: Routed, _ t: Table, first: ((MLXArray) -> MLXArray?)? = nil
+        ) -> (done: [MLXArray], left: [MLXArray])? {
             let v = prep([x, depends(input: r.place, dependencies: ready)])
             guard v.count == 3 else { return nil }
-            let large = tile32(v + [w, t.coef, t.caps, r.tiles32, r.count])
+            var tiles32 = r.tiles32
+            if let first {
+                guard let before = first(v[0]) else { return nil }
+                tiles32 = depends(input: tiles32, dependencies: [before])
+            }
+            let large = tile32(v + [w, t.coef, t.caps, tiles32, r.count])
             guard large.count == 2 else { return nil }
             let small = tile16(v + [w, t.coef, t.caps, depends(input: r.tiles16, dependencies: [large[0]]), r.count])
             guard small.count == 2 else { return nil }

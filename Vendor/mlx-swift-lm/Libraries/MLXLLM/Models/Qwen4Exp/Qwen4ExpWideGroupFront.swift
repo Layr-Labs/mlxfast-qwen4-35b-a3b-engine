@@ -41,13 +41,18 @@ enum Qwen4ExpWideGroupFront {
     /// Where the shared expert's two launches go in a front with tiles. MLX sets its barriers from the order of the launches, and the
     /// graph alone puts the product beside the tail's short first launch, where it runs nearly by itself.
     /// router: packed beside the router's product, multiplied beside the router; tiles: packed beside the route, multiplied as the
-    /// last of the tiles and the packets; finish: packed as for tiles, multiplied beside the recompute that ends the front; graph: no
-    /// order given.
-    enum SharedPlace: String { case router, tiles, finish, graph }
-    /// `DARKBLOOM_QWEN4_WIDE_SHARED_PLACE=router|tiles|finish|graph`, default tiles: a decode of 128 rows / 24 + 104 rows took
+    /// last of the tiles and the packets; first: packed beside the rows of the tiles, multiplied before the tiles and the packets;
+    /// finish: packed as for tiles, multiplied beside the recompute that ends the front; graph: no order given.
+    enum SharedPlace: String { case router, first, tiles, finish, graph }
+    /// `DARKBLOOM_QWEN4_WIDE_SHARED_PLACE=router|first|tiles|finish|graph`, for every width. Unset: `first` at the widths of
+    /// `sharedFirstRows`, tiles at the others. Before `first` was there, a decode of 128 rows / 24 + 104 rows took
     /// 69.3 / 86.6 ms on an M5 Max with graph, 68.9 / 85.7 with router, 68.8 / 85.9 with finish, 68.6 / 85.3 with tiles.
-    static let sharedPlace = SharedPlace(
-        rawValue: (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_SHARED_PLACE"] ?? "").lowercased()) ?? .tiles
+    private static let sharedPlaceSet = SharedPlace(
+        rawValue: (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_SHARED_PLACE"] ?? "").lowercased())
+    /// The product is nearly all arithmetic. As the last launch it runs by itself once the packets have stopped reading; as the first
+    /// it takes about 20 us less a layer at 104 and at 128 rows. `DARKBLOOM_QWEN4_FRONT_SHARED_FIRST=0`: the last, as before.
+    private static let sharedFirstRows: Set<Int> = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FRONT_SHARED_FIRST") ? [104, 128] : []
+    static func sharedPlace(rows: Int) -> SharedPlace { sharedPlaceSet ?? (sharedFirstRows.contains(rows) ? .first : .tiles) }
     /// `DARKBLOOM_QWEN4_WIDE_SHARED_PLACE_ALL=1`: the same in the fronts without tiles.
     static let sharedPlaceAll = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_SHARED_PLACE_ALL"] == "1"
 
@@ -583,7 +588,7 @@ enum Qwen4ExpWideGroupFront {
         }
         // With the matrix units the slots are cut twice: all into packets for the tail, and here those without a tile.
         let table = l.accel?.table(w_r, s_r, b_r)
-        let place = l.matrix != nil && !sharedLate && (table != nil || sharedPlaceAll) ? sharedPlace : .graph
+        let place = l.matrix != nil && !sharedLate && (table != nil || sharedPlaceAll) ? sharedPlace(rows: l.rows) : .graph
         // The shared expert's activations, ready for its product.
         var ready = [MLXArray](), scoresInput = logits
         if place == .router, let matrix = l.matrix {
@@ -684,7 +689,14 @@ enum Qwen4ExpWideGroupFront {
         var own = packets
         var tiles = [MLXArray]()
         if let accel = l.accel, let table, let routed {
-            guard let t = accel.tiles(x, after: [scaled[0]] + ready.prefix(1) + outside, w: w_r, routed, table)
+            // The product reads what `prep` writes beside the rows, so the barrier before the tiles is before the product too.
+            func product(_ rows: MLXArray) -> MLXArray? {
+                guard let matrix = l.matrix, let output = matrix.apply(matrix.prep([after([rows])]), x, a) else { return nil }
+                shared = output
+                return output[0]
+            }
+            guard let t = accel.tiles(
+                x, after: [scaled[0]] + ready.prefix(1) + outside, w: w_r, routed, table, first: place == .first ? product : nil)
             else { return nil }
             (tiles, own) = (t.done, t.left)
         } else if !ready.isEmpty, place != .router {

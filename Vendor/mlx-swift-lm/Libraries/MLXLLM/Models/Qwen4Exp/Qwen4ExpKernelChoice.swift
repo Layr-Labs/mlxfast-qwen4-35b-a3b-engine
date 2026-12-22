@@ -423,7 +423,12 @@ enum Qwen4ExpKernelChoice {
     private static let roundCalibrated: [String: Bool] = [
         // The shared expert's tiles beside the routed front, 24 and 32 rows. The race runs four independent layers and can't show
         // that they fill the front's wait: forced on against off, a 24-row round took 0.4 ms less of 23.9 (1+1 loads).
+        // One entry for each front that can lead when the tiles' turn comes.
+        "wide32 front sep_route_sh4 vs fused": true,
         "wide32 front sep_route_sh4 vs sep_route": true,
+        "wide32 front sep_route_sh4 vs sep_route_sums": true,
+        "wide32 front sep_route_sh4 vs sep_route_shared8": true,
+        "wide32 front sep_route_sh4 vs sep_route_sums_shared8": true,
         "compact grouped vs stock front 24": false,
         "folded router rows 104": true,
         "folded router rows 128": true,
