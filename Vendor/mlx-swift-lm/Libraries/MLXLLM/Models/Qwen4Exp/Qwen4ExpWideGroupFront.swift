@@ -41,13 +41,18 @@ enum Qwen4ExpWideGroupFront {
     /// Where the shared expert's two launches go in a front with tiles. MLX sets its barriers from the order of the launches, and the
     /// graph alone puts the product beside the tail's short first launch, where it runs nearly by itself.
     /// router: packed beside the router's product, multiplied beside the router; tiles: packed beside the route, multiplied as the
-    /// last of the tiles and the packets; finish: packed as for tiles, multiplied beside the recompute that ends the front; graph: no
-    /// order given.
-    enum SharedPlace: String { case router, tiles, finish, graph }
-    /// `DARKBLOOM_QWEN4_WIDE_SHARED_PLACE=router|tiles|finish|graph`, default tiles: a decode of 128 rows / 24 + 104 rows took
+    /// last of the tiles and the packets; first: packed beside the rows of the tiles, multiplied before the tiles and the packets;
+    /// finish: packed as for tiles, multiplied beside the recompute that ends the front; graph: no order given.
+    enum SharedPlace: String { case router, first, tiles, finish, graph }
+    /// `DARKBLOOM_QWEN4_WIDE_SHARED_PLACE=router|first|tiles|finish|graph`, for every width. Unset: `first` at the widths of
+    /// `sharedFirstRows`, tiles at the others. Before `first` was there, a decode of 128 rows / 24 + 104 rows took
     /// 69.3 / 86.6 ms on an M5 Max with graph, 68.9 / 85.7 with router, 68.8 / 85.9 with finish, 68.6 / 85.3 with tiles.
-    static let sharedPlace = SharedPlace(
-        rawValue: (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_SHARED_PLACE"] ?? "").lowercased()) ?? .tiles
+    private static let sharedPlaceSet = SharedPlace(
+        rawValue: (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_SHARED_PLACE"] ?? "").lowercased())
+    /// The product is nearly all arithmetic. As the last launch it runs by itself once the packets have stopped reading; as the first
+    /// it takes about 20 us less a layer at 104 and at 128 rows. `DARKBLOOM_QWEN4_FRONT_SHARED_FIRST=0`: the last, as before.
+    private static let sharedFirstRows: Set<Int> = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FRONT_SHARED_FIRST") ? [104, 128] : []
+    static func sharedPlace(rows: Int) -> SharedPlace { sharedPlaceSet ?? (sharedFirstRows.contains(rows) ? .first : .tiles) }
     /// `DARKBLOOM_QWEN4_WIDE_SHARED_PLACE_ALL=1`: the same in the fronts without tiles.
     static let sharedPlaceAll = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_SHARED_PLACE_ALL"] == "1"
 
@@ -583,7 +588,7 @@ enum Qwen4ExpWideGroupFront {
         }
         // With the matrix units the slots are cut twice: all into packets for the tail, and here those without a tile.
         let table = l.accel?.table(w_r, s_r, b_r)
-        let place = l.matrix != nil && !sharedLate && (table != nil || sharedPlaceAll) ? sharedPlace : .graph
+        let place = l.matrix != nil && !sharedLate && (table != nil || sharedPlaceAll) ? sharedPlace(rows: l.rows) : .graph
         // The shared expert's activations, ready for its product.
         var ready = [MLXArray](), scoresInput = logits
         if place == .router, let matrix = l.matrix {
@@ -684,7 +689,14 @@ enum Qwen4ExpWideGroupFront {
         var own = packets
         var tiles = [MLXArray]()
         if let accel = l.accel, let table, let routed {
-            guard let t = accel.tiles(x, after: [scaled[0]] + ready.prefix(1) + outside, w: w_r, routed, table)
+            // The product reads what `prep` writes beside the rows, so the barrier before the tiles is before the product too.
+            func product(_ rows: MLXArray) -> MLXArray? {
+                guard let matrix = l.matrix, let output = matrix.apply(matrix.prep([after([rows])]), x, a) else { return nil }
+                shared = output
+                return output[0]
+            }
+            guard let t = accel.tiles(
+                x, after: [scaled[0]] + ready.prefix(1) + outside, w: w_r, routed, table, first: place == .first ? product : nil)
             else { return nil }
             (tiles, own) = (t.done, t.left)
         } else if !ready.isEmpty, place != .router {
@@ -966,7 +978,7 @@ enum Qwen4ExpWideGroupFront {
         }
         // A layout alone can miss its cutoff even when the combination
         // wins. Compare the full projection with whichever path is active.
-        if wins, rows == 104 || rows == 128, let pair = l.paired, rowTilesFraction,
+        if wins, (rows == 24 || rows == 104 || rows == 128), let pair = l.paired, rowTilesFraction,
             Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_FOUR_ROWS"),
             Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_FRACTION"),
             let alt = launches(rows: rows, shared: shared, packetBand: l.packetBand,
@@ -1110,8 +1122,96 @@ enum Qwen4ExpWideGroupFront {
             }
             try fault.check()
             let cut = Qwen4ExpAccelFront.frontCut
-            note = "cut \(cut.least)/\(cut.split), bit-exact on \(all.count) layers, \(won ? "selected" : "slower")"
-            return won ? candidate : nil
+            guard won else {
+                note = "cut \(cut.least)/\(cut.split), bit-exact on \(all.count) layers, slower"
+                return nil
+            }
+            var best = candidate
+            var bestCut = cut
+            if Qwen4ExpAccelFront.leastRaceEnabled {
+                for altLeast in [10, 8] where altLeast != cut.least {
+                    let altCut = Qwen4ExpAccelFront.Cut(least: altLeast, split: cut.split)
+                    guard let altPlan = Qwen4ExpAccelFront.makePlan(rows: rows, tables: tables, cut: altCut) else { continue }
+                    var trial = prior
+                    trial.accel = altPlan
+                    guard (try? matches(trial, stock, banks, rows: rows)) == true else { continue }
+                    var altOK = true
+                    for (i, bank) in all.enumerated() where altOK {
+                        for (j, (route, scale)) in kinds.enumerated() where altOK {
+                            var a = frontInputs(bank, rows: rows, route: route, seed: 0x4746_6100 + 8 * i + j, scale: scale)
+                            if j == 1 { a[0] = contiguous((a[0].asType(.float32) * tall).asType(.bfloat16)) }
+                            guard let want = run(prior, a), let got = run(trial, a),
+                                (try? Qwen4ExpExpertFront.matches(want, got)) == true
+                            else { altOK = false; break }
+                        }
+                    }
+                    guard altOK else { continue }
+                    let incumbent = best
+                    var last2: MLXArray?, calls2 = 0
+                    let altWon = (try? Qwen4ExpKernelChoice.preferAlternative(
+                        "routed experts cut \(altCut.least)/\(altCut.split) vs \(bestCut.least)/\(bestCut.split) \(rows)", outputs: 5,
+                        timeGraphConstruction: false, trials: 16, cutoff: 0.99
+                    ) { alt, i in
+                        var a = cases[(calls2 / 6 * 3 + i) % cases.count]
+                        calls2 += 1
+                        if i > 0, let last2 {
+                            a[0] = a[0] + last2
+                            a[13] = a[13] + last2
+                        }
+                        guard let out = run(alt ? trial : incumbent, a) else { return [] }
+                        last2 = out[2][0, 0] * zero
+                        return out
+                    }) ?? false
+                    try fault.check()
+                    if altWon {
+                        best = trial
+                        bestCut = altCut
+                    }
+                }
+            }
+            var tags = ["cut \(bestCut.least)/\(bestCut.split)"]
+            // Race unified tile32+tile16 at NT=64, then 32, + 4-SG finishKernel against separate tile32/tile16 NT=32
+            for nt in [64, 32] {
+                guard let uniPlan = Qwen4ExpAccelFront.makePlan(rows: rows, tables: tables, cut: bestCut, unified64: true, columns: nt)
+                else { continue }
+                var trial = best
+                trial.accel = uniPlan
+                var uniOK = (try? matches(trial, stock, banks, rows: rows)) == true
+                for (i, bank) in all.enumerated() where uniOK {
+                    for (j, (route, scale)) in kinds.enumerated() where uniOK {
+                        var a = frontInputs(bank, rows: rows, route: route, seed: 0x4746_6500 + 8 * i + j, scale: scale)
+                        if j == 1 { a[0] = contiguous((a[0].asType(.float32) * tall).asType(.bfloat16)) }
+                        guard let want = run(prior, a), let got = run(trial, a),
+                            (try? Qwen4ExpExpertFront.matches(want, got)) == true
+                        else { uniOK = false; break }
+                    }
+                }
+                if uniOK {
+                    let incumbent = best
+                    var lastU: MLXArray?, callsU = 0
+                    let uniWon = (try? Qwen4ExpKernelChoice.preferAlternative(
+                        "routed front unified nt\(nt) \(rows)", outputs: 5,
+                        timeGraphConstruction: false, trials: 16, cutoff: nt == 64 ? 1.0 : 0.99  // 64: the faster form in 16 races of 16, by 0.1 to 2.2 %
+                    ) { alt, i in
+                        var a = cases[(callsU / 6 * 3 + i) % cases.count]
+                        callsU += 1
+                        if i > 0, let lastU {
+                            a[0] = a[0] + lastU
+                            a[13] = a[13] + lastU
+                        }
+                        guard let out = run(alt ? trial : incumbent, a) else { return [] }
+                        lastU = out[2][0, 0] * zero
+                        return out
+                    }) ?? false
+                    try fault.check()
+                    if uniWon {
+                        best = trial
+                        tags = [tags[0], "unified_nt\(nt)"]
+                    }
+                }
+            }
+            note = "\(tags.joined(separator: "+")), bit-exact on \(all.count) layers, selected"
+            return best
         }
         if let made { l = made }
         report(rows, "matrix units: \(note)")
