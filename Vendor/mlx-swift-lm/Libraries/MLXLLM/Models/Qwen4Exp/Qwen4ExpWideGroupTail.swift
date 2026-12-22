@@ -340,6 +340,22 @@ enum Qwen4ExpWideGroupTail {
                 if ends == nil { ready = packed }
                 xr = depends(input: xr, dependencies: [packed[0]])
             }
+            // The same where a residual alone reads the sum: both kinds of open values are settled there.
+            if let ends, let sink, let accel = l.accel, let closing = accel.later?.closing, let matrix = l.matrix, let routed,
+                let p = accel.marked(xr, a[6], a[7], scores: a[8], routed)
+            {
+                return matrix.close(a, p[0], a[8 + routedCount], packed: ends, sink) {
+                    closing([p[0], p[1], a[8 + routedCount]] + $0 + [sink.hyper, sink.injection, a[0], a[1], a[2], a[3], a[5], a[4], a[6], a[7], a[8]]).first
+                }
+            }
+            // The open values of the tiles settled in the slot sum, where that is a launch of its own.
+            if let accel = l.accel, let sum = accel.later?.sum, let ready, MatrixFinish.apart, let matrix = l.matrix, let routed,
+                let p = accel.marked(xr, a[6], a[7], scores: a[8], routed)
+            {
+                return matrix.apply(a, p[0], a[8 + routedCount], packed: ready) { shared in
+                    sum([p[0], p[1], a[8 + routedCount], shared, a[5], a[4], a[6], a[7], a[8]]).first
+                }
+            }
             if let accel = l.accel, let routed, routedCount == 1,
                 let y = accel(xr, a[6], a[7], scores: a[8], routed)
             {
@@ -911,6 +927,36 @@ enum Qwen4ExpWideGroupTail {
                         }
                     }
                 }
+                if won, let accel = chosen.accel, let later = Qwen4ExpAccelTail.leaving(accel),
+                    MatrixFinish.apart, chosen.matrix != nil, Qwen4ExpWideGroupFront.sharedPlace(rows: rows) != .graph
+                {
+                    // Every layer against the tail before the matrix units, on the same inputs as above.
+                    var leaving = chosen
+                    leaving.accel = later
+                    var exact = true
+                    check: for (i, bank) in all.enumerated() {
+                        for (j, (route, scale)) in kinds.enumerated() {
+                            let a = tailInputs(bank, rows: rows, route: route, seed: 0x4754_7000 + 7 * i + j, scale: scale)
+                            guard let r = Qwen4ExpAccelFront.routed(cut, a[5]), let want = run(prior, a, packets: r.all, routed: r),
+                                let got = run(leaving, a, packets: r.all, routed: r), try Qwen4ExpExpertFront.matches([want], [got])
+                            else { exact = false; orderNote += ", open values in the slot sum: layer \(i) input \(j) differs"; break check }
+                        }
+                        try fault.check()
+                    }
+                    if exact {
+                        let faster = try Qwen4ExpKernelChoice.preferAlternative(
+                            "routed down open values in the slot sum \(rows)", outputs: 1, timeGraphConstruction: false, trials: 16, cutoff: 0.99
+                        ) { alt, i in
+                            let (a, r) = cases[i % cases.count]
+                            return run(alt ? leaving : chosen, a, packets: r.all, routed: r).map { [$0] } ?? []
+                        }
+                        try fault.check()
+                        // Without a residual to look at it serves only if it is faster; `settle` tries it with one.
+                        if !faster { leaving.accel?.later?.sum = nil }
+                        chosen = leaving
+                        orderNote += ", open values in the slot sum \(faster ? "selected" : "slower")"
+                    }
+                }
                 note = "cut \(shape.least)/\(shape.split), bit-exact on \(all.count) layers, \(won ? "selected" : "slower")\(orderNote)"
                 return won ? chosen : nil
             }
@@ -946,8 +992,40 @@ enum Qwen4ExpWideGroupTail {
             }
             if wrong == nil { lock.withLock { selected[rows] = candidate } }
             report(rows, "shared down closed in the sum: \(wrong ?? "the residual is bit-exact on \(all.count) layers, selected")")
+            guard wrong == nil, candidate.accel?.later != nil, let closing = Qwen4ExpAccelTail.closingSum(rows: rows, groups: groups) else { return }
+            // The routed experts' open values too.
+            let before = candidate
+            candidate.accel?.later?.closing = closing
+            let (differs, faster) = try withError { fault -> (String?, Bool) in
+                if let wrong = try residualDiffers(candidate, prior, all, rows: rows, cut: cut) { return (wrong, false) }
+                let cases = try closingCases(all, prior, rows: rows, cut: cut)
+                let faster = try Qwen4ExpKernelChoice.preferAlternative(
+                    "routed and shared open values in one sum \(rows)", outputs: 1, timeGraphConstruction: false, trials: 16, cutoff: 0.99
+                ) { alt, i in
+                    let (a, r, sink) = cases[i % cases.count]
+                    return run(alt ? candidate : before, a, packets: r.all, routed: r, sink: sink).map { [$0] } ?? []
+                }
+                try fault.check()
+                return (nil, faster)
+            }
+            if faster { lock.withLock { selected[rows] = candidate } }
+            report(rows, "routed and shared open values in one sum: \(differs ?? (faster ? "bit-exact, selected" : "bit-exact, slower"))")
         } catch {
             report(rows, "shared down: error: \(String(describing: error).prefix(300))")
+        }
+    }
+
+    /// Three layers' inputs with a residual of the branch's size, for the race.
+    private static func closingCases(
+        _ banks: [[MLXArray]], _ exact: Launches, rows: Int, cut: Launch
+    ) throws -> [([MLXArray], Qwen4ExpAccelFront.Routed, Qwen4ExpSettledQ8.Sink)] {
+        try [0, banks.count / 2, banks.count - 1].compactMap { i in
+            let a = tailInputs(banks[i], rows: rows, route: .uneven, seed: 0x4754_7C00 + i, scale: 0.25)
+            guard let r = Qwen4ExpAccelFront.routed(cut, a[5]), let y = run(exact, a, packets: r.all, routed: r) else { return nil }
+            let spread: MLXArray = exp(MLXRandom.normal([1, rows, 1], key: MLXRandom.key(UInt64(0x4754_7D00 + i))))
+            let sink = Qwen4ExpSettledQ8.sink(for: contiguous(y.reshaped(1, rows, 2048)), size: spread * Float(4), one: false, 0xC00 + i)
+            try checkedEval(a + r.all + [sink.hyper, sink.injection])
+            return (a, r, sink)
         }
     }
 
@@ -1015,7 +1093,7 @@ enum Qwen4ExpWideGroupTail {
             return bank.entries[id]
         }
 
-        func apply(_ a: [MLXArray], _ routed: MLXArray, _ gate: MLXArray, packed ready: [MLXArray]? = nil) -> MLXArray? {
+        func apply(_ a: [MLXArray], _ routed: MLXArray, _ gate: MLXArray, packed ready: [MLXArray]? = nil, settle: ((MLXArray) -> MLXArray?)? = nil) -> MLXArray? {
             guard bank.stream == .default, a[0].dtype == .bfloat16, a[0].size == rows * 512,
                 routed.dtype == .bfloat16, routed.size == rows * 8 * 2048,
                 gate.dtype == .bfloat16, gate.size == rows,
@@ -1026,7 +1104,7 @@ enum Qwen4ExpWideGroupTail {
             if ready != nil, Self.apart {
                 let late = depends(inputs: packed, dependencies: [routed])
                 guard let shared = down([late[0], table[0], table[1], late[1]]).first else { return nil }
-                return sum([routed, gate, shared]).first
+                return settle.map { $0(shared) } ?? sum([routed, gate, shared]).first
             }
             return finish([packed[0], table[0], table[1], packed[1], routed, gate]).first
         }
@@ -1039,12 +1117,14 @@ enum Qwen4ExpWideGroupTail {
 
         /// `down` and `sum` for a sum that `sink` alone reads. The residual has the bits it gets from those two, the sum itself may not.
         func close(
-            _ a: [MLXArray], _ routed: MLXArray, _ gate: MLXArray, packed: [MLXArray], _ sink: Qwen4ExpSettledQ8.Sink
+            _ a: [MLXArray], _ routed: MLXArray, _ gate: MLXArray, packed: [MLXArray], _ sink: Qwen4ExpSettledQ8.Sink,
+            with sum: (([MLXArray]) -> MLXArray?)? = nil
         ) -> MLXArray? {
             guard let settled, a[0].dtype == .bfloat16, a[0].size == rows * 512, routed.dtype == .bfloat16, routed.size == rows * 8 * 2048,
                 gate.dtype == .bfloat16, gate.size == rows, let table = settled.bound ?? settled.product.table(a[1], a[2], a[3]),
                 let ends = settled.product(depends(inputs: packed, dependencies: [routed]), table)
             else { return nil }
+            if let sum { return sum(ends) }
             return settled.sum([routed, gate] + ends + [sink.hyper, sink.injection, a[0], a[1], a[2], a[3]]).first
         }
 

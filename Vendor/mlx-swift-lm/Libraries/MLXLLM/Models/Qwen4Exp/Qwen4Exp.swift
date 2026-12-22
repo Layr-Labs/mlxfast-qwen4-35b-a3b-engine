@@ -5468,7 +5468,7 @@ final class Qwen4ExpTextModelInner: Module {
         case 1: ahead
         case 2: stages.first ?? []
         // Everything the round behind takes over, so that nothing is left to start once the bonus is read.
-        case 3: (stages.first ?? []) + (layerIndices.count == 1 ? residualRoots : [])
+        case 3, 4: (stages.first ?? []) + (layerIndices.count == 1 ? residualRoots : [])
         default: []
         }
         // The GPU has the first mixer while the host encodes the rest of the layer.
@@ -7149,10 +7149,15 @@ enum Qwen4ExpCopyPrefix {
         ids + root.reshaped([-1])[0 ..< 1].asType(.int32) * Int32(0)
     }
 
-    /// Of `windows` (Int32, one shape), the one whose first token is the last one of `tokens`; the last window if none is. Ready only
+    /// Of `windows` (Int32, one shape), the one whose first token is the last one of `tokens`; any of them if none is. Ready only
     /// once `tokens` is.
     static func ids(_ windows: [MLXArray], startingWithLastOf tokens: MLXArray) -> MLXArray {
         let last = tokens.reshaped([-1])[(tokens.size - 1) ..< tokens.size].asType(.int32)
+        if windows.count > 4 {
+            // Their first tokens differ, so one row at most is kept; with none it is row 0.
+            let rows = concatenated(windows, axis: 0)
+            return take(rows, argMax(rows[0..., 0] .== last, axis: 0, keepDims: true), axis: 0)
+        }
         return windows.dropLast().reversed().reduce(windows[windows.count - 1]) { others, window in
             which(last .== window[0..., 0 ..< 1], window, others)
         }
@@ -7163,10 +7168,10 @@ enum Qwen4ExpCopyPrefix {
     static func warmPairFill() {
         _ = pairLeadShare
         _ = pairLast
-        if enabledByEnvironment, openingLeadAhead == 3 {
-            // The choice of a window by the bonus: its two small kernels.
+        if enabledByEnvironment, openingLeadAhead >= 3 {
+            // The choice of a window by the bonus: its small kernels.
             try? withError { fault in
-                let windows = [Int32(1), 2].map { MLXArray([$0, 3, 4, 5]).reshaped([1, 4]) }
+                let windows = (Int32(1) ... (openingLeadAnyBonus ? 9 : 2)).map { MLXArray([$0, 3, 4, 5]).reshaped([1, 4]) }
                 for type in [DType.int32, .uint32] {
                     let tokens = MLXArray([Int32(7), 1]).asType(type)
                     eval(tokens)
@@ -7222,11 +7227,13 @@ enum Qwen4ExpCopyPrefix {
     /// for the host there. 1: up to its DeltaNet output, which is shorter than that wait, so a wrong guess costs nothing but the
     /// work; 2: all of it, 1.1 ms; 3: all of it, and also where the copy's sources name different windows behind the opening: the GPU
     /// then takes the window that starts with the bonus it found itself; 0: nothing
-    /// (`DARKBLOOM_QWEN4_MTP_OPENING_LEAD_AHEAD`, default 0). 3 pays only where the bonus is among the windows' first tokens: a decode
-    /// then took 0.3 ms less, and one where the lead was dropped 0.6 ms more.
-    static let openingLeadAhead = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_OPENING_LEAD_AHEAD"].flatMap { Int($0) } ?? 0
+    /// (`DARKBLOOM_QWEN4_MTP_OPENING_LEAD_AHEAD`, default 4). 3 pays only where the bonus is among the windows' first tokens: a decode
+    /// then took 0.3 ms less, and one where the lead was dropped 0.6 ms more. 4: as 3, with a window for
+    /// every bonus the planner can go on with at this width (`windowsBehindOpening`), a run of the source left out included.
+    static let openingLeadAhead = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_OPENING_LEAD_AHEAD"].flatMap { Int($0) } ?? 4
     /// The most windows such a lead is built for.
-    static let openingLeadChoices = 4
+    static var openingLeadChoices: Int { openingLeadAnyBonus ? 16 : 4 }
+    static var openingLeadAnyBonus: Bool { openingLeadAhead == 4 }
 
     /// The first mixer of that lead in a command buffer of its own. Alternating inside one load, the first decode of a copy with an
     /// edit is 0.24 ms shorter (38 pairs, standard error 0.026). `DARKBLOOM_QWEN4_MTP_OPENING_LEAD_SPLIT=0`: the layer in one piece.
@@ -8125,7 +8132,7 @@ extension Qwen4ExpTextModel: CBv2MTPCopyPrefixTargetProviding {
     }
 
     package var cbv2MTPOpeningLeadChoices: Int {
-        Qwen4ExpCopyPrefix.openingLeadAhead == 3 ? Qwen4ExpCopyPrefix.openingLeadChoices : 0
+        Qwen4ExpCopyPrefix.openingLeadAhead >= 3 ? Qwen4ExpCopyPrefix.openingLeadChoices : 0
     }
 
     package func cbv2BuildMTPOpeningLead(

@@ -55,6 +55,10 @@ enum Qwen4ExpWideGroupFront {
     static func sharedPlace(rows: Int) -> SharedPlace { sharedPlaceSet ?? (sharedFirstRows.contains(rows) ? .first : .tiles) }
     /// `DARKBLOOM_QWEN4_WIDE_SHARED_PLACE_ALL=1`: the same in the fronts without tiles.
     static let sharedPlaceAll = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_SHARED_PLACE_ALL"] == "1"
+    /// From `32cabb39` (akki-rock05): see GF_TURN. `DARKBLOOM_QWEN4_WIDE_FRONT_TURN=0`: no.
+    private static let turnEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_FRONT_TURN")
+    /// From `32cabb39`: tiles from 12 slots on at 128 rows. `DARKBLOOM_QWEN4_WIDE_FRONT_LOWER_CUT=0`: from 14, as at 104.
+    private static let lowerCut = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_FRONT_LOWER_CUT")
 
     /// `DARKBLOOM_QWEN4_WIDE_SHARED_SUM8=0`: disable piggybacked `sums8` + multi-SG shared front.
     static let sharedSum8Enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_SHARED_SUM8")
@@ -534,7 +538,12 @@ enum Qwen4ExpWideGroupFront {
                 let early = """
                     const uint tile_id = (base >> 10) * 256u + (out_row >> 1);
                     const uint vec_id = tile_id * 32u + (k >> 9) * 8u + (lane >> 2);
-                    const uint4 params = *(const device uint4*)(s_r + 8u * vec_id);
+                    const uint4 meta = *(const device uint4*)(s_r + 8u * vec_id);
+                    #if defined(GF_TURN)
+                    const uint4 params = (lane & 2u) ? meta.zwxy : meta;
+                    #else
+                    const uint4 params = meta;
+                    #endif
                     uint2 pw[4];
                     """
                 let late = """
@@ -561,7 +570,8 @@ enum Qwen4ExpWideGroupFront {
                     + (fraction ? ["raw", "outside"] : []),
                 outputNames: ["yr"], source: packedText,
                 header: (fraction ? "#define GF_FRAC 1\n" : "")
-                    + (tiledRows ? "#define GF_FOUR_ROWS 1\n" : "") + packedHeader,
+                    + (tiledRows ? "#define GF_FOUR_ROWS 1\n" : "")
+                    + (turnEnabled && words == 3 && rows == 128 && vectorPairs && !tiledRows ? "#define GF_TURN 1\n" : "") + packedHeader,
                 ensureRowContiguous: true)
             // The compact 24-row loop uses a single band of 64 packets.
             // Later passes advance by 64 until the route list is exhausted.
@@ -717,7 +727,8 @@ enum Qwen4ExpWideGroupFront {
                 return output[0]
             }
             guard let t = accel.tiles(
-                x, after: [scaled[0]] + ready.prefix(1) + outside, w: w_r, routed, table, first: place == .first ? product : nil)
+                x, after: [scaled[0]] + ready.prefix(1) + outside, w: w_r, routed, table, exact: [scaled[0], scaled[1], s_r, b_r],
+                first: place == .first ? product : nil)
             else { return nil }
             (tiles, own) = (t.done, t.left)
         } else if !ready.isEmpty, place != .router {
@@ -1132,7 +1143,13 @@ enum Qwen4ExpWideGroupFront {
         let made = try? withError { fault -> Launches? in
             if tables == nil { tables = try Qwen4ExpAccelFront.Tables.make(all) }
             try fault.check()
-            guard let tables, let plan = Qwen4ExpAccelFront.makePlan(rows: rows, tables: tables) else {
+            // From `32cabb39`: the lower cut only for the full window with independent routing.
+            let initial = Qwen4ExpAccelFront.frontCut
+            let canLower = lowerCut && rows == 128 && initial.least == 14 && initial.split == 16
+                && initial != Qwen4ExpAccelFront.tailCut
+                && Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_FRONT_TILE_LEAST"] == nil
+            let cut = canLower ? Qwen4ExpAccelFront.Cut(least: 12, split: 16) : initial
+            guard let tables, let plan = Qwen4ExpAccelFront.makePlan(rows: rows, tables: tables, cut: cut) else {
                 note = "no table"; return nil
             }
             var candidate = prior
@@ -1171,7 +1188,6 @@ enum Qwen4ExpWideGroupFront {
                 return out
             }
             try fault.check()
-            let cut = Qwen4ExpAccelFront.frontCut
             guard won else {
                 note = "cut \(cut.least)/\(cut.split), bit-exact on \(all.count) layers, slower"
                 return nil
@@ -1319,6 +1335,35 @@ enum Qwen4ExpWideGroupFront {
         }
         if let made = made ?? nil { lock.withLock { selected[rows] = made } }
         Qwen4ExpSettledGateUp.say("W=\(rows): \(note)")
+    }
+
+    /// The routed experts' tiles close their own open values, after the rest of the front is chosen: it serves once every layer gives the bits of
+    /// the front before it, the four kinds of input `accelerate` compares.
+    static func closeOnTiles(_ blocks: [Qwen35SparseMoeBlock], rows: Int) {
+        guard let prior = served(rows: rows), let plan = prior.accel, let closing = Qwen4ExpAccelFront.closing(plan) else { return }
+        let all = blocks.compactMap { bankInputs($0) }
+        guard all.count == blocks.count else { return report(rows, "tiles that close: banks unavailable") }
+        var next = prior
+        next.accel = closing
+        let trial = next
+        let tall: MLXArray = which(
+            MLXRandom.uniform(0.0 ..< 1.0, [1, 1, 2048], key: MLXRandom.key(0x4746_8000)) .< Float(0.004), Float(64), Float(1))
+        let kinds: [(Route, Float)] = [(.uneven, 0.25), (.uneven, 1), (.same, 4), (.mixed, 0.05)]
+        var note = "a launch failed"
+        let same = (try? withError { fault -> Bool in
+            for (i, own) in all.enumerated() {
+                for (j, (route, scale)) in kinds.enumerated() {
+                    var a = frontInputs(own, rows: rows, route: route, seed: 0x4746_8100 + 8 * i + j, scale: scale)
+                    if j == 1 { a[0] = contiguous((a[0].asType(.float32) * tall).asType(.bfloat16)) }
+                    guard let want = run(prior, a), let got = run(trial, a) else { return false }
+                    guard try Qwen4ExpExpertFront.matches(want, got) else { note = "layer \(i) input \(j) differs"; return false }
+                }
+                try fault.check()
+            }
+            return true
+        }) ?? false
+        if same { lock.withLock { selected[rows] = trial } }
+        report(rows, "tiles that close: " + (same ? "bit-exact on \(all.count) layers, serves" : "\(note), not used"))
     }
 
     /// Back to the present pair. True if that changed anything.
@@ -1705,6 +1750,12 @@ enum Qwen4ExpWideGroupFront {
           // A three-slot packet uses twelve dot products. Only the final
           // butterfly is padded, keeping its lane order and first 12 owners.
           constexpr int PAD = C == 3 ? 16 : 4 * C;
+          // From `32cabb39`: the owner of bit 1 first in each lane; four full slots also exchanged across bits 2 and 3.
+          #if defined(GF_TURN)
+          const uint side = lane & 2u, exchange = C == 4 ? ((lane >> 2) & 3u) : 0u;
+          #else
+          constexpr uint side = 0u, exchange = 0u;
+          #endif
           float acc[PAD] = {};
           #pragma clang loop unroll(disable)
           for (uint k = 0u; k < K; k += 512u) {
@@ -1718,7 +1769,7 @@ enum Qwen4ExpWideGroupFront {
             #else
             _Pragma("clang loop unroll(full)")
             for (uint a = 0; a < 4u; ++a) {
-              const uint row = base + (a & 1u) + (a >> 1) * N;
+              const uint row = base + (a & 1u) + ((a ^ side) >> 1) * N;
               #if defined(GF_WORDS)
               pw[a] = *(const device uint2*)(w_r + uint(row) * 256u + (k >> 3) + lane * 2u);
               #else
@@ -1729,14 +1780,14 @@ enum Qwen4ExpWideGroupFront {
             #endif
             _Pragma("clang loop unroll(full)")
             for (uint j = 0; j < uint(C); ++j)
-              sum[j] = sums[(sl[j] >> 3u) * 128u + (k >> 4) + lane];
+              sum[j] = sums[(sl[j ^ exchange] >> 3u) * 128u + (k >> 4) + lane];
             #if defined(GF_BOTH_WORDS)
             float4 xa[2][C], xb[2][C];
             _Pragma("clang loop unroll(full)")
             for (uint widx = 0u; widx < 2u; ++widx) {
               _Pragma("clang loop unroll(full)")
               for (uint j = 0; j < uint(C); ++j) {
-                const uint4 eight = *(const device uint4*)(xs + uint(sl[j] >> 3u) * K + k + lane * 16u + widx * 8u);
+                const uint4 eight = *(const device uint4*)(xs + uint(sl[j ^ exchange] >> 3u) * K + k + lane * 16u + widx * 8u);
                 xa[widx][j] = float4(as_type<vec<T, 4>>(eight.xy));
                 xb[widx][j] = float4(as_type<vec<T, 4>>(eight.zw));
               }
@@ -1753,7 +1804,7 @@ enum Qwen4ExpWideGroupFront {
               float4 xv0[C], xv1[C];
               _Pragma("clang loop unroll(full)")
               for (uint j = 0; j < uint(C); ++j) {
-                const uint bx = uint(sl[j] >> 3u) * K + k + lane * 16u + widx * 8u;
+                const uint bx = uint(sl[j ^ exchange] >> 3u) * K + k + lane * 16u + widx * 8u;
                 #if defined(GF_WORDS)
                 const uint4 eight = *(const device uint4*)(xs + bx);
                 xv0[j] = float4(as_type<vec<T, 4>>(eight.xy));
@@ -1790,7 +1841,7 @@ enum Qwen4ExpWideGroupFront {
             }
             _Pragma("clang loop unroll(full)")
             for (uint a = 0; a < 4u; ++a) {
-              const uint row = base + (a & 1u) + (a >> 1) * N;
+              const uint row = base + (a & 1u) + ((a ^ side) >> 1) * N;
               const uint g = row * 32u + (lane >> 2) + (k >> 6);
               const float sc = float(s_r[g]), bi = float(b_r[g]);
               _Pragma("clang loop unroll(full)")
@@ -1799,7 +1850,7 @@ enum Qwen4ExpWideGroupFront {
             }
           }
           // Lane 4j + a ends with the sum of output a (gate, gate, up, up) of slot j.
-          const float s = qwen4_lane_sum<PAD>(acc, lane);
+          const float s = qwen4_lane_sum<PAD>(acc, lane ^ side ^ (exchange << 2));
           const T a = T(s);
           const T b = T(simd_shuffle_down(s, ushort(2)));
           const uint j = lane >> 2, o = lane & 3u;
