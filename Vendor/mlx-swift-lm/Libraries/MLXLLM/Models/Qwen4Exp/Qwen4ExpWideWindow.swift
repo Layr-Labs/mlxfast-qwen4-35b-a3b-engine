@@ -2194,8 +2194,10 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
         }
         // Both from one settled product instead, where that is faster with the keys beside it.
         Qwen4ExpSettledQ8.prepareQueries(all.map { a in
-            (a.qProj, Dictionary(uniqueKeysWithValues: parts.compactMap { w in kept[w]?.keysBeside(a).map { (w, $0) } }))
+            (a.qProj, Dictionary(uniqueKeysWithValues: parts.compactMap { w in kept[w]?.keysBeside(a).map { (w, $0) } }),
+                [a.kProj, a.vProj, a.indexer.denseKeyOnlyLinear()].compactMap { $0 })
         })
+        Qwen4ExpSettledQ8.prepareKeys(all) { a, w in kept[w]?.keysBeside(a) }
         stateLock.withLock { splitQSA = kept; splitParts = parts }
     }
 

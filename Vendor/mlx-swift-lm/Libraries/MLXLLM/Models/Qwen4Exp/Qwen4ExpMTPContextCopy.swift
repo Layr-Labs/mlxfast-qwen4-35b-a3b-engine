@@ -433,13 +433,7 @@ final class Qwen4ExpMTPContextCopy {
             let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])]
         else { return [] }
         // As `openingWindow`: a common start in repeated rows is weak evidence.
-        if let matches = index[Self.key(Int32(drafts[0]), Int32(drafts[1]), Int32(drafts[2]))], matches.count >= 3 {
-            if matches.count > Self.candidates { return [] }
-            let common = matches.lazy.map(Int.init).filter { end in
-                end + 3 < self.tokens.count && (1 ... 3).allSatisfy { Int(self.tokens[end + $0]) == drafts[2 + $0] }
-            }.count
-            if common >= 3 { return [] }
-        }
+        if startsOften(drafts) { return [] }
         var windows = [[Int]](), seen = 0, bonuses = Set<Int32>()
         for raw in ends.reversed() where Int(raw) < tail {
             let end = Int(raw)
@@ -455,6 +449,72 @@ final class Qwen4ExpMTPContextCopy {
             windows.append(tokens[(end + 1 + depth) ... (end + lookahead)].map(Int.init))
         }
         return windows
+    }
+
+    /// Whether three or more earlier stretches begin as `drafts` does.
+    private func startsOften(_ drafts: [Int]) -> Bool {
+        guard drafts.count >= 6,
+            let matches = index[Self.key(Int32(drafts[0]), Int32(drafts[1]), Int32(drafts[2]))], matches.count >= 3
+        else { return false }
+        return matches.count > Self.candidates || matches.lazy.map(Int.init).filter { end in
+            end + 3 < self.tokens.count && (1 ... 3).allSatisfy { Int(self.tokens[end + $0]) == drafts[2 + $0] }
+        }.count >= 3
+    }
+
+    /// Every window of `width` tokens the planner can go on with behind an opening whose `drafts` all hold, one for each bonus that
+    /// leads to one. With the bonus as its only new token `wideCopySpan` takes a source in three ways, each fixed by that token:
+    /// the longest match that ends with it (`proposalWithLength`, from `enterMatch` tokens on; a bonus the copy's own source has next
+    /// is the plain case), a run of one to eight source tokens left out before it (`continuationAfterOmission`, which `omissionFirst`
+    /// puts before the match), and a tight realignment that finds it just before the resume point (`realignedProposal`; only there the
+    /// head has a say too). A bonus in none of them opens no wide round. At most `most`, the likelier ones first.
+    func windowsBehindOpening(drafts: [Int], width: Int, margin: Int, most: Int, omissionFirst: Bool) -> [[Int]] {
+        let known = tokens.count, bonusAt = known + drafts.count
+        guard quiet == 0, drafts.count >= Self.enterMatch, width > drafts.count, known > Self.maximumMatch, !startsOften(drafts)
+        else { return [] }
+        let held = drafts.suffix(3).map { Int32($0) }
+        guard let ends = index[Self.key(held[0], held[1], held[2])] else { return [] }
+        func token(_ i: Int) -> Int32 { i < known ? tokens[i] : Int32(drafts[i - known]) }
+        // Matches that end with the last draft, newest first. The longest one is the copy's own.
+        var matches = [(end: Int, length: Int)]()
+        for raw in ends.reversed().prefix(4 * Self.candidates) where Int(raw) + 1 < known {
+            var length = 3
+            let end = Int(raw)
+            while length < Self.maximumMatch, end >= length, tokens[end - length] == token(bonusAt - 1 - length) { length += 1 }
+            matches.append((end, length))
+        }
+        guard let longest = matches.map(\.length).max(), longest >= Self.resumeMinimum,
+            let own = matches.first(where: { $0.length == longest })?.end
+        else { return [] }
+        var starts = [Int](), seen = Set<Int32>()
+        func add(_ start: Int) {
+            guard start >= 0, start + width <= bonusAt, seen.insert(token(start)).inserted else { return }
+            starts.append(start)
+        }
+        let next = own + 1
+        add(next)
+        // As `continuationAfterOmission`: the bonus once within the realignment window and not in the one before it.
+        if omissionFirst, longest == Self.maximumMatch, Self.resumeEnabled, Self.generalResumeEnabled, Self.realignEnabled,
+            Self.realignLongEnabled
+        {
+            var run = longest
+            while own >= run, tokens[own - run] == token(bonusAt - 1 - run) { run += 1 }
+            let last = min(next + Self.realignWindow, bonusAt - 1)
+            let before = (max(0, next - Self.realignWindow) ... next).map(token)
+            let ahead = next < last ? ((next + 1) ... last).map(token) : []
+            for (i, bonus) in ahead.enumerated()
+            where !before.contains(bonus) && ahead.lazy.filter({ $0 == bonus }).count == 1
+                && width - 1 <= (bonusAt - 1 - run) - (next + 1 + i) - 2 - margin
+            { add(next + 1 + i) }
+        }
+        // The longest match with the bonus, the newest of equal ones. With the bonus it is one token longer.
+        for match in matches.enumerated().sorted(by: { ($1.element.length, $0.offset) < ($0.element.length, $1.offset) }).map(\.element)
+        where match.length + 1 >= Self.enterMatch { add(match.end + 1) }
+        // `realignedProposal` ranks the places that hold the bonus by their distance; `noteRealigned` takes them as a long copy from
+        // three tokens back to the end of its window.
+        if Self.realignEnabled, Self.realignLongEnabled, Self.generalResumeEnabled {
+            for skip in [-1, 1, -2, 2, -3, 3] + Array(4 ... Self.realignWindow) { add(next + skip) }
+        }
+        return starts.prefix(most).map { start in (start ..< start + width).map { Int(token($0)) } }
     }
 
     /// Pre-carry mirror of `unambiguousOpening`: called at the end of prompt

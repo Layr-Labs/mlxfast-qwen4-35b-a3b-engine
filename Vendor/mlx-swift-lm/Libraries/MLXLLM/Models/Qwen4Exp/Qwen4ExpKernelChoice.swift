@@ -279,6 +279,11 @@ enum Qwen4ExpKernelChoice {
         "draft Q4 rescore fused t8 tail=false confidence=true k=16": true,
         "draft Q4 rescore fused t8 tail=true confidence=false k=16": true,
         "draft Q4 rescore fused t8 tail=true confidence=true k=16": true,
+        // One tile a group hands the rescore a finer candidate set than eight, so the two draft
+        // differently: about one narrow prompt in four then takes a round more or less. The race
+        // kept eight tiles in 12 % of loads, in 32 % of loads without a pipeline cache.
+        "draft Q4 rescore fused t1 vs t8 tail=true confidence=false k=16": true,
+        "draft Q4 rescore fused t1 vs t8 tail=true confidence=true k=16": true,
         "draft Q4 rescore fused panel_t1 vs t8 tail=false confidence=false k=16": false,
         "draft Q4 rescore fused panel_t1 vs t8 tail=false confidence=true k=16": false,
         "draft Q4 rescore fused panel_t1 vs t8 tail=true confidence=false k=16": false,
