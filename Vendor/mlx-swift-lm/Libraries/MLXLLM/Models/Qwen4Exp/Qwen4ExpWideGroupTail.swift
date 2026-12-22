@@ -33,6 +33,10 @@ enum Qwen4ExpWideGroupTail {
 	/// front's last launch, which is short where the front's tiles close themselves.
 	private static let besideTailRows = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SHARED_ROWS_BESIDE_TAIL"] != "0"
 
+	/// The shared expert's down product and the routed tail wait for the same barrier and not for each other. The product has few, long threadgroups, the
+	/// tail very many short ones: launched first it gets its cores at once, behind the tail only as that drains. `DARKBLOOM_QWEN4_SHARED_DOWN_FIRST=0`: behind.
+	private static let downFirst = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SHARED_DOWN_FIRST")
+
 	/// The launches over `rows` rows. `form`: 0 dense routed scales and
 	/// biases, 1 interleaved `(scale, bias)` words, 2 `SB20i` packets.
 	/// When `sharedProj != nil`, `sharedProj` produces `ys` and `proj` runs
@@ -348,7 +352,8 @@ enum Qwen4ExpWideGroupTail {
 					guard packed.count >= 2 else { return nil }
 					if ends == nil { ready = packed }
 					// `Qwen4ExpLaunchOrder.sharedDown` 1: the shared expert's product ahead of the routed experts' in their group.
-					if Qwen4ExpLaunchOrder.sharedDown == 1, ends != nil {
+					// With `SHARED_DOWN_FIRST` (c1812df9) that one runs the product instead.
+					if Qwen4ExpLaunchOrder.sharedDown == 1, !downFirst, ends != nil {
 						made = matrix.settledProduct(packed, a)
 						return made?.first
 					}
@@ -367,8 +372,16 @@ enum Qwen4ExpWideGroupTail {
 				ready = packed
 				xr = depends(input: xr, dependencies: [packed[0]])
 			}
+			var product: [MLXArray]?, first: (() -> MLXArray?)?
+			if downFirst, l.accel != nil, routed != nil, let settled = l.matrix?.settled, sink != nil {
+				first = {
+					guard let ends, let table = settled.bound ?? settled.product.table(a[1], a[2], a[3]) else { return nil }
+					product = settled.product(ends, table)
+					return product?.first
+				}
+			}
 			if let accel = l.accel, let routed, routedCount == 1,
-				let y = accel(xr, a[6], a[7], scores: a[8], routed, beside: beside)
+				let y = accel(xr, a[6], a[7], scores: a[8], routed, beside: beside, first: first)
 			{
 				yp = [y]
 			} else if let pairs = l.pairs, let bank = pairs.bank.lookup(a[6], metadata) {
@@ -382,7 +395,7 @@ enum Qwen4ExpWideGroupTail {
 			}
 			guard yp.count == 1 else { return nil }
 			if let matrix = l.matrix {
-				if let ends, let sink, let y = matrix.close(a, yp[0], a[8 + routedCount], packed: ends, sink, made: made) { return y }
+				if let ends, let sink, let y = matrix.close(a, yp[0], a[8 + routedCount], packed: ends, sink, made: made ?? product) { return y }
 				return matrix.apply(a, yp[0], a[8 + routedCount], packed: ready)
 			}
 			if let finish = l.sharedReduce {
@@ -893,17 +906,18 @@ enum Qwen4ExpWideGroupTail {
 
 	/// The routed projection with the busy experts on the matrix units, over the front's own cut. Every layer is compared
 	/// with the tail chosen so far, bit for bit; then the two are raced on routes as uneven as a real window's.
-	static func accelerate(_ blocks: [Qwen35SparseMoeBlock], rows: Int, cut: Launch, tables: inout Qwen4ExpAccelTail.Tables?, atMost: Int = 2) {
+	static func accelerate(_ blocks: [Qwen35SparseMoeBlock], rows: Int, cut: Launch, tables: inout Qwen4ExpAccelTail.Tables?, atMost: Int = 2, brief wanted: Bool = Qwen4ExpAccelTail.brief) {
 		guard Qwen4ExpAccelTail.enabled, let prior = served(rows: rows), prior.sharedProj != nil, prior.form == 1 else { return }
 		let all = blocks.compactMap { bankInputs($0, form: 1) }
 		guard all.count == blocks.count else { return report(rows, "matrix units: banks unavailable") }
 		var count = min(atMost, Qwen4ExpAccelTail.count)
 		if count == 2, !stepIsFused(prior, all[0], rows: rows, cut: cut) { count = 1 }
+		let brief = wanted && count > 0 && tables?.brief != false  // the widths share the tables: once a width has gone back to the words, all do
 		var note = "error"
 		var made: Launches?
 		do {
 			made = try withError { fault -> Launches? in
-				if tables == nil { tables = try Qwen4ExpAccelTail.Tables.make(all.map { [$0[3], $0[4]] }) }
+				if tables?.brief != brief { tables = try Qwen4ExpAccelTail.Tables.make(all.map { [$0[3], $0[4]] }, brief: brief) }
 				try fault.check()
 				guard let tables, let plan = Qwen4ExpAccelTail.makePlan(rows: rows, tables: tables, count: count) else { note = "no table"; return nil }
 				var candidate = prior
@@ -980,15 +994,20 @@ enum Qwen4ExpWideGroupTail {
 						}
 					}
 				}
-				note = "\(["grid", "counted", "counted, fused step"][count]), cut \(shape.least)/\(shape.split), bit-exact on \(all.count) layers, \(won ? "selected" : "slower")\(orderNote)"
+				note = "\(["grid", "counted", "counted, fused step"][count])\(brief ? ", norms by expert" : ""), cut \(shape.least)/\(shape.split), bit-exact on \(all.count) layers, \(won ? "selected" : "slower")\(orderNote)"
 				return won ? chosen : nil
 			}
 		} catch {
 			note = "error: \(String(describing: error).prefix(300))"
 		}
+		if made == nil, brief, !note.hasSuffix("slower") {
+			tables = nil
+			report(rows, "matrix units, norms by expert: \(note); the table's words instead")
+			return accelerate(blocks, rows: rows, cut: cut, tables: &tables, atMost: atMost, brief: false)
+		}
 		if made == nil, note.hasSuffix("differs"), count > 0 {
 			report(rows, "matrix units, count \(count): \(note); the one below instead")
-			return accelerate(blocks, rows: rows, cut: cut, tables: &tables, atMost: count - 1)
+			return accelerate(blocks, rows: rows, cut: cut, tables: &tables, atMost: count - 1, brief: false)
 		}
 		if let made { lock.withLock { selected[rows] = made } }
 		report(rows, "matrix units: \(note)")
@@ -1128,7 +1147,8 @@ enum Qwen4ExpWideGroupTail {
 			return settled.product(packed, table)
 		}
 
-		/// `down` and `sum` for a sum that `sink` alone reads. The residual has the bits it gets from those two, the sum itself may not.
+		/// `down` and `sum` for a sum that `sink` alone reads. The residual has the bits it gets from those two, the sum itself may not. `made`: the
+		/// product, where it has run already.
 		func close(
 			_ a: [MLXArray], _ routed: MLXArray, _ gate: MLXArray, packed: [MLXArray], _ sink: Qwen4ExpSettledQ8.Sink, made: [MLXArray]? = nil
 		) -> MLXArray? {

@@ -37,25 +37,28 @@ enum Qwen4ExpAccelUp {
 
 	static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_ACCEL") && Qwen4ExpAccelQ8.enabled && !Qwen4ExpAccelQ8.three
 	static let singleEnabled = enabled && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SINGLE_DOT_UP")
-	static let widths: Set<Int> = [32, 104, 128]
+	/// 24 rows from `d7ebf452` (obra), as in 1c817c95, behind a race (`prepareWideHC`). `DARKBLOOM_QWEN4_HC_UP_24=0`: not at 24.
+	static let opening = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_24")
+	static let widths: Set<Int> = opening ? [24, 32, 104, 128] : [32, 104, 128]
 	private static let k = 256, n = 8192
 	private static let oneSize = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_ONE_SIZE")
 
 	/// What one threadgroup forms, and the SIMD groups that share it.
 	struct Tile: Hashable {
 		let rows, columns, groups: Int
-		var together = 1  // such tiles in a threadgroup, each on its own
-		var name: String { "\(rows)x\(columns)s\(groups)" + (together > 1 ? " x\(together)" : "") }
+		var together = 1, beside = 1  // such tiles in a threadgroup, below and beside each other, each on its own
+		var several: Bool { together * beside > 1 }
+		var name: String { "\(rows)x\(columns)s\(groups)" + (several ? " x\(together)" : "") + (beside > 1 ? "x\(beside)" : "") }
 		static let small = Tile(rows: 16, columns: 32, groups: 1)
 	}
 	/// `DARKBLOOM_QWEN4_HC_UP_TILES`: tiles `rows x columns x SIMD groups` of the single product, apart by commas, that race against the small
 	/// one at load; `0`: none.
 	static let largeTiles: [Tile] = {
-		let text = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_UP_TILES"] ?? "64x32x4"
+		let text = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_UP_TILES"] ?? "64x32x4,32x128x4,16x256x4,16x128x2"
 		return text.split(separator: ",").compactMap { part -> Tile? in
 			let v = part.split(separator: "x").compactMap { Int($0) }
 			// One bit an output in a lane's mark, and whole pieces of the mix.
-			guard v.count == 3, [16, 32, 64].contains(v[0]), [32, 64, 128].contains(v[1]), [1, 2, 4].contains(v[2]),
+			guard v.count == 3, [16, 32, 64].contains(v[0]), [32, 64, 128, 256].contains(v[1]), [1, 2, 4].contains(v[2]),
 				v[0] * v[1] <= 1024 * v[2], v[0] * v[1] <= 4096
 			else { return nil }
 			return Tile(rows: v[0], columns: v[1], groups: v[2])
@@ -69,7 +72,19 @@ enum Qwen4ExpAccelUp {
 	/// Its choice for `w` rows first.
 	static func togetherTiles(_ w: Int) -> [Tile] {
 		guard !["0", "false", "off", "no"].contains(togetherMode) else { return [] }
-		return ([104: [7, 2], 128: [4, 2]][w] ?? []).map { Tile(rows: 16, columns: 32, groups: 1, together: $0) }
+		return ([104: [7, 2], 128: [4, 8, 2]][w] ?? []).map { Tile(rows: 16, columns: 32, groups: 1, together: $0) }
+	}
+	/// From `82ec2509` (Mahmoud), as in 1c817c95: tiles beside each other too. `DARKBLOOM_QWEN4_HC_UP_2D=0`: none.
+	static func besideTiles(_ w: Int) -> [Tile] {
+		guard Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_2D"), !togetherForced, w == 104 || w == 128 else { return [] }
+		return ((w == 104 ? [(4, 1)] : []) + [(2, 2), (4, 2), (2, 4)]).map { Tile(rows: 16, columns: 32, groups: 1, together: $0.0, beside: $0.1) }
+	}
+
+	/// At 128 rows the four small tiles serve once they passed the checks, whichever form the short races put first: those lie within 1 % of each
+	/// other. `DARKBLOOM_QWEN4_HC_UP_PIN_128=0`: the fastest of the races, as at the other widths.
+	static func pinned(_ w: Int, among tiles: [Tile]) -> Int? {
+		guard w == 128, !togetherForced, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_PIN_128") else { return nil }
+		return tiles.firstIndex(of: Tile(rows: 16, columns: 32, groups: 1, together: 4))
 	}
 
 	static func say(_ text: String) {
@@ -239,8 +254,8 @@ enum Qwen4ExpAccelUp {
 		guard w >= tile.rows else { return nil }
 		// The allowance of a tile's product rests on the checks of that very shape (`checkedSixteen` and `nearest64` for the small one, which is
 		// also what several tiles a threadgroup form, each on its own).
-		let several = tile.together > 1
-		guard tile == .small || (several && single && tile.rows == 16 && tile.columns == 32 && tile.groups == 1)
+		let several = tile.several
+		guard tile == .small || (several && single && tile.rows == 16 && tile.columns == 32 && tile.groups == 1 && (n / tile.columns) % tile.beside == 0)
 			|| (!several && single && Qwen4ExpAccelQ8.checkSingle(tile.rows, tile.columns, tile.groups)
 				&& (!Qwen4ExpAccelQ8.halfUpLoss || Qwen4ExpAccelQ8.checkNearest(tile.rows, tile.columns, 64, tile.groups)))
 		else { return nil }
@@ -248,9 +263,13 @@ enum Qwen4ExpAccelUp {
 		guard let own else { return nil }
 		func main(probe: Int = 0, all: Int = 0) -> Launch {
 			if several {
+				// With tiles beside each other every threadgroup is whole, and the SIMD groups below the last tile return at once.
+				let blocks = (w + tile.rows - 1) / tile.rows, sgs = tile.together * tile.beside
 				return togetherKernel.prepare(
-					template: [("K", k), ("W", w), ("MT", tile.rows), ("NT", tile.columns), ("TOGETHER", tile.together), ("PROBE", probe), ("ALL", all)],
-					grid: (32 * ((w + tile.rows - 1) / tile.rows), n / tile.columns, 1), threadGroup: (32 * tile.together, 1, 1),
+					template: [("K", k), ("W", w), ("MT", tile.rows), ("NT", tile.columns), ("TOGETHER", tile.together), ("BESIDE", tile.beside),
+						("BLOCKS", blocks), ("PROBE", probe), ("ALL", all)],
+					grid: (32 * (tile.beside == 1 ? blocks : sgs * ((blocks + tile.together - 1) / tile.together)), n / tile.columns / tile.beside, 1),
+					threadGroup: (32 * sgs, 1, 1),
 					outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16])
 			}
 			return (single ? singleKernel : mainKernel).prepare(
@@ -299,9 +318,11 @@ inline bfloat4 up_gates(bfloat4 x, const device bfloat* gate) { const ushort4 u 
 	private static let togetherSource = """
 const uint lane = thread_index_in_simdgroup, own_tile = simdgroup_index_in_threadgroup;
 // 104 rows are no whole number of tiles: the last one starts eight rows early and leaves the rows before `from` to its neighbour.
-const uint from = (threadgroup_position_in_grid.x * uint(TOGETHER) + own_tile) * uint(MT), m0 = min(from, uint(W - MT)), n0 = threadgroup_position_in_grid.y * uint(NT);
-threadgroup bfloat gates_[MT * NT * TOGETHER];
-threadgroup ushort open_[MT * NT * TOGETHER];
+const uint below = threadgroup_position_in_grid.x * uint(TOGETHER) + own_tile % uint(TOGETHER);
+if (below >= uint(BLOCKS)) return;
+const uint from = below * uint(MT), m0 = min(from, uint(W - MT)), n0 = (threadgroup_position_in_grid.y * uint(BESIDE) + own_tile / uint(TOGETHER)) * uint(NT);
+threadgroup bfloat gates_[MT * NT * TOGETHER * BESIDE];
+threadgroup ushort open_[MT * NT * TOGETHER * BESIDE];
 threadgroup bfloat* gates = gates_ + own_tile * uint(MT * NT);
 threadgroup ushort* open = open_ + own_tile * uint(MT * NT);
 uint count = 0u; bool every = false;
@@ -406,7 +427,8 @@ simdgroup_barrier(mem_flags::mem_threadgroup);
 // The mix: output 32 (c / 8) + 8 s + c % 8 of the bank is column c of stream s. The gates times the normed streams, the explicit zero and the
 // three additions as the reference has them. Four columns of one row a lane.
 static_assert(MT * NT / 16 <= 32, "a lane for every piece");
-const uint r = lane % uint(MT), m = m0 + r, part = lane / uint(MT);
+constexpr uint PARTS = uint(NT) / 16u;
+const uint r = lane / PARTS, m = m0 + r, part = lane % PARTS;
 if (lane < uint(MT * NT / 16) && m >= from) {
   const uint col = (n0 >> 2u) + part * 4u, base = r * uint(NT) + (part >> 1u) * 32u + (part & 1u) * 4u;
   bfloat4 g[4];
@@ -559,8 +581,9 @@ threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 // The mix: output 32 (c / 8) + 8 s + c % 8 of the bank is column c of stream s. The gates times the normed streams, the explicit zero and the
 // three additions as the reference has them. Four columns of one row a lane.
+constexpr uint PARTS = uint(NT) / 16u;
 for (uint piece = me; piece < uint(MT * NT / 16); piece += 32u * uint(SG)) {
-  const uint r = piece % uint(MT), m = m0 + r, part = piece / uint(MT);
+  const uint r = piece / PARTS, m = m0 + r, part = piece % PARTS;
   if (m < from) continue;
   const uint col = (n0 >> 2u) + part * 4u, base = r * uint(NT) + (part >> 1u) * 32u + (part & 1u) * 4u;
   bfloat4 g[4];

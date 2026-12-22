@@ -28,6 +28,9 @@
 // (`0`: off at every width). `DARKBLOOM_QWEN4_WEIGHT_WARM_FOUR`: the mask for
 // four rows, where the attention already fills the cores.
 // `DARKBLOOM_QWEN4_WEIGHT_WARM_KB`: bytes read per window.
+// `DARKBLOOM_QWEN4_WEIGHT_WARM_OUT_KB`: the same for windows 2 and 8, whose
+// bank (8 MiB) follows the recurrence or the attention. Those launches last 13
+// to 22 us and hardly read memory, so a longer read fits beside them.
 // `DARKBLOOM_QWEN4_WARM_ONCE`: warm packed `lm_head` payload (8 MiB) and PLE
 // `key_proj` (4 MiB) once per verify round when self-qualified at load (`0`: off).
 
@@ -71,6 +74,13 @@ enum Qwen4ExpWeightWarm {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WEIGHT_WARM_KB"]
         return max(128, raw.flatMap { Int($0.trimmingCharacters(in: .whitespaces)) } ?? 4096) << 10
     }()
+
+	/// Bytes read ahead of an output projection. Default: `maximumBytes`.
+	static let outputBytes: Int = {
+		let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WEIGHT_WARM_OUT_KB"]
+		guard let kb = raw.flatMap({ Int($0.trimmingCharacters(in: .whitespaces)) }) else { return maximumBytes }
+		return min(max(128, kb), 65_536) << 10
+	}()
 
     static let lineBytes = 128
     /// Threadgroups per window, shared by its banks (the size the Inkling2
@@ -420,7 +430,8 @@ enum Qwen4ExpWeightWarm {
             (1 ... 2).contains(weights.count), Device.defaultDevice().deviceType == .gpu
         else { return input }
         let threads = groups * threadsPerGroup
-        let budget = maximumBytes / weights.count
+		let output = window == .recurrentOut || window == .attentionOut
+		let budget = (output ? outputBytes : maximumBytes) / weights.count
         // The named QKV bank is a lazy leading view of the fused allocation.
         // Let MLX check its final strides when encoding the launch. This also
         // avoids forcing or copying a 16 MiB slice merely to inspect its flags.
