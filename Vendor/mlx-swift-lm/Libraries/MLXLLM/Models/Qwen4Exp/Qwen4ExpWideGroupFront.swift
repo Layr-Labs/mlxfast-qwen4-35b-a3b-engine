@@ -48,8 +48,8 @@ enum Qwen4ExpWideGroupFront {
     /// 69.3 / 86.6 ms on an M5 Max with graph, 68.9 / 85.7 with router, 68.8 / 85.9 with finish, 68.6 / 85.3 with tiles.
     static let sharedPlace = SharedPlace(
         rawValue: (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_SHARED_PLACE"] ?? "").lowercased()) ?? .tiles
-    /// `DARKBLOOM_QWEN4_WIDE_SHARED_PLACE_ALL=1`: the same in the fronts without tiles.
-    static let sharedPlaceAll = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_SHARED_PLACE_ALL"] == "1"
+    /// `DARKBLOOM_QWEN4_WIDE_SHARED_PLACE_ALL=0`: keep the fronts without tiles on the graph order; default on.
+    static let sharedPlaceAll = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_SHARED_PLACE_ALL"] != "0"
 
     /// `DARKBLOOM_QWEN4_WIDE_SHARED_SUM8=0`: disable piggybacked `sums8` + multi-SG shared front.
     static let sharedSum8Enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_SHARED_SUM8")
@@ -540,7 +540,7 @@ enum Qwen4ExpWideGroupFront {
     /// the cut into tiles, when the front made one.
     static func runWithPackets(
         _ l: Launches, _ a: [MLXArray]
-    ) -> (outputs: [MLXArray], packets: [MLXArray], routed: Qwen4ExpAccelFront.Routed?)? {
+    ) -> (outputs: [MLXArray], packets: [MLXArray], routed: Qwen4ExpAccelFront.Routed?, tailPrep: [MLXArray]?)? {
         guard a.count == 14 else { return nil }
         let x = a[0], w_r = a[10], s_r = a[11], b_r = a[12], logits = a[13]
         guard x.shape == [1, l.rows, 2048], x.dtype == .bfloat16,
@@ -676,17 +676,23 @@ enum Qwen4ExpWideGroupFront {
             guard shared.count == 2 else { return nil }
             yr = depends(input: yr, dependencies: [shared[0]])
         }
+        var tailPrep: [MLXArray]? = nil
         if let accel = l.accel, let routed {
-            guard let joined = accel.join(tiles, packed: yr, scaled: Array(scaled[0 ..< 2]), bank: [w_r, s_r, b_r], routed)
-            else { return nil }
-            yr = joined
+            if let fused = accel.joinTail(tiles, packed: yr, scaled: Array(scaled[0 ..< 2]), bank: [w_r, s_r, b_r], routed) {
+                yr = fused[0]
+                tailPrep = [fused[1], fused[2]]
+            } else {
+                guard let joined = accel.join(tiles, packed: yr, scaled: Array(scaled[0 ..< 2]), bank: [w_r, s_r, b_r], routed)
+                else { return nil }
+                yr = joined
+            }
         }
         if shared.isEmpty, let matrix = l.matrix {
             shared = matrix.apply(depends(inputs: ready, dependencies: [yr]), x, a) ?? []
             guard shared.count == 2 else { return nil }
             yr = depends(input: yr, dependencies: [shared[0]])
         }
-        return ([shared[0], shared[1], yr, ids, scores], packets, routed)
+        return ([shared[0], shared[1], yr, ids, scores], packets, routed, tailPrep)
     }
 
     // MARK: - Load-time selection
@@ -891,7 +897,7 @@ enum Qwen4ExpWideGroupFront {
         }
         // A layout alone can miss its cutoff even when the combination
         // wins. Compare the full projection with whichever path is active.
-        if wins, rows == 104 || rows == 128, let pair = l.paired,
+        if wins, rows == 24 || rows == 104 || rows == 128, let pair = l.paired,
             Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_FOUR_ROWS"),
             Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_FRACTION"),
             let alt = launches(rows: rows, shared: shared, packetBand: l.packetBand,
@@ -992,6 +998,55 @@ enum Qwen4ExpWideGroupFront {
         }
         if let made { l = made }
         report(rows, "matrix units: \(note)")
+    }
+
+    /// The tail's matrix-unit plan is chosen: fuse the front's finish with the tail's row prep. One launch in place of
+    /// two; the same bits. Compared and raced at load; `DARKBLOOM_QWEN4_FUSED_TAIL=0` turns it off.
+    static func enableFusedTail(rows: Int, blocks: [Qwen35SparseMoeBlock]) -> Bool {
+        guard Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FUSED_TAIL") else { return false }
+        guard let prior = served(rows: rows), var accel = prior.accel, accel.finishTail != nil,
+            let tail = Qwen4ExpWideGroupTail.served(rows: rows), tail.accel != nil
+        else { return false }
+        let all = blocks.compactMap { bankInputs($0) }
+        guard all.count == blocks.count, all.count >= 3 else { return false }
+        var fused = prior
+        accel.fusedTail = true
+        fused.accel = accel
+        let kinds: [(Route, Float)] = [(.uneven, 0.25), (.uneven, 1), (.same, 4), (.mixed, 0.05), (.copy, 1), (.singles, 1)]
+        var cases = [[MLXArray]]()
+        for i in 0 ..< min(all.count, 6) {
+            let (route, scale) = kinds[i % kinds.count]
+            cases.append(frontInputs(all[i], rows: rows, route: route, seed: 0x4747_1000 + i, scale: scale))
+        }
+        let won = (try? withError { _ -> Bool in
+            var want = [[MLXArray]]()
+            for a in cases {
+                guard let w = runWithPackets(prior, a), w.outputs.count == 5, let r = w.routed,
+                    let out = Qwen4ExpAccelTail.rowsProbe(rows: rows, xr: w.outputs[2], place: r.place)
+                else { return false }
+                want.append([w.outputs[2]] + out)
+            }
+            for (i, a) in cases.enumerated() {
+                guard let g = runWithPackets(fused, a), let tp = g.tailPrep, tp.count == 2 else { return false }
+                guard try Qwen4ExpExpertFront.matches([g.outputs[2], tp[0], tp[1]], want[i]) else { return false }
+            }
+            return try Qwen4ExpKernelChoice.preferAlternative(
+                "wide front fused finish and tail rows \(rows)", outputs: 3, timeGraphConstruction: false, trials: 12, cutoff: 0.985
+            ) { alt, i in
+                let a = cases[i % cases.count]
+                if alt {
+                    guard let g = runWithPackets(fused, a), let tp = g.tailPrep else { return [] }
+                    return [g.outputs[2], tp[0], tp[1]]
+                }
+                guard let w = runWithPackets(prior, a), let r = w.routed,
+                    let out = Qwen4ExpAccelTail.rowsProbe(rows: rows, xr: w.outputs[2], place: r.place)
+                else { return [] }
+                return [w.outputs[2]] + out
+            }
+        }) ?? false
+        if won { lock.withLock { selected[rows] = fused } }
+        report(rows, "fused finish+tail rows: \(won ? "selected" : "kept separate")")
+        return won
     }
 
     private static func report(_ rows: Int, _ text: String) {

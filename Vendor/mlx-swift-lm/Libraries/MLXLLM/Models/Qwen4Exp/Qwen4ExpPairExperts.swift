@@ -1041,6 +1041,7 @@ extension Qwen4ExpPairExperts {
         let f: [MLXArray]
         var packets: [MLXArray]?
         var cut: Qwen4ExpAccelFront.Routed?
+        var tailPrep: [MLXArray]?
         if let gf = plans?.front ?? Qwen4ExpWideGroupFront.served(rows: rows) {
             var inputs = [x]
             for q in [banks.gate, banks.up, banks.gateLogit] { inputs += [q.weight, q.scales, q.biases] }
@@ -1050,6 +1051,7 @@ extension Qwen4ExpPairExperts {
             f = grouped.outputs
             packets = grouped.packets
             cut = grouped.routed
+            tailPrep = grouped.tailPrep
         } else {
             guard let sf = runWideFront(sel.front, route: sel.route, sums: sel.sums, sharedFour: sel.sharedFour, banks: banks, x: x, logits: logits) else { return nil }
             f = sf
@@ -1074,7 +1076,7 @@ extension Qwen4ExpPairExperts {
         let out = (plans?.tail ?? Qwen4ExpWideGroupTail.served(rows: rows))
             .flatMap {
                 Qwen4ExpWideGroupTail.run(
-                    $0, tailInputs, packets: packets, routed: cut,
+                    $0, tailInputs, packets: packets, routed: cut, tailPrep: tailPrep,
                     original: sel.sb20i ? (banks.routed.down.scales, banks.routed.down.biases) : nil)
             }.map { [$0] } ?? sel.tail(tailInputs)
         guard out.count == 1 else { return nil }

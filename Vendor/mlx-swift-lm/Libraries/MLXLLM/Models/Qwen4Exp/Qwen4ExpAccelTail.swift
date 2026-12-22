@@ -123,9 +123,13 @@ enum Qwen4ExpAccelTail {
         let prep, main: Launch
         let tables: Tables
 
-        func callAsFunction(_ xr: MLXArray, _ w: MLXArray, _ sb: MLXArray, scores: MLXArray, _ r: Qwen4ExpAccelFront.Routed) -> MLXArray? {
+        /// `tail`: the row prep's outputs, when the front's fused finish made them already; else the prep launch runs here.
+        func callAsFunction(
+            _ xr: MLXArray, _ w: MLXArray, _ sb: MLXArray, scores: MLXArray, _ r: Qwen4ExpAccelFront.Routed,
+            prep tail: [MLXArray]? = nil
+        ) -> MLXArray? {
             guard let code = tables.lookup(w, sb) else { return nil }
-            let v = prep([xr, r.place])
+            let v = tail ?? prep([xr, r.place])
             guard v.count == 2 else { return nil }
             Qwen4ExpServedLog.note(.tail, "matrix units and packets", (512, 2048, rows))
             return main(v + [w, sb, code, scores, xr, r.all[1]] + r.left + [r.tiles32, r.tiles16, r.count]).first
@@ -146,6 +150,16 @@ enum Qwen4ExpAccelTail {
                 template: [("VEC", tables.columnsPerLane)], grid: (64 * 4 * (s + 768), 1, 1), threadGroup: (64, 1, 1),
                 outputShapes: [[s, 2048]], outputDTypes: [.bfloat16]),
             tables: tables)
+    }
+
+    /// The row prep launch alone, for the front's fused-finish bit check: `rounded` and `grp` from `xr` and `place`.
+    static func rowsProbe(rows: Int, xr: MLXArray, place: MLXArray) -> [MLXArray]? {
+        let s = 8 * rows
+        let launch = rowsKernel.prepare(
+            grid: (32 * s, 1, 1), threadGroup: (128, 1, 1),
+            outputShapes: [[s + 32, 512], [s + 32, 8, 4]], outputDTypes: [.bfloat16, .float32])
+        let out = launch([xr, place])
+        return out.count == 2 ? out : nil
     }
 
     // MARK: Kernels
