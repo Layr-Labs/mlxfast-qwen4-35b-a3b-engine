@@ -23,6 +23,9 @@ enum Qwen4ExpAccelTail {
     /// The rounding of the activations is held against centered codes (at most 8 instead of 15): 8 times its signed sum goes into the
     /// result. Fewer values have to be computed again. `DARKBLOOM_QWEN4_WIDE_TAIL_CENTER=0`: the codes as stored.
     static let center = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_TAIL_CENTER")
+
+    /// `DARKBLOOM_QWEN4_ACCEL_TAIL_OPT=0` (iwantaname21, cc4a68d3): the matrix-unit tail on two SIMD groups a threadgroup, packets
+    /// then tiles. Otherwise four SIMD groups a threadgroup, strips of packet and tile work interleaved.
     private static let interleave = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_ACCEL_TAIL_OPT"] != "0"
 
     // MARK: Tables
@@ -246,8 +249,19 @@ enum Qwen4ExpAccelTail {
             if (!placed || r >= own) continue;
             const Real d = ((1.0f + 0x1p-6f) * 0x1p-25f) * run[c];       // the norms in the table are in halves
             const Word a = Word(tot[c] - d), b = Word(tot[c] + d);
-            const Flags same = a == b && isfinite(d) && isfinite(a) && abs(tot[c]) > 0x1p-60f;
-            *(device Word*)(yp + uint(slot[r]) * 2048u + n0 + n) = Word(Real(a) * float(scores[slot[r]]));
+            // The routed down result is rounded once, multiplied by a fixed
+            // score and rounded again. Finite rounded multiplication is
+            // monotone for a fixed score (reversed for a negative score).
+            // Both ends must agree down to the sign bit of a zero.
+            const float score = float(scores[slot[r]]);
+            const Word values = Word(Real(a) * score);
+            const Word upper = Word(Real(b) * score);
+            using Raw = vec<ushort, VEC>;
+            const Flags same = (as_type<Raw>(values) == as_type<Raw>(upper))
+                && isfinite(d) && isfinite(a) && isfinite(b) && isfinite(values)
+                && abs(tot[c]) > 0x1p-60f;
+            device bfloat* dest = yp + uint(slot[r]) * 2048u + n0 + n;
+            *(device Word*)dest = values;
             _Pragma("clang loop unroll(full)")
             for (uint i = 0; i < uint(VEC); ++i)
               if (!same[i]) open[atomic_fetch_add_explicit(tally, 1u, memory_order_relaxed) & 1023u] = ushort(r * uint(NT) + n + i);
