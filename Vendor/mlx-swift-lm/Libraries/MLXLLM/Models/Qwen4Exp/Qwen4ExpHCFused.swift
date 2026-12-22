@@ -6003,13 +6003,7 @@ else {
                         let parts = candidates.indices.map { String(format: "%@ %.1f", candidates[$0].front.label, ts[$0 + 1]) }.joined(separator: ", ")
                         return String(format: "base %.1f us [%@]", ts[0], parts)
                     } ?? "not timed"
-                    if var winner {
-                        for detail in Qwen4ExpHCFront.Detail.allCases {
-                            guard let next = winner.front.refined(detail) else { continue }
-                            let fault = frontFault(next, base.set, mixers: banked, inputs: probeInputs, branch: samples[0].1, inject: samples[0].2)
-                            Qwen4ExpHCFront.say("W=\(w): \(detail.rawValue) " + (fault.map { "not used, " + $0 } ?? "bit-exact on \(banked.count) mixers, serves"))
-                            if fault == nil { (winner.front, winner.set.front) = (next, next) }
-                        }
+                    if let winner {
                         chosen = (name: base.name + "+front(\(winner.front.label))", set: winner.set)
                         Qwen4ExpHCFront.say("W=\(w): bit-exact on \(banked.count) mixers, \(summary) -> \(winner.front.label) serves")
                     } else if let lastFault {
