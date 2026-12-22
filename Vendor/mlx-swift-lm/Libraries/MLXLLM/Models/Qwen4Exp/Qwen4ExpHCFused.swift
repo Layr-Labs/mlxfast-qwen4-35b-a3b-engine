@@ -4852,16 +4852,13 @@ extension Qwen4ExpHCFused {
         var late: WideLate? = nil  // with `tiles` only, before `down`
         var front: Qwen4ExpHCFront.Plan? = nil  // with `tiles` only, before `late`
         var lateOnly = false  // for the checks at load: no quiet way round `late` or `front`
-        /// Fused norm + down (one launch, normed kept in threadgroup memory); nil: two launches.
-        var fusedPlain: FusedNormDown? = nil
-        var fusedResidual: FusedNormDown? = nil
     }
 
     nonisolated(unsafe) private static var wideHCSets: [Int: WideSet] = [:]
     /// `DARKBLOOM_QWEN4_HC_SMALL_FRAGMENTS=0` drops the extra `small_fragments` candidate; the
     /// original fragment candidates are built either way.
     static let smallFragmentsEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_SMALL_FRAGMENTS")
-    static let smallFragmentWidths: Set<Int> = [24, 32, 64, 96, 104, 128]
+    static let smallFragmentWidths: Set<Int> = [24, 104, 128]
     /// `DARKBLOOM_QWEN4_HC_DOWN_TUNED=0` drops the extra `small_fragments_tuned` candidate: the
     /// small-tile set with its down launch rescheduled (output panels first at 104 rows, the K
     /// loop unrolled by two at 128). Same arithmetic in the same order.
@@ -4915,267 +4912,19 @@ extension Qwen4ExpHCFused {
         }
     }
 
+    /// Load only: the residual `hyper + branch * injection` as `applyWide` makes it.
+    static func wideInjected(hyper: MLXArray, branch: MLXArray, injection: MLXArray) -> MLXArray? {
+        let w = hyper.dim(1), sums = launchCacheLock.withLock { wideHCSets[w]?.sums } ?? wideSumsEnabled
+        let (inv, eps) = decodeConstants(hidden: 2048, eps: 1e-6, short: false)
+        return wideNormLaunch(tokens: w, weight: .bfloat16, residual: true, sums: sums)(
+            [hyper, branch, injection, MLXArray.zeros([8192], dtype: .bfloat16), eps, inv]).first
+    }
+
     private static let normWithSums = MLXFast.metalKernel(
         name: "qwen4_hc_wide_norm_sums",
         inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv"],
         outputNames: ["hidden", "normed", "norm_sums"],
         source: normSource, header: sumsDefine, ensureRowContiguous: true)
-    /// `DARKBLOOM_QWEN4_HC_NORMDOWN_FUSED=0`: keep the separate wide norm and down launches.
-    static let fusedNormDownEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_NORMDOWN_FUSED")
-
-    /// One launch for the wide mixer's norm and down projection: the normed
-    /// streams stay in threadgroup memory for the projection, and the norm
-    /// launch is not made at all. `hidden` and `normed` are still written for
-    /// the residual and the up launch. Same arithmetic as `normSource` and the
-    /// checked lane projection, bit for bit.
-    struct FusedNormDown {
-        let launch: MLXFast.MLXFastKernel.Launch
-        let width: Int
-        let sums: Bool
-        let residual: Bool
-
-        func callAsFunction(_ a: [MLXArray]) -> [MLXArray]? {
-            guard a.count == 12 else { return nil }
-            let y = launch(a)
-            guard y.count == (sums ? 5 : 4) else { return nil }
-            return y
-        }
-    }
-    nonisolated(unsafe) private static var fusedNormDownCache: [String: FusedNormDown] = [:]
-
-    private static let hcLaneHalveHeader = """
-        template <int M, int STRIDE>
-        struct HCLaneHalve {
-          static __attribute__((always_inline)) inline float run(const thread float* v, uint lane) {
-            const bool upper = (lane & uint(STRIDE)) != 0u;
-            float next[M / 2];
-            _Pragma("clang loop unroll(full)")
-            for (int i = 0; i < M / 2; ++i) {
-              const float va = v[2 * i], vb = v[2 * i + 1];
-              next[i] = select(va, vb, upper) + simd_shuffle_xor(select(vb, va, upper), ushort(STRIDE));
-            }
-            return HCLaneHalve<M / 2, 2 * STRIDE>::run(next, lane);
-          }
-        };
-        template <int STRIDE>
-        struct HCLaneHalve<1, STRIDE> {
-          static __attribute__((always_inline)) inline float run(const thread float* v, uint) {
-            float x = v[0];
-            _Pragma("clang loop unroll(full)")
-            for (int s = STRIDE; s < 32; s *= 2) x = x + simd_shuffle_xor(x, ushort(s));
-            return x;
-          }
-        };
-        """
-
-    private static let fusedNormDownSource = """
-        const uint tid = thread_index_in_threadgroup;
-        const uint lane = thread_index_in_simdgroup;
-        const uint sg = simdgroup_index_in_threadgroup;
-        const uint tg = threadgroup_position_in_grid.x;
-        const uint block = tg >> 1u, hpart = tg & 1u;
-        const uint t0 = block * 4u;
-        const uint r0 = hpart * 128u + sg * 8u;
-        threadgroup T nb[8192];
-        threadgroup float shared[32];
-        float acc[4][8];
-        float injAcc[4][4];
-        #pragma clang loop unroll(full)
-        for (uint t = 0; t < 4u; ++t) {
-          #pragma clang loop unroll(full)
-          for (uint r = 0; r < 8u; ++r) acc[t][r] = 0.0f;
-          #pragma clang loop unroll(full)
-          for (uint r = 0; r < 4u; ++r) injAcc[t][r] = 0.0f;
-        }
-        const bool isNorm = tid < 512u;
-        #pragma clang loop unroll(disable)
-        for (uint s = 0; s < 4u; ++s) {
-          #pragma clang loop unroll(disable)
-          for (uint t = 0; t < 4u; ++t) {
-            const uint lid4 = tid * 4u;
-            const uint tok = t0 + t;
-            const uint gbase = tok * 8192u + s * 2048u + lid4;
-            float xs[4];
-            T gamma[4];
-            if (isNorm) {
-              #pragma clang loop unroll(full)
-              for (uint i = 0; i < 4u; ++i) gamma[i] = weight[s * 2048u + lid4 + i];
-              float total = 0.0f;
-              #pragma clang loop unroll(full)
-              for (uint i = 0; i < 4u; ++i) {
-                T h;
-                #if HC_ND_RESIDUAL
-                {
-                  T b = branch[tok * 2048u + lid4 + i];
-                  T g = inject[tok * 4u + s];
-                  T weighted = b * g;
-                  h = hyper[gbase + i] + weighted;
-                  if (hpart == 0u) hidden[gbase + i] = h;
-                }
-                #else
-                h = hyper[gbase + i];
-                #endif
-                float y = static_cast<float>(h);
-                xs[i] = y;
-                float sq = y * y;
-                total = sq + total;
-              }
-              float partial = simd_sum(total);
-              if (lane == 0u) shared[sg] = partial;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (isNorm) {
-              float value = (lane < 16u) ? shared[lane] : 0.0f;
-              float sum = simd_sum(value);
-              float mean = sum * inv[0];
-              float shifted = mean + eps[0];
-              float r = metal::precise::rsqrt(shifted);
-              #pragma clang loop unroll(full)
-              for (uint i = 0; i < 4u; ++i) {
-                float scaled = xs[i] * r;
-                float factor = 1.0f + static_cast<float>(gamma[i]);
-                float out = scaled * factor;
-                T tv = static_cast<T>(out);
-                nb[t * 2048u + lid4 + i] = tv;
-                if (hpart == 0u) normed[gbase + i] = tv;
-              }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-          }
-          if (sg < 16u) {
-            #pragma clang loop unroll(disable)
-            for (uint kk = 0; kk < 8u; ++kk) {
-              const uint lcol = kk * 256u + lane * 8u;
-              const uint col = s * 2048u + lcol;
-              const uint grp = col >> 6u;
-              const uint wi = col >> 2u;
-              float a[4][8];
-              float sm[4];
-              #pragma clang loop unroll(full)
-              for (uint t = 0; t < 4u; ++t) {
-                float s8 = 0.0f;
-                #pragma clang loop unroll(full)
-                for (uint j = 0; j < 8u; ++j) {
-                  float v = static_cast<float>(nb[t * 2048u + lcol + j]);
-                  a[t][j] = v;
-                  s8 += v;
-                }
-                sm[t] = s8;
-              }
-              #pragma clang loop unroll(full)
-              for (uint r = 0; r < 8u; ++r) {
-                const uint rr = r0 + r;
-                const uint2 pw = *(const device uint2*)(down_w + rr * 2048u + wi);
-                const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
-                const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
-                const float4 c0 = float4(ev.x, od.x, ev.y, od.y);
-                const float4 c1 = float4(ev.z, od.z, ev.w, od.w);
-                const float sc = static_cast<float>(down_s[rr * 128u + grp]);
-                const float bi = static_cast<float>(down_b[rr * 128u + grp]);
-                #pragma clang loop unroll(full)
-                for (uint t = 0; t < 4u; ++t) {
-                  float q = 0.0f;
-                  q += a[t][0] * c0.x; q += a[t][1] * c0.y; q += a[t][2] * c0.z; q += a[t][3] * c0.w;
-                  q += a[t][4] * c1.x; q += a[t][5] * c1.y; q += a[t][6] * c1.z; q += a[t][7] * c1.w;
-                  acc[t][r] += sc * q + sm[t] * bi;
-                }
-              }
-            }
-          } else if (hpart == 0u) {
-            #pragma clang loop unroll(disable)
-            for (uint kk = 0; kk < 16u; ++kk) {
-              const uint lcol = kk * 128u + lane * 4u;
-              const uint col = s * 2048u + lcol;
-              const uint grp = col >> 6u;
-              const uint wi = col >> 2u;
-              float a[4][4];
-              float sm[4];
-              #pragma clang loop unroll(full)
-              for (uint t = 0; t < 4u; ++t) {
-                float s4 = 0.0f;
-                #pragma clang loop unroll(full)
-                for (uint j = 0; j < 4u; ++j) {
-                  float v = static_cast<float>(nb[t * 2048u + lcol + j]);
-                  a[t][j] = v;
-                  s4 += v;
-                }
-                sm[t] = s4;
-              }
-              #pragma clang loop unroll(full)
-              for (uint r = 0; r < 4u; ++r) {
-                const uint pw1 = inj_w[r * 2048u + wi];
-                const half2 ev = as_type<half2>((pw1 & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
-                const half2 od = as_type<half2>(((pw1 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
-                const float4 c0 = float4(float(ev.x), float(od.x), float(ev.y), float(od.y));
-                const float sc = static_cast<float>(inj_s[r * 128u + grp]);
-                const float bi = static_cast<float>(inj_b[r * 128u + grp]);
-                #pragma clang loop unroll(full)
-                for (uint t = 0; t < 4u; ++t) {
-                  float q = 0.0f;
-                  q += a[t][0] * c0.x; q += a[t][1] * c0.y; q += a[t][2] * c0.z; q += a[t][3] * c0.w;
-                  injAcc[t][r] += sc * q + sm[t] * bi;
-                }
-              }
-            }
-          }
-          threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        if (sg < 16u) {
-          float flat[32];
-          #pragma clang loop unroll(full)
-          for (uint t = 0; t < 4u; ++t)
-            #pragma clang loop unroll(full)
-            for (uint r = 0; r < 8u; ++r) flat[t * 8u + r] = acc[t][r];
-          const T v = static_cast<T>(HCLaneHalve<32, 1>::run(flat, lane));
-          const uint tok = t0 + lane / 8u, row = r0 + lane % 8u;
-          combined[tok * 260u + row] = v;
-          const T value = hca_activate(v);
-          act[tok * 256u + row] = value;
-          #if HC_ND_SUMS
-          float part = 0.0f;
-          #pragma clang loop unroll(full)
-          for (uint j = 0; j < 8u; ++j) part += simd_shuffle(float(value), ushort((lane & 24u) + j));
-          if ((lane & 7u) == 0u) act_sums[tok * 32u + row / 8u] = part;
-          #endif
-        } else if (hpart == 0u) {
-          float flat[16];
-          #pragma clang loop unroll(full)
-          for (uint t = 0; t < 4u; ++t)
-            #pragma clang loop unroll(full)
-            for (uint r = 0; r < 4u; ++r) flat[t * 4u + r] = injAcc[t][r];
-          const T v = static_cast<T>(HCLaneHalve<16, 1>::run(flat, lane));
-          if (lane < 16u) {
-            const uint tok = t0 + lane / 4u, row = lane % 4u;
-            combined[tok * 260u + 256u + row] = v;
-          }
-        }
-        """
-
-    private static func fusedNormDown(width w: Int, sums: Bool, residual: Bool) -> FusedNormDown? {
-        guard fusedNormDownEnabled, w == 104 || w == 128, Device.defaultDevice().deviceType == .gpu else { return nil }
-        let key = "\(w)-\(sums)-\(residual)"
-        return launchCacheLock.withLock {
-            if let cached = fusedNormDownCache[key] { return cached }
-            let kernel = MLXFast.metalKernel(
-                name: "qwen4_hc_wide_norm_down_\(w)_\(sums ? 1 : 0)_\(residual ? 1 : 0)",
-                inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv",
-                    "down_w", "down_s", "down_b", "inj_w", "inj_s", "inj_b"],
-                outputNames: ["hidden", "normed", "combined", "act"] + (sums ? ["act_sums"] : []),
-                source: fusedNormDownSource,
-                header: "#define HC_ND_SUMS \(sums ? 1 : 0)\n#define HC_ND_RESIDUAL \(residual ? 1 : 0)\n"
-                    + "using namespace metal;\n" + qwen4HCActHeader + hcLaneHalveHeader,
-                ensureRowContiguous: true)
-            let built = kernel.prepare(
-                template: [("T", DType.bfloat16)],
-                grid: (544 * (w / 4 * 2), 1, 1), threadGroup: (544, 1, 1),
-                outputShapes: [[1, w, 8192], [1, w, 8192], [1, w, 260], [1, w, 256]] + (sums ? [[w, 32]] : []),
-                outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .bfloat16] + (sums ? [.float32] : []))
-            let fused = FusedNormDown(launch: built, width: w, sums: sums, residual: residual)
-            if fusedNormDownCache.count < launchCacheLimit { fusedNormDownCache[key] = fused }
-            return fused
-        }
-    }
-
     static let wideHCSplit: Bool = {
         let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_HC_SPLIT"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -5530,17 +5279,6 @@ else {
         else { return nil }
         let res = pending != nil
         let (inv, eps) = decodeConstants(hidden: 2048, eps: mixer.hcNorm.eps, short: false)
-        if let fused = res ? set.fusedResidual : set.fusedPlain {
-            let a = [hyper, pending?.branch ?? hyper, pending?.inject ?? hyper,
-                     mixer.hcNorm.weight, eps, inv,
-                     downW.weight, downW.scales, db, injW.weight, injW.scales, ib]
-            if let y = fused(a) {
-                var up = [y[2], plan.up.weight, plan.up.scales, ub, y[1], y[3]]
-                if set.sums { up.append(y[4]) }
-                let u = set.tiles?(up) ?? set.lift?(up) ?? set.up(up)
-                if u.count == 2 { return (res ? y[0] : hyper, u[0], u[1]) }
-            }
-        }
         if let front = set.front, let tiles = set.tiles,
             let f = front(
                 [hyper, pending?.branch ?? hyper, pending?.inject ?? hyper, mixer.hcNorm.weight, eps, inv], residual: res,
@@ -5684,7 +5422,7 @@ else {
     /// `DARKBLOOM_QWEN4_WIDE_HC_CHAINED=0`: the down launch stays with the set that won the race of whole sets.
     static let wideHCChained = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_HC_CHAINED")
 
-    /// Load only: microseconds a mixer for each set, the mean of the 4 fastest of 16 samples. The GPU runs a sample at one of two speeds about
+    /// Load only: microseconds a mixer for each set, the mean of the 4 fastest of 16 samples (from `f205f1dc`, bellum19). The GPU runs a sample at one of two speeds about
     /// a fifth apart, whatever the set, and stays with one for a while: a median compares speeds and not sets. The order is alternated and
     /// starts at another set each time, so that no set keeps its neighbours. A sample is one evaluation of all mixers, each waiting for the one before (its input plus zero times one of that one's outputs), as a round runs them (after bdf51c17).
     private static func chainedTimes(
@@ -5738,7 +5476,7 @@ else {
         let liftBank = WideDown.prepare(banked, up: true)
         var expandedLift: Qwen4ExpWideWindow.MatrixBank?
         if let liftBank, Qwen4ExpWideWindow.expandedQ8 || expandedUpHybrid,
-            CBv2CopiedWide.widths.contains(where: { $0 >= 24 && $0 <= 128 && $0 % 8 == 0 })
+            CBv2CopiedWide.widths.contains(where: { $0 == 104 || $0 == 128 })
         {
             expandedLift = try? withError { fault -> Qwen4ExpWideWindow.MatrixBank? in
                 let bank = try liftBank.expandingBytes()
@@ -5846,7 +5584,7 @@ else {
                 if let down = cands.first(where: { $0.name == "down_fragments" })?.set.down {
                     candidate.down = down
                     cands.append((name: "both_fragments", set: candidate))
-                    if let expandedLift,
+                    if (w == 104 || w == 128), Qwen4ExpWideWindow.expandedQ8, let expandedLift,
                         let alt = WideUp.make(w, bank: expandedLift),
                         alt.agrees(banked, inputs: samples.map { $0.0 }, using: candidate.up)
                     {
@@ -5940,7 +5678,7 @@ else {
             } else if !passed.isEmpty {
                 let xs = mk(w, 2, 0x5748_5000)
                 // The matrix-unit up projection, where it would serve, in every timed set.
-                let raceTiles: Qwen4ExpAccelUp.Plan? = w == 24 ? nil : upTables.flatMap { Qwen4ExpAccelUp.makePlan(rows: w, tables: $0) }.flatMap { p in
+                let raceTiles: Qwen4ExpAccelUp.Plan? = upTables.flatMap { Qwen4ExpAccelUp.makePlan(rows: w, tables: $0) }.flatMap { p in
                     passed.first(where: { !$0.set.sums }).flatMap { p.differs(banked, inputs: samples.map { $0.0 }, reference: $0.set.up) == nil ? p : nil }
                 }
                 func sweep(_ set: WideSet?) -> Double {
@@ -6089,7 +5827,7 @@ else {
             // and 51.6 at 32, 104 and 128 rows in every serial run, and races at load have picked slower kernels by chance.
             // The single product first; the two products where it is off or fails a check.
             for single in [true, false] {
-                guard w != 24, let base = chosen, base.set.tiles == nil, let upTables,
+                guard let base = chosen, base.set.tiles == nil, let upTables,
                     let tiles = Qwen4ExpAccelUp.makePlan(rows: w, tables: upTables, single: single),
                     let plain = passed.first(where: { !$0.set.sums })?.set.up
                 else { continue }
@@ -6101,35 +5839,23 @@ else {
             }
             // The same up in larger tiles and in several small ones: each checked as the one above, then all race as a round runs them. A tile has to
             // be 1 % faster than the small one, whole mixers against whole mixers.
-            // Of the tiles beside each other two mixers are checked before the race, and all of them before one serves.
             var upForms = [Qwen4ExpAccelUp.Plan]()
-            var upProof: ((Qwen4ExpAccelUp.Plan) -> String?)?
             if let base = chosen, let small = base.set.tiles, small.single, let upTables, let plain = passed.first(where: { !$0.set.sums })?.set.up {
-                var arms = [(name: base.name, set: base.set)], verdicts = [Qwen4ExpAccelUp.Tile: String]()
-                let whole = Qwen4ExpAccelUp.largeTiles + Qwen4ExpAccelUp.togetherTiles(w), inputs = samples.map { $0.0 }
-                func proof(_ plan: Qwen4ExpAccelUp.Plan) -> String? {
-                    if plan.tile == .small || whole.contains(plan.tile) { return nil }  // checked before the race
-                    if verdicts[plan.tile] == nil { verdicts[plan.tile] = plan.differs(banked, inputs: inputs, reference: plain) ?? "" }
-                    return verdicts[plan.tile].flatMap { $0.isEmpty ? nil : $0 }
-                }
-                upProof = proof
-                for tile in whole + Qwen4ExpAccelUp.besideTiles(w) {
+                var arms = [(name: base.name, set: base.set)]
+                for tile in Qwen4ExpAccelUp.largeTiles + Qwen4ExpAccelUp.togetherTiles(w) {
                     guard let tiles = Qwen4ExpAccelUp.makePlan(rows: w, tables: upTables, single: true, tile: tile) else { continue }
                     var set = base.set
                     set.tiles = tiles
-                    let mixers = whole.contains(tile) ? banked : Array(banked.prefix(2))
-                    if let fault = tiles.differs(mixers, inputs: inputs, reference: plain) ?? (exact(set) == nil ? "the whole mixer differs" : nil) {
+                    if let fault = tiles.differs(banked, inputs: samples.map { $0.0 }, reference: plain) ?? (exact(set) == nil ? "the whole mixer differs" : nil) {
                         Qwen4ExpAccelUp.say("\(w) rows, \(tile.name): not used, \(fault)")
                     } else {
                         arms.append((name: base.name + "_" + tile.name, set: set))
                     }
                 }
                 if let times = chainedTimes(arms.map(\.set), mixers: cold, inputs: mk(w, 2, 0x5748_5000)) {
-                    let given = Qwen4ExpAccelUp.togetherForced ? arms.firstIndex { $0.set.tiles?.tile.several == true } : nil
-                    var serves = given ?? 0
-                    for i in times.indices.sorted(by: { times[$0] < times[$1] }) where given == nil && times[i] < 0.99 * times[0] {
-                        if let tiles = arms[i].set.tiles, proof(tiles) == nil { serves = i; break }
-                    }
+                    let best = times.indices.min(by: { times[$0] < times[$1] }) ?? 0
+                    let given = Qwen4ExpAccelUp.togetherForced ? arms.firstIndex { ($0.set.tiles?.tile.together ?? 1) > 1 } : nil
+                    let serves = given ?? (times[best] < 0.99 * times[0] ? best : 0)
                     chosen = arms[serves]
                     upForms = arms.compactMap(\.set.tiles)
                     Qwen4ExpAccelUp.say("\(w) rows, us a mixer: " + zip(arms, times).map { String(format: "%@ %.1f", $0.set.tiles?.tile.name ?? "", $1) }.joined(separator: ", ")
@@ -6287,28 +6013,6 @@ else {
                     }
                 }
             }
-            // The front that serves against itself with another launch for the injection, which runs beside the product.
-            if let now = chosen, let front = now.set.front, let other = front.injectingByColumn() {
-                let xs = mk(w, 2, 0x5748_5000)
-                let streams = cold.enumerated().compactMap { i, m in
-                    Qwen4ExpHCFront.recordedLike(m, xs[i % 2].0).map { ($0, xs[i % 2].1, xs[i % 2].2) }
-                }
-                eval(streams.map { $0.0 })
-                var present = now.set, set = now.set
-                present.lateOnly = true
-                set.lateOnly = true
-                set.front = other
-                if let fault = frontFault(other, now.set, mixers: banked, inputs: [samples[0].0] + Qwen4ExpHCFront.probes(w), branch: samples[0].1, inject: samples[0].2)
-                    ?? (exact(set) == nil ? "the whole mixer differs" : nil)
-                {
-                    Qwen4ExpHCFront.say("W=\(w), injection by column: not used, \(fault)")
-                } else if streams.count == cold.count, let times = chainedTimes([present, set], mixers: cold, inputs: streams) {
-                    let serves = times[1] < 0.995 * times[0]
-                    set.lateOnly = false
-                    if serves { chosen = (name: now.name + "+inject4", set: set) }
-                    Qwen4ExpHCFront.say(String(format: "W=%d, injection by column: bit-exact, %.1f us a mixer against %.1f, ", w, times[1], times[0]) + (serves ? "serves" : "stays out"))
-                }
-            }
             // In a round this front makes the rows pass of the up projection, so the checked forms of the up race once more behind it, on the streams
             // of the front's race. The fastest serves.
             if let now = chosen, now.set.front != nil, let present = now.set.tiles?.tile, upForms.count > 1, !Qwen4ExpAccelUp.togetherForced {
@@ -6323,26 +6027,18 @@ else {
                     set.lateOnly = true
                     return set
                 }
-                if streams.count == cold.count, let times = chainedTimes(sets, mixers: cold, inputs: streams) {
-                    var name = present.name, faults = [String]()
-                    for i in times.indices.sorted(by: { times[$0] < times[$1] }) {
-                        let form = upForms[i]
-                        if form.tile == present { break }
-                        if let fault = upProof?(form) ?? (exact(sets[i]) == nil ? "the whole mixer differs" : nil) {
-                            faults.append("; \(form.tile.name) not used, \(fault)")
-                            continue
-                        }
-                        var set = sets[i]
-                        set.lateOnly = false
-                        name = form.tile.name
-                        chosen = (name: now.name + "+up(\(name))", set: set)
-                        break
-                    }
+                if streams.count == cold.count, let times = chainedTimes(sets, mixers: cold, inputs: streams),
+                    let best = times.indices.min(by: { times[$0] < times[$1] })
+                {
+                    var set = sets[best]
+                    let other = upForms[best].tile != present, serves = !other || exact(set) != nil
+                    set.lateOnly = false
+                    if other, serves { chosen = (name: now.name + "+up(\(upForms[best].tile.name))", set: set) }
                     Qwen4ExpAccelUp.say("\(w) rows behind the front, us a mixer: " + zip(upForms, times).map { String(format: "%@ %.1f", $0.tile.name, $1) }.joined(separator: ", ")
-                        + "; \(name) serves" + faults.joined())
+                        + "; \(serves ? upForms[best].tile.name : present.name) serves" + (serves ? "" : ", the fastest differs"))
                 }
             }
-            // The opening round has no matrix-unit up yet. Its sets race once more, all mixers chained, and each set with a fragment down launch also
+            // The opening round has no matrix-unit up. Its sets race once more, all mixers chained, and each set with a fragment down launch also
             // with the unrolled one in 3x1 tiles.
             if wideHCChained, wideHCMode == "race", WideDown.unrolledEnabled, w == 24, let matrix, let picked = chosen, picked.set.tiles == nil {
                 let hosts = passed.filter { $0.set.down != nil && $0.set.sums }
@@ -6359,56 +6055,6 @@ else {
                 if let times = chainedTimes(arms.map(\.set), mixers: cold, inputs: mk(w, 2, 0x5748_5000)) {
                     for (arm, t) in zip(arms, times) { report.append(String(format: "%@ chained %.1f us", arm.name, t)) }
                     if let k = times.indices.min(by: { times[$0] < times[$1] }) { chosen = arms[k] }
-                }
-            }
-            if var fusedSet = chosen?.set, fusedNormDownEnabled, w == 104 || w == 128,
-                let plainFused = fusedNormDown(width: w, sums: fusedSet.sums, residual: false),
-                let residualFused = fusedNormDown(width: w, sums: fusedSet.sums, residual: true)
-            {
-                fusedSet.fusedPlain = plainFused
-                fusedSet.fusedResidual = residualFused
-                if exact(fusedSet) != nil {
-                    let xs = mk(w, 2, 0x5748_6000)
-                    func sweepFused(_ set: WideSet?) -> Double {
-                        var ns: UInt64 = 0
-                        for (idx, m) in cold.enumerated() {
-                            let s = xs[idx & 1], t0 = DispatchTime.now().uptimeNanoseconds
-                            for res in [false, true] {
-                                if let set, let g = applyWide(m, hyper: s.0, pending: res ? (s.1, s.2) : nil, using: set) {
-                                    eval(g.0, g.1, g.2)
-                                }
-                            }
-                            ns += DispatchTime.now().uptimeNanoseconds - t0
-                        }
-                        return Double(ns) / 1e6
-                    }
-                    _ = sweepFused(chosen?.set); _ = sweepFused(fusedSet)
-                    var bt = 0.0, ft = 0.0
-                    for it in 0 ..< 3 {
-                        if it % 2 == 0 { bt += sweepFused(chosen?.set); ft += sweepFused(fusedSet) }
-                        else { ft += sweepFused(fusedSet); bt += sweepFused(chosen?.set) }
-                    }
-                    let ratio = bt > 0 ? ft / bt : 9.9
-                    let use = ratio < 0.985
-                    FileHandle.standardError.write(Data(String(format: "[qwen4-hc-fused] W=%d norm+down ratio=%.4f -> %@\n", w, ratio, use ? "on" : "off").utf8))
-                    if use { chosen = (name: (chosen?.name ?? "set") + "+normdown", set: fusedSet) }
-                } else {
-                    FileHandle.standardError.write(Data("[qwen4-hc-fused] W=\(w) norm+down mismatch -> off\n".utf8))
-                }
-            }
-            // Then the matrix-unit up on top of the winner, against it.
-            if wideHCMode == "race", w == 24, Qwen4ExpAccelUp.opening, let base = chosen, base.set.tiles == nil, let upTables,
-                let tiles = Qwen4ExpAccelUp.makePlan(rows: w, tables: upTables, single: true), let plain = passed.first(where: { !$0.set.sums })?.set.up
-            {
-                var set = base.set
-                set.tiles = tiles
-                if let fault = tiles.differs(banked, inputs: samples.map { $0.0 }, reference: plain) ?? (exact(set) == nil ? "the whole mixer differs" : nil) {
-                    Qwen4ExpAccelUp.say("\(w) rows: not used, \(fault)")
-                } else if let times = chainedTimes([base.set, set], mixers: cold, inputs: mk(w, 2, 0x5748_5000)) {
-                    let serves = times[1] < 0.99 * times[0]
-                    Qwen4ExpAccelUp.say("\(w) rows: bit-exact on \(banked.count) mixers, " + String(format: "%.1f us a mixer against %.1f, ", times[1], times[0])
-                        + (serves ? "serves" : "present launches stay"))
-                    if serves { chosen = (name: base.name + "+up_tiles", set: set) }
                 }
             }
             launchCacheLock.withLock { wideHCSets[w] = chosen?.set }

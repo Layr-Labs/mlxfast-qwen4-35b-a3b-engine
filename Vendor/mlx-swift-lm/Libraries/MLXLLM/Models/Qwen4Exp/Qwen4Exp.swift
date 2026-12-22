@@ -3362,6 +3362,14 @@ final class Qwen4ExpDecoderLayer: Module {
             weights: [isLinear ? linearAttn!.inProjQKV.weight : selfAttn!.qProj.weight],
             anchor: attnAnchor)
         var gdnOutputHalves: Qwen4ExpGDNPrefill.OutputHalves?
+        // This branch is read by the injection below and nothing else, so its
+        // projection may keep any value that leaves the residual's bits alone.
+        let sink: Qwen4ExpSettledQ8.Sink? =
+            captureRecurrentWindow && deferredFirstInjection == nil && selectOutputRow == nil
+                && moeTailRows == 0 && !promptTail && !P.evaluatingHooksArmed
+                && P.dumpDirectory == nil && Qwen4ExpStageRepeat.spec == nil
+                && Qwen4ExpSettledQ8.absorbs(attnInput.dim(1))
+            ? .init(hyper: attnHyper, injection: attnInject) : nil
         let attnBranch: MLXArray
         if let attentionBranch {
             attnBranch = attentionBranch
@@ -3369,7 +3377,7 @@ final class Qwen4ExpDecoderLayer: Module {
             precondition(attentionCache == nil, "Qwen4 recurrent layer received attention KV")
             // Its window step may move the FP32 state rows as float4s
             // (`Qwen4ExpGDNVecState`, same bits; this layer's scope).
-            attnBranch = Qwen4ExpGDNVecState.$scope.withValue(vecGDNState) {
+            attnBranch = Qwen4ExpSettledQ8.$sink.withValue(sink) { Qwen4ExpGDNVecState.$scope.withValue(vecGDNState) {
                 P.stage("gdn") { () -> MLXArray in
                     // The double-inject mixer can use both GDN outputs directly.
                     // Keep the existing joined output for independent consumers.
@@ -3428,17 +3436,17 @@ final class Qwen4ExpDecoderLayer: Module {
                             recurrentState: recurrentState)
                     }
                 }
-            }
+            } }
         } else {
             guard let attentionCache else {
                 preconditionFailure("Qwen4 QSA layer is missing its CBv2 cache")
             }
-            attnBranch = P.stage("qsa") {
+            attnBranch = Qwen4ExpSettledQ8.$sink.withValue(sink) { P.stage("qsa") {
                 selfAttn!.cbv2Forward(
                     attnInput, cache: attentionCache, positionIds: positionIds,
                     promptTail: promptTail && moeTailRows == Qwen4ExpAttentionRows.queryRows,
                     assistantRow: selectOutputRow, deferCopyQuery: deferCopyQuery)
-            }
+            } }
         }
         P.dumpStage("attn_branch", layer: modelLayerIndex, attnBranch)
         submitFirstMixer?(attnBranch)

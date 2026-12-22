@@ -1331,9 +1331,9 @@ private struct PromptDelta {
                         outputDTypes: [.bfloat16, .float32])
                 }))
             }
-            if preferTwoRows, t == 256, let i = candidates.firstIndex(where: { $0.0 == "mr2-n0-tg4" }) {
-                let last = candidates.remove(at: i)
-                candidates.append(last)
+            // At 256 steps this one serves once its bits match, so the others need no race there.
+            if preferTwoRows, t == 256, tg32Mode != "1", let i = candidates.firstIndex(where: { $0.0 == "mr2-n0-tg4" }) {
+                candidates = [candidates[i]]
             }
             for cand in candidates {
                 let lanes = cand.label

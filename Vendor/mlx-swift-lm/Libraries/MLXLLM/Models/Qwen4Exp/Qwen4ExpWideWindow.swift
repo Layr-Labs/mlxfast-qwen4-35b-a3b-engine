@@ -1299,7 +1299,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
         // choices for groups sharing only weights or only activations.
         // Keep a mixed layout only after the normal exact device race.
         if flagOn("DARKBLOOM_QWEN4_WIDE_Q8_MIXED"), k == 2048,
-            [24, 32, 64, 96, 104].contains(w),
+            (w == 104 && n >= 8192) || (w == 24 && n == 8192),
             let p = makeSumPair(
                 w: w, k: k, n: n, r: 8, t: 4, sg: w == 24 ? 4 : 8, mixed: true),
             improves(p, over: best, label: label + " mixed stripe")
@@ -3496,14 +3496,25 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
             }
         }
         for w in [8] + eligible { _ = timeWidth(w) }
-        var tot = [Int: Double]()
-        for it in 0 ..< 2 {
-            for w in (it % 2 == 0 ? [8] + eligible : eligible + [8]) { tot[w, default: 0] += timeWidth(w) }
+        // A width counts with its fastest pass, so one disturbed pass cannot
+        // change which widths open.
+        let passCount = 6, passStart = DispatchTime.now().uptimeNanoseconds
+        var passes = [Int: [Double]]()
+        for it in 0 ..< passCount {
+            for w in (it % 2 == 0 ? [8] + eligible : eligible + [8]) { passes[w, default: []].append(timeWidth(w)) }
         }
-        let w8PerTok = ((tot[8] ?? 0) * 0.5 + (sdpaAdd[8] ?? 0)) / 8.0
+        let passMs = Double(DispatchTime.now().uptimeNanoseconds - passStart) / 1e6
+        func cost(_ w: Int) -> Double { (passes[w]?.min() ?? 0) + (sdpaAdd[w] ?? 0) }
+        let spread = ([8] + eligible).map { w -> String in
+            let t = (passes[w] ?? []).sorted()
+            return String(format: "W=%d %.3f/%.3f", w, t.first ?? 0, t.isEmpty ? 0 : t[t.count / 2])
+        }.joined(separator: ", ")
+        FileHandle.standardError.write(Data((String(format: "[qwen4-wide-race] %d passes, fastest/median ms without attention: ", passCount)
+            + spread + String(format: "; %.0f ms\n", passMs)).utf8))
+        let w8PerTok = cost(8) / 8.0
         var passed = Set<Int>()
         for w in eligible {
-            let wPerTok = ((tot[w] ?? 0) * 0.5 + (sdpaAdd[w] ?? 0)) / Double(w)
+            let wPerTok = cost(w) / Double(w)
             let ratio = w8PerTok > 0 ? wPerTok / w8PerTok : 9.9
             let ok = ratio < raceCutoff
             if ok { passed.insert(w) }
@@ -3511,7 +3522,7 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
         }
         // The short opening must save most of its eight rows, else the 32-row one is better.
         if let short = CBv2CopiedWide.opening, passed.contains(short), passed.contains(32) {
-            // The two broad sweeps tested these widths in the same order.
+            // From `f205f1dc` (bellum19). The two broad sweeps tested these widths in the same order.
             // Alternate them directly and amortize the per-layer device waits.
             func trial(_ w: Int) -> Double { timeWidth(w, batch: 4) + (sdpaAdd[w] ?? 0) }
             var ratios = [Double]()
@@ -3538,7 +3549,6 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
         // device. Compare at the same total row count, including SDPA.
         if passed.contains(128) {
             let split = passed.contains(24) && passed.contains(104) ? [24, 104] : [32, 96]
-            func cost(_ w: Int) -> Double { (tot[w] ?? 0) * 0.5 + (sdpaAdd[w] ?? 0) }
             let base = split.reduce(0.0) { $0 + cost($1) }
             let ratio = base > 0 ? cost(128) / base : 9.9
             if !split.allSatisfy({ passed.contains($0) }) || !(ratio > 0 && ratio < 0.955) {
