@@ -351,6 +351,7 @@ enum Qwen4ExpGDNWideSplit {
                 let source = (gdn.inProjQKV as? QuantizedLinear)?.weight else { continue }
             lock.withLock { fusedInputs[ObjectIdentifier(gdn)] = (gdn, linear, source) }
         }
+        Qwen4ExpSettledQ8.prepareInputs(layers.compactMap { fusedInput($0) })
         var passed = Set<Int>()
         for w in Qwen4ExpAccelQ8.partWidths where covers(w) && Qwen4ExpAccelQ8.plans(w, k: 2048, n: 12_352) {
             guard lock.withLock({ launches[w]?.0.apart != nil }) else {
@@ -358,7 +359,7 @@ enum Qwen4ExpGDNWideSplit {
                 continue
             }
             var note = ""
-            let same = (try? withError { error -> Bool in
+            func compare() -> Bool { (try? withError { error -> Bool in
                 let xs = Qwen4ExpAccelQ8.probes(w: w, k: 2048)
                 let conv = (MLXRandom.normal([1, 3, 8192], key: MLXRandom.key(0x5752_5100)) * 0.1).asType(.bfloat16)
                 let state = (MLXRandom.normal([1, 32, 128, 128], key: MLXRandom.key(0x5752_6100)) * 0.05).asType(.float32)
@@ -388,7 +389,13 @@ enum Qwen4ExpGDNWideSplit {
                     }
                 }
                 return true
-            }) ?? false
+            }) ?? false }
+            var same = compare()
+            if !same, Qwen4ExpSettledQ8.dropInput(w) {
+                Qwen4ExpWideWindows.report("gdn input parts \(w)", "settled form dropped\(note)")
+                note = ""
+                same = compare()
+            }
             if same { passed.insert(w) }
             Qwen4ExpWideWindows.report("gdn input parts \(w)", same ? "bit-exact on \(layers.count) layers, used" : "MISMATCH, off\(note)")
         }

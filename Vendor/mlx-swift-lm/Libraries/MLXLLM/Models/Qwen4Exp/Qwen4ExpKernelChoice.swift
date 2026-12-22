@@ -160,6 +160,10 @@ enum Qwen4ExpKernelChoice {
         "expert front deduplicated vs folded rows=3": false,
         "expert front words vs folded rows=3": false,
         "expert front shuffled vs folded rows=3": false,
+        // For the two- and three-row folded lane kernel without a separate activation pass,
+        // the packed coefficients were about 13% slower at the median on the M5 Max.
+        "expert front sb20i vs dense rows=2 prep=none": false,
+        "expert front sb20i vs dense rows=3 prep=none": false,
         "expert front separate vs folded rows=4": true,
         "expert front deduplicated vs separate rows=4": false,
         "expert front words vs separate rows=4": false,
@@ -421,6 +425,9 @@ enum Qwen4ExpKernelChoice {
     /// Read after the bit comparison, like every pin.
     /// Kill: `DARKBLOOM_QWEN4_ROUND_PINS=0`.
     private static let roundCalibrated: [String: Bool] = [
+        // The shared expert's tiles beside the routed front, 24 and 32 rows. The race runs four independent layers and can't show
+        // that they fill the front's wait: forced on against off, a 24-row round took 0.4 ms less of 23.9 (1+1 loads).
+        "wide32 front sep_route_sh4 vs sep_route": true,
         "compact grouped vs stock front 24": false,
         "folded router rows 104": true,
         "folded router rows 128": true,
