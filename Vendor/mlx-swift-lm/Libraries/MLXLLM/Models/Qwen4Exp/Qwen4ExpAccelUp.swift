@@ -10,7 +10,10 @@
 // all 65,536 bf16 numbers is made with the reference's own function at load and read through once: any fall, and the present kernel stays.
 //
 // The single form takes x itself through one product, as `Qwen4ExpAccelQ8` does for its split projections, with that form's rows pass and
-// allowance. `DARKBLOOM_QWEN4_SINGLE_DOT_UP=0`: the product of the bytes and the one of the rest, as before.
+// allowance. `DARKBLOOM_QWEN4_SINGLE_DOT_UP=0`: the product of the bytes and the one of the rest, as before. A loss of that product is charged
+// at half a spacing, which needs units that round to nearest: `Qwen4ExpAccelQ8.halfUpLoss`.
+// The sizes of the terms and sums are kept once for four neighbouring outputs of a row, the largest of the four after every group. The sum
+// of the largest is no less than any output's own sum. `DARKBLOOM_QWEN4_HC_UP_ONE_SIZE=0`: once for each output.
 //
 // A tile of 16 rows and 32 outputs reads as many bytes for each product as the memory delivers, so the launch waits for reads. Larger tiles,
 // each shared by several SIMD groups, read the codes and the rows less often: `DARKBLOOM_QWEN4_HC_UP_TILES`.
@@ -35,10 +38,9 @@ enum Qwen4ExpAccelUp {
 
     static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_ACCEL") && Qwen4ExpAccelQ8.enabled && !Qwen4ExpAccelQ8.three
     static let singleEnabled = enabled && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SINGLE_DOT_UP")
-    /// 24 rows from `d7ebf452` (obra), here behind a race (`prepareWideHC`). `DARKBLOOM_QWEN4_HC_UP_24=0`: not at 24.
-    static let opening = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_24")
-    static let widths: Set<Int> = opening ? [24, 32, 104, 128] : [32, 104, 128]
+    static let widths: Set<Int> = [32, 104, 128]
     private static let k = 256, n = 8192
+    private static let oneSize = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_ONE_SIZE")
 
     /// What one threadgroup forms, and the SIMD groups that share it.
     struct Tile: Hashable {
@@ -242,10 +244,13 @@ enum Qwen4ExpAccelUp {
     static func makePlan(rows w: Int, tables: Tables, single: Bool = false, tile: Tile = .small) -> Plan? {
         guard enabled, widths.contains(w) else { return nil }
         guard w >= tile.rows else { return nil }
-        // The allowance of a tile's product rests on the check of that very shape (`checkedSixteen` for the small one).
+        // The allowance of a tile's product rests on the checks of that very shape (`checkedSixteen` and `nearest64` for the small one, which is
+        // also what several tiles a threadgroup form, each on its own).
         let several = tile.several
         guard tile == .small || (several && single && tile.rows == 16 && tile.columns == 32 && tile.groups == 1 && (n / tile.columns) % tile.beside == 0)
-            || (!several && single && Qwen4ExpAccelQ8.checkSingle(tile.rows, tile.columns, tile.groups)) else { return nil }
+            || (!several && single && Qwen4ExpAccelQ8.checkSingle(tile.rows, tile.columns, tile.groups)
+                && (!Qwen4ExpAccelQ8.halfUpLoss || Qwen4ExpAccelQ8.checkNearest(tile.rows, tile.columns, 64, tile.groups)))
+        else { return nil }
         let own = single ? (singleEnabled ? Qwen4ExpAccelQ8.singleRowsLaunch(w: w, k: k) : nil) : Qwen4ExpAccelQ8.rowsLaunch(w: w, padded: w, k: k)
         guard let own else { return nil }
         func main(probe: Int = 0, all: Int = 0) -> Launch {
@@ -296,10 +301,12 @@ enum Qwen4ExpAccelUp {
         #include <metal_tensor>
         #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
         using namespace mpp::tensor_ops;
+        typedef \(oneSize ? "float" : "float4") Size;
+        #define LARGEST(v) \(oneSize ? "max(max(v.x, v.y), max(v.z, v.w))" : "v")
         inline bfloat4 up_gates(bfloat4 x, const device bfloat* gate) { const ushort4 u = as_type<ushort4>(x); return bfloat4(gate[u.x], gate[u.y], gate[u.z], gate[u.w]); }
         """
 
-    /// The single form as in `b9fef709`: nothing is shared between the SIMD groups of a threadgroup.
+    /// The single form as in `b9fef709`: nothing is shared between the SIMD groups of a threadgroup. Sizes and second pass as in `mainSource`.
     private static let togetherSource = """
         const uint lane = thread_index_in_simdgroup, own_tile = simdgroup_index_in_threadgroup;
         // 104 rows are no whole number of tiles: the last one starts eight rows early and leaves the rows before `from` to its neighbour.
@@ -327,7 +334,7 @@ enum Qwen4ExpAccelUp {
           auto ib = bop.template get_destination_cooperative_tensor<decltype(ps), decltype(zs), float>();
           // Where each result sits is the library's choice: MT * NT / 32 a thread, four neighbouring outputs of one row together, alike in the three products.
           constexpr uint C = uint(MT * NT / 32);
-          float4 tot[C / 4], run[C / 4]; ushort mi[C / 4], ni[C / 4];
+          float4 tot[C / 4]; Size run[C / 4]; ushort mi[C / 4], ni[C / 4];
           bool placed = simd_all(uint(il.get_capacity()) == C && uint(ib.get_capacity()) == C);
           if (placed) _Pragma("clang loop unroll(full)")
           for (uint16_t c = 0; c < C / 4; ++c) {
@@ -360,10 +367,11 @@ enum Qwen4ExpAccelUp {
               // sum x (s q + b) = s sum x (q - 128) + (b + 128 s) sum x
               const float4 bp = fma(sv, 128.0f, bv);
               const float4 dg = float4(il[4 * c], il[4 * c + 1], il[4 * c + 2], il[4 * c + 3]);
-              run[c] += gx.y * abs(sv);   // what the product itself can lose, from the rows pass
               const float4 t = fma(dg, sv, gx.x * bp);
               tot[c] += t;
-              run[c] += fma(abs(t), 5.0f, abs(tot[c]));
+              float4 size = fma(abs(t), 5.0f, abs(tot[c]));
+              size += gx.y * abs(sv);   // what the product itself can lose, from the rows pass
+              run[c] += LARGEST(size);
             }
           }
           bop.run(ps, zs, ib);
@@ -396,8 +404,10 @@ enum Qwen4ExpAccelUp {
             const uint4 xw = *(const device uint4*)(act + m * uint(K) + lane * 8u);
             const float4 xa = float4(as_type<bfloat4>(xw.xy)), xc = float4(as_type<bfloat4>(xw.zw));
             const uint2 ww = *(const device uint2*)(codes + n * uint(K) + lane * 8u) ^ 0x80808080u;
-            const float4 pa = xa * float4(as_type<uchar4>(ww.x)), pc = xc * float4(as_type<uchar4>(ww.y));
-            float q = pa.x; q += pa.y; q += pa.z; q += pa.w; q += pc.x; q += pc.y; q += pc.z; q += pc.w;
+            // Fused, as in `mainSource`.
+            const float4 ca = float4(as_type<uchar4>(ww.x)), cb = float4(as_type<uchar4>(ww.y));
+            float q = xa.x * ca.x; q = fma(xa.y, ca.y, q); q = fma(xa.z, ca.z, q); q = fma(xa.w, ca.w, q);
+            q = fma(xc.x, cb.x, q); q = fma(xc.y, cb.y, q); q = fma(xc.z, cb.z, q); q = fma(xc.w, cb.w, q);
             float s = 0; s += xa.x; s += xa.y; s += xa.z; s += xa.w; s += xc.x; s += xc.y; s += xc.z; s += xc.w;
             const uint c0 = ((n >> 5u) * uint(K / 64) + (lane >> 3u)) * 64u + (n & 31u);
             acc[i] = 0.0f + fma(float(pairs[c0]), q, s * float(pairs[c0 + 32u]));
@@ -458,7 +468,7 @@ enum Qwen4ExpAccelUp {
           auto ib = bop.template get_destination_cooperative_tensor<decltype(ps), decltype(zs), float>();
           // Where each result sits is the library's choice: MT * NT / 32 a thread, four neighbouring outputs of one row together, alike in the three products.
           constexpr uint C = uint(MT * NT / (32 * SG)); static_assert(C <= 32u, "one bit an output");
-          float4 tot[C / 4], run[C / 4]; ushort mi[C / 4], ni[C / 4];
+          float4 tot[C / 4]; Size run[C / 4]; ushort mi[C / 4], ni[C / 4];
           bool placed = simd_all(uint(ih.get_capacity()) == C && uint(il.get_capacity()) == C && uint(ib.get_capacity()) == C);
           if (placed) _Pragma("clang loop unroll(full)")
           for (uint16_t c = 0; c < C / 4; ++c) {
@@ -495,13 +505,16 @@ enum Qwen4ExpAccelUp {
               const float4 bp = fma(sv, 128.0f, bv);
               #if SINGLE
               const float4 dg = float4(il[4 * c], il[4 * c + 1], il[4 * c + 2], il[4 * c + 3]);
-              run[c] += gx.y * abs(sv);   // what the product itself can lose, from the rows pass
               #else
               const float4 dg = fma(float4(int4(ih[4 * c], ih[4 * c + 1], ih[4 * c + 2], ih[4 * c + 3])), gx.y, float4(il[4 * c], il[4 * c + 1], il[4 * c + 2], il[4 * c + 3]));
               #endif
               const float4 t = fma(dg, sv, gx.x * bp);
               tot[c] += t;
-              run[c] += fma(abs(t), 5.0f, abs(tot[c]));
+              float4 size = fma(abs(t), 5.0f, abs(tot[c]));
+              #if SINGLE
+              size += gx.y * abs(sv);   // what the product itself can lose, from the rows pass
+              #endif
+              run[c] += LARGEST(size);
             }
           }
           bop.run(ps, zs, ib);
@@ -544,8 +557,10 @@ enum Qwen4ExpAccelUp {
             const uint4 xw = *(const device uint4*)(act + m * uint(K) + lane * 8u);
             const float4 xa = float4(as_type<bfloat4>(xw.xy)), xc = float4(as_type<bfloat4>(xw.zw));
             const uint2 ww = *(const device uint2*)(codes + n * uint(K) + lane * 8u) ^ 0x80808080u;
-            const float4 pa = xa * float4(as_type<uchar4>(ww.x)), pc = xc * float4(as_type<uchar4>(ww.y));
-            float q = pa.x; q += pa.y; q += pa.z; q += pa.w; q += pc.x; q += pc.y; q += pc.z; q += pc.w;
+            // Fused, as MLX's own sum is: from |x| of about 2^120 on x c alone can overflow, and a product rounded by itself gave NaN for its infinity.
+            const float4 ca = float4(as_type<uchar4>(ww.x)), cb = float4(as_type<uchar4>(ww.y));
+            float q = xa.x * ca.x; q = fma(xa.y, ca.y, q); q = fma(xa.z, ca.z, q); q = fma(xa.w, ca.w, q);
+            q = fma(xc.x, cb.x, q); q = fma(xc.y, cb.y, q); q = fma(xc.z, cb.z, q); q = fma(xc.w, cb.w, q);
             float s = 0; s += xa.x; s += xa.y; s += xa.z; s += xa.w; s += xc.x; s += xc.y; s += xc.z; s += xc.w;
             const uint c0 = ((n >> 5u) * uint(K / 64) + (lane >> 3u)) * 64u + (n & 31u);
             acc[i] = 0.0f + fma(float(pairs[c0]), q, s * float(pairs[c0 + 32u]));
