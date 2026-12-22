@@ -2608,8 +2608,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 let reqRun = max(1, postRun - 1)
                 if let raw = copy.unambiguousOpeningPreCarry(
                     minLength: minLen, lookahead: width,
-                    margin: Self.wideSeamMargin, requiredRun: reqRun,
-                    prefixRun: Self.prefixRun(width, usable: usablePost, beforeCarry: true)),
+                    margin: Self.wideSeamMargin, requiredRun: reqRun),
                     let seam = copy.seamSource(
                         depth: max(width, Self.wideSeamReach), margin: Self.wideSeamMargin),
                     seam.prefix(width).elementsEqual(raw)
@@ -3010,25 +3009,13 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     }
 
     public func canTryWideCopy(requestState: any CBv2MTPRequestState, width: Int) -> Bool {
-        // The planner filters widths before it records the carry. A prefix
-        // that reaches the evidence threshold on that token must survive
-        // this filter. wideCopySpan checks the actual carry and source again.
-        wideCopyAdmission(requestState: requestState, width: width, prospective: true) != nil
+        wideCopyAdmission(requestState: requestState, width: width) != nil
     }
 
     /// nil: no wide round. false: the held-window rule admits it. true: only
     /// the seam rule (`wideSeam`) does.
-    // For an exact start-of-document repeat with at least two blocks
-    // remaining, allow three quarters of a block of evidence. This changes
-    // draft length only. The target still verifies every proposed token.
-    private static let prefixOpening = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_PREFIX_OPENING")
-    private static func prefixRun(_ width: Int, usable: Int, beforeCarry: Bool) -> Int? {
-        guard prefixOpening, usable >= 2 * width else { return nil }
-        return max(Qwen4ExpMTPContextCopy.maximumMatch, width - width / 4) - (beforeCarry ? 1 : 0)
-    }
-
     private func wideCopyAdmission(
-        requestState: any CBv2MTPRequestState, width: Int, prospective: Bool = false
+        requestState: any CBv2MTPRequestState, width: Int
     ) -> Bool? {
         guard CBv2CopiedWide.widths.contains(width),
             !Self.forceDoubleForward,
@@ -3039,7 +3026,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         if Self.seamForbids(copy, width: width) { return nil }
         // When just one block fits before the repeat, require at least
         // half that remaining span in exact consecutive history. A longer
-        // source normally needs one block unless it covers the prefix. Measure on the
+        // source still needs one whole block of evidence. Measure on the
         // committed host view, then check again with the actual carry.
         func openingRun(_ remaining: Int) -> Int {
             guard remaining >= Self.wideSeamMargin else { return width }
@@ -3054,9 +3041,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             let remaining = copy.seamRemaining(),
             let raw = copy.unambiguousOpening(
                 minLength: Qwen4ExpMTPContextCopy.maximumMatch, lookahead: width - 1,
-                margin: Self.wideSeamMargin, requiredRun: openingRun(remaining),
-                prefixRun: Self.prefixRun(width, usable: remaining - Self.wideSeamMargin, beforeCarry: prospective),
-                prospective: prospective),
+                margin: Self.wideSeamMargin, requiredRun: openingRun(remaining)),
             let seam = copy.seamSource(
                 depth: max(width - 1, Self.wideSeamReach), margin: Self.wideSeamMargin),
             seam.prefix(width - 1).elementsEqual(raw)

@@ -67,8 +67,7 @@ return out.count == 3 ? out : nil
 /// Reuses this `197 MB` bank (`0` extra weight bytes) for `W=1..4` and `Wide32`.
 func withExtra(
 widths: [Int], wide32 hasW32: Bool, limit: Int, sources: [MLXArray],
-probes8: [MLXArray], full: @escaping (MLXArray) -> MLXArray,
-incumbent: ((Int, MLXArray) -> [MLXArray])? = nil
+probes8: [MLXArray], full: @escaping (MLXArray) -> MLXArray
 ) -> Qwen4ExpSplitHead {
 guard Self.mode != "pair8", Self.enabled, !probes8.isEmpty else { return self }
 var copy = self
@@ -105,7 +104,7 @@ refine: (wide == 1 ? Self.refineWideKernel : Self.refineGenKernel).prepare(
 template: shape + [("WORKERS", Self.workers)],
 grid: (Self.workers * 32, 1, 1), threadGroup: (32, 1, 1),
 outputShapes: [[5 * tc + 1]], outputDTypes: [.uint32], initValue: 0),
-merge: (Self.mergeFix ? Self.mergeRowsKernel : Self.mergeGenKernel).prepare(
+merge: Self.mergeGenKernel.prepare(
 template: [("TC", tc)], grid: (tc, 1, 1), threadGroup: (tc, 1, 1),
 outputShapes: [[tc], [tc]], outputDTypes: [.int32, .int32]))
 }
@@ -134,37 +133,8 @@ if !checks.allSatisfy({ $0.item(Bool.self) }) { return false }
 }
 return groups > 0
 }) ?? false
-var install = ok
-var note = ok ? "ON" : "MISMATCH"
-// With the fix an exact extra also has to beat the plane head on the same rows.
-if ok, Self.mergeFix {
-let none = MLXArray([Int32](repeating: -1, count: tc))
-let xs = (0 ..< min(3, groups)).map { i in
-tc == 32
-? concatenated(probes8[(i * 4) ..< (i * 4 + 4)], axis: 1)
-: contiguous(probes8[i][0..., 0 ..< tc, 0...])
-}
-var failed = false
-let won = (try? withError { error -> Bool in
-guard let incumbent, !xs.isEmpty else { return false }
-eval(xs + [none])
-let pick = try Qwen4ExpKernelChoice.preferAlternative(
-"split head extra rows=\(tc) vs plane head", outputs: 2, trials: 22, cutoff: 0.985
-) { alt, i in
-let x = xs[i % xs.count]
-let y = alt ? Array(self.runExtra(ex, x, sources, seedTokens: none).prefix(2)) : Array(incumbent(tc, x).prefix(2))
-if y.count != 2 { failed = true }
-return y
-}
-try error.check()
-return pick
-}) ?? false
-install = won && !failed
-note = install ? "exact, raced, ON" : (incumbent == nil ? "exact, no incumbent, off"
-: (failed ? "exact, race sample failed, off" : "exact, slower, off"))
-}
-logs.append("w\(tc)=\(note)")
-if install { if tc == 32 { copy.wide32 = ex } else { copy.small[tc] = ex } }
+logs.append("w\(tc)=\(ok ? "ON" : "MISMATCH")")
+if ok { if tc == 32 { copy.wide32 = ex } else { copy.small[tc] = ex } }
 }
 FileHandle.standardError.write(
 Data("[qwen4-split-head-ext] shared 197MB bank [\(logs.joined(separator: " "))]\n".utf8))
@@ -188,12 +158,6 @@ let out = merge([state])
 return out.count == 4 ? out + [state] : []
 }
 // MARK: - Load
-/// `DARKBLOOM_QWEN4_SPLIT_HEAD_MERGE_FIX=1` (opt-in): the extra plans' merge writes every row
-/// (one thread a row; the stock merge launch is a single threadgroup indexed by threadgroup,
-/// so only row 0 was written and every multi-row extra failed its check), and each extra
-/// width that is then exact serves only after it wins a load race against the plane head.
-static let mergeFix = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SPLIT_HEAD_MERGE_FIX"]?
-.trimmingCharacters(in: .whitespacesAndNewlines) == "1"
 private static let mode: String =
 (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PLANE_HEAD_SPLIT"] ?? "")
 .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -533,10 +497,7 @@ source: listGenSource.replacingOccurrences(of: "open_mask[row] = open;", with: "
 ensureRowContiguous: true, atomicOutputs: true)
 private static let listWideKernel = MLXFast.metalKernel(
 name: "qwen4_split_head_list_wide", inputNames: ["limits", "seeds"], outputNames: ["list", "open_mask"],
-source: listGenSource.replacingOccurrences(
-    of: "open_mask[row] = open;",
-    with: "atomic_store_explicit(&open_mask[row], open, memory_order_relaxed);"),
-ensureRowContiguous: true, atomicOutputs: true)
+source: listGenSource, ensureRowContiguous: true, atomicOutputs: true)
 private static let refineGenSource = """
 const uint lane = thread_index_in_simdgroup, total = list[0];
 constexpr int B4 = K4 / 256, B2 = K2 / 256;
@@ -596,20 +557,6 @@ private static let mergeGenKernel = MLXFast.metalKernel(
 name: "qwen4_split_head_merge_gen", inputNames: ["state"], outputNames: ["tokens", "flags"],
 source: """
 const uint t = threadgroup_position_in_grid.x;
-uint best = 0u, bp = 0u;
-for (uint p = 0; p < 4u; ++p) {
-const uint c = state[t * 4u + p];
-if (c != 0u && (best == 0u || (c >> 16) > (best >> 16))) { best = c; bp = p; }
-}
-tokens[t] = best == 0u ? 0 : int(bp * 65536u + (65535u - (best & 65535u)));
-flags[t] = state[uint(TC) * 4u + t] != 0u ? 1 : 0;
-""",
-ensureRowContiguous: true)
-/// `mergeGenKernel` with one thread a row: `grid: (tc, 1, 1)`, `threadGroup: (tc, 1, 1)`.
-private static let mergeRowsKernel = MLXFast.metalKernel(
-name: "qwen4_split_head_merge_rows", inputNames: ["state"], outputNames: ["tokens", "flags"],
-source: """
-const uint t = thread_position_in_grid.x;
 uint best = 0u, bp = 0u;
 for (uint p = 0; p < 4u; ++p) {
 const uint c = state[t * 4u + p];

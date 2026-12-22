@@ -6,7 +6,6 @@
 // The key lanes, recurrence order and precision boundaries are unchanged.
 
 import Foundation
-import MLX
 import MLXLMCommon
 
 enum Qwen4ExpGDNPackedWindow {
@@ -54,20 +53,6 @@ enum Qwen4ExpGDNPackedWindow {
     static func canCarry(steps: Int, previous: Int) -> Bool {
         carryEnabled && (2 ... 4).contains(steps) && previous > 0
             && previous <= Qwen4ExpGDNDeferred.maxFusedReplayKeep - (steps - 1)
-    }
-
-    /// `DARKBLOOM_QWEN4_GDN_NARROW_FIXED_KEEP1=1` (default off): a packed prefix carry whose
-    /// previous keep is 1 runs a twin of the stock carry kernel with `PREV_KEEP` spelled as the
-    /// literal 1. The keep is the committed accepted count the host already holds, so the
-    /// choice reads nothing from the GPU. Same inputs (the keep scalar stays bound), outputs,
-    /// grid and buffers: no new memory. It serves only after its load-time comparison with the
-    /// stock carry step passed and none failed (`Qwen4ExpGDNDeferred.keepOneMatches`).
-    static let keepOneEnabled =
-        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_NARROW_FIXED_KEEP1"] == "1"
-
-    /// The carry text with the bound keep read as the literal 1; nil when it never reads it.
-    static func keepOne(_ source: String) -> String? {
-        source.contains("PREV_KEEP") ? source.replacingOccurrences(of: "PREV_KEEP", with: "1") : nil
     }
 
     static let header = Qwen4ExpGDNFusedStep.header + "\n"
@@ -348,54 +333,4 @@ enum Qwen4ExpGDNPackedWindow {
         }
         """
     }
-
-    /// `DARKBLOOM_QWEN4_GDN_FIXED_LAYOUT=1`: the packed step reads the decode window's
-    /// fixed layout from constants instead of stride buffers. Taken only where the caller
-    /// builds q/k/v, a and b as row views of the fused [1, S, 12352] input projection, so
-    /// every replaced stride equals the constant it becomes. z keeps its stride buffer.
-    static let fixedLayoutEnabled = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_FIXED_LAYOUT"] == "1"
-
-    private static let fixedLock = NSLock()
-    nonisolated(unsafe) private static var fixedPassed = false
-    nonisolated(unsafe) private static var fixedFailed = false
-
-    /// Serves only after at least one load-time comparison against the stock packed step
-    /// passed and none failed (`Qwen4ExpGDNDeferred.preferPacked`). That comparison also
-    /// builds every fixed pipeline before the first timed step.
-    static var fixedLayoutActive: Bool {
-        fixedLayoutEnabled && fixedLock.withLock { fixedPassed && !fixedFailed }
-    }
-
-    static func noteFixedCheck(_ same: Bool) {
-        fixedLock.withLock { if same { fixedPassed = true } else { fixedFailed = true } }
-        if !same { FileHandle.standardError.write(Data("[qwen4-gdn-fixed-layout] MISMATCH, off\n".utf8)) }
-    }
-
-    /// The shapes the constants assume (C = 8192, HV = 32, value width 128, conv [C, 4, 1]).
-    static func fixedShapes(
-        qkv: MLXArray, z: MLXArray, a: MLXArray, b: MLXArray, convState: MLXArray,
-        convWeight: MLXArray, aLog: MLXArray, dtBias: MLXArray, normWeight: MLXArray
-    ) -> Bool {
-        qkv.dim(2) == 8192 && z.ndim == 4 && z.dim(2) == 32 && z.dim(3) == 128
-            && a.dim(2) == 32 && b.dim(2) == 32 && convState.shape == [1, 3, 8192]
-            && convWeight.shape == [8192, 4, 1] && aLog.size == 32 && dtBias.size == 32
-            && normWeight.size == 128
-    }
-
-    /// (input, stride index, value) for C = 8192, HV = 32, value width 128: the fused row is
-    /// 8192 + 4096 + 32 + 32 = 12352 wide; the conv state rows are C wide; the conv weight is
-    /// [C, 4, 1]; the norm weight, A log and dt bias are vectors.
-    private static let fixedLayoutStrides: [(String, Int, Int)] = [
-        ("qkv", 1, 12352), ("qkv", 2, 1), ("ga", 1, 12352), ("ga", 2, 1),
-        ("gb", 1, 12352), ("gb", 2, 1), ("st", 1, 8192), ("st", 2, 1),
-        ("cw", 0, 4), ("cw", 1, 1), ("nw", 0, 1), ("alog", 0, 1), ("dtb", 0, 1),
-    ]
-
-    /// The packed source with those strides as literals. Every other expression is unchanged.
-    static func fixedLayout(_ source: String) -> String {
-        fixedLayoutStrides.reduce(source) {
-            $0.replacingOccurrences(of: "\($1.0)_strides[\($1.1)]", with: "\($1.2)")
-        }
-    }
-
 }

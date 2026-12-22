@@ -959,6 +959,7 @@ extension Qwen4ExpPairExperts {
             guard r.count == 2 else { return nil }
             var shIn = [x]
             for q in [banks.gate, banks.up, banks.gateLogit] { shIn += [q.weight, q.scales, q.biases] }
+            if Qwen4ExpWideGroupFront.besideFront { shIn.append(r[0]) }
             let sh = sharedFour(shIn)
             guard sh.count == 2 else { return nil }
             var rIn = [x, routed.weight, routed.scales, routed.biases, r[0]]
@@ -1217,7 +1218,7 @@ extension Qwen4ExpPairExperts {
                             if let route = sr, let sh4 = ssh4 {
                                 let r = route([a[13]])
                                 guard r.count == 2 else { return [] }
-                                let sh = sh4(Array(a[0 ..< 10]))
+                                let sh = sh4(Array(a[0 ..< 10]) + (Qwen4ExpWideGroupFront.besideFront ? [r[0]] : []))
                                 guard sh.count == 2 else { return [] }
                                 var rIn = [a[0], a[10], a[11], a[12], r[0]]
                                 if let sums = ss {
@@ -1313,16 +1314,7 @@ extension Qwen4ExpPairExperts {
     private static func warmWideTraces(_ layers: [Qwen4ExpDecoderLayer], windows n: Int) throws -> Bool {
         for (i, l) in layers.enumerated() {
             let x = MLXRandom.normal([1, 4 * n, 2048], key: MLXRandom.key(UInt64(0x5757_0000 + 64 * n + i))).asType(.bfloat16)
-            var first = l.wideExperts.run(l.mlp, x)
-            if first == nil, l.wideExperts.traced(windows: n) {
-                // A trace that declined while it was built replays that decline on every
-                // round: rebuild it once here, at load, instead of serving unfused silently.
-                l.wideExperts.reset(windows: n)
-                first = l.wideExperts.run(l.mlp, x)
-                FileHandle.standardError.write(Data(
-                    "[qwen4-wide-moe] W=\(4 * n) layer \(i): empty trace rebuilt, \(first == nil ? "still empty" : "serving")\n".utf8))
-            }
-            guard let out = first else { return false }
+            guard let out = l.wideExperts.run(l.mlp, x) else { return false }
             try checkedEval(out)
         }
         return true

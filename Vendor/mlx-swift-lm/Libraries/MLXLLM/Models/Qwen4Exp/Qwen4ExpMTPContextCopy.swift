@@ -239,7 +239,7 @@ final class Qwen4ExpMTPContextCopy {
     /// A fallback only for the first opening. Do not extend past the
     /// beginning of the repeat. Disagreeing raw matches are ambiguous.
     func unambiguousOpening(
-        minLength: Int, lookahead: Int, margin: Int, requiredRun: Int = 0, prefixRun: Int? = nil, prospective: Bool = false
+        minLength: Int, lookahead: Int, margin: Int, requiredRun: Int = 0
     ) -> ArraySlice<Int32>? {
         let tail = tokens.count - 1
         guard quiet == 0, minLength >= Self.enterMatch, tail >= minLength, lookahead > 0,
@@ -255,20 +255,8 @@ final class Qwen4ExpMTPContextCopy {
             var length = 3
             while end >= length && tokens[end - length] == tokens[tail - length] { length += 1 }
             guard length >= minLength else { continue }
-            // Only shorten the evidence requirement for a verbatim match to
-            // the entire prefix (allow for a single beginning-of-sequence token).
-            // Every alternative must independently meet its requirement.
-            let atStart = end + 1 - length <= 1
-            let need = atStart ? min(requiredRun, prefixRun ?? requiredRun) : requiredRun
-            guard length >= need, (tail - end) - length - 2 >= lookahead + margin else {
+            guard length >= requiredRun, (tail - end) - length - 2 >= lookahead + margin else {
                 return nil
-            }
-            if !prospective, length < requiredRun {
-                guard let prior = unambiguousOpeningPreCarry(
-                    minLength: max(Self.enterMatch, minLength - 1), lookahead: lookahead + 1,
-                    margin: margin, requiredRun: max(1, requiredRun - 1),
-                    prefixRun: max(1, need - 1), withoutLast: true),
-                    prior.startIndex == end else { return nil }
             }
             let next = tokens[(end + 1)...(end + lookahead)]
             if let selected, !selected.elementsEqual(next) { return nil }
@@ -356,9 +344,9 @@ final class Qwen4ExpMTPContextCopy {
     /// 6-gram starting at `selected.startIndex + 1` (`end + 2`), so any prompt
     /// whose post-carry `unambiguousOpening` succeeds is guaranteed to pass.
     func unambiguousOpeningPreCarry(
-        minLength: Int, lookahead: Int, margin: Int, requiredRun: Int = 0, prefixRun: Int? = nil, withoutLast: Bool = false
+        minLength: Int, lookahead: Int, margin: Int, requiredRun: Int = 0
     ) -> ArraySlice<Int32>? {
-        let tail = tokens.count - (withoutLast ? 2 : 1)
+        let tail = tokens.count - 1
         guard quiet == 0, minLength >= Self.enterMatch, tail >= minLength, lookahead > 0,
             margin >= 0, let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])]
         else { return nil }
@@ -372,12 +360,7 @@ final class Qwen4ExpMTPContextCopy {
             var length = 3
             while end >= length && tokens[end - length] == tokens[tail - length] { length += 1 }
             guard length >= minLength else { continue }
-            // Only shorten the evidence requirement for a verbatim match to
-            // the entire prefix (allow for a single beginning-of-sequence token).
-            // Every alternative must independently meet its requirement.
-            let atStart = end + 1 - length <= 1
-            let need = atStart ? min(requiredRun, prefixRun ?? requiredRun) : requiredRun
-            guard length >= need, (tail - end) - length - 2 >= lookahead + margin else {
+            guard length >= requiredRun, (tail - end) - length - 2 >= lookahead + margin else {
                 return nil
             }
             let next = tokens[(end + 1)...(end + lookahead)]
@@ -392,7 +375,7 @@ final class Qwen4ExpMTPContextCopy {
             var occurrences = 0
             for raw in matches {
                 let end = Int(raw)
-                guard end + 3 <= tail else { continue }
+                guard end + 3 < tokens.count else { continue }
                 if tokens[end + 1] == tokens[start + 3],
                     tokens[end + 2] == tokens[start + 4], tokens[end + 3] == tokens[start + 5]
                 {

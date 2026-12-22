@@ -660,22 +660,11 @@ if let pair8, !CBv2CopiedWide.widths.isEmpty {
 made.wide = Self.prepareWide(pair8, sources: sources, limit: limit)
 }
 if let s = made.split {
-// With the merge fix the extras are raced against these same routes (W2-4 and W32).
-let fix = Qwen4ExpSplitHead.mergeFix
-let smallWidths = fix ? made.routes.keys.filter { (2 ... 4).contains($0) }.sorted() : []
-let extraWidths = smallWidths + (CBv2CopiedWide.widths.contains(32) ? [32] : [])
-let routes = made.routes, planes = made.planes, wide32 = made.wide[32]
-let incumbent: ((Int, MLXArray) -> [MLXArray])? = fix ? { tc, x in
-if tc == 32 {
-guard let w = wide32, let screen = w.screen(x, launch: w.runScan) else { return [] }
-return w.run(screen, sources, seedTokens: nil)
-}
-return routes[tc]?.run(x, planes, sources, seedTokens: nil) ?? []
-} : nil
+let extraWidths = CBv2CopiedWide.widths.contains(32) ? [32] : []
 made.split = s.withExtra(
 widths: extraWidths, wide32: made.wide[32] != nil, limit: limit,
 sources: sources, probes8: Self.probes(rows: 8, limit: limit, sources: sources),
-full: full, incumbent: incumbent)
+full: full)
 }
 if Self.wideExtEnabled, made.wide.keys.contains(where: { $0 > 32 }) {
 made.wide = Self.raceWideDirect(made, probes8: Self.probes(rows: 8, limit: limit, sources: sources))

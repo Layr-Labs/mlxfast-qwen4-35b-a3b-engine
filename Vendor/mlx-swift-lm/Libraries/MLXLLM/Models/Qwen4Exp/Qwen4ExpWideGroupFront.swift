@@ -53,12 +53,6 @@ enum Qwen4ExpWideGroupFront {
 
     /// `DARKBLOOM_QWEN4_WIDE_SHARED_SUM8=0`: disable piggybacked `sums8` + multi-SG shared front.
     static let sharedSum8Enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_SHARED_SUM8")
-    /// Four packed rows at 104 rows: the vector pass below uses 192 jobs per strip in bands of
-    /// 64 instead of E's 128 / 128 (other widths and forms keep E). Opt-in
-    /// (`DARKBLOOM_QWEN4_GF_ROWTILES_W104=1`): both widths serve E (SG32 / J128 / B128 / run 1)
-    /// unless this is set.
-    static let rowTilesW104Schedule = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GF_ROWTILES_W104"]?
-        .trimmingCharacters(in: .whitespacesAndNewlines) == "1"
     /// Fractional gate/up codes on the packed rows. Off by default: with the vector pass the
     /// plain packed rows are faster. `DARKBLOOM_QWEN4_GF_ROWTILES_FRACTION=1` races it again.
     static let rowTilesFraction = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GF_ROWTILES_FRACTION"]?
@@ -670,21 +664,11 @@ enum Qwen4ExpWideGroupFront {
                 guard shared.count == 2 else { return nil }
             }
         }
-        // Issue the range test with the initial row work. The packets still
-        // depend on its answer when they need the unrounded input.
-        let outside: [MLXArray]
-        if let check = l.rangeCheck {
-            let r = check([x])
-            guard r.count == 1 else { return nil }
-            outside = r
-        } else {
-            outside = []
-        }
         let p: [MLXArray]
         var own = packets
         var tiles = [MLXArray]()
         if let accel = l.accel, let table, let routed {
-            guard let t = accel.tiles(x, after: [scaled[0]] + ready.prefix(1) + outside, w: w_r, routed, table)
+            guard let t = accel.tiles(x, after: [scaled[0]] + ready.prefix(1), w: w_r, routed, table)
             else { return nil }
             (tiles, own) = (t.done, t.left)
         } else if !ready.isEmpty, place != .router {
@@ -693,8 +677,10 @@ enum Qwen4ExpWideGroupFront {
         if let paired = l.paired, let table = l.boundCoefficients ?? paired.bank.lookup(s_r, b_r) {
             if let rows = l.packedRows, let w = l.boundRows ?? rows.bank.lookup(w_r) {
                 var inputs = [scaled[0], scaled[1], w, table, b_r, own[0], own[1], own[2]]
-                if let out = outside.first {
-                    inputs += [x, out]
+                if let check = l.rangeCheck {
+                    let outside = check([x])
+                    guard outside.count == 1 else { return nil }
+                    inputs += [x, outside[0]]
                 }
                 p = rows.projection(inputs)
             } else {
@@ -1020,13 +1006,10 @@ enum Qwen4ExpWideGroupFront {
             let rowsForm = incumbent.packedRows != nil
             let fractionForm = rowsForm && incumbent.rangeCheck != nil
             var trial = incumbent
-            // Same (packet, tile) visits and per-output order; only the job band schedule moves.
-            let shape = rowsForm && rows == 104 && rowTilesW104Schedule
-                ? (sg: 32, jobs: 192, band: 64) : (sg: 32, jobs: 128, band: 128)
             if let e = launches(
                 rows: rows, shared: shared, packetBand: incumbent.packetBand, coefficients: pair.bank,
                 vectorPairs: true, tiledRows: rowsForm, fraction: fractionForm,
-                vectorShape: shape)?.paired
+                vectorShape: (sg: 32, jobs: 128, band: 128))?.paired
             {
                 if let packed = incumbent.packedRows { trial.packedRows = (e.projection, packed.bank) }
                 else { trial.paired = e }
@@ -1290,9 +1273,14 @@ enum Qwen4ExpWideGroupFront {
         }
         """
 
+    /// `DARKBLOOM_QWEN4_SHARED_FOUR_BESIDE_FRONT=0`: the standalone tiles run beside the route, and the routed front waits for them.
+    static let besideFront = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SHARED_FOUR_BESIDE_FRONT")
+
+    /// The shared expert's tiles for a front of routed experts only. They take the route's ids as a last input and do not read them:
+    /// MLX then sets its barrier before these tiles, and they run beside the routed front.
     static func standaloneSharedFourLaunch(rows: Int) -> Launch? {
         guard sharedFourEnabled, let base = Qwen4ExpExpertFront.wideGroupedHeader() else { return nil }
-        return sharedFourLaunch(rows: rows, header: base + "\n" + Qwen4ExpLaneSums.header)
+        return sharedFourLaunch(rows: rows, header: base + "\n" + Qwen4ExpLaneSums.header, after: besideFront)
     }
 
     // A SIMD group still scores four tokens against four gate/up pairs.
@@ -1331,12 +1319,12 @@ enum Qwen4ExpWideGroupFront {
             outputShapes: [[1, rows, 512], [1, rows, 1]], outputDTypes: [.bfloat16, .bfloat16])
     }
 
-    private static func sharedFourLaunch(rows: Int, header: String) -> Launch? {
+    private static func sharedFourLaunch(rows: Int, header: String, after: Bool = false) -> Launch? {
         guard sharedFourEnabled, rows % 4 == 0 else { return nil }
         let logitPacks = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
         let kernel = MLXFast.metalKernel(
-            name: "qwen4_wide_group_front_shared4",
-            inputNames: ["x", "w_g", "s_g", "b_g", "w_u", "s_u", "b_u", "w_l", "s_l", "b_l"],
+            name: "qwen4_wide_group_front_shared4" + (after ? "_after" : ""),
+            inputNames: ["x", "w_g", "s_g", "b_g", "w_u", "s_u", "b_u", "w_l", "s_l", "b_l"] + (after ? ["ids"] : []),
             outputNames: ["y", "yl"],
             source: """
                 const uint tile = threadgroup_position_in_grid.z;

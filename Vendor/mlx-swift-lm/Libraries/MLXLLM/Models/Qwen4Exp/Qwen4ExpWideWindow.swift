@@ -774,9 +774,16 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
                 #if defined(HC_DOWN_FRAGMENTS)
                     // Keep the four injection rows on their original four-column path.
                     // The remaining groups consume normalized input without transposing it.
-                    constexpr uint injectGroups = (W+31)/32;
+                    constexpr uint injectGroups = SPLIT_INJECT ? W/2 : (W+31)/32;
                     const uint group = threadgroup_position_in_grid.y;
                     if (group < injectGroups) {
+                        if (SPLIT_INJECT) {
+                            // Each SIMD group finishes one projection for one token.
+                            const uint task = group * 8u + sid;
+                            hc_lane_project<T,4,256,1,1>(x, inject_w, inject_s, inject_b,
+                                combined, act, sums, act_sums, task % 4u, task / 4u, lane);
+                            return;
+                        }
                         const uint t = (group*8u + sid)*4u;
                         if (t < W) {
                             hc_lane_project<T,4,256,4,4>(x, inject_w, inject_s, inject_b,
@@ -2137,7 +2144,7 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
         var parts = Set<Int>()
         for w in Qwen4ExpAccelQ8.partWidths where Qwen4ExpAccelQ8.queryPartsEnabled && besideProduct {
             guard let split = kept[w], split.fragment != nil else { continue }
-            let same = (try? withError { fault -> Bool in
+            func alikeOnAll() -> Bool { (try? withError { fault -> Bool in
                 let xs = Qwen4ExpAccelQ8.probes(w: w, k: 2048)
                 try checkedEval(xs)
                 for a in all {
@@ -2158,9 +2165,23 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
                     }
                 }
                 return true
-            }) ?? false
+            }) ?? false }
+            let same = alikeOnAll()
             if same { parts.insert(w) }
             say("W=\(w) query and gate apart: \(same ? "bit-exact on \(all.count) layers, used" : "MISMATCH, off")")
+            guard same else { continue }
+            let xs = Qwen4ExpAccelQ8.probes(w: w, k: 2048)
+            var last: MLXArray?
+            Qwen4ExpAccelQ8.chooseQueryTile(w, outputs: 4 * 5, check: alikeOnAll) { t in
+                if t == 0 { last = nil }
+                return (0 ..< 4).flatMap { j -> [MLXArray] in
+                    let x = xs[j % 2]
+                    guard let y = split.applyParts(all[(4 * t + j) % all.count], last.map { x + $0 } ?? x)?.arrays else { return [] }
+                    // After every result: each of them comes from a launch that may finish last.
+                    last = y.dropFirst().reduce(Qwen4ExpAccelQ8.link(after: y[0])) { $0 + Qwen4ExpAccelQ8.link(after: $1) }
+                    return y
+                }
+            }
         }
         stateLock.withLock { splitQSA = kept; splitParts = parts }
     }
