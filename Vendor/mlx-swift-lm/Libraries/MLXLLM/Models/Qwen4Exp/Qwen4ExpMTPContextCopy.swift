@@ -177,6 +177,8 @@ final class Qwen4ExpMTPContextCopy {
     static let localResume = !off("DARKBLOOM_QWEN4_MTP_LOCAL_RESUME")
     private var lastConfirmedResumeStart = Int.min / 2
 
+    static let repeatEditExt = !off("DARKBLOOM_QWEN4_MTP_REPEAT_EDIT_EXT")
+
     /// Infer a repeated deletion only from the prefix already committed
     /// in this request. Two separated omissions of the very same sequence
     /// must be bracketed by verbatim matches. No token is committed here.
@@ -202,8 +204,9 @@ final class Qwen4ExpMTPContextCopy {
             if q == span.end || q >= tail || q + 1 < Self.maximumMatch { continue }
             if tokens[(q + 1 - Self.maximumMatch)...q].elementsEqual(tokens[(tail + 1 - Self.maximumMatch)...tail]) { return nil }
         }
+        let minD = Self.repeatEditExt ? 1 : 2
         var distance = 0
-        for d in 2 ... min(16, source - side) {
+        for d in minD ... min(16, source - side) {
             guard tokens[(source - d - side)..<(source - d)].elementsEqual(tokens[(destination - side)..<destination]) else { continue }
             if distance != 0 { return nil }
             distance = d
@@ -234,19 +237,111 @@ final class Qwen4ExpMTPContextCopy {
         var cursor = start
         var out = [Int]()
         out.reserveCapacity(depth)
-        var skipped = false
+        var skipped = 0
+        var lastEditOut = -side
         while out.count < depth {
             guard cursor < limit else { return nil }
             if cursor <= limit - distance, begins(cursor) {
-                guard !skipped, out.count >= side, out.count + side <= depth else { return nil }
-                skipped = true
+                if !Self.repeatEditExt {
+                    guard skipped == 0, out.count >= side, out.count + side <= depth else { return nil }
+                } else {
+                    guard out.count >= side, out.count - lastEditOut >= side, out.count + side <= depth else { return nil }
+                }
+                skipped += 1
+                lastEditOut = out.count
                 cursor += distance
             } else {
                 out.append(Int(tokens[cursor]))
                 cursor += 1
             }
         }
-        return skipped ? out : nil
+        return skipped > 0 ? out : nil
+    }
+
+    /// Infer a repeated fixed substitution (`oldMark -> newMark`, lengths 1..12)
+    /// strictly from the prefix already committed in this request: two separated
+    /// identical replacements each bracketed by `side = 8` exact matches, with zero
+    /// intact `oldMark` counterexamples in the intervening runs. Target verifies all drafts.
+    func repeatedSubstitution(depth: Int, margin: Int) -> [Int]? {
+        guard Self.repeatEditExt else { return nil }
+        let tail = tokens.count - 1
+        guard depth > 0, margin >= 0, quiet == 0, tail >= Self.maximumMatch,
+            let span = seam(), span.left >= depth + margin,
+            let hits = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])],
+            hits.count <= Self.candidates
+        else { return nil }
+        var source = span.end + 1, destination = tail + 1
+        let start = source
+        while source > 0 && tokens[source - 1] == tokens[destination - 1] {
+            source -= 1
+            destination -= 1
+        }
+        let run = start - source
+        let side = 8
+        guard run >= Self.maximumMatch, source >= 2 * (side + 2), destination >= 2 * (side + 2) else { return nil }
+        for h in hits {
+            let q = Int(h)
+            if q == span.end || q >= tail || q + 1 < Self.maximumMatch { continue }
+            if tokens[(q + 1 - Self.maximumMatch)...q].elementsEqual(tokens[(tail + 1 - Self.maximumMatch)...tail]) { return nil }
+        }
+        var oldLen = 0, newLen = 0
+        for dOld in 1 ... min(12, source - side) {
+            for dNew in 1 ... min(12, destination - side) {
+                guard tokens[(source - dOld - side)..<(source - dOld)].elementsEqual(tokens[(destination - dNew - side)..<(destination - dNew)]) else { continue }
+                if tokens[(source - dOld)..<source].elementsEqual(tokens[(destination - dNew)..<destination]) { continue }
+                if oldLen != 0 { return nil }
+                oldLen = dOld
+                newLen = dNew
+            }
+        }
+        guard oldLen > 0, newLen > 0 else { return nil }
+        let oldMark = tokens[(source - oldLen)..<source]
+        let newMark = tokens[(destination - newLen)..<destination]
+        for n in 1 ..< oldLen where oldMark.prefix(n).elementsEqual(oldMark.suffix(n)) {
+            if n > 1 { return nil }
+        }
+        func beginsOld(_ i: Int) -> Bool {
+            tokens[i] == oldMark.first && tokens[i..<(i + oldLen)].elementsEqual(oldMark)
+        }
+        func beginsNew(_ i: Int) -> Bool {
+            tokens[i] == newMark.first && tokens[i..<(i + newLen)].elementsEqual(newMark)
+        }
+        var left = source - oldLen, right = destination - newLen
+        while left > 0 && right > 0 && tokens[left - 1] == tokens[right - 1] {
+            left -= 1
+            right -= 1
+        }
+        guard left >= oldLen + side, right >= newLen + side,
+            beginsOld(left - oldLen), beginsNew(right - newLen),
+            tokens[(left - oldLen - side)..<(left - oldLen)].elementsEqual(tokens[(right - newLen - side)..<(right - newLen)])
+        else { return nil }
+        for i in left ..< source - oldLen where beginsOld(i) { return nil }
+        for i in source ..< start where beginsOld(i) { return nil }
+        let limit = min(span.end + 1 + span.left - margin, right - newLen - side - margin)
+        guard limit > start + oldLen else { return nil }
+        var cursor = start
+        var out = [Int]()
+        out.reserveCapacity(depth)
+        var replaced = 0
+        var lastEditOut = -side
+        while out.count < depth {
+            guard cursor < limit else { return nil }
+            if cursor <= limit - oldLen, beginsOld(cursor) {
+                guard out.count >= side, out.count - lastEditOut >= side, out.count + newLen + side <= depth else { return nil }
+                for tok in newMark { out.append(Int(tok)) }
+                replaced += 1
+                lastEditOut = out.count
+                cursor += oldLen
+            } else {
+                out.append(Int(tokens[cursor]))
+                cursor += 1
+            }
+        }
+        return replaced > 0 ? out : nil
+    }
+
+    func repeatedEdit(depth: Int, margin: Int) -> [Int]? {
+        repeatedOmission(depth: depth, margin: margin) ?? repeatedSubstitution(depth: depth, margin: margin)
     }
 
     /// After a long verbatim copy, an edit can skip a short run in

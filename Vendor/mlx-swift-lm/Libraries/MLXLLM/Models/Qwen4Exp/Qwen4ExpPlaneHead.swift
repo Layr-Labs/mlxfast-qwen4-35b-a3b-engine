@@ -4034,6 +4034,8 @@ var candidates = candidateSGs.map { (name: "sg\($0)", screen: makeScreen(sg: $0)
 if i8TilesEnabled {
     if let kernel = i8TilesKernel { candidates.append(("tiles8", makeScreen(sg: 8, tiles: kernel))) }
     if rows != 104, let kernel = i8TilesUnrolledKernel { candidates.append(("tiles8 unrolled", makeScreen(sg: 8, tiles: kernel))) }
+    if rows != 104, let kernel = i8TilesKernel { candidates.append(("tiles4", makeScreen(sg: 4, tiles: kernel))) }
+    if rows != 104, let kernel = i8TilesUnrolledKernel { candidates.append(("tiles4 unrolled", makeScreen(sg: 4, tiles: kernel))) }
 }
 var exactScreens = [(name: String, screen: WideI8)]()
 if !inputs.isEmpty {
@@ -4268,6 +4270,14 @@ MLXFast.metalKernel(
 name: "qwen4_plane_head_scan_wide_i4", inputNames: ["scan_x", "meta", "w_i4", "alpha", "rb", "cn", "sx", "eps"],
 outputNames: ["limits", "part_best"], source: $0, header: headerPair8NAX, ensureRowContiguous: true)
 }
+private static let i4ScanUnrolledKernel: MLXFast.MLXFastKernel? = readFirst(
+    i4ScanSource.replacingOccurrences(of: "for (int b = 0; b < 8; ++b) {", with: "_Pragma(\"clang loop unroll(full)\")\nfor (int b = 0; b < 8; ++b) {"),
+    codes: "w_i4", rowBytes: 1024
+).map {
+MLXFast.metalKernel(
+name: "qwen4_plane_head_scan_wide_i4_unrolled", inputNames: ["scan_x", "meta", "w_i4", "alpha", "rb", "cn", "sx", "eps"],
+outputNames: ["limits", "part_best"], source: $0, header: headerPair8NAX, ensureRowContiguous: true)
+}
 /// The paired rescue, its pairs of positions dealt out over 16 SIMD groups. nil when that text has changed.
 private static let i4RescueKernel: MLXFast.MLXFastKernel? = Qwen4ExpWideWindows.edited(widePairRescueBody, [
 ("  if ((k2_rank++ & (TC == 8 ? 3u : 1u)) != k2_sg) continue;\n", ""),
@@ -4294,7 +4304,7 @@ auto state = states + plane * 41u;
 }
 /// Packs the four-bit head once; it stays only with the widths that serve from it.
 private static func prepareI4(_ wides: [Int: Wide], sources: [MLXArray], probes8: [MLXArray], limit: Int) {
-let widths = [24, 32].filter { wides[$0] != nil }
+let widths = (Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HEAD_INT4_WIDE") ? [24, 32, 104, 128] : [24, 32]).filter { wides[$0] != nil }
 guard i4Enabled, !widths.isEmpty, sources.count == 3, Self.tiles % 16 == 0, (limit + 63) / 64 <= Self.tiles / 16 else { return }
 let tables: [MLXArray]? = (try? withError { error -> [MLXArray]? in
 guard Memory.activeMemory + Self.n * 1024 + (16 << 30)
@@ -4330,45 +4340,74 @@ private static func installI4(
 ) {
 guard let i8TermsKernel, let i4ScanKernel, let i4RescueKernel else { return }
 let label = "plane head wide \(rows) i4"
-let pc = (limit + 63) / 64, limTiles = max(Self.tiles, pc * 16), planes = rows / 8, sg = 2
-let screen = WideI4(
-    rows: rows, tables: tables,
-    terms: i8TermsKernel.prepare(
-        template: [("T", DType.bfloat16)], grid: (256, rows, 1), threadGroup: (256, 1, 1),
-        outputShapes: [[rows, 8, 288], [rows, 2048], [rows, 16], [rows, 8], [rows, 8]],
-        outputDTypes: [.float32, .int8, .float32, .float32, .float32]),
-    scan: i4ScanKernel.prepare(
-        template: [("LIMIT", limit), ("N_ROWS", Self.n), ("WD", rows), ("LT", limTiles), ("PC", pc), ("SG", sg)],
-        grid: (32 * sg, 1, pc), threadGroup: (32 * sg, 1, 1),
-        outputShapes: [[planes, limTiles, 8], [planes, pc, 8]], outputDTypes: [.uint16, .uint32]),
-    seeds: wideSeedsRescueLaunches(rows: rows, limit: limit, pc: pc, limTiles: limTiles, grouped: true).seeds,
-    rescue: i4RescueKernel.prepare(
-        template: [("T", DType.bfloat16), ("TC", 8), ("LIMIT", limit), ("LT", limTiles)],
-        grid: (32, 16 * planes, (limit + 127) / 128), threadGroup: (32, 16, 1),
-        outputShapes: [[planes, 41]], outputDTypes: [.uint32], initValue: 0),
-    merge: wide.merge)
+let pc = (limit + 63) / 64, limTiles = max(Self.tiles, pc * 16), planes = rows / 8
+let termsLaunch = i8TermsKernel.prepare(
+    template: [("T", DType.bfloat16)], grid: (256, rows, 1), threadGroup: (256, 1, 1),
+    outputShapes: [[rows, 8, 288], [rows, 2048], [rows, 16], [rows, 8], [rows, 8]],
+    outputDTypes: [.float32, .int8, .float32, .float32, .float32])
+let seedsLaunch = wideSeedsRescueLaunches(rows: rows, limit: limit, pc: pc, limTiles: limTiles, grouped: true).seeds
+let rescueLaunch = i4RescueKernel.prepare(
+    template: [("T", DType.bfloat16), ("TC", 8), ("LIMIT", limit), ("LT", limTiles)],
+    grid: (32, 16 * planes, (limit + 127) / 128), threadGroup: (32, 16, 1),
+    outputShapes: [[planes, 41]], outputDTypes: [.uint32], initValue: 0)
+func makeI4(sg: Int, unrolled: Bool) -> WideI4? {
+    guard let k = unrolled ? i4ScanUnrolledKernel : i4ScanKernel else { return nil }
+    return WideI4(
+        rows: rows, tables: tables, terms: termsLaunch,
+        scan: k.prepare(
+            template: [("LIMIT", limit), ("N_ROWS", Self.n), ("WD", rows), ("LT", limTiles), ("PC", pc), ("SG", sg)],
+            grid: (32 * sg, 1, pc), threadGroup: (32 * sg, 1, 1),
+            outputShapes: [[planes, limTiles, 8], [planes, pc, 8]], outputDTypes: [.uint16, .uint32]),
+        seeds: seedsLaunch, rescue: rescueLaunch, merge: wide.merge)
+}
+let raceI4 = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HEAD_INT4_RACE")
+let specs: [(sg: Int, unrolled: Bool)] = rows <= 32
+    ? (raceI4 ? [(2, false), (2, true), (4, false), (4, true)] : [(2, false)])
+    : [(4, false), (4, true), (8, false), (8, true)]
 let inputs = i8Windows(probes8, rows: rows), i8 = i8Screen(rows)
 let served = { (x: MLXArray) -> [MLXArray] in
 let out = i8.map { $0.run(x, sources, seedTokens: nil) }
     ?? wide.screen(x, launch: wide.runScan).map { wide.run($0, sources, seedTokens: nil) } ?? []
 return out.count == 3 ? [out[0], out[1]] : []
 }
-let exact = !inputs.isEmpty && ((try? withError { error -> Bool in
-for x in inputs {
-guard let a = wide.screen(x, launch: wide.runScan) else { return false }
-let want = wide.run(a, sources, seedTokens: nil), got = screen.run(x, sources, seedTokens: nil)
-guard want.count == 3, got.count == 2 else { return false }
-try error.check()
-guard try Qwen4ExpWideWindows.bitEqual([want[0], want[1]], got) else { return false }
+var exactI4 = [(tag: String, screen: WideI4)]()
+if !inputs.isEmpty {
+    for spec in specs {
+        guard let cand = makeI4(sg: spec.sg, unrolled: spec.unrolled) else { continue }
+        let ok = (try? withError { error -> Bool in
+            for x in inputs {
+                guard let a = wide.screen(x, launch: wide.runScan) else { return false }
+                let want = wide.run(a, sources, seedTokens: nil), got = cand.run(x, sources, seedTokens: nil)
+                guard want.count == 3, got.count == 2 else { return false }
+                try error.check()
+                guard try Qwen4ExpWideWindows.bitEqual([want[0], want[1]], got) else { return false }
+            }
+            return true
+        }) ?? false
+        if ok { exactI4.append(("sg\(spec.sg)\(spec.unrolled ? "u" : "")", cand)) }
+    }
 }
-return true
-}) ?? false)
-guard exact else { Qwen4ExpWideWindows.report(label, "MISMATCH, off"); return }
+guard var best = exactI4.first else { Qwen4ExpWideWindows.report(label, "MISMATCH, off"); return }
 let timed = i4TimedWindows(rows: rows, sources: sources, limit: limit)
+_ = try? checkedEval(timed)
+for challenger in exactI4.dropFirst() {
+    let beats = (try? withError { error -> Bool in
+        let r = try Qwen4ExpKernelChoice.preferAlternative(
+            "\(label) \(challenger.tag) vs \(best.tag)", outputs: 2, trials: 12, cutoff: 0.99
+        ) { alt, i in
+            let x = timed[i % timed.count]
+            return (alt ? challenger.screen : best.screen).run(x, sources, seedTokens: nil)
+        }
+        try error.check()
+        return r
+    }) ?? false
+    if beats { best = challenger }
+}
+let screen = best.screen
 let faster = (try? withError { error -> Bool in
 try checkedEval(timed)
 let r = try Qwen4ExpKernelChoice.preferAlternative(
-"\(label) vs \(i8 != nil ? "i8" : "fp4")", outputs: 2, trials: 12, cutoff: 0.985
+"\(label) \(best.tag) vs \(i8 != nil ? "i8" : "fp4")", outputs: 2, trials: 12, cutoff: 0.985
 ) { alt, i in
 let x = timed[i % timed.count]
 return alt ? screen.run(x, sources, seedTokens: nil) : served(x)
@@ -4380,6 +4419,6 @@ if faster {
 i8Lock.withLock { i4Screens[rows] = screen }
 i8Drop(rows)
 }
-Qwen4ExpWideWindows.report(label, faster ? "bit-exact, used" : "bit-exact, slower, off")
+Qwen4ExpWideWindows.report("\(label) \(best.tag)", faster ? "bit-exact, used" : "bit-exact, slower, off")
 }
 }

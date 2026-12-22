@@ -99,7 +99,7 @@ enum Qwen4ExpSettledQ8 {
     private static let zProduct = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SETTLED_Z_PRODUCT"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "1"
     /// From `d7ebf452` (obra): other groups of tiles for the product, rows x columns of 16x32 tiles, one SIMD group each. They race at load against
     /// a shape's own `tiles`. `DARKBLOOM_QWEN4_SETTLED_EXTRA_TILES=0`: no.
-    private static let extraTiles: [(rows: Int, side: Int)] = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_EXTRA_TILES") ? [(4, 1), (2, 2)] : []
+    private static let extraTiles: [(rows: Int, side: Int)] = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_EXTRA_TILES") ? [(4, 1), (2, 2), (8, 1), (4, 2), (7, 1)] : []
     /// From `15b2940f` (akki-rock05): the product keeps finished nodes in registers instead of threadgroup memory. Races on the tiles that won
     /// (there: the outputs at 104 rows, the query at 128). `DARKBLOOM_QWEN4_SETTLED_REGISTERS=0`: no.
     /// From `133958f7` (akki-rock05): one SIMD group makes a list from the words of open bits while all copy the row, or, for the outputs at 104 rows,
@@ -634,8 +634,44 @@ enum Qwen4ExpSettledQ8 {
                 try fault.check()
                 return (true, faster)
             }
-            if result?.faster == true { plans[w] = plan }
-            say("W=\(w): " + (result.map { $0.same ? "bit-exact" : "differs" } ?? "a launch failed") + (result?.faster == true ? ", serves in \(plan.tiles)" : ", present kernels stay"))
+            if result?.faster == true {
+                var best = plan
+                if registerTiles, w == 104 || w == 128 {
+                    for cand in (w == 128 ? [(4, 1), (8, 1)] : [(4, 1), (7, 1)]) {
+                        let next = makePlan(shape, w: w, group: cand, registers: true)
+                        let wins = (try? withError { fault -> Bool in
+                            let kinds = probes(w: w, shape).map(\.x)
+                            try checkedEval(kinds)
+                            var eq = [MLXArray]()
+                            for x in kinds {
+                                let a = present(x), b = next.parted(x, own)
+                                guard a.count == 2, b.count == 2 else { return false }
+                                eq += zip(a, b).map(alike)
+                            }
+                            try checkedEval(eq)
+                            try fault.check()
+                            guard eq.allSatisfy({ $0.item(Bool.self) }) else { return false }
+                            let zero = MLXArray(Float(0)).asType(.bfloat16), x0 = kinds[0]
+                            let faster = try Qwen4ExpKernelChoice.preferAlternative("settled embedding \(w) reg\(cand.0)x\(cand.1)", outputs: 8, trials: 12, cutoff: 0.985) { alt, _ in
+                                var out = [MLXArray]()
+                                let use = alt ? next : best
+                                for _ in 0 ..< 4 {
+                                    let x: MLXArray = out.last.map { x0 + $0[0, 0, 0] * zero } ?? x0
+                                    let y = use.parted(x, own)
+                                    guard y.count == 2 else { return [] }
+                                    out += [y[0], depends(input: y[1], dependencies: [y[0]])]
+                                }
+                                return out
+                            }
+                            try fault.check()
+                            return faster
+                        }) ?? false
+                        if wins { best = next }
+                    }
+                }
+                plans[w] = best
+            }
+            say("W=\(w): " + (result.map { $0.same ? "bit-exact" : "differs" } ?? "a launch failed") + (result?.faster == true ? ", serves in \((plans[w] ?? plan).tiles)" : ", present kernels stay"))
         }
         guard !plans.isEmpty else { return }
         lock.withLock { embeddings.append(Embedding(key: key, value: value, ids: ids, own: own, plans: plans, stream: .default)) }
@@ -730,14 +766,18 @@ enum Qwen4ExpSettledQ8 {
                 return wrong == ""
             }
             if differs == "", w != small {
-                for group in extraTiles where shape.n / 32 % group.side == 0 && (group.rows, group.side) != (shape.tiles[w] ?? 2, 1) {
+                let blocks = (w + 15) / 16
+                for group in extraTiles where group.rows <= blocks && shape.n / 32 % group.side == 0 && (group.rows, group.side) != (shape.tiles[w] ?? 2, 1) {
                     if serves(makePlan(shape, w: w, group: group)) { tiles = group }
                 }
                 // Then the winner's tiles with the nodes in registers.
                 if registers, serves(makePlan(shape, w: w, group: tiles, registers: true)) { kept = true }
-                if registerTiles, let rows = shape.name == output.name && w == 104 ? 1 : (shape.name == query.name && w == 128 ? 4 : nil) {
-                    let other = makePlan(shape, w: w, group: (rows, 1), registers: true)
-                    if other.tiles != plan.tiles, serves(other) { (tiles, kept) = ((rows, 1), true) }
+                if registerTiles {
+                    let regCands: [(Int, Int)] = w == 128 ? [(4, 1), (8, 1), (4, 2)] : (w == 104 ? [(1, 1), (4, 1), (7, 1)] : [])
+                    for cand in regCands where shape.n / 32 % cand.1 == 0 {
+                        let other = makePlan(shape, w: w, group: cand, registers: true)
+                        if other.tiles != plan.tiles, serves(other) { (tiles, kept) = (cand, true) }
+                    }
                 }
             }
             let faster = differs == "" ? attempt { try race(plan, layers) } : nil

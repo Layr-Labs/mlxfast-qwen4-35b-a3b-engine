@@ -85,7 +85,8 @@ enum Qwen4ExpSlotSum {
         let tables: Tables
         /// The layer's tables, for a compiled trace.
         var bound: [MLXArray]?
-        fileprivate let prep: Launch, tail: Launch, shared: Launch, sum: Launch
+        let prep: Launch
+        fileprivate let tail: Launch, shared: Launch, sum: Launch
 
         /// `a`: the tail's inputs, form 1 (`Qwen4ExpWideGroupTail.run`). The barriers are those of the present launches: the rows of `xs` beside the
         /// front's last launch, the rows of `xr`, both products beside each other, the sum.
@@ -94,7 +95,7 @@ enum Qwen4ExpSlotSum {
                 a[5].dtype == .uint32, a[5].size == rows * 8, a[8].dtype == .bfloat16, a[8].size == rows * 8, a[9].dtype == .bfloat16,
                 a[9].size == rows, let t = bound ?? tables.lookup(a[1], a[2], a[3]), t.count == 3
             else { return nil }
-            let r = prep([depends(input: a[0].reshaped([1, rows, 512]), dependencies: [a[4]])])
+            let r = routed.sharedRows.isEmpty ? prep([depends(input: a[0].reshaped([1, rows, 512]), dependencies: [a[4]])]) : routed.sharedRows
             guard r.count == 5 else { return nil }
             let xr = depends(input: a[4], dependencies: [r[0]])
             guard let main = accel.inputs(xr, a[6], a[7], scores: a[8], routed), let yp = tail(main).first else { return nil }
@@ -106,8 +107,8 @@ enum Qwen4ExpSlotSum {
     }
 
     /// `places`: how many open values, routed and shared, the four SIMD groups of a threadgroup of the sum can share.
-    static func makePlan(rows w: Int, tables: Tables, accel: Qwen4ExpAccelTail.Plan, places: (Int, Int) = (128, 64)) -> Plan? {
-        guard enabled, widths.contains(w), let tail = Qwen4ExpAccelTail.wordsLaunch(accel), let base = Qwen4ExpExpertTail.wideGroupedHeader(sb20i: false)
+    static func makePlan(rows w: Int, tables: Tables, accel: Qwen4ExpAccelTail.Plan, places: (Int, Int) = (128, 64), sharedTiles: Int = 1, tailMT32: Bool? = nil) -> Plan? {
+        guard enabled, widths.contains(w), let tail = Qwen4ExpAccelTail.wordsLaunch(accel, mt32: tailMT32), let base = Qwen4ExpExpertTail.wideGroupedHeader(sb20i: false)
         else { return nil }
         let (k, n) = (shape.k, shape.n), bound = [("SETS", shape.sets), ("JOIN", shape.join)], blocks = (w + 15) / 16, all = 16 * blocks
         return Plan(
@@ -121,11 +122,11 @@ enum Qwen4ExpSlotSum {
                 outputDTypes: [.bfloat16, .float32, .bfloat16, .float32, .uint8]),
             tail: tail,
             shared: MLXFast.metalKernel(
-                name: "qwen4_slot_sum_shared", inputNames: ["xp", "gx", "lim", "cs", "co", "caps"], outputNames: ["y"], source: sharedSource,
+                name: sharedTiles == 1 ? "qwen4_slot_sum_shared" : "qwen4_slot_sum_shared_t\(sharedTiles)", inputNames: ["xp", "gx", "lim", "cs", "co", "caps"], outputNames: ["y"], source: sharedSource,
                 header: Qwen4ExpSettledQ8.matrixHeader + words + "#define REGISTERS 1\n", ensureRowContiguous: true
             ).prepare(
-                template: [("K", k), ("N", n), ("W", w), ("TILES", 1), ("SIDE", 1)] + bound,
-                grid: (32 * blocks, n / 32, 1), threadGroup: (32, 1, 1), outputShapes: [[w, n]], outputDTypes: [.bfloat16]),
+                template: [("K", k), ("N", n), ("W", w), ("TILES", sharedTiles), ("BLOCKS", blocks), ("SIDE", 1)] + bound,
+                grid: (32 * sharedTiles * ((blocks + sharedTiles - 1) / sharedTiles), n / 32, 1), threadGroup: (32 * sharedTiles, 1, 1), outputShapes: [[w, n]], outputDTypes: [.bfloat16]),
             sum: MLXFast.metalKernel(
                 name: "qwen4_slot_sum_settled", inputNames: ["yp", "gate", "shared", "scores", "ids", "w_r", "sb_r", "xr", "x", "cs", "co"],
                 outputNames: ["y"], source: sumSource, header: base + "\n" + words + form, ensureRowContiguous: true
@@ -166,7 +167,8 @@ enum Qwen4ExpSlotSum {
     /// A tile of 16 rows x 32 outputs a SIMD group; the bound is that of `Qwen4ExpSettledQ8`.
     private static let sharedSource = """
         const uint lane = thread_index_in_simdgroup, own = simdgroup_index_in_threadgroup;
-        const uint mt = threadgroup_position_in_grid.x, nt = threadgroup_position_in_grid.y;
+        const uint mt = threadgroup_position_in_grid.x * uint(TILES) + own, nt = threadgroup_position_in_grid.y;
+        if (mt >= uint(BLOCKS)) return;
 
         """ + Qwen4ExpSettledQ8.productSteps + """
 

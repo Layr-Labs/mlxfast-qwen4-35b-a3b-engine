@@ -53,8 +53,8 @@ enum Qwen4ExpWideGroupFront {
     /// it takes about 20 us less a layer at 104 and at 128 rows. `DARKBLOOM_QWEN4_FRONT_SHARED_FIRST=0`: the last, as before.
     private static let sharedFirstRows: Set<Int> = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FRONT_SHARED_FIRST") ? [104, 128] : []
     static func sharedPlace(rows: Int) -> SharedPlace { sharedPlaceSet ?? (sharedFirstRows.contains(rows) ? .first : .tiles) }
-    /// `DARKBLOOM_QWEN4_WIDE_SHARED_PLACE_ALL=1`: the same in the fronts without tiles.
-    static let sharedPlaceAll = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_SHARED_PLACE_ALL"] == "1"
+	/// `DARKBLOOM_QWEN4_WIDE_SHARED_PLACE_ALL=0` disables early placement in fronts without tiles.
+	static let sharedPlaceAll = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_SHARED_PLACE_ALL"] != "0"
 
     /// `DARKBLOOM_QWEN4_WIDE_SHARED_SUM8=0`: disable piggybacked `sums8` + multi-SG shared front.
     static let sharedSum8Enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_SHARED_SUM8")
@@ -95,7 +95,7 @@ enum Qwen4ExpWideGroupFront {
         /// `packed`: what `packed` made of `x`.
         func apply(_ packed: [MLXArray], _ x: MLXArray, _ a: [MLXArray]) -> [MLXArray]? {
             guard bank.stream == .default, x.dtype == .bfloat16, let weights = bound ?? lookup(Array(a[1 ... 6])) else { return nil }
-            if settled != nil { return start(packed, x, a).flatMap { finish($0, packed, x, a) } }
+            if settled != nil { return start(packed, x, a).flatMap { finish($0, packed, x, a) }.map { Array($0.prefix(2)) } }
             guard weights.count == 4 else { return nil }
             var args = packed
             guard args.count == 2 else { return nil }
@@ -112,7 +112,7 @@ enum Qwen4ExpWideGroupFront {
             return settled.start(packed, x, weights, logit: Array(a[7 ..< 10]))
         }
 
-        /// The second: its open outputs and the activation. Returns what `apply` does.
+        /// The second: its open outputs and the activation. Returns what `apply` does, then what `closeRows` adds.
         func finish(_ started: [MLXArray], _ packed: [MLXArray], _ x: MLXArray, _ a: [MLXArray]) -> [MLXArray]? {
             guard let settled, let weights = bound ?? lookup(Array(a[1 ... 6])) else { return nil }
             return settled.finish(started, packed, x, weights)
@@ -550,7 +550,12 @@ enum Qwen4ExpWideGroupFront {
                 let early = """
                     const uint tile_id = (base >> 10) * 256u + (out_row >> 1);
                     const uint vec_id = tile_id * 32u + (k >> 9) * 8u + (lane >> 2);
-                    const uint4 params = *(const device uint4*)(s_r + 8u * vec_id);
+                    const uint4 meta = *(const device uint4*)(s_r + 8u * vec_id);
+                    #if defined(GF_TURN)
+                    const uint4 params = (lane & 2u) ? meta.zwxy : meta;
+                    #else
+                    const uint4 params = meta;
+                    #endif
                     uint2 pw[4];
                     """
                 let late = """
@@ -577,7 +582,8 @@ enum Qwen4ExpWideGroupFront {
                     + (fraction ? ["raw", "outside"] : []),
                 outputNames: ["yr"], source: packedText,
                 header: (fraction ? "#define GF_FRAC 1\n" : "")
-                    + (tiledRows ? "#define GF_FOUR_ROWS 1\n" : "") + packedHeader,
+					+ (tiledRows ? "#define GF_FOUR_ROWS 1\n" : "")
+					+ (words == 3 && rows == 128 && vectorPairs && !tiledRows ? "#define GF_TURN 1\n" : "") + packedHeader,
                 ensureRowContiguous: true)
             // The compact 24-row loop uses a single band of 64 packets.
             // Later passes advance by 64 until the route list is exhausted.
@@ -720,7 +726,7 @@ enum Qwen4ExpWideGroupFront {
         let p: [MLXArray]
         var own = packets
         var tiles = [MLXArray]()
-        var begun: (values: [MLXArray], read: [MLXArray])?
+        var begun: (values: [MLXArray], read: [MLXArray])?, sharedRows = [MLXArray]()
         if let accel = l.accel, let table, let routed {
             // The product reads what `prep` writes beside the rows, so the barrier before the tiles is before the product too.
             func product(_ rows: MLXArray) -> MLXArray? {
@@ -736,7 +742,8 @@ enum Qwen4ExpWideGroupFront {
                 return output[0]
             }
             guard let t = accel.tiles(
-                x, after: [scaled[0]] + ready.prefix(1) + outside, w: w_r, routed, table, first: place == .first ? product : nil)
+				x, after: [scaled[0]] + ready.prefix(1) + outside, w: w_r, routed, table, exact: [scaled[0], scaled[1], s_r, b_r],
+				first: place == .first ? product : nil)
             else { return nil }
             (tiles, own) = (t.done, t.left)
         } else if !ready.isEmpty, place != .router {
@@ -759,8 +766,9 @@ enum Qwen4ExpWideGroupFront {
         var yr = p[0]
         if let begun, let matrix = l.matrix {
             // The shared product's open outputs, beside the launch that forms the tiles' open values again: behind the packets, before that one.
-            guard let output = matrix.finish(depends(inputs: begun.values, dependencies: [yr]), begun.read, x, a) else { return nil }
-            shared = output
+            guard let output = matrix.finish(depends(inputs: begun.values, dependencies: [yr]), begun.read, x, a), output.count >= 2 else { return nil }
+            shared = Array(output.prefix(2))
+            sharedRows = Array(output.dropFirst(2))
             yr = depends(input: yr, dependencies: [output[0]])
         }
         if shared.isEmpty, place != .finish {
@@ -778,7 +786,15 @@ enum Qwen4ExpWideGroupFront {
             guard shared.count == 2 else { return nil }
             yr = depends(input: yr, dependencies: [shared[0]])
         }
-        if let accel = l.accel, let routed {
+        var tail = tailRouted ?? routed
+        tail?.sharedRows = sharedRows
+        if let accel = l.accel, let routed, let launch = accel.closing?.joined, let place = tail?.place {
+            // The tail's rows pass with it.
+            let out = launch([routed.place, yr] + tiles + [place])
+            guard out.count == 4 else { return nil }
+            yr = out[0]
+            tail?.prepared = Array(out[1...])
+        } else if let accel = l.accel, let routed {
             guard let joined = accel.join(tiles, packed: yr, scaled: Array(scaled[0 ..< 2]), bank: [w_r, s_r, b_r], routed)
             else { return nil }
             yr = joined
@@ -788,7 +804,7 @@ enum Qwen4ExpWideGroupFront {
             guard shared.count == 2 else { return nil }
             yr = depends(input: yr, dependencies: [shared[0]])
         }
-        return ([shared[0], shared[1], yr, ids, scores], tailRouted?.all ?? packets, tailRouted ?? routed)
+        return ([shared[0], shared[1], yr, ids, scores], tailRouted?.all ?? packets, tail)
     }
 
     // MARK: - Load-time selection
@@ -1158,7 +1174,14 @@ enum Qwen4ExpWideGroupFront {
         let made = try? withError { fault -> Launches? in
             if tables == nil { tables = try Qwen4ExpAccelFront.Tables.make(all) }
             try fault.check()
-            guard let tables, let plan = Qwen4ExpAccelFront.makePlan(rows: rows, tables: tables) else {
+			// Use the lower break-even point only for the full window with
+			// independent routing. Retain the common cut for shared routes.
+			let initial = Qwen4ExpAccelFront.frontCut
+			let canLower = rows == 128 && initial.least == 14 && initial.split == 16
+				&& initial != Qwen4ExpAccelFront.tailCut
+				&& Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_FRONT_TILE_LEAST"] == nil
+			let cut = canLower ? Qwen4ExpAccelFront.Cut(least: 12, split: 16) : initial
+			guard let tables, let plan = Qwen4ExpAccelFront.makePlan(rows: rows, tables: tables, cut: cut) else {
                 note = "no table"; return nil
             }
             var candidate = prior
@@ -1197,7 +1220,6 @@ enum Qwen4ExpWideGroupFront {
                 return out
             }
             try fault.check()
-            let cut = Qwen4ExpAccelFront.frontCut
             guard won else {
                 note = "cut \(cut.least)/\(cut.split), bit-exact on \(all.count) layers, slower"
                 return nil
@@ -1313,48 +1335,165 @@ enum Qwen4ExpWideGroupFront {
                 frontInputs(all[(2 * i + 1) * all.count / 16], rows: rows, route: .uneven, seed: 0x4746_6A00 + i, scale: 0.25)
             }
             var best = l, serving = "slower"
+            let tileList = Settled.multiTileEnabled ? [1, 2, 4] : [1]
             for tall in Settled.tileRows[rows] ?? [] {
-                guard let plan = Settled.makePlan(rows, tables, rows: tall) else { note = "no launch"; return nil }
-                var trial = best
-                trial.matrix?.settled = plan
-                guard let next = trial.matrix else { return nil }
-                for (i, bank) in all.enumerated() {
-                    var equal = [MLXArray]()
-                    for kind in kinds {
-                        let a = [kind.x] + bank
-                        guard let want = present.apply(kind.x, a), let got = next.apply(kind.x, a) else { note = "no output"; return nil }
-                        equal += zip(want, got).map(Qwen4ExpSettledQ8.alike)
+                for tiles in tileList {
+                    guard let plan = Settled.makePlan(rows, tables, rows: tall, tiles: tiles) else {
+                        if tiles == 1 { note = "no launch"; return nil }
+                        continue
                     }
-                    try checkedEval(equal)
-                    if let j = equal.firstIndex(where: { !$0.item(Bool.self) }) {
-                        note = "layer \(i) differs on \(kinds[j / 2].name), \(plan.form)"
-                        return nil
+                    var trial = best
+                    trial.matrix?.settled = plan
+                    guard let next = trial.matrix else { return nil }
+                    var exact = true
+                    for (i, bank) in all.enumerated() {
+                        var equal = [MLXArray]()
+                        for kind in kinds {
+                            let a = [kind.x] + bank
+                            guard let want = present.apply(kind.x, a), let got = next.apply(kind.x, a) else {
+                                if tiles == 1 { note = "no output"; return nil }
+                                exact = false; break
+                            }
+                            equal += zip(want, got).map(Qwen4ExpSettledQ8.alike)
+                        }
+                        if !exact { break }
+                        try checkedEval(equal)
+                        if let j = equal.firstIndex(where: { !$0.item(Bool.self) }) {
+                            if tiles == 1 { note = "layer \(i) differs on \(kinds[j / 2].name), \(plan.form)"; return nil }
+                            exact = false; break
+                        }
                     }
+                    if !exact { continue }
+                    try fault.check()
+                    let incumbent = best
+                    var last: MLXArray?, calls = 0
+                    let won = try Qwen4ExpKernelChoice.preferAlternative(
+                        "settled shared gate/up \(plan.form) \(rows)", outputs: 5, timeGraphConstruction: false, trials: 16, cutoff: 0.99
+                    ) { alt, i in
+                        var a = cases[(calls / 6 * 3 + i) % cases.count]
+                        calls += 1
+                        if i > 0, let last {
+                            a[0] = a[0] + last
+                            a[13] = a[13] + last
+                        }
+                        guard let out = run(alt ? trial : incumbent, a) else { return [] }
+                        last = out[2][0, 0] * zero
+                        return out
+                    }
+                    try fault.check()
+                    if won { (best, serving) = (trial, "in \(plan.form), selected") }
                 }
-                try fault.check()
-                let incumbent = best
-                var last: MLXArray?, calls = 0
-                let won = try Qwen4ExpKernelChoice.preferAlternative(
-                    "settled shared gate/up \(plan.form) \(rows)", outputs: 5, timeGraphConstruction: false, trials: 16, cutoff: 0.99
-                ) { alt, i in
-                    var a = cases[(calls / 6 * 3 + i) % cases.count]
-                    calls += 1
-                    if i > 0, let last {
-                        a[0] = a[0] + last
-                        a[13] = a[13] + last
-                    }
-                    guard let out = run(alt ? trial : incumbent, a) else { return [] }
-                    last = out[2][0, 0] * zero
-                    return out
-                }
-                try fault.check()
-                if won { (best, serving) = (trial, "in \(plan.form), selected") }
             }
             note = "bit-exact on \(all.count) layers, \(serving)"
             return best
         }
         if let made { l = made }
         report(rows, "shared expert on the matrix units: \(note)")
+    }
+
+    /// The routed experts' tiles close their own open values, after the rest of the front is chosen: it serves once every layer gives the bits of
+    /// the front before it, the four kinds of input `accelerate` compares.
+    static func closeOnTiles(_ blocks: [Qwen35SparseMoeBlock], rows: Int) {
+        guard let prior = served(rows: rows), let plan = prior.accel, let closing = Qwen4ExpAccelFront.closing(plan) else { return }
+        let all = blocks.compactMap { bankInputs($0) }
+        guard all.count == blocks.count else { return report(rows, "tiles that close: banks unavailable") }
+        var next = prior
+        next.accel = closing
+        let trial = next
+        let tall: MLXArray = which(
+            MLXRandom.uniform(0.0 ..< 1.0, [1, 1, 2048], key: MLXRandom.key(0x4746_8000)) .< Float(0.004), Float(64), Float(1))
+        let kinds: [(Route, Float)] = [(.uneven, 0.25), (.uneven, 1), (.same, 4), (.mixed, 0.05)]
+        var note = "a launch failed"
+        let same = (try? withError { fault -> Bool in
+            for (i, own) in all.enumerated() {
+                for (j, (route, scale)) in kinds.enumerated() {
+                    var a = frontInputs(own, rows: rows, route: route, seed: 0x4746_8100 + 8 * i + j, scale: scale)
+                    if j == 1 { a[0] = contiguous((a[0].asType(.float32) * tall).asType(.bfloat16)) }
+                    guard let want = run(prior, a), let got = run(trial, a) else { return false }
+                    guard try Qwen4ExpExpertFront.matches(want, got) else { note = "layer \(i) input \(j) differs"; return false }
+                }
+                try fault.check()
+            }
+            return true
+        }) ?? false
+        if same { lock.withLock { selected[rows] = trial } }
+        report(rows, "tiles that close: " + (same ? "bit-exact on \(all.count) layers, serves" : "\(note), not used"))
+    }
+
+    /// The launches behind the products take in the tail's rows passes: the one behind the closing tiles that of the routed experts (from `f209fc24`,
+    /// Meganpark980320), the one behind the shared expert's gate and up that of its down projection. The products of the tail then follow the front
+    /// directly. They serve once every layer gives the front's values as before, and for the tail what its own passes make of them, bit for bit.
+    static func joinTailRows(_ blocks: [Qwen35SparseMoeBlock], rows: Int) {
+        guard let prior = served(rows: rows), prior.accel?.closing != nil, let served = Qwen4ExpWideGroupTail.served(rows: rows), let tail = served.accel,
+            let launch = Qwen4ExpAccelTail.joinedRows(rows: rows) else { return }
+        let all = blocks.compactMap { bankInputs($0) }
+        guard all.count == blocks.count else { return report(rows, "the tail's rows with the front: banks unavailable") }
+        var routedOnly = prior
+        routedOnly.accel?.closing?.joined = launch
+        var forms = [(name: "routed", trial: routedOnly, whole: Qwen4ExpSlotSum.Plan?.none)]
+        if let whole = served.slotSum, prior.matrix?.settled != nil, let close = Qwen4ExpSettledShared.closeWithRows(rows) {
+            var both = routedOnly
+            both.matrix?.settled?.closeRows = close
+            forms.insert((name: "routed and shared", trial: both, whole: whole), at: 0)
+        }
+        let kinds: [(Route, Float)] = [(.uneven, 0.25), (.uneven, 1), (.same, 4), (.mixed, 0.05)], tiled = (rows + 15) / 16 * 16
+        for (name, trial, whole) in forms {
+            var note = "a launch failed"
+            let same = (try? withError { fault -> Bool in
+                for (i, own) in all.enumerated() {
+                    var equal = [MLXArray]()
+                    func compare(_ p: MLXArray, _ q: MLXArray, _ type: DType) { equal.append((p.view(dtype: type) .== q.view(dtype: type)).all()) }
+                    for (j, (route, scale)) in kinds.enumerated() {
+                        let a = frontInputs(own, rows: rows, route: route, seed: 0x4746_9100 + 8 * i + j, scale: scale)
+                        guard let want = runWithPackets(prior, a), let got = runWithPackets(trial, a), let cut = got.routed, cut.prepared.count == 3,
+                            cut.sharedRows.count == (whole == nil ? 0 : 5)
+                        else { return false }
+                        guard try Qwen4ExpExpertFront.matches(want.outputs, got.outputs) else { note = "layer \(i) input \(j) differs"; return false }
+                        // The places of two launches differ, so the tail's own pass is compared on these.
+                        let old = tail.prep([got.outputs[2], cut.place]), new = cut.prepared
+                        guard old.count == 3 else { return false }
+                        let on: MLXArray = cut.place .>= MLXArray(UInt32(1) << 31)
+                        let at: MLXArray = which(on, bitwiseAnd(cut.place, MLXArray(UInt32(0xffff))), MLXArray(UInt32(0)))
+                        let slots = 8 * rows + 32
+                        for (p, q) in [(old[0].view(dtype: .uint16), new[0].view(dtype: .uint16)),
+                            (old[1].view(dtype: .uint32).reshaped([slots, 32]), new[1].view(dtype: .uint32).reshaped([slots, 32]))]
+                        {
+                            let alike: MLXArray = (take(p, at, axis: 0) .== take(q, at, axis: 0)).all(axis: 1)
+                            equal.append((alike .|| .!on).all())
+                        }
+                        equal.append((old[2] .== new[2]).all())
+                        equal.append(on.any() .|| MLXArray(j == 3))
+                        if let whole {
+                            let old = whole.prep([got.outputs[0].reshaped([1, rows, 512])]), new = cut.sharedRows
+                            guard old.count == 5 else { return false }
+                            compare(old[0], new[0], .uint16)
+                            compare(old[1], new[1], .uint32)
+                            // The factors of the rows that fill up the last tile are written by neither.
+                            compare(old[2].reshaped([tiled, -1])[0 ..< rows], new[2].reshaped([tiled, -1])[0 ..< rows], .uint16)
+                            compare(old[3], new[3], .uint32)
+                            compare(old[4], new[4], .uint8)
+                        }
+                    }
+                    try checkedEval(equal)
+                    try fault.check()
+                    if let k = equal.firstIndex(where: { !$0.item(Bool.self) }) { note = "layer \(i): test \(k) of the tail's rows"; return false }
+                }
+                return true
+            }) ?? false
+            if same { lock.withLock { selected[rows] = trial } }
+            report(rows, "the tail's rows (\(name)) with the front's last launches: " + (same ? "bit-exact on \(all.count) layers, serves" : "\(note), not used"))
+            if same { return }
+        }
+    }
+
+    /// Back to the tail's own rows passes. True if that changed anything.
+    static func dropJoinedRows(rows: Int) -> Bool {
+        lock.withLock {
+            guard selected[rows]?.accel?.closing?.joined != nil else { return false }
+            selected[rows]?.accel?.closing?.joined = nil
+            selected[rows]?.matrix?.settled?.closeRows = nil
+            return true
+        }
     }
 
     private static func report(_ rows: Int, _ text: String) {
@@ -1731,6 +1870,14 @@ enum Qwen4ExpWideGroupFront {
           // A three-slot packet uses twelve dot products. Only the final
           // butterfly is padded, keeping its lane order and first 12 owners.
           constexpr int PAD = C == 3 ? 16 : 4 * C;
+        // Put the owner of bit 1 first in each lane before the reduction.
+        // Four full slots can also be exchanged across bits 2 and 3. Keep
+        // the order within a dot product and every XOR butterfly step.
+        #if defined(GF_TURN)
+        const uint side = lane & 2u, exchange = C == 4 ? ((lane >> 2) & 3u) : 0u;
+        #else
+        constexpr uint side = 0u, exchange = 0u;
+        #endif
           float acc[PAD] = {};
           #pragma clang loop unroll(disable)
           for (uint k = 0u; k < K; k += 512u) {
@@ -1744,7 +1891,7 @@ enum Qwen4ExpWideGroupFront {
             #else
             _Pragma("clang loop unroll(full)")
             for (uint a = 0; a < 4u; ++a) {
-              const uint row = base + (a & 1u) + (a >> 1) * N;
+        const uint row = base + (a & 1u) + ((a ^ side) >> 1) * N;
               #if defined(GF_WORDS)
               pw[a] = *(const device uint2*)(w_r + uint(row) * 256u + (k >> 3) + lane * 2u);
               #else
@@ -1755,14 +1902,14 @@ enum Qwen4ExpWideGroupFront {
             #endif
             _Pragma("clang loop unroll(full)")
             for (uint j = 0; j < uint(C); ++j)
-              sum[j] = sums[(sl[j] >> 3u) * 128u + (k >> 4) + lane];
+        sum[j] = sums[(sl[j ^ exchange] >> 3u) * 128u + (k >> 4) + lane];
             #if defined(GF_BOTH_WORDS)
             float4 xa[2][C], xb[2][C];
             _Pragma("clang loop unroll(full)")
             for (uint widx = 0u; widx < 2u; ++widx) {
               _Pragma("clang loop unroll(full)")
               for (uint j = 0; j < uint(C); ++j) {
-                const uint4 eight = *(const device uint4*)(xs + uint(sl[j] >> 3u) * K + k + lane * 16u + widx * 8u);
+        const uint4 eight = *(const device uint4*)(xs + uint(sl[j ^ exchange] >> 3u) * K + k + lane * 16u + widx * 8u);
                 xa[widx][j] = float4(as_type<vec<T, 4>>(eight.xy));
                 xb[widx][j] = float4(as_type<vec<T, 4>>(eight.zw));
               }
@@ -1779,7 +1926,7 @@ enum Qwen4ExpWideGroupFront {
               float4 xv0[C], xv1[C];
               _Pragma("clang loop unroll(full)")
               for (uint j = 0; j < uint(C); ++j) {
-                const uint bx = uint(sl[j] >> 3u) * K + k + lane * 16u + widx * 8u;
+        const uint bx = uint(sl[j ^ exchange] >> 3u) * K + k + lane * 16u + widx * 8u;
                 #if defined(GF_WORDS)
                 const uint4 eight = *(const device uint4*)(xs + bx);
                 xv0[j] = float4(as_type<vec<T, 4>>(eight.xy));
@@ -1816,7 +1963,7 @@ enum Qwen4ExpWideGroupFront {
             }
             _Pragma("clang loop unroll(full)")
             for (uint a = 0; a < 4u; ++a) {
-              const uint row = base + (a & 1u) + (a >> 1) * N;
+        const uint row = base + (a & 1u) + ((a ^ side) >> 1) * N;
               const uint g = row * 32u + (lane >> 2) + (k >> 6);
               const float sc = float(s_r[g]), bi = float(b_r[g]);
               _Pragma("clang loop unroll(full)")
@@ -1825,7 +1972,7 @@ enum Qwen4ExpWideGroupFront {
             }
           }
           // Lane 4j + a ends with the sum of output a (gate, gate, up, up) of slot j.
-          const float s = qwen4_lane_sum<PAD>(acc, lane);
+        const float s = qwen4_lane_sum<PAD>(acc, lane ^ side ^ (exchange << 2));
           const T a = T(s);
           const T b = T(simd_shuffle_down(s, ushort(2)));
           const uint j = lane >> 2, o = lane & 3u;

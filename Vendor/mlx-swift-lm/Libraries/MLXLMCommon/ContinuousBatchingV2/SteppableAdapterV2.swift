@@ -152,6 +152,7 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
                     stride: 1, shortLaunches: CBv2LayerSubmission.promptShortLaunches,
                     followUp: fill,
                     mayEvaluate: { !pool.writeValidation.isFaulted },
+                    ahead: Self.standalonePromptWritesAhead ? { pool.groups.values.map(\.writeFence) } : nil,
                     afterFailedSubmission: { Stream.gpu.synchronize() }
                 ) {
                     let logits = recurrent.cbv2Forward(
@@ -224,6 +225,15 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
         return !["0", "false", "no", "off"].contains(raw ?? "")
     }()
 
+    /// `DARKBLOOM_QWEN4_PREFILL_WRITES_AHEAD`: an attention layer's cache write is submitted at the next attention layer's boundary
+    /// and runs beside that layer. The writes are one chain through the group's fence: left to the prompt's last submission, ten of
+    /// them ran one after another between the launches of the final mixer and beside the head. The last layer's write stays there,
+    /// so none runs later than before. Evaluation order only. Default on, `0`: as before. Read once.
+    static let standalonePromptWritesAhead: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PREFILL_WRITES_AHEAD"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
     /// `DARKBLOOM_QWEN4_PREFILL_UNLIMITED_CB_MB`: remove the 50 MB input-byte
     /// command-buffer cut during qualifying standalone Qwen4 prompt forwards
     /// while keeping the 50-operation limit and per-layer submission stride 1.

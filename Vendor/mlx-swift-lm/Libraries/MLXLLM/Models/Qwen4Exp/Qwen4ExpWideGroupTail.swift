@@ -919,6 +919,38 @@ enum Qwen4ExpWideGroupTail {
                         }
                     }
                 }
+                if won, Qwen4ExpAccelTail.mt32Enabled,
+                    let plan32 = Qwen4ExpAccelTail.makePlan(rows: rows, tables: tables, tilesFirst: chosen.accel?.tilesFirst ?? false, mt32: true)
+                {
+                    var candidate32 = chosen
+                    candidate32.accel = plan32
+                    var exact32 = true
+                    for i in all.indices {
+                        for (j, (route, scale)) in kinds.enumerated() {
+                            let a = tailInputs(all[i], rows: rows, route: route, seed: 0x4754_6000 + 8 * i + j, scale: scale)
+                            guard let r = Qwen4ExpAccelFront.routed(cut, a[5]),
+                                let want = run(chosen, a, packets: r.all, routed: r),
+                                let got = run(candidate32, a, packets: r.all, routed: r),
+                                try Qwen4ExpExpertFront.matches([want], [got])
+                            else { exact32 = false; break }
+                        }
+                        if !exact32 { break }
+                        try fault.check()
+                    }
+                    if exact32 {
+                        let mt32Won = try Qwen4ExpKernelChoice.preferAlternative(
+                            "routed down MT32 \(rows)", outputs: 1, timeGraphConstruction: false, trials: 16, cutoff: 0.99
+                        ) { alt, i in
+                            let (a, r) = cases[i % cases.count]
+                            return run(alt ? candidate32 : chosen, a, packets: r.all, routed: r).map { [$0] } ?? []
+                        }
+                        try fault.check()
+                        if mt32Won {
+                            chosen = candidate32
+                            orderNote += ", MT32 selected"
+                        }
+                    }
+                }
                 note = "cut \(shape.least)/\(shape.split), bit-exact on \(all.count) layers, \(won ? "selected" : "slower")\(orderNote)"
                 return won ? chosen : nil
             }
@@ -1001,7 +1033,61 @@ enum Qwen4ExpWideGroupTail {
                     return run(alt ? candidate : prior, a, packets: r.all, routed: r).map { [$0] } ?? []
                 }
                 try fault.check()
-                note = "bit-exact on \(all.count) layers, \(won ? "selected" : "slower")"
+                var tileTag = ""
+                var chosenSharedTiles = 1
+                var chosenTailMT32 = accel.mt32
+                if won, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SLOT_SUM_MULTI_TILE"), rows == 104 || rows == 128 {
+                    for st in (rows == 128 ? [4, 8] : [4, 7]) {
+                        guard let altPlan = Qwen4ExpSlotSum.makePlan(rows: rows, tables: tables, accel: accel, sharedTiles: st, tailMT32: chosenTailMT32) else { continue }
+                        var altCand = candidate
+                        altCand.slotSum = altPlan
+                        var ok = true
+                        for i in all.prefix(4).indices {
+                            guard try agree(input(i, 0, .uneven, 0.25), [altCand]) else { ok = false; break }
+                        }
+                        if ok {
+                            let faster = try Qwen4ExpKernelChoice.preferAlternative(
+                                "slot sum shared t\(st) \(rows)", outputs: 1, timeGraphConstruction: false, trials: 12, cutoff: 0.985
+                            ) { alt, i in
+                                let (a, r) = cases[i % cases.count]
+                                return run(alt ? altCand : candidate, a, packets: r.all, routed: r).map { [$0] } ?? []
+                            }
+                            try fault.check()
+                            if faster {
+                                var fullOk = true
+                                for i in all.indices {
+                                    guard try agree(input(i, 0, .uneven, 0.25), [altCand]) else { fullOk = false; break }
+                                }
+                                if fullOk { candidate = altCand; chosenSharedTiles = st; tileTag = ", shared_t\(st)" }
+                            }
+                        }
+                    }
+                }
+                if won, !chosenTailMT32, Qwen4ExpAccelTail.mt32Enabled,
+                    let mt32Plan = Qwen4ExpSlotSum.makePlan(rows: rows, tables: tables, accel: accel, sharedTiles: chosenSharedTiles, tailMT32: true)
+                {
+                    var mt32Cand = candidate
+                    mt32Cand.slotSum = mt32Plan
+                    var ok32 = true
+                    for i in all.indices {
+                        guard try agree(input(i, 0, .uneven, 0.25), [mt32Cand]) else { ok32 = false; break }
+                        if i % 8 == 0 {
+                            guard try agree(input(i, 1, .uneven, 4), [mt32Cand]), try agree(input(i, 2, .same, 1), [mt32Cand]) else { ok32 = false; break }
+                        }
+                        try fault.check()
+                    }
+                    if ok32 {
+                        let faster32 = try Qwen4ExpKernelChoice.preferAlternative(
+                            "slot sum tail MT32 \(rows)", outputs: 1, timeGraphConstruction: false, trials: 16, cutoff: 0.99
+                        ) { alt, i in
+                            let (a, r) = cases[i % cases.count]
+                            return run(alt ? mt32Cand : candidate, a, packets: r.all, routed: r).map { [$0] } ?? []
+                        }
+                        try fault.check()
+                        if faster32 { candidate = mt32Cand; chosenTailMT32 = true; tileTag += ", tail_mt32" }
+                    }
+                }
+                note = "bit-exact on \(all.count) layers, \(won ? "selected" + tileTag : "slower")"
                 return won ? candidate : nil
             }
         } catch {
