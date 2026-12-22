@@ -809,8 +809,9 @@ out[3] = static_cast<T>(scale * float(bytes[3]) + bias);
         header: "using namespace metal;\n",
         ensureRowContiguous: true)
 
-    /// Resident BF16 up banks at 512 rows in bands: each group of four SIMD groups takes four
-    /// 16-row tiles of one column tile (64 rows), one injection writer per element. Same products,
+    /// Resident BF16 up banks at 512 rows in bands: each group of four SIMD groups takes 32 rows
+    /// of two adjacent column tiles (`DARKBLOOM_QWEN4_HC_UP_SQUARES=0`: 64 rows of one), one
+    /// injection writer per element. Same products,
     /// order and epilogue as the direct kernel, under the same load bit check (320 and 512 rows,
     /// every bank) and race against the Q8 path. On by default for the up banks only (the down
     /// and inject banks keep `DARKBLOOM_QWEN4_HC_PREFILL_RESIDENT`);
@@ -823,17 +824,24 @@ out[3] = static_cast<T>(scale * float(bytes[3]) + bias);
     }()
     private static let residentBanded: MLXFast.MLXFastKernel? = {
         guard residentBandEnabled else { return nil }
+        let wide = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_UP_SQUARES"] != "0"
         let edits: [(String, String)] = [
             ("const uint t = thread_index_in_threadgroup;\n", ""),
             ("""
 const int span = 2*(int(act_shape[0])/16);
 const int tg_x = linear / span * 2 + linear % 2;
 const int y = (linear % span / 2) * 16;
-""", """
+""", wide ? """
+const int span = 4*(int(act_shape[0])/32);
+const int tg_x = (linear / span * 4 + linear % 4) * 2 + int(sg) % 2;
+const int y = (linear % span / 4) * 32;
+""" : """
 const int span = 4*(int(act_shape[0])/64);
 const int tg_x = linear / span * 4 + linear % 4;
 const int y = (linear % span / 4) * 64;
 """),
+            ("const int m = y + int(sg) * 16;",
+                wide ? "const int m = y + (int(sg) / 2) * 16;" : "const int m = y + int(sg) * 16;"),
             ("""
   for (int i = int(t); i < 16 * 4; i += 32) {
     const size_t idx = size_t(y) * 4u + uint(i);

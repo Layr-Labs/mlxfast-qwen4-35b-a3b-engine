@@ -3612,6 +3612,20 @@ private static func i8Reset() { i8Lock.withLock { i8Screens = [:]; i8Tables = ni
 private static func i8Drop(_ width: Int) {
 i8Lock.withLock { if i8Screens.removeValue(forKey: width) != nil, i8Screens.isEmpty { i8Tables = nil } }
 }
+/// Whether a scan writes every entry: one launch into outputs filled beforehand with a value it does not write. A layout of the matrix unit other
+/// than the expected one might leave an entry out, and a round would read there what the buffer held before. That value coming out by itself
+/// would only turn the form away. The first output goes by tiles, of which those from `limit` on stay empty; any others go by parts.
+private static func writesAll(_ scan: MLXFast.MLXFastKernel.Launch, _ inputs: [MLXArray], limit: Int) throws -> Bool {
+let out = scan(inputs)
+guard let first = out.first else { return false }
+let read = [first[0..., 0 ..< ((limit + 3) / 4), 0...]] + out.dropFirst()
+let hits = read.map { all($0 .!= MLXArray(unwritten).asType($0.dtype)) }
+try checkedEval(hits)
+let whole = hits.allSatisfy { $0.item(Bool.self) }
+if !whole { Qwen4ExpWideWindows.report("plane head scan of \(first.dim(0) * 8)", "left entries unwritten, off") }
+return whole
+}
+private static let unwritten: Float = 30_000
 private static let i8PackKernel = MLXFast.metalKernel(
 name: "qwen4_plane_head_i8_pack", inputNames: ["w", "scales", "biases"],
 outputNames: ["w8", "tile_alpha", "rb", "cn"], source: """
@@ -4020,14 +4034,17 @@ let i8Rescue = i8RescueKernel.prepare(
     grid: (32, 4 * (rows / 8), (pc + 31) / 32), threadGroup: (32, 4, 1),
     outputShapes: [[rows / 8, 41]], outputDTypes: [.uint32], initValue: 0)
 let shapes = [[rows / 8, limTiles, 8], [rows / 8, pc, 8], [rows / 8, pc, 8]], types: [DType] = [.float16, .uint32, .uint16]
+func makeScan(sg: Int, tiles: MLXFast.MLXFastKernel?, fill: Float? = nil) -> MLXFast.MLXFastKernel.Launch {
+    (tiles ?? (rows > 32 && sg == 4 ? i8ScanUnrolledKernel : i8ScanKernel)).prepare(
+        template: [("LIMIT", limit), ("N_ROWS", Self.n), ("WD", rows), ("LT", limTiles)] + (tiles == nil ? [("PC", pc)] : []) + [("SG", sg)],
+        grid: (32 * sg, 1, pc), threadGroup: (32 * sg, 1, 1),
+        outputShapes: tiles == nil ? shapes : [shapes[0]], outputDTypes: tiles == nil ? types : [types[0]], initValue: fill)
+}
 func makeScreen(sg: Int, tiles: MLXFast.MLXFastKernel? = nil) -> WideI8 {
     WideI8(
         tables: tables,
         terms: i8Terms,
-        scan: (tiles ?? (rows > 32 && sg == 4 ? i8ScanUnrolledKernel : i8ScanKernel)).prepare(
-            template: [("LIMIT", limit), ("N_ROWS", Self.n), ("WD", rows), ("LT", limTiles)] + (tiles == nil ? [("PC", pc)] : []) + [("SG", sg)],
-            grid: (32 * sg, 1, pc), threadGroup: (32 * sg, 1, 1),
-            outputShapes: tiles == nil ? shapes : [shapes[0]], outputDTypes: tiles == nil ? types : [types[0]]),
+        scan: makeScan(sg: sg, tiles: tiles),
         limits: tiles == nil ? nil : i8LimitsKernel.prepare(
             template: [("LIMIT", limit), ("LT", limTiles), ("PC", pc)],
             grid: (pc, rows / 8, 1), threadGroup: (128, 1, 1),
@@ -4037,15 +4054,19 @@ func makeScreen(sg: Int, tiles: MLXFast.MLXFastKernel? = nil) -> WideI8 {
 }
 let inputs = i8Windows(probes8, rows: rows)
 let candidateSGs = rows <= 32 ? [4, 8] : (i8FourEnabled && rows == 128 ? [8, 4] : [8])
-var candidates = candidateSGs.map { (name: "sg\($0)", screen: makeScreen(sg: $0)) }
+var candidates = candidateSGs.map { (name: "sg\($0)", screen: makeScreen(sg: $0), filled: makeScan(sg: $0, tiles: nil, fill: unwritten)) }
 if i8TilesEnabled {
-    if let kernel = i8TilesKernel { candidates.append(("tiles8", makeScreen(sg: 8, tiles: kernel))) }
-    if rows != 104, let kernel = i8TilesUnrolledKernel { candidates.append(("tiles8 unrolled", makeScreen(sg: 8, tiles: kernel))) }
+    if let kernel = i8TilesKernel { candidates.append(("tiles8", makeScreen(sg: 8, tiles: kernel), makeScan(sg: 8, tiles: kernel, fill: unwritten))) }
+    if rows != 104, let kernel = i8TilesUnrolledKernel { candidates.append(("tiles8 unrolled", makeScreen(sg: 8, tiles: kernel), makeScan(sg: 8, tiles: kernel, fill: unwritten))) }
 }
 var exactScreens = [(name: String, screen: WideI8)]()
 if !inputs.isEmpty {
-    for (name, candidate) in candidates {
+    for (name, candidate, filled) in candidates {
         let ok = (try? withError { error -> Bool in
+            let p = candidate.terms([inputs[0]])
+            guard p.count == 5, try writesAll(
+                filled, candidate.limits == nil ? [p[1], p[2], tables[0], tables[1], tables[4], p[3], p[4]] : [p[1], tables[0], tables[1], p[3]],
+                limit: limit) else { return false }
             for x in inputs {
                 guard let a = wide.screen(x, launch: wide.runScan) else { return false }
                 let ra = wide.run(a, sources, seedTokens: nil), rb = candidate.run(x, sources, seedTokens: nil)
@@ -4338,16 +4359,19 @@ private static func installI4(
 guard let i8TermsKernel, let i4ScanKernel, let i4RescueKernel else { return }
 let label = "plane head wide \(rows) i4"
 let pc = (limit + 63) / 64, limTiles = max(Self.tiles, pc * 16), planes = rows / 8, sg = 2
+let scan = { (fill: Float?) in
+    i4ScanKernel.prepare(
+        template: [("LIMIT", limit), ("N_ROWS", Self.n), ("WD", rows), ("LT", limTiles), ("PC", pc), ("SG", sg)],
+        grid: (32 * sg, 1, pc), threadGroup: (32 * sg, 1, 1),
+        outputShapes: [[planes, limTiles, 8], [planes, pc, 8]], outputDTypes: [.uint16, .uint32], initValue: fill)
+}
 let screen = WideI4(
     rows: rows, tables: tables,
     terms: i8TermsKernel.prepare(
         template: [("T", DType.bfloat16)], grid: (256, rows, 1), threadGroup: (256, 1, 1),
         outputShapes: [[rows, 8, 288], [rows, 2048], [rows, 16], [rows, 8], [rows, 8]],
         outputDTypes: [.float32, .int8, .float32, .float32, .float32]),
-    scan: i4ScanKernel.prepare(
-        template: [("LIMIT", limit), ("N_ROWS", Self.n), ("WD", rows), ("LT", limTiles), ("PC", pc), ("SG", sg)],
-        grid: (32 * sg, 1, pc), threadGroup: (32 * sg, 1, 1),
-        outputShapes: [[planes, limTiles, 8], [planes, pc, 8]], outputDTypes: [.uint16, .uint32]),
+    scan: scan(nil),
     seeds: wideSeedsRescueLaunches(rows: rows, limit: limit, pc: pc, limTiles: limTiles, grouped: true).seeds,
     rescue: i4RescueKernel.prepare(
         template: [("T", DType.bfloat16), ("TC", 8), ("LIMIT", limit), ("LT", limTiles)],
@@ -4361,6 +4385,8 @@ let out = i8.map { $0.run(x, sources, seedTokens: nil) }
 return out.count == 3 ? [out[0], out[1]] : []
 }
 let exact = !inputs.isEmpty && ((try? withError { error -> Bool in
+let p = screen.terms([inputs[0]])
+guard p.count == 5, try writesAll(scan(unwritten), [p[1], p[2]] + tables + [p[3], p[4]], limit: limit) else { return false }
 for x in inputs {
 guard let a = wide.screen(x, launch: wide.runScan) else { return false }
 let want = wide.run(a, sources, seedTokens: nil), got = screen.run(x, sources, seedTokens: nil)

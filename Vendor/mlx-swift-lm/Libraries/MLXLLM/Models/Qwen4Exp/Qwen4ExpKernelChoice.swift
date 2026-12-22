@@ -69,7 +69,11 @@ enum Qwen4ExpKernelChoice {
 				Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_ROUND_PINS"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
 			)
 			let rounds = roundsOff ? base : base.merging(roundCalibrated) { _, new in new }
-			return fragmentsOff ? rounds : rounds.merging(fragmentCalibrated) { _, new in new }
+			let loadOff = ["0", "false", "no", "off"].contains(
+				Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_LOAD_PINS"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+			)
+			let all = fragmentsOff ? rounds : rounds.merging(fragmentCalibrated) { _, new in new }
+			return loadOff ? all : all.merging(loadCalibrated) { _, new in new }
 		}
 		var table = [String: Bool]()
 		for entry in raw.split(separator: ";") {
@@ -422,6 +426,18 @@ enum Qwen4ExpKernelChoice {
 		"routed down on the matrix units 128": true,
 		// Gate, up and activation of all routed experts in one launch: every check still runs, only the race is skipped.
 		"routed front replay 104": true, "routed front replay 128": true,
+		// Three unrelated launches at once don't show what the smaller groups save at the barrier behind each mixer launch. Switched
+		// from request to request inside one load, 3 and 4 rows this way take 2.6 ms less of 619 (28 of 28 pairs).
+		"HC window 4p rows=3": true,
+		"HC window 4p rows=4": true,
+		// Median ratio 1.008 over 61 loads (0.972 to 1.042). A stray win keeps a packed bank of 5.6 GiB and gains nothing.
+		"paired routed down rows 24": false,
+		// One launch fewer each. The race evaluates three samples together, so it hardly sees the wait between two launches:
+		// ratios of 0.98 and 0.977 around its line, won in half of 330 loads.
+		"mtp fuse embed+inputs T=1": true,
+		"index query norm+rope 0-tg fast vs baseline": true,
+		// The router's scores on the matrix units: every check still runs, only the race is skipped.
+		"settled router 104": true, "settled router 128": true,
 		// Dense Q8 and KVI fragments: the default tile.
 		"wide KVI fragments 104 p1q4": true,
 		"wide KVI fragments 128 p2q2": true,
@@ -436,6 +452,33 @@ enum Qwen4ExpKernelChoice {
 		"wide Q8 sums128 2048x2048 fragments": true,
 		"wide Q8 sums104 2048x2048 fragments p1q2": false,
 		"wide Q8 sums128 2048x2048 fragments p1q2": false,
+	]
+
+	/// So that one disturbed race at load can't leave a faster form out for the whole run. Counted over 104 loads of 31 builds: in the
+	/// ten slowest loads, over 130 s each, about six times as many races went the unusual way by a far-off ratio as in the others.
+	/// Read after the bit comparison, like every pin. Kill: `DARKBLOOM_QWEN4_LOAD_PINS=0`.
+	private static let loadCalibrated: [String: Bool] = [
+		// Below 0.90 in every load. The settled input and query need the accelerated plans; without its INT8 screen the head scans with a slower one.
+		"settled embedding 104": true, "settled embedding 128": true,  // whole decodes, switched in one load: 0.10 and 0.08 ms less
+		"wide Q8 accel104 2048x12352": true, "wide Q8 accel128 2048x12352": true,
+		"wide Q8 accel104 2048x8192": true, "wide Q8 accel128 2048x8192": true,
+		"plane head wide 24 i8 vs fp4": true, "plane head wide 104 i8 vs fp4": true, "plane head wide 128 i8 vs fp4": true,
+		"plane head wide 104 direct i8 vs chunks": true,
+		"plane head pair8 nax vs 2x4": true,
+		"gdn quad fold 12": true,
+		"prompt last layer 64 rows": true,
+		"qsa prefill ascending topk vs topk+sort rows=512": true,
+		// The label the two launches race under if four SIMD groups lost to eight before. In whole decodes they beat the four.
+		"plane head wide 128 i8 tiles8 vs sg8": true,
+		// Where one of these lost its race, the rotated row pairs raced behind it and won, and with them came a second packed bank of
+		// 5.6 GiB. No difference in decode time was seen.
+		"rotated fractional tail on uneven routes 104": true, "rotated fractional tail on uneven routes 128": true,
+		// Read in whole decodes, both forms in turn inside one load. The first has won every race so far; the other three lie
+		// near their lines and changed from load to load.
+		"settled shared gate and up 128": true,  // 0.60 ms less
+		"settled shared gate and up 104": true,  // 0.39 ms less; the round of 128 rows started behind the 104 was switched with it
+		"gdn paired store rows=128": true,  // 0.08 ms less
+		"wide QSA fragments 24": false,  // the query and the keys apart: 0.16 ms less
 	]
 
 	/// The remaining 24-, 104- and 128-row races, fixed as one set. Many of these
@@ -454,6 +497,14 @@ enum Qwen4ExpKernelChoice {
 		"wide32 front sep_route_sh4 vs sep_route_sums": true,
 		"wide32 front sep_route_sh4 vs sep_route_shared8": true,
 		"wide32 front sep_route_sh4 vs sep_route_sums_shared8": true,
+		// The head's screens, switched on and off between whole decodes of one load (24 pairs each; standard errors 0.02 ms). At 24 rows
+		// the four-bit screen took 0.36 ms less than the 8-bit one in one launch and 0.24 ms less than that in two; the 8-bit screen in two
+		// launches took 0.20 ms less at 104 rows and 0.12 ms less at 128. The unrolled scan is within 1 % of it at load at 128 rows and
+		// was not timed in a decode, so the form that was timed stays.
+		"plane head wide 24 i4 vs i8": true,
+		"plane head wide 104 i8 tiles8 vs sg8": true,
+		"plane head wide 128 i8 tiles8 vs sg4": true,
+		"plane head wide 128 i8 tiles8 unrolled vs tiles8": false,
 		"compact grouped vs stock front 24": false,
 		"folded router rows 104": true,
 		"folded router rows 128": true,
@@ -473,6 +524,8 @@ enum Qwen4ExpKernelChoice {
 		"gdn rolling rows=24 chunk=8 final=true": false,
 		"gdn rotated pair rows=104": true,
 		"gdn rotated pair rows=128": false,
+		// The pair on eight SIMD groups doesn't serve at 128 rows, the form before it stays; at 24 and 104 rows they race.
+		"gdn rotated sg8 pair rows=128": false,
 		"plane head wide 104 direct vs chunks": false,
 		"plane head wide 104 scan n32_s4_four vs sg8": true,
 		"plane head wide 104 scan n64_s4_four vs n32_s4_four": false,

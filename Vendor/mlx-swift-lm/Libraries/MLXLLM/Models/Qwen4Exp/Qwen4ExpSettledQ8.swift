@@ -53,6 +53,12 @@ enum Qwen4ExpSettledQ8 {
 	/// It also serves where the keys run beside the query at 24 rows (from `d7ebf452`, obra). `DARKBLOOM_QWEN4_SETTLED_QUERY_24_BESIDE=0`: not there.
 	private static let smallQueryBeside = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_QUERY_24_BESIDE")
 
+	/// The bound charges the engine's octets only for steps that can round: its product with b not where that is exact, its sum by the spacing
+	/// of its steps. `DARKBLOOM_QWEN4_SETTLED_EXACT_STEPS=0`: every product, and each step by the size of its sum. Prompted by ercumentyildirim's
+	/// `ed83fcf2`, which has both changes; the proof is our own. For the shared expert's gate and up too.
+	private static let exactSteps = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_EXACT_STEPS")
+	static let stepsHeader = "#define EXACT_STEPS \(exactSteps ? 1 : 0)\n"
+
 	/// One projection.
 	struct Shape {
 		let name: String, k: Int, n: Int
@@ -295,7 +301,7 @@ enum Qwen4ExpSettledQ8 {
 			shape: shape, w: w, absorbing: absorb != nil, gates: gates,
 			rows: MLXFast.metalKernel(
 				name: "qwen4_settled_rows", inputNames: ["x"], outputNames: ["xp", "gx", "lim", "sp", "wild"], source: rowsSource,
-				header: plain, ensureRowContiguous: true
+				header: plain + stepsHeader, ensureRowContiguous: true
 			).prepare(
 				template: [("K", k), ("W", w), ("R", block)] + bound, grid: (k / 8, rows, 1), threadGroup: (256, 1, 1),
 				outputShapes: [[rows * k], [rows * groups], [rows * shape.factors], [w, k / 8], [rows, k / 256]],
@@ -665,7 +671,8 @@ enum Qwen4ExpSettledQ8 {
 				layers: Dictionary(uniqueKeysWithValues: layers.map { (ObjectIdentifier($0.linear), $0) }), plans: plans, absorbing: absorbing,
 				gates: gates, stream: .default)
 		}
-		say("tables \((layers.count * (others.isEmpty ? shape : several).tableBytes) >> 20) MiB")
+		say("tables \((layers.count * (others.isEmpty ? shape : several).tableBytes) >> 20) MiB, octets charged "
+			+ (exactSteps ? "where they can round" : "in full"))
 	}
 
 	/// What serves now, in the arrays of `outputs`. `sums`: the octet sums, for the layers whose caller has them.
@@ -848,8 +855,10 @@ enum Qwen4ExpSettledQ8 {
 
 	/// Plain values, sizes spread over 2^24, sums that cancel, zeros of both signs with empty groups, one value for a whole row, and
 	/// values from the ends of the range, infinities and NaN in some rows.
-	static func probes(w: Int, _ shape: Shape) -> [(name: String, x: MLXArray)] {
-		let k = shape.k, groups = shape.groups
+	static func probes(w: Int, _ shape: Shape) -> [(name: String, x: MLXArray)] { probes(w: w, k: shape.k) }
+
+	static func probes(w: Int, k: Int) -> [(name: String, x: MLXArray)] {
+		let groups = k / 64
 		func normal(_ i: Int) -> MLXArray { MLXRandom.normal([1, w, k], key: MLXRandom.key(UInt64(0x5351_8000 + w * 16 + i))) }
 		func pick(_ i: Int, _ shape: [Int]) -> MLXArray { MLXRandom.uniform(0.0 ..< 1.0, shape, key: MLXRandom.key(UInt64(0x5351_C000 + w * 16 + i))) }
 		let spread: MLXArray = exp(pick(0, [1, w, k]) * Float(16.6) - Float(11))
@@ -958,11 +967,17 @@ float pre = LOSES(max(p2, n2), u2) + LOSES(max(p3, n3), u3) + LOSES(max(p4, n4),
   + LOSES(max(p6, n6), u6) + LOSES(max(p7, n7), u7) + LOSES(max(p8, n8), u8);
 float walk = LOSET(max(p2, n2), u2) + LOSET(max(p3, n3), u3) + LOSET(max(p4, n4), u4) + LOSET(max(p5, n5), u5)
   + LOSET(max(p6, n6), u6) + LOSET(max(p7, n7), u7) + LOSET(max(p8, n8), u8);
+// The octet's steps together, by the units' argument below. Its sums are at most 255 times the larger side.
+// et: as eh, the exponent of half their largest spacing in units of 2^-24.
+const uint et = as_type<uint>(max(p8, n8) * (255.0f + 0x1p-2f)) >> 23u;
+const uint4 steps = uint4(cu + 16u < et) + uint4(cu + 17u < et) + uint4(cw + 16u < et) + uint4(cw + 17u < et);
+const uint lost = steps.x + steps.y + steps.z + steps.w;
+if (EXACT_STEPS) pre = min(255.0f * pre, lost == 0u ? 0.0f : float(lost) * as_type<float>(et << 23u));
 #define SUM8(v) v += simd_shuffle_xor(v, 1); v += simd_shuffle_xor(v, 2); v += simd_shuffle_xor(v, 4);
 #define LOW8(v) v = min(v, simd_shuffle_xor(v, 1)); v = min(v, simd_shuffle_xor(v, 2)); v = min(v, simd_shuffle_xor(v, 4));
 float mass = p8 + n8, along = fabs(s), total = s, square = dot(a, a) + dot(b, b);
-// As in 8423711c, exclude the exact bias products from this one term.
-float times = (as_type<uint>(s) & 255u) == 0u ? 0.0f : along;
+// The engine's product of s and the bf16 bias is exact if s has 16 significant bits.
+float times = EXACT_STEPS && (as_type<uint>(s) & 255u) == 0u ? 0.0f : along;
 uint fine = u8;
 // An octet's product is in every lane sum from its step on, but for the first (added to 0), in its own rounding and in two levels
 // of the tree. The levels above are counted in the product.
@@ -971,7 +986,7 @@ float ao = one * one;
 float half_mass = mass;      // of the 32 columns the matrix units take at once
 half_mass += simd_shuffle_xor(half_mass, 1);
 half_mass += simd_shuffle_xor(half_mass, 2);
-SUM8(mass) SUM8(along) SUM8(times) SUM8(total) SUM8(ao) SUM8(pre) SUM8(walk) LOW8(fine)
+SUM8(mass) SUM8(along) SUM8(total) SUM8(ao) SUM8(pre) SUM8(walk) SUM8(times) LOW8(fine)
 // The matrix units, in any order: a rounding at spacing v uses up a value that is no multiple of v and loses v / 2 at most.
 // 2^eh: half the largest spacing that sums up to 128 half_mass can have, in units of 2^-24; all smaller ones count once more.
 const uint eh = (as_type<uint>(half_mass * (128.0f + 0x1p-3f)) >> 23u);
@@ -983,7 +998,7 @@ SUM8(cost)
 const bool whole = mass < 16777216.0f * UNIT(fine);
 const float bias = 2.0f * fabs(total) + (whole ? 0.0f : 3.0f * along + walk);
 // the factors of JOIN groups, lane 0 of 8 with the same lane of the next group
-float4 r = float4(ao, 255.0f * pre + cost, times + walk, bias);
+float4 r = float4(ao, (EXACT_STEPS ? 1.0f : 255.0f) * pre + cost, times + walk, bias);
 for (ushort i = 8; i < 8 * JOIN; i *= 2) r += simd_shuffle_xor(r, i);
 if (o == 0u) {
   if (m < uint(W) && g % uint(JOIN) == 0u) {
@@ -1042,7 +1057,7 @@ inline bool4 gate_absorbed(bfloat4 lo, bfloat4 hi, bool4 same, bool4 bounded) {
 		name: "qwen4_settled_gate", inputNames: ["x"], outputNames: ["y"],
 		source: "const uint i = thread_position_in_grid.x; y[i] = gate_sigmoid(x[i]);", header: "using namespace metal;\n" + gateSource, ensureRowContiguous: true)
 
-    private static let matrixHeader = """
+    static let matrixHeader = """
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;

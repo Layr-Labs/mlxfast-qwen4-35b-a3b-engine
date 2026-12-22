@@ -25,8 +25,16 @@ enum Qwen4ExpSettledGateUp {
     static let mode = (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SETTLED_SHARED_GATE_UP"] ?? "1").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     static let enabled = ["1", "on", "true", "yes", "force"].contains(mode)
     static let widths = [104, 128].filter { Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_SHARED_GATE_UP_\($0)") }
+    /// At 24 rows, where the routed experts stay on their present launch (`Qwen4ExpPairExperts.runSettledFront`): the rows of a tile, 24 or 16
+    /// (then the second tile is half empty). That it pays there is from `ed83fcf2` (ercumentyildirim), whose product is another one.
+    /// `DARKBLOOM_QWEN4_SETTLED_SHARED_GATE_UP_24=24`, `16`, `0`: the launch before it. Default `24`.
+    static let few: [Int: Int] = {
+        let rows = Int((Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SETTLED_SHARED_GATE_UP_24"] ?? "24").trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        return enabled && [16, 24].contains(rows) ? [24: rows] : [:]
+    }()
     /// The units round to nearest, in this product's shape too.
     static let nearest = Qwen4ExpAccelQ8.nearest32 && Qwen4ExpAccelQ8.checkNearest(16, 16, 32)
+    static let nearest24 = nearest && Qwen4ExpAccelQ8.checkNearest(24, 16, 32)
 
     struct Plan {
         let w: Int
@@ -38,25 +46,37 @@ enum Qwen4ExpSettledGateUp {
         /// Activations [1, w, 512] and gate logits [1, w, 1]. `x`: what the rows' pass reads. `a`: the front's inputs, `x` first.
         /// `bound`: the layer's tables, looked up before a trace.
         func apply(_ x: MLXArray, _ a: [MLXArray], bound: [MLXArray]? = nil) -> [MLXArray]? {
-            guard x.dtype == .bfloat16, x.size == w * k, a.count >= 10, let t = bound ?? table(a[1], a[2], a[3]), t.count == 3 else { return nil }
+            guard let r = prep(x) else { return nil }
+            return apply(ready: r, a, bound: bound)
+        }
+
+        /// The rows' pass alone.
+        func prep(_ x: MLXArray) -> [MLXArray]? {
+            guard x.dtype == .bfloat16, x.size == w * k else { return nil }
             let r = rows([x])
-            guard r.count == 5 else { return nil }
+            return r.count == 5 ? r : nil
+        }
+
+        /// `ready`: what `prep` made of `x`.
+        func apply(ready r: [MLXArray], _ a: [MLXArray], bound: [MLXArray]? = nil) -> [MLXArray]? {
+            guard r.count == 5, a.count >= 10, let t = bound ?? table(a[1], a[2], a[3]), t.count == 3 else { return nil }
             Qwen4ExpServedLog.note(.q8, "settled, shared expert's gate and up", (k, n, w))
             let y = product([r[0], r[1], r[2]] + t + [r[3], r[4], a[0], a[7], a[8], a[9]])
             return y.count == 2 ? y : nil
         }
     }
 
-    static func makePlan(w: Int, tables: Table) -> Plan? {
-        guard w % 8 == 0, let base = Qwen4ExpExpertFront.wideGroupedHeader() else { return nil }
-        let across = (w + 15) / 16, padded = across * 16, packs = Qwen4ExpAffineQMV.packsPerThread(inputDim: k, outputDim: 1, bits: 8)
+    /// `tile`: its rows.
+    static func makePlan(w: Int, tables: Table, tile: Int = 16) -> Plan? {
+        guard w % 8 == 0, tile == 16 || tile == 24, let base = Qwen4ExpExpertFront.wideGroupedHeader() else { return nil }
+        let across = (w + tile - 1) / tile, padded = across * tile, packs = Qwen4ExpAffineQMV.packsPerThread(inputDim: k, outputDim: 1, bits: 8)
         return Plan(
             w: w,
             rows: MLXFast.metalKernel(
                 name: "qwen4_settled_gate_up_rows", inputNames: ["x"], outputNames: ["xp", "gx", "lim", "sp", "wild"], source: rowsSource,
-                header: "using namespace metal;\n", ensureRowContiguous: true
+                header: "using namespace metal;\n" + Qwen4ExpSettledQ8.stepsHeader, ensureRowContiguous: true
             ).prepare(
-                template: [("K", k), ("W", w), ("R", 16)], grid: (k / 8, padded, 1), threadGroup: (k / 8, 1, 1),
+                template: [("K", k), ("W", w), ("R", tile)], grid: (k / 8, padded, 1), threadGroup: (k / 8, 1, 1),
                 outputShapes: [[padded * k], [padded * 32], [padded * 128], [padded * 256], [padded * 8]],
                 outputDTypes: [.bfloat16, .float32, .bfloat16, .float32, .uint8]),
             product: MLXFast.metalKernel(
@@ -67,7 +87,7 @@ enum Qwen4ExpSettledGateUp {
                     + "using namespace metal;\nusing namespace mpp::tensor_ops;\n",
                 ensureRowContiguous: true
             ).prepare(
-                template: [("K", k), ("N", n), ("W", 16), ("ROWS", w), ("PACKS", packs)],
+                template: [("K", k), ("N", n), ("W", tile), ("ROWS", w), ("PACKS", packs)],
                 grid: (128 * across, n / 16 + (w + 4 * across - 1) / (4 * across), 1), threadGroup: (128, 1, 1),
                 outputShapes: [[1, w, 512], [1, w, 1]], outputDTypes: [.bfloat16, .bfloat16]),
             tables: tables)
@@ -92,7 +112,16 @@ enum Qwen4ExpSettledGateUp {
         return [q.weight, q.scales, b]
     }
 
-    /// Tables of all layers, one set for both widths; nil without room. `layers`: gate's, then up's weight, scales and biases.
+    /// Weights, scales and biases of every layer's gate and up; nil if one has another shape or range.
+    static func layers(_ blocks: [Qwen35SparseMoeBlock]) -> [[MLXArray]]? {
+        let all = blocks.compactMap { b -> [MLXArray]? in
+            guard let gate = checked(b.sharedExpert.gateProj, k: k, n: n / 2), let up = checked(b.sharedExpert.upProj, k: k, n: n / 2) else { return nil }
+            return gate + up
+        }
+        return all.count == blocks.count ? all : nil
+    }
+
+    /// Tables of all layers, one set for all widths; nil without room. `layers`: gate's, then up's weight, scales and biases.
     static func pack(_ layers: [[MLXArray]]) throws -> Table? {
         let cap = min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory))
         guard Memory.activeMemory + (layers.count + 4) * tableBytes <= cap / 10 * 8 else { return nil }
@@ -118,8 +147,8 @@ enum Qwen4ExpSettledGateUp {
 
     /// The plan of one width if every layer gives the bits of the present pair on every kind of input; nil otherwise.
     /// `fronts`: each layer's front inputs without `x`: gate, up and gate logit, weight, scales and biases of each.
-    static func plan(w: Int, fronts: [[MLXArray]], tables: Table, present: ([MLXArray]) -> [MLXArray]?) throws -> Plan? {
-        guard let plan = makePlan(w: w, tables: tables) else { return nil }
+    static func plan(w: Int, fronts: [[MLXArray]], tables: Table, tile: Int = 16, present: ([MLXArray]) -> [MLXArray]?) throws -> Plan? {
+        guard let plan = makePlan(w: w, tables: tables, tile: tile) else { return nil }
         let kinds = probes(w: w, k: k)
         try checkedEval(kinds)
         for bank in fronts {
@@ -224,9 +253,17 @@ float pre = LOSES(max(p2, n2), u2) + LOSES(max(p3, n3), u3) + LOSES(max(p4, n4),
   + LOSES(max(p6, n6), u6) + LOSES(max(p7, n7), u7) + LOSES(max(p8, n8), u8);
 float walk = LOSET(max(p2, n2), u2) + LOSET(max(p3, n3), u3) + LOSET(max(p4, n4), u4) + LOSET(max(p5, n5), u5)
   + LOSET(max(p6, n6), u6) + LOSET(max(p7, n7), u7) + LOSET(max(p8, n8), u8);
+// The octet's steps together, by the units' argument below. Its sums are at most 255 times the larger side.
+// et: as eh, the exponent of half their largest spacing in units of 2^-24.
+const uint et = as_type<uint>(max(p8, n8) * (255.0f + 0x1p-2f)) >> 23u;
+const uint4 steps = uint4(cu + 16u < et) + uint4(cu + 17u < et) + uint4(cw + 16u < et) + uint4(cw + 17u < et);
+const uint lost = steps.x + steps.y + steps.z + steps.w;
+if (EXACT_STEPS) pre = min(255.0f * pre, lost == 0u ? 0.0f : float(lost) * as_type<float>(et << 23u));
 #define SUM8(v) v += simd_shuffle_xor(v, 1); v += simd_shuffle_xor(v, 2); v += simd_shuffle_xor(v, 4);
 #define LOW8(v) v = min(v, simd_shuffle_xor(v, 1)); v = min(v, simd_shuffle_xor(v, 2)); v = min(v, simd_shuffle_xor(v, 4));
 float mass = p8 + n8, along = fabs(s), total = s, square = dot(a, a) + dot(b, b);
+// The engine's product of s and the bf16 bias is exact if s has 16 significant bits.
+float times = EXACT_STEPS && (as_type<uint>(s) & 255u) == 0u ? 0.0f : along;
 uint fine = u8;
 // An octet's product is in every lane sum from its step on, but for the first (added to 0), in its own rounding and in two levels
 // of the tree. The levels above are counted in the product.
@@ -240,7 +277,7 @@ half_square += simd_shuffle_xor(half_square, 1);
 half_square += simd_shuffle_xor(half_square, 2);
 half_sum += simd_shuffle_xor(half_sum, 1);
 half_sum += simd_shuffle_xor(half_sum, 2);
-SUM8(mass) SUM8(along) SUM8(total) SUM8(square) SUM8(ao) SUM8(pre) SUM8(walk) LOW8(fine)
+SUM8(mass) SUM8(along) SUM8(total) SUM8(square) SUM8(ao) SUM8(pre) SUM8(walk) SUM8(times) LOW8(fine)
 // The matrix units, in any order: a rounding at spacing v uses up a value that is no multiple of v and loses v / 2 at most.
 // 2^eh: half the largest spacing that sums up to 128 half_mass can have, in units of 2^-24; all smaller ones count once more.
 const uint eh = (as_type<uint>(half_mass * (128.0f + 0x1p-3f)) >> 23u);
@@ -255,8 +292,8 @@ if (o == 0u) {
   const float bias = 2.0f * fabs(total) + fabs(half_sum) + 0x1p-18f * half_mass + (whole ? 0.0f : 3.0f * along + walk);
   device bfloat* to = lim + block * uint(4 * R) * G + (g & 3u) * uint(R) * LS + t * LS + (g >> 2u);
   to[0] = UP16(sqrt(ao) + (sqrt(half_square) + 0x1p-60f));
-  to[G / 4u] = UP16(255.0f * pre + cost);
-  to[G / 2u] = UP16(along + walk);
+  to[G / 4u] = UP16((EXACT_STEPS ? 1.0f : 255.0f) * pre + cost);
+  to[G / 2u] = UP16(times + walk);
   to[3u * G / 4u] = UP16(bias);
   gx[(block * G + g) * uint(R) + t] = total;
 }
@@ -267,7 +304,7 @@ if (lane == 0u) wild[m * uint(K / 256) + i] = odd ? 1 : 0;
     static let productSource = #"""
 // Threadgroups past the last tile form the shared expert's gate logits as they are formed now, a row a SIMD group.
 if (threadgroup_position_in_grid.y >= uint(N) / 16u) {
-  const uint token = ((threadgroup_position_in_grid.y - uint(N) / 16u) * ((uint(ROWS) + 15u) / 16u) + threadgroup_position_in_grid.x) * 4u + simdgroup_index_in_threadgroup;
+  const uint token = ((threadgroup_position_in_grid.y - uint(N) / 16u) * ((uint(ROWS) + uint(W) - 1u) / uint(W)) + threadgroup_position_in_grid.x) * 4u + simdgroup_index_in_threadgroup;
   if (token < uint(ROWS)) {
     float logit[4] = {};
     qwen4_qmv_rows<bfloat, 8, 64, PACKS, 2048, 1>(x + token * 2048u, w_l, s_l, b_l, 0, thread_index_in_simdgroup, logit);
@@ -276,7 +313,7 @@ if (threadgroup_position_in_grid.y >= uint(N) / 16u) {
   }
   return;
 }
-const uint r0=16u*threadgroup_position_in_grid.x;
+const uint r0=uint(W)*threadgroup_position_in_grid.x;
 auto xp=xp0+r0*2048u;
 auto gx=gx0+r0*32u;
 auto lim=lim0+r0*128u;
@@ -424,8 +461,9 @@ for(uint word=0;word<Words && r0+2u*word<uint(ROWS);++word){
 }
 // Both factors of every activation are settled or formed again by now.
 threadgroup_barrier(mem_flags::mem_threadgroup);
-const uint me = p * 32u + lane, m = me >> 3u, c = me & 7u;
-if (r0 + m < uint(ROWS)) {
+for (uint me = p * 32u + lane; me < 8u * uint(W); me += 128u) {
+  const uint m = me >> 3u, c = me & 7u;
+  if (r0 + m >= uint(ROWS)) break;
   const threadgroup bfloat* both = (const threadgroup bfloat*)formed + m * 16u;
   const bfloat gate = both[c], open = bfloat(Qwen4SharedSigmoid()(gate)), half_way = gate * open;
   act[(r0 + m) * 512u + nt * 8u + c] = half_way * both[8u + c];
