@@ -58,10 +58,94 @@ enum Qwen4ExpWideGroupFront {
     static let rowTilesFraction = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GF_ROWTILES_FRACTION"]?
         .trimmingCharacters(in: .whitespacesAndNewlines) == "1"
 
+    static let sharedFrontAccelEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_SHARED_FRONT_ACCEL")
+        && Qwen4ExpAccelQ8.enabled && Qwen4ExpAccelQ8.brief && !Qwen4ExpAccelQ8.three
+        && Qwen4ExpAccelQ8.checkDirect && Qwen4ExpAccelQ8.checkedSixteen
+
+    struct SharedFrontAccel {
+        typealias Bank = Qwen4ExpWideWindow.MatrixBank
+        struct Key: Hashable { let g, u: Bank.Key }
+        private struct Entry { let source: [MLXArray], table: Qwen4ExpAccelQ8.Table }
+        private let entries: [Key: Entry]
+        private let stream: StreamOrDevice
+        let plan: Qwen4ExpAccelQ8.Plan
+        let epilogue: Launch
+
+        func lookup(_ a: [MLXArray]) -> Qwen4ExpAccelQ8.Table? {
+            guard stream == .default, a.count == 6,
+                let g = Bank.key(a[0], a[1], a[2]),
+                let u = Bank.key(a[3], a[4], a[5])
+            else { return nil }
+            return entries[Key(g: g, u: u)]?.table
+        }
+
+        static func make(_ blocks: [Qwen35SparseMoeBlock], rows: Int) throws -> SharedFrontAccel? {
+            guard sharedFrontAccelEnabled, rows >= 16,
+                let baseHeader = Qwen4ExpExpertFront.wideGroupedHeader(),
+                let plan = Qwen4ExpAccelQ8.makePlan(w: rows, k: 2048, n: 1024, direct: true, single: true, listSpan: Qwen4ExpAccelQ8.listAllEnabled ? 512 : nil)
+            else { return nil }
+            var entries = [Key: Entry]()
+            for b in blocks {
+                guard let gp = b.sharedExpert.gateProj as? QuantizedLinear, let gb = gp.biases,
+                    let up = b.sharedExpert.upProj as? QuantizedLinear, let ub = up.biases,
+                    gp.bits == 8, gp.groupSize == 64, gp.mode == .affine,
+                    up.bits == 8, up.groupSize == 64, up.mode == .affine,
+                    gp.weight.shape == [512, 512], up.weight.shape == [512, 512],
+                    gp.scales.shape == [512, 32], up.scales.shape == [512, 32],
+                    gb.shape == [512, 32], ub.shape == [512, 32],
+                    let gk = Bank.key(gp.weight, gp.scales, gb),
+                    let uk = Bank.key(up.weight, up.scales, ub)
+                else { return nil }
+                let w = contiguous(concatenated([gp.weight, up.weight], axis: 0))
+                let sc = contiguous(concatenated([gp.scales, up.scales], axis: 0))
+                let bi = contiguous(concatenated([gb, ub], axis: 0))
+                guard let table = try Qwen4ExpAccelQ8.makeTable(weight: w, scales: sc, biases: bi, k: 2048, n: 1024)
+                else { return nil }
+                entries[Key(g: gk, u: uk)] = Entry(source: [gp.weight, gp.scales, gb, up.weight, up.scales, ub], table: table)
+            }
+            let packs = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
+            let epiKernel = MLXFast.metalKernel(
+                name: "qwen4_shared_front_swiglu_logit",
+                inputNames: ["gu", "raw", "w_l", "s_l", "b_l"],
+                outputNames: ["y", "yl"],
+                source: """
+                    const uint token = threadgroup_position_in_grid.y;
+                    const uint sid = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+                    const uint col0 = sid * 128u + lane * 4u;
+                    const bfloat4 g = *(const device bfloat4*)(gu + token * 1024u + col0);
+                    const bfloat4 u = *(const device bfloat4*)(gu + token * 1024u + 512u + col0);
+                    const bfloat4 sv = bfloat4(Qwen4SharedSigmoid()(g.x), Qwen4SharedSigmoid()(g.y), Qwen4SharedSigmoid()(g.z), Qwen4SharedSigmoid()(g.w));
+                    const bfloat4 gv = g * sv;
+                    *(device bfloat4*)(y + token * 512u + col0) = gv * u;
+                    if (sid == 0u) {
+                      float logit[4] = {};
+                      qwen4_qmv_rows<T, 8, 64, PPT2, 2048, 1>(raw + token * 2048u, w_l, s_l, b_l, 0, lane, logit);
+                      const float r = simd_sum(logit[0]);
+                      if (lane == 0u) yl[token] = T(r);
+                    }
+                    """,
+                header: baseHeader, ensureRowContiguous: true)
+            let epi = epiKernel.prepare(
+                template: [("T", DType.bfloat16), ("PPT2", packs)],
+                grid: (128, rows, 1), threadGroup: (128, 1, 1),
+                outputShapes: [[1, rows, 512], [1, rows, 1]], outputDTypes: [.bfloat16, .bfloat16])
+            return SharedFrontAccel(entries: entries, stream: .default, plan: plan, epilogue: epi)
+        }
+    }
+
     struct SharedPair {
         let bank: Qwen4ExpWideWindow.MatrixBank
         let prep: Launch, dot: Launch
         var bound: [MLXArray]?
+        var accelFront: SharedFrontAccel? = nil
+        var boundAccelFront: Qwen4ExpAccelQ8.Table? = nil
+
+        var readyCount: Int { accelFront != nil ? 4 : 2 }
+
+        func prepare(_ x: MLXArray) -> [MLXArray] {
+            if let af = accelFront { return af.plan.rows([x]) }
+            return prep([x])
+        }
 
         func lookup(_ a: [MLXArray]) -> [MLXArray]? {
             guard bank.stream == .default, a.count == 6,
@@ -72,13 +156,21 @@ enum Qwen4ExpWideGroupFront {
             return gate + up
         }
 
-        func apply(_ x: MLXArray, _ a: [MLXArray]) -> [MLXArray]? { apply(prep([x]), x, a) }
+        func apply(_ x: MLXArray, _ a: [MLXArray]) -> [MLXArray]? { apply(prepare(x), x, a) }
 
-        /// `packed`: what `prep` made of `x`.
+        /// `packed`: what `prepare` made of `x`.
         func apply(_ packed: [MLXArray], _ x: MLXArray, _ a: [MLXArray]) -> [MLXArray]? {
-            guard bank.stream == .default, x.dtype == .bfloat16,
-                let weights = bound ?? lookup(Array(a[1 ... 6])), weights.count == 4
-            else { return nil }
+            guard bank.stream == .default, x.dtype == .bfloat16 else { return nil }
+            if let af = accelFront, let qt = boundAccelFront ?? af.lookup(Array(a[1 ... 6])) {
+                guard packed.count == 4 else { return nil }
+                let p = af.plan.product(packed[0 ..< 3] + [qt.codes, qt.pairs, qt.singleCaps])
+                guard p.count == 2,
+                    let gu = af.plan.redo([x, qt.codes, qt.scales, qt.biases, p[1], p[0], packed[3]]).first
+                else { return nil }
+                let y = af.epilogue([gu, x, a[7], a[8], a[9]])
+                return y.count == 2 ? y : nil
+            }
+            guard let weights = bound ?? lookup(Array(a[1 ... 6])), weights.count == 4 else { return nil }
             var args = packed
             guard args.count == 2 else { return nil }
             args.append(contentsOf: weights)
@@ -581,8 +673,8 @@ enum Qwen4ExpWideGroupFront {
         // The shared expert's activations, ready for its product.
         var ready = [MLXArray](), scoresInput = logits
         if place == .router, let matrix = l.matrix {
-            ready = matrix.prep([after([logits])])
-            guard ready.count == 2 else { return nil }
+            ready = matrix.prepare(after([logits]))
+            guard ready.count == matrix.readyCount else { return nil }
             scoresInput = depends(input: logits, dependencies: [ready[0]])
         }
         let rs = l.router([scoresInput])
@@ -591,7 +683,8 @@ enum Qwen4ExpWideGroupFront {
         var routed: Qwen4ExpAccelFront.Routed?, tailRouted: Qwen4ExpAccelFront.Routed?
         func cut(_ ids: MLXArray) -> [MLXArray] {
             guard let accel = l.accel, table != nil else { return l.route([ids]) }
-            routed = accel.routed(ids)
+            let pf = l.matrix.flatMap { m in m.boundAccelFront ?? m.accelFront?.lookup(Array(a[1 ... 6])) }?.codes
+            routed = accel.routed(ids, prefetch: pf)
             if let route = l.tailRoute {
                 // Beside the front's: what comes next waits for both, so the second one adds no barrier of its own.
                 guard let own = routed, let other = Qwen4ExpAccelFront.routed(route, ids) else { return [] }
@@ -626,8 +719,8 @@ enum Qwen4ExpWideGroupFront {
                 scaled = l.prep([x])
                 guard scaled.count == 2 else { return nil }
                 if place == .tiles || place == .finish {
-                    ready = matrix.prep([after([packets[0]])])
-                    guard ready.count == 2 else { return nil }
+                    ready = matrix.prepare(after([packets[0]]))
+                    guard ready.count == matrix.readyCount else { return nil }
                 }
             }
             if shared.isEmpty, place == .graph, routed == nil {
@@ -1093,8 +1186,168 @@ enum Qwen4ExpWideGroupFront {
             }
             try fault.check()
             let cut = Qwen4ExpAccelFront.frontCut
-            note = "cut \(cut.least)/\(cut.split), bit-exact on \(all.count) layers, \(won ? "selected" : "slower")"
-            return won ? candidate : nil
+            guard won else {
+                note = "cut \(cut.least)/\(cut.split), bit-exact on \(all.count) layers, slower"
+                return nil
+            }
+            var best = candidate
+            var bestCut = cut
+            if Qwen4ExpAccelFront.leastRaceEnabled {
+                for altLeast in [10, 8] where altLeast != cut.least {
+                    let altCut = Qwen4ExpAccelFront.Cut(least: altLeast, split: cut.split)
+                    guard let altPlan = Qwen4ExpAccelFront.makePlan(rows: rows, tables: tables, cut: altCut) else { continue }
+                    var trial = prior
+                    trial.accel = altPlan
+                    guard (try? matches(trial, stock, banks, rows: rows)) == true else { continue }
+                    var altOK = true
+                    for (i, bank) in all.enumerated() where altOK {
+                        for (j, (route, scale)) in kinds.enumerated() where altOK {
+                            var a = frontInputs(bank, rows: rows, route: route, seed: 0x4746_6100 + 8 * i + j, scale: scale)
+                            if j == 1 { a[0] = contiguous((a[0].asType(.float32) * tall).asType(.bfloat16)) }
+                            guard let want = run(prior, a), let got = run(trial, a),
+                                (try? Qwen4ExpExpertFront.matches(want, got)) == true
+                            else { altOK = false; break }
+                        }
+                    }
+                    guard altOK else { continue }
+                    let incumbent = best
+                    var last2: MLXArray?, calls2 = 0
+                    let altWon = (try? Qwen4ExpKernelChoice.preferAlternative(
+                        "routed experts cut \(altCut.least)/\(altCut.split) vs \(bestCut.least)/\(bestCut.split) \(rows)", outputs: 5,
+                        timeGraphConstruction: false, trials: 16, cutoff: 0.99
+                    ) { alt, i in
+                        var a = cases[(calls2 / 6 * 3 + i) % cases.count]
+                        calls2 += 1
+                        if i > 0, let last2 {
+                            a[0] = a[0] + last2
+                            a[13] = a[13] + last2
+                        }
+                        guard let out = run(alt ? trial : incumbent, a) else { return [] }
+                        last2 = out[2][0, 0] * zero
+                        return out
+                    }) ?? false
+                    try fault.check()
+                    if altWon {
+                        best = trial
+                        bestCut = altCut
+                    }
+                }
+            }
+            var tags = ["cut \(bestCut.least)/\(bestCut.split)"]
+            // Race unified tile32+tile16 at NT=64 + 4-SG finishKernel against separate tile32/tile16 NT=32
+            if let uniPlan = Qwen4ExpAccelFront.makePlan(rows: rows, tables: tables, cut: bestCut, unified64: true) {
+                var trial = best
+                trial.accel = uniPlan
+                var uniOK = (try? matches(trial, stock, banks, rows: rows)) == true
+                for (i, bank) in all.enumerated() where uniOK {
+                    for (j, (route, scale)) in kinds.enumerated() where uniOK {
+                        var a = frontInputs(bank, rows: rows, route: route, seed: 0x4746_6500 + 8 * i + j, scale: scale)
+                        if j == 1 { a[0] = contiguous((a[0].asType(.float32) * tall).asType(.bfloat16)) }
+                        guard let want = run(prior, a), let got = run(trial, a),
+                            (try? Qwen4ExpExpertFront.matches(want, got)) == true
+                        else { uniOK = false; break }
+                    }
+                }
+                if uniOK {
+                    let incumbent = best
+                    var lastU: MLXArray?, callsU = 0
+                    let uniWon = (try? Qwen4ExpKernelChoice.preferAlternative(
+                        "routed front unified nt64 \(rows)", outputs: 5,
+                        timeGraphConstruction: false, trials: 16, cutoff: 0.99
+                    ) { alt, i in
+                        var a = cases[(callsU / 6 * 3 + i) % cases.count]
+                        callsU += 1
+                        if i > 0, let lastU {
+                            a[0] = a[0] + lastU
+                            a[13] = a[13] + lastU
+                        }
+                        guard let out = run(alt ? trial : incumbent, a) else { return [] }
+                        lastU = out[2][0, 0] * zero
+                        return out
+                    }) ?? false
+                    try fault.check()
+                    if uniWon {
+                        best = trial
+                        tags.append("unified_nt64")
+                    }
+                }
+            }
+            // Race Shared Expert Front ([W, 2048] @ [1024, 2048]^T, Q8 g64 + SwiGLU + logit) on 1-product SINGLE NAX
+            if let mat = best.matrix, let sharedFront = try SharedFrontAccel.make(blocks, rows: rows) {
+                var trial = best
+                var trialMat = mat
+                trialMat.accelFront = sharedFront
+                trial.matrix = trialMat
+                let x0 = frontInputs(all[0], rows: rows, route: .uneven, seed: 0x4746_7000, scale: 0.25)[0]
+                let firstOK = sharedFront.lookup(Array(all[0][0 ..< 6])).flatMap {
+                    try? sharedFront.plan.placesAgree(x0, $0)
+                } ?? false
+                var sfOK = firstOK && ((try? matches(trial, stock, banks, rows: rows)) == true)
+                for (i, bank) in all.enumerated() where sfOK {
+                    let a = frontInputs(bank, rows: rows, route: .uneven, seed: 0x4746_7100 + i, scale: i % 2 == 0 ? 0.25 : 1.0)
+                    guard let want = run(best, a), let got = run(trial, a),
+                        (try? Qwen4ExpExpertFront.matches(want, got)) == true
+                    else { sfOK = false; break }
+                }
+                if sfOK {
+                    let incumbent = best
+                    var lastS: MLXArray?, callsS = 0
+                    let sfWon = (try? Qwen4ExpKernelChoice.preferAlternative(
+                        "shared front SINGLE NAX \(rows)", outputs: 5,
+                        timeGraphConstruction: false, trials: 16, cutoff: 0.99
+                    ) { alt, i in
+                        var a = cases[(callsS / 6 * 3 + i) % cases.count]
+                        callsS += 1
+                        if i > 0, let lastS {
+                            a[0] = a[0] + lastS
+                            a[13] = a[13] + lastS
+                        }
+                        guard let out = run(alt ? trial : incumbent, a) else { return [] }
+                        lastS = out[2][0, 0] * zero
+                        return out
+                    }) ?? false
+                    try fault.check()
+                    if sfWon {
+                        best = trial
+                        tags.append("shared_front_single")
+                    }
+                }
+            }
+            // Race 32-core SLC weight prefetching during 1-TG routeKernel when SharedFrontAccel is active
+            if Qwen4ExpAccelFront.routePrefetchEnabled, let curAcc = best.accel, best.matrix?.accelFront != nil,
+                let pfPlan = Qwen4ExpAccelFront.makePlan(rows: rows, tables: tables, cut: bestCut, unified64: curAcc.unified, prefetch: true)
+            {
+                var trial = best
+                trial.accel = pfPlan
+                let a0 = frontInputs(all[0], rows: rows, route: .uneven, seed: 0x4746_7700, scale: 0.25)
+                if let want = run(best, a0), let got = run(trial, a0),
+                    (try? Qwen4ExpExpertFront.matches(want, got)) == true
+                {
+                    let incumbent = best
+                    var lastP: MLXArray?, callsP = 0
+                    let pfWon = (try? Qwen4ExpKernelChoice.preferAlternative(
+                        "route SLC prefetch \(rows)", outputs: 5,
+                        timeGraphConstruction: false, trials: 16, cutoff: 0.99
+                    ) { alt, i in
+                        var a = cases[(callsP / 6 * 3 + i) % cases.count]
+                        callsP += 1
+                        if i > 0, let lastP {
+                            a[0] = a[0] + lastP
+                            a[13] = a[13] + lastP
+                        }
+                        guard let out = run(alt ? trial : incumbent, a) else { return [] }
+                        lastP = out[2][0, 0] * zero
+                        return out
+                    }) ?? false
+                    try fault.check()
+                    if pfWon {
+                        best = trial
+                        tags.append("route_slc_pf32")
+                    }
+                }
+            }
+            note = "\(tags.joined(separator: "+")), bit-exact on \(all.count) layers, selected"
+            return best
         }
         if let made { l = made }
         report(rows, "matrix units: \(note)")

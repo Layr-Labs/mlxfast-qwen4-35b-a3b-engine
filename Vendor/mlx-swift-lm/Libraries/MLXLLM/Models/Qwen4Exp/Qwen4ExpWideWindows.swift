@@ -399,7 +399,7 @@ enum Qwen4ExpGDNWideSplit {
     /// Load only. The output projection, timed on the steps' own results with their sums given, four layers one after the other.
     /// The attention's output projection has the same shape and is served with it.
     private static func chooseOut(_ layers: [Qwen35GatedDeltaNet]) {
-        for w in Qwen4ExpAccelQ8.partWidths where covers(w) && Qwen4ExpAccelQ8.plans(w, k: 4096, n: 2048) {
+        for w in Qwen4ExpAccelQ8.outWidths where covers(w) && Qwen4ExpAccelQ8.plans(w, k: 4096, n: 2048) {
             let x = Qwen4ExpAccelQ8.probes(w: w, k: 2048)[0]
             let conv = (MLXRandom.normal([1, 3, 8192], key: MLXRandom.key(0x5752_5100)) * 0.1).asType(.bfloat16)
             let state = (MLXRandom.normal([1, 32, 128, 128], key: MLXRandom.key(0x5752_6100)) * 0.05).asType(.float32)

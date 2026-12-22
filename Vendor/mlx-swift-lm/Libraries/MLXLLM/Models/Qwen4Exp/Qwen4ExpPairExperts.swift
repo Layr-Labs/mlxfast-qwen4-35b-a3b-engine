@@ -1015,6 +1015,7 @@ extension Qwen4ExpPairExperts {
             if var matrix = plan.matrix {
                 let g = banks.gate, u = banks.up
                 matrix.bound = matrix.lookup([g.weight, g.scales, g.biases, u.weight, u.scales, u.biases])
+                matrix.boundAccelFront = matrix.accelFront?.lookup([g.weight, g.scales, g.biases, u.weight, u.scales, u.biases])
                 plan.matrix = matrix
             }
             front = plan
@@ -1022,6 +1023,7 @@ extension Qwen4ExpPairExperts {
         if var matrix = tail?.matrix {
             let d = banks.down
             matrix.bound = matrix.lookup(d.weight, d.scales, d.biases)
+            matrix.boundAccelDown = matrix.accelDown?.lookup(d.weight, d.scales, d.biases)
             tail?.matrix = matrix
         }
         return TracePlans(front: front, tail: tail)

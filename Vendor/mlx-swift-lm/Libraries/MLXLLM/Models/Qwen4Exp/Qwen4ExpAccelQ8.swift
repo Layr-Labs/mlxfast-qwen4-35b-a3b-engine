@@ -66,7 +66,7 @@ enum Qwen4ExpAccelQ8 {
 
     /// nil when a coefficient is outside the range the allowance was derived for.
     static func makeTable(weight: MLXArray, scales: MLXArray, biases: MLXArray, k: Int, n: Int) throws -> Table? {
-        guard k % 2048 == 0 || k == 256, n % 32 == 0, weight.shape == [n, k / 4], weight.dtype == .uint32,
+        guard k % 2048 == 0 || k == 256 || k == 512, n % 32 == 0, weight.shape == [n, k / 4], weight.dtype == .uint32,
             scales.shape == [n, k / 64], biases.shape == scales.shape,
             scales.dtype == .bfloat16, biases.dtype == .bfloat16
         else { return nil }
@@ -78,7 +78,7 @@ enum Qwen4ExpAccelQ8 {
         let inside = within(scales) .&& within(biases)
         let out = columns(
             [weight, scales, biases], template: [("K", k), ("N", n), ("LIM", factors(k))], grid: (k / 64, n, 1),
-            threadGroup: (k / 64, 1, 1), outputShapes: [[n, k], [n / 32, k / 64, 64], [n, factors(k)], k == 2048 || k == 4096 || k == 256 ? [n, factors(k)] : [1]],
+            threadGroup: (k / 64, 1, 1), outputShapes: [[n, k], [n / 32, k / 64, 64], [n, factors(k)], [n, factors(k)]],
             outputDTypes: [.int8, .bfloat16, .bfloat16, .bfloat16])
         guard out.count == 4 else { return nil }
         try checkedEval(out + [inside])
@@ -118,6 +118,8 @@ enum Qwen4ExpAccelQ8 {
     /// The widths where the parts were timed, 128 and 104 rows: GDN input 326 and 317 us instead of 377 and 360, attention query
     /// 224 and 218 us instead of 244 and 235.
     static let partWidths = [104, 128]
+    static let outWidths = [24, 32, 104, 128]
+    static let listAllEnabled = brief && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_Q8_LIST_ALL")
     /// `DARKBLOOM_QWEN4_WIDE_GDN_PARTS=0`: the GDN input stays one product.
     static let partsEnabled = brief && !["0", "false", "off", "no"].contains(
         (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_GDN_PARTS"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
@@ -137,6 +139,7 @@ enum Qwen4ExpAccelQ8 {
         let rows, product, redo: Launch
         let direct: Bool
         let single: Bool
+        let tileSpec: TileSpec
         /// The product again, with the places of its results compared (CHECK).
         let checked: Launch
         /// Empty: one product only.
@@ -363,7 +366,7 @@ enum Qwen4ExpAccelQ8 {
         var kept = [[Int]: Plan]()
         for w in widths where served.contains(w) {
             let alone = k == 4096   // the output projections: the single product or nothing
-            if alone, !partWidths.contains(w) || !checkDirect || !checkedSixteen { continue }
+            if alone, !outWidths.contains(w) || !checkDirect || !checkedSixteen { continue }
             guard let plan = makePlan(w: w, k: k, n: n, direct: alone, single: alone), let now = incumbent(w) else {
                 say("W=\(w) -> not tried: no tile or no present kernel")
                 continue
@@ -414,46 +417,64 @@ enum Qwen4ExpAccelQ8 {
             }) ?? false
             if wins {
                 var winner = plan
-                let forms: [(Bool, TileSpec?)] = [(false, nil), (true, nil)] + singleTiles.map { (true, $0) }
-                for (single, ts) in forms where !three && brief && !plan.parts.isEmpty && checkDirect {
-                    // Keep the two short products as a fallback. As in a3fb69dc the 16-row
-                    // tile leaves only eight unused rows at width 104.
-                    if single && (w != 104 && w != 128) { continue }
-                    if single && !(ts.map { singleTileChecked[$0] == true } ?? checkedSixteen) { continue }
-                    guard let direct = makePlan(w: w, k: k, n: n, tile: ts, direct: true, single: single) else { continue }
+                func evalCand(_ candidate: Plan, _ i: Int, _ x: MLXArray) -> [MLXArray] {
+                    guard let t = made[ObjectIdentifier(all[i].0)]?.table else { return [] }
+                    if !plan.parts.isEmpty { return candidate.apart(x, t, nil, lastFirst: true)?.parts ?? [] }
+                    return candidate(x, t).map { [$0] } ?? []
+                }
+                func verifyAndRace(_ candidate: Plan, cutoff: Double) -> Bool {
                     let prior = winner
-                    let faster = (try? withError { fault -> Bool in
-                        guard try direct.placesAgree(xs[0], first.table) else { return false }
-                        func parts(_ candidate: Plan, _ i: Int, _ x: MLXArray) -> [MLXArray] {
-                            guard let t = made[ObjectIdentifier(all[i].0)]?.table else { return [] }
-                            return candidate.apart(x, t, nil, lastFirst: true)?.parts ?? []
-                        }
+                    return (try? withError { fault -> Bool in
+                        guard try candidate.placesAgree(xs[0], first.table) else { return false }
                         for i in all.indices {
                             guard let t = made[ObjectIdentifier(all[i].0)]?.table else { return false }
                             for x in xs {
-                                guard let a = direct(x, t), let b = want(i, x).first else { return false }
+                                guard let a = candidate(x, t), let b = want(i, x).first else { return false }
                                 let same = arrayEqual(a.view(dtype: .uint16), b.view(dtype: .uint16))
                                 try checkedEval(same)
                                 try fault.check()
                                 guard same.item(Bool.self) else { return false }
                             }
-                            let a = parts(direct, i, xs[i % 2]), b = parts(plan, i, xs[i % 2])
-                            guard a.count == plan.parts.count, a.count == b.count else { return false }
-                            let same = zip(a, b).map { arrayEqual($0.view(dtype: .uint16), $1.view(dtype: .uint16)) }
-                            try checkedEval(same)
-                            try fault.check()
-                            guard same.allSatisfy({ $0.item(Bool.self) }) else { return false }
+                            if !plan.parts.isEmpty {
+                                let a = evalCand(candidate, i, xs[i % 2]), b = evalCand(plan, i, xs[i % 2])
+                                guard a.count == plan.parts.count, a.count == b.count else { return false }
+                                let same = zip(a, b).map { arrayEqual($0.view(dtype: .uint16), $1.view(dtype: .uint16)) }
+                                try checkedEval(same)
+                                try fault.check()
+                                guard same.allSatisfy({ $0.item(Bool.self) }) else { return false }
+                            }
                         }
+                        let outs = 4 * max(1, plan.parts.count)
                         return try Qwen4ExpKernelChoice.preferAlternative(
-                            "wide Q8 direct \(w) \(k)x\(n) \(direct.label) vs \(prior.label)", outputs: 4 * plan.parts.count,
-                            timeGraphConstruction: false, trials: 16, cutoff: 0.97
+                            "wide Q8 direct \(w) \(k)x\(n) \(candidate.label) vs \(prior.label)", outputs: outs,
+                            timeGraphConstruction: false, trials: 16, cutoff: cutoff
                         ) { alt, t in
                             (0 ..< 4).flatMap { j in
-                                parts(alt ? direct : prior, (4 * t + j) % all.count, xs[j % 2])
+                                evalCand(alt ? candidate : prior, (4 * t + j) % all.count, xs[j % 2])
                             }
                         }
                     }) ?? false
-                    if faster { winner = direct }
+                }
+                if !three && brief && checkDirect {
+                    let forms: [(Bool, TileSpec?)] = alone
+                        ? singleTiles.map { (true, $0) }
+                        : ((plan.parts.isEmpty ? [(true, nil)] : [(false, nil), (true, nil)]) + singleTiles.map { (true, $0) })
+                    for (single, ts) in forms {
+                        if single && w < 24 { continue }
+                        if single && !(ts.map { singleTileChecked[$0] == true } ?? checkedSixteen) { continue }
+                        guard let cand = makePlan(w: w, k: k, n: n, tile: ts, direct: true, single: single) else { continue }
+                        if verifyAndRace(cand, cutoff: alone ? 0.985 : 0.97) { winner = cand }
+                    }
+                    if listAllEnabled {
+                        let spans: [Int] = alone ? [1024] : (k == 2048 ? [512, 1024] : [])
+                        for span in spans {
+                            guard let cand = makePlan(
+                                w: w, k: k, n: n, tile: winner.tileSpec,
+                                direct: winner.direct, single: winner.single, listSpan: span
+                            ) else { continue }
+                            if verifyAndRace(cand, cutoff: 0.985) { winner = cand }
+                        }
+                    }
                 }
                 kept[[w, k, n]] = winner
             }
@@ -576,11 +597,11 @@ enum Qwen4ExpAccelQ8 {
 
     // Check the single-product layout independently. The reference sums below are
     // signed integers and include both exact dots and isolated off-grid leaves.
-    private static let checkedSixteen = checkSingle(16)
+    static let checkedSixteen = checkSingle(16)
     /// More tiles for the single product, `MTxNTxSG` apart by commas, each checked at load as the 16-row one and raced against the
     /// winner so far: `DARKBLOOM_QWEN4_WIDE_Q8_SINGLE_TILES=0` keeps the 16x32 tile alone.
     static let singleTiles: [TileSpec] = {
-        let text = (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_Q8_SINGLE_TILES"] ?? "64x32x2,32x64x4").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let text = (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_Q8_SINGLE_TILES"] ?? "64x32x2,32x64x4,32x64x2,64x64x4").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !["0", "false", "off", "no", ""].contains(text) else { return [] }
         return text.split(separator: ",").compactMap { item -> TileSpec? in
             let f = item.split(separator: "x").compactMap { Int($0) }
@@ -691,13 +712,13 @@ enum Qwen4ExpAccelQ8 {
         init(mt: Int, nt: Int, sg: Int) { (self.mt, self.nt, self.sg) = (mt, nt, sg) }
     }
 
-    static func makePlan(w: Int, k: Int, n: Int, tile ts: TileSpec? = nil, direct: Bool = false, single: Bool = false) -> Plan? {
-        guard !single || (direct && (k == 2048 || k == 4096) && (w == 104 || w == 128)) else { return nil }
+    static func makePlan(w: Int, k: Int, n: Int, tile ts: TileSpec? = nil, direct: Bool = false, single: Bool = false, listSpan: Int? = nil) -> Plan? {
+        guard !single || (direct && (k % 2048 == 0 || k == 512) && w >= 16) else { return nil }
         let def = single ? (16, 32, 1) : tile(rowsLaunched(w))
         let chosen = ts ?? TileSpec(mt: def.0, nt: def.1, sg: def.2)
         let (mt, nt, sg) = (chosen.mt, chosen.nt, chosen.sg), span = 1
         let p = single ? ((w + mt - 1) / mt) * mt : rowsLaunched(w)
-        guard p >= w, p % mt == 0, n % nt == 0, n % 32 == 0, k % 2048 == 0 else { return nil }
+        guard p >= w, p % mt == 0, n % nt == 0, n % 32 == 0, (k % 2048 == 0 || k == 512) else { return nil }
         func product(_ kernel: MLXFast.MLXFastKernel, check: Int, _ part: Cut) -> Launch {
             kernel.prepare(
                 template: [("K", k), ("N", part.count), ("W", p), ("MT", mt), ("NT", nt), ("SG", sg), ("CAP", max(mt, 16) * nt / (32 * sg)), ("LIM", factors(k)), ("CHECK", check),
@@ -705,11 +726,10 @@ enum Qwen4ExpAccelQ8 {
                 grid: (32 * sg * (p / mt), part.count / nt, 1), threadGroup: (32 * sg, 1, 1),
                 outputShapes: [[1, p, part.count], [p, part.count / 4]], outputDTypes: [.bfloat16, .uint8])
         }
+        let activeListSpan = listSpan ?? (k == 4096 ? 512 : nil)
         func redo(_ part: Cut) -> Launch {
-            if k == 4096 {
-                // Four outputs at once, four SIMD groups, 512 outputs a threadgroup, of which some 70 are open. On recorded inputs with the
-                // rows pass and the product 163 us at 128 rows and 149 at 104; the fragments take 198 and 167, `briefKernel` 260 and 230.
-                let groups = 4, columns = 512
+            if let columns = activeListSpan, brief {
+                let groups = columns == 256 ? 2 : 4
                 return listKernel.prepare(
                     template: [("K", k), ("N", part.count), ("W", w), ("LOW", part.low), ("SKIP", part.skip), ("GAP", part.gap),
                         ("TAKE", 4), ("SGS", groups), ("SPAN", columns)],
@@ -730,16 +750,16 @@ enum Qwen4ExpAccelQ8 {
         return Plan(
             w: w, k: k, n: n,
             rows: (single ? singleRows : (direct ? directRows : (three ? rowsThree : rowsMixed))).prepare(
-                template: [("W", p), ("K", k), ("LIM", factors(k))], grid: (w * 256, 1, 1), threadGroup: (256, 1, 1),
+                template: [("W", p), ("K", k), ("LIM", factors(k))], grid: (w * min(k / 8, 256), 1, 1), threadGroup: (min(k / 8, 256), 1, 1),
                 outputShapes: (direct ? [] : [[p, k]]) + [three ? [2, p, k] : [p, k], [p, k / 64, 2], [p, factors(k)]]
                     + (brief ? [[p, k / 8 + k / 64]] : []),
                 outputDTypes: (direct ? [] : [DType.int8]) + [three ? .int8 : .bfloat16, .float32, .bfloat16]
                     + (brief ? [.float32] : [])),
             product: product(one, check: 0, whole),
-            redo: redo(whole), direct: direct, single: single,
+            redo: redo(whole), direct: direct, single: single, tileSpec: chosen,
             checked: product(one, check: 1, whole),
             parts: cuts.map { Part(product: product(part, check: 0, $0), redo: redo($0)) },
-            label: "\(single ? "single" : (direct ? "direct" : "mixed")) \(mt)x\(nt)x\(sg)")
+            label: "\(single ? "single" : (direct ? "direct" : "mixed")) \(mt)x\(nt)x\(sg)\(activeListSpan.map { " list\($0)" } ?? "")")
     }
 
     /// The rows pass by itself, without the octet sums, for the mixers. 256 columns a SIMD group: eight groups for K = 2048 and more, one for K = 256.
@@ -874,7 +894,7 @@ enum Qwen4ExpAccelQ8 {
             c[uint(K / BLK) + g] = as_type<bfloat>(ushort((as_type<uint>(rest) + 0xffffu) >> 16));
             c[uint(K / BLK + K / 64) + g] = bfloat(metal::abs(b));   // exact
             c[uint(K / BLK + K / 32) + g] = as_type<bfloat>(ushort((as_type<uint>(level) + 0xffffu) >> 16));
-            if (K == 2048 || K == 4096 || K == 256) {
+            if (K % 2048 == 0 || K == 256 || K == 512) {
                 device bfloat* d = alternate + n * uint(LIM);
                 for (uint h = 0; h < uint(64 / BLK); ++h)
                     d[g * uint(64 / BLK) + h] = c[g * uint(64 / BLK) + h];
@@ -1167,11 +1187,18 @@ enum Qwen4ExpAccelQ8 {
         // Row factors times column factors: non-negative terms, both factors bf16 and rounded up; the final factor carries 2^-6.
         tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> P(const_cast<device bfloat*>(lim) + m0 * uint(LIM), dextents<int32_t, 2>(LIM, MT));
         tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> Z(const_cast<device bfloat*>(cl) + n0 * uint(LIM), dextents<int32_t, 2>(LIM, NT));
-        constexpr auto small = matmul2d_descriptor(MT, NT, LIM, false, true, false, matmul2d_descriptor::mode::multiply);
+        constexpr int LSTEP = LIM <= 128 ? LIM : 128;
+        constexpr auto small = matmul2d_descriptor(MT, NT, LSTEP, false, true, false,
+            LIM <= 128 ? matmul2d_descriptor::mode::multiply : matmul2d_descriptor::mode::multiply_accumulate);
         matmul2d<small, execution_simdgroups<SG>> bop;
-        auto ps = P.template slice<LIM, MT>(0, 0); auto zs = Z.template slice<LIM, NT>(0, 0);
-        auto ib = bop.template get_destination_cooperative_tensor<decltype(ps), decltype(zs), float>();
-        bop.run(ps, zs, ib);
+        auto ps0 = P.template slice<LSTEP, MT>(0, 0); auto zs0 = Z.template slice<LSTEP, NT>(0, 0);
+        auto ib = bop.template get_destination_cooperative_tensor<decltype(ps0), decltype(zs0), float>();
+        if constexpr (LIM > 128) { for (uint16_t i = 0; i < ib.get_capacity(); ++i) ib[i] = 0.0f; }
+        _Pragma("clang loop unroll(full)")
+        for (int lg = 0; lg < LIM; lg += LSTEP) {
+          auto ps = P.template slice<LSTEP, MT>(lg, 0); auto zs = Z.template slice<LSTEP, NT>(lg, 0);
+          bop.run(ps, zs, ib);
+        }
         _Pragma("clang loop unroll(full)")
         for (uint16_t c = 0; c < C / 4; ++c) {
           if (CHECK != 0) {
@@ -1286,7 +1313,9 @@ enum Qwen4ExpAccelQ8 {
         // Products first, as the engine's kernel: a product that overflows must overflow here too.
         #define APART const float4 pa = a * float4(as_type<uchar4>(ww.x)), pb = b * float4(as_type<uchar4>(ww.y)); \\
           q = pa.x; q += pa.y; q += pa.z; q += pa.w; q += pb.x; q += pb.y; q += pb.z; q += pb.w;
-        if (simd_all(octet[uint(K / 8) + lane] >= 0x1p-93f)) { RECOMPUTE(BRIEF, 0x1p24f) } else { RECOMPUTE(APART, 1.0f) }
+        bool brief_ok = true;
+        for (uint g = lane; g < uint(K / 64); g += 32u) brief_ok = brief_ok && (octet[uint(K / 8) + g] >= 0x1p-93f);
+        if (simd_all(brief_ok)) { RECOMPUTE(BRIEF, 0x1p24f) } else { RECOMPUTE(APART, 1.0f) }
         """
 
     /// The same values from lists. A threadgroup has one row and SPAN outputs. It keeps the row in threadgroup memory, lists the
