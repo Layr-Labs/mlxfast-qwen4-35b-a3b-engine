@@ -23,14 +23,14 @@ enum GLM5NextPagedTransfers {
         name: "glm5_next_read_metadata", inputNames: ["storage", "records", "output", "previous"],
         outputNames: ["fence"],
         source: """
-const int d = int(thread_position_in_grid.x);
-const int r = int(thread_position_in_grid.y);
-const int token = records[r * 3], page = records[r * 3 + 1], slot = records[r * 3 + 2];
-const size_t source = ((size_t)page * S + slot) * D;
-device T* dst = output;
-dst[(size_t)token * D + d] = storage[VBASE + source + d];
-if (d == 0 && r == 0) fence[0] = previous[0] + 1;
-""", ensureRowContiguous: true, mutableInputs: ["output"])
+            const int d = int(thread_position_in_grid.x);
+            const int r = int(thread_position_in_grid.y);
+            const int token = records[r * 3], page = records[r * 3 + 1], slot = records[r * 3 + 2];
+            const size_t source = ((size_t)page * S + slot) * D;
+            device T* dst = output;
+            dst[(size_t)token * D + d] = storage[VBASE + source + d];
+            if (d == 0 && r == 0) fence[0] = previous[0] + 1;
+            """, ensureRowContiguous: true, mutableInputs: ["output"])
 
     /// Segments bound by one launch: `PagedSegmentDispatchPlan`'s binding
     /// classes. Unused slots repeat the first storage with empty bounds.
@@ -90,47 +90,47 @@ if (d == 0 && r == 0) fence[0] = previous[0] + 1;
     private static func historySource(bindings: Int) -> String {
         let copies = branches(bindings: bindings) { index in
             """
-const size_t source =
-    size_t(bases[\(index)]) + (size_t)(page - bounds[\(2 * index)]) * S * D;
-for (int e = lane; e < rows * D; e += THREADS) {
-    dst[e] = static_cast<O>(segment\(index)[source + e]);
-}
-"""
+            const size_t source =
+                size_t(bases[\(index)]) + (size_t)(page - bounds[\(2 * index)]) * S * D;
+            for (int e = lane; e < rows * D; e += THREADS) {
+                dst[e] = static_cast<O>(segment\(index)[source + e]);
+            }
+            """
         }
         return """
-const int position = positions[threadgroup_position_in_grid.y];
-const int page = table[position];
-const int rows = min(S, table[table_shape[0] - 1] - position * S);
-const int lane = int(thread_position_in_threadgroup.x);
-device O* dst = output + (size_t)position * S * D;
-if (rows > 0) {
-\(copies)
-}
-if (thread_position_in_grid.x == 0 && thread_position_in_grid.y == 0) {
-    fence[0] = previous[0] + 1;
-}
-"""
+            const int position = positions[threadgroup_position_in_grid.y];
+            const int page = table[position];
+            const int rows = min(S, table[table_shape[0] - 1] - position * S);
+            const int lane = int(thread_position_in_threadgroup.x);
+            device O* dst = output + (size_t)position * S * D;
+            if (rows > 0) {
+            \(copies)
+            }
+            if (thread_position_in_grid.x == 0 && thread_position_in_grid.y == 0) {
+                fence[0] = previous[0] + 1;
+            }
+            """
     }
 
     /// One SIMD-group copies each selection row whose page a bound segment holds.
     private static func selectedSource(bindings: Int) -> String {
         let copies = branches(bindings: bindings) { index in
             """
-const size_t source = ((size_t)(page - bounds[\(2 * index)]) * S + token % S) * D;
-for (int d = lane; d < D; d += LANES) { dst[d] = segment\(index)[source + d]; }
-"""
+            const size_t source = ((size_t)(page - bounds[\(2 * index)]) * S + token % S) * D;
+            for (int d = lane; d < D; d += LANES) { dst[d] = segment\(index)[source + d]; }
+            """
         }
         return """
-const int r = int(thread_position_in_grid.y);
-const int token = r < int(indices_shape[0]) ? indices[r] : -1;
-if (token >= 0 && token < table[table_shape[0] - 1]) {
-    const int page = table[token / S];
-    const int lane = int(thread_position_in_threadgroup.x);
-    device T* dst = output + (size_t)r * D;
-\(copies)
-}
-if (thread_position_in_grid.x == 0 && r == 0) fence[0] = previous[0] + 1;
-"""
+            const int r = int(thread_position_in_grid.y);
+            const int token = r < int(indices_shape[0]) ? indices[r] : -1;
+            if (token >= 0 && token < table[table_shape[0] - 1]) {
+                const int page = table[token / S];
+                const int lane = int(thread_position_in_threadgroup.x);
+                device T* dst = output + (size_t)r * D;
+            \(copies)
+            }
+            if (thread_position_in_grid.x == 0 && r == 0) fence[0] = previous[0] + 1;
+            """
     }
 
     /// `segments` (at most `maximumBindings`) padded to their binding class:

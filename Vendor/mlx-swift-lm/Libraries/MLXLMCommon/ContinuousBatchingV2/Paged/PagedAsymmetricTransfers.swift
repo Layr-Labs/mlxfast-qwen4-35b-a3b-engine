@@ -9,53 +9,53 @@ enum PagedAsymmetricTransfers {
         inputNames: ["keys", "values", "kslab", "vslab", "slots", "previous"],
         outputNames: ["fence"],
         source: """
-const int d = int(thread_position_in_grid.x);
-const int h = int(thread_position_in_grid.y);
-const int r = int(thread_position_in_grid.z);
-const int n = keys_shape[1];
-const int page = slots[r] / S, slot = slots[r] % S;
-if (page > 0) {
-    const size_t row = ((size_t)page * H + h) * S + slot;
-    if (d < DK) { device T* dst = kslab; dst[row * DK + d] = keys[((size_t)h * n + r) * DK + d]; }
-    if (d < DV) { device T* dst = vslab; dst[row * DV + d] = values[((size_t)h * n + r) * DV + d]; }
-}
-if (d == 0 && h == 0 && r == 0) fence[0] = previous[0] + 1;
-""", ensureRowContiguous: true, mutableInputs: ["kslab", "vslab"])
+            const int d = int(thread_position_in_grid.x);
+            const int h = int(thread_position_in_grid.y);
+            const int r = int(thread_position_in_grid.z);
+            const int n = keys_shape[1];
+            const int page = slots[r] / S, slot = slots[r] % S;
+            if (page > 0) {
+                const size_t row = ((size_t)page * H + h) * S + slot;
+                if (d < DK) { device T* dst = kslab; dst[row * DK + d] = keys[((size_t)h * n + r) * DK + d]; }
+                if (d < DV) { device T* dst = vslab; dst[row * DV + d] = values[((size_t)h * n + r) * DV + d]; }
+            }
+            if (d == 0 && h == 0 && r == 0) fence[0] = previous[0] + 1;
+            """, ensureRowContiguous: true, mutableInputs: ["kslab", "vslab"])
 
     private static let segmentWrite = MLXFast.metalKernel(
         name: "cbv2_asymmetric_segment_write",
         inputNames: ["keys", "values", "storage", "records", "previous"],
         outputNames: ["fence"],
         source: """
-const int d = int(thread_position_in_grid.x);
-const int h = int(thread_position_in_grid.y);
-const int r = int(thread_position_in_grid.z);
-const int token = records[r * 3], page = records[r * 3 + 1], slot = records[r * 3 + 2];
-const int n = keys_shape[1];
-if (page > 0) {
-    const size_t row = ((size_t)page * H + h) * S + slot;
-    device T* dst = storage;
-    if (d < DK) dst[row * DK + d] = keys[((size_t)h * n + token) * DK + d];
-    if (d < DV) dst[VBASE + row * DV + d] = values[((size_t)h * n + token) * DV + d];
-}
-if (d == 0 && h == 0 && r == 0) fence[0] = previous[0] + 1;
-""", ensureRowContiguous: true, mutableInputs: ["storage"])
+            const int d = int(thread_position_in_grid.x);
+            const int h = int(thread_position_in_grid.y);
+            const int r = int(thread_position_in_grid.z);
+            const int token = records[r * 3], page = records[r * 3 + 1], slot = records[r * 3 + 2];
+            const int n = keys_shape[1];
+            if (page > 0) {
+                const size_t row = ((size_t)page * H + h) * S + slot;
+                device T* dst = storage;
+                if (d < DK) dst[row * DK + d] = keys[((size_t)h * n + token) * DK + d];
+                if (d < DV) dst[VBASE + row * DV + d] = values[((size_t)h * n + token) * DV + d];
+            }
+            if (d == 0 && h == 0 && r == 0) fence[0] = previous[0] + 1;
+            """, ensureRowContiguous: true, mutableInputs: ["storage"])
 
     private static let segmentRead = MLXFast.metalKernel(
         name: "cbv2_asymmetric_segment_read",
         inputNames: ["storage", "records", "keys", "values", "previous"],
         outputNames: ["fence"],
         source: """
-const int d = int(thread_position_in_grid.x);
-const int h = int(thread_position_in_grid.y);
-const int r = int(thread_position_in_grid.z);
-const int token = records[r * 3], page = records[r * 3 + 1], slot = records[r * 3 + 2];
-const size_t row = ((size_t)page * H + h) * S + slot;
-const size_t target = (size_t)h * keys_shape[2] + token;
-if (d < DK) { device T* dst = keys; dst[target * DK + d] = storage[row * DK + d]; }
-if (d < DV) { device T* dst = values; dst[target * DV + d] = storage[VBASE + row * DV + d]; }
-if (d == 0 && h == 0 && r == 0) fence[0] = previous[0] + 1;
-""", ensureRowContiguous: true, mutableInputs: ["keys", "values"])
+            const int d = int(thread_position_in_grid.x);
+            const int h = int(thread_position_in_grid.y);
+            const int r = int(thread_position_in_grid.z);
+            const int token = records[r * 3], page = records[r * 3 + 1], slot = records[r * 3 + 2];
+            const size_t row = ((size_t)page * H + h) * S + slot;
+            const size_t target = (size_t)h * keys_shape[2] + token;
+            if (d < DK) { device T* dst = keys; dst[target * DK + d] = storage[row * DK + d]; }
+            if (d < DV) { device T* dst = values; dst[target * DV + d] = storage[VBASE + row * DV + d]; }
+            if (d == 0 && h == 0 && r == 0) fence[0] = previous[0] + 1;
+            """, ensureRowContiguous: true, mutableInputs: ["keys", "values"])
 
     private static let complete = MLXFast.metalKernel(
         name: "cbv2_asymmetric_transfer_complete", inputNames: ["previous"],

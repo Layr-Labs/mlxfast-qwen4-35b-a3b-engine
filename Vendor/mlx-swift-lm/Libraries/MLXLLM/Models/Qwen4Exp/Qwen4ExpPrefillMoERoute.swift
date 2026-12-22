@@ -203,120 +203,120 @@ enum Qwen4ExpPrefillMoE {
         inputNames: ["logits"],
         outputNames: ["expert_ids", "route_scores"],
         source: """
-constexpr int N = 256;
-constexpr int N_READS = 4;
-constexpr int TOPK = 8;
-uint row = threadgroup_position_in_grid.x;
-uint lid = thread_position_in_threadgroup.x;
-uint simd_gid = simdgroup_index_in_threadgroup;
-uint lane = thread_index_in_simdgroup;
+            constexpr int N = 256;
+            constexpr int N_READS = 4;
+            constexpr int TOPK = 8;
+            uint row = threadgroup_position_in_grid.x;
+            uint lid = thread_position_in_threadgroup.x;
+            uint simd_gid = simdgroup_index_in_threadgroup;
+            uint lane = thread_index_in_simdgroup;
 
-threadgroup float local_max[32];
-threadgroup float local_normalizer[32];
-threadgroup float probs[N];
+            threadgroup float local_max[32];
+            threadgroup float local_normalizer[32];
+            threadgroup float probs[N];
 
-float ld[N_READS];
-const device bfloat* in = logits + size_t(row) * N + lid * N_READS;
-for (int i = 0; i < N_READS; i++) {
-  ld[i] = float(in[i]);
-}
-if (simd_gid == 0) {
-  local_max[lane] = -metal::numeric_limits<float>::infinity();
-  local_normalizer[lane] = 0;
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-float maxval = -metal::numeric_limits<float>::max();
-for (int i = 0; i < N_READS; i++) {
-  maxval = (maxval < ld[i]) ? ld[i] : maxval;
-}
-maxval = simd_max(maxval);
-if (lane == 0) {
-  local_max[simd_gid] = maxval;
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-if (simd_gid == 0) {
-  maxval = simd_max(local_max[lane]);
-  if (lane == 0) {
-    local_max[0] = maxval;
-  }
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-maxval = local_max[0];
-float normalizer = 0;
-for (int i = 0; i < N_READS; i++) {
-  float exp_x = metal::fast::exp(ld[i] - maxval);
-  ld[i] = exp_x;
-  normalizer += exp_x;
-}
-normalizer = simd_sum(normalizer);
-if (lane == 0) {
-  local_normalizer[simd_gid] = normalizer;
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-if (simd_gid == 0) {
-  normalizer = simd_sum(local_normalizer[lane]);
-  if (lane == 0) {
-    local_normalizer[0] = normalizer;
-  }
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-normalizer = 1 / local_normalizer[0];
-for (int i = 0; i < N_READS; i++) {
-  probs[lid * N_READS + i] = float(bfloat(ld[i] * normalizer));
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
+            float ld[N_READS];
+            const device bfloat* in = logits + size_t(row) * N + lid * N_READS;
+            for (int i = 0; i < N_READS; i++) {
+              ld[i] = float(in[i]);
+            }
+            if (simd_gid == 0) {
+              local_max[lane] = -metal::numeric_limits<float>::infinity();
+              local_normalizer[lane] = 0;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float maxval = -metal::numeric_limits<float>::max();
+            for (int i = 0; i < N_READS; i++) {
+              maxval = (maxval < ld[i]) ? ld[i] : maxval;
+            }
+            maxval = simd_max(maxval);
+            if (lane == 0) {
+              local_max[simd_gid] = maxval;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (simd_gid == 0) {
+              maxval = simd_max(local_max[lane]);
+              if (lane == 0) {
+                local_max[0] = maxval;
+              }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            maxval = local_max[0];
+            float normalizer = 0;
+            for (int i = 0; i < N_READS; i++) {
+              float exp_x = metal::fast::exp(ld[i] - maxval);
+              ld[i] = exp_x;
+              normalizer += exp_x;
+            }
+            normalizer = simd_sum(normalizer);
+            if (lane == 0) {
+              local_normalizer[simd_gid] = normalizer;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (simd_gid == 0) {
+              normalizer = simd_sum(local_normalizer[lane]);
+              if (lane == 0) {
+                local_normalizer[0] = normalizer;
+              }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            normalizer = 1 / local_normalizer[0];
+            for (int i = 0; i < N_READS; i++) {
+              probs[lid * N_READS + i] = float(bfloat(ld[i] * normalizer));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
 
-if (simd_gid == 0) {
-  float cand[8];
-  _Pragma("unroll")
-  for (int j = 0; j < 8; ++j) {
-    cand[j] = probs[j * 32 + int(lane)];
-  }
-  float merged_probabilities[TOPK];
-  int merged_indices[TOPK];
-  _Pragma("unroll")
-  for (int rank = 0; rank < TOPK; ++rank) {
-    float best = -INFINITY;
-    int best_index = -1;
-    _Pragma("unroll")
-    for (int j = 0; j < 8; ++j) {
-      int index = j * 32 + int(lane);
-      if (cand[j] > best || (cand[j] == best && index > best_index)) {
-        best = cand[j];
-        best_index = index;
-      }
-    }
-    float winner_probability = simd_max(best);
-    float winner_index_value = simd_max(
-        best == winner_probability ? float(best_index) : -1.0f);
-    int winner_index = int(winner_index_value);
-    merged_probabilities[rank] = winner_probability;
-    merged_indices[rank] = winner_index;
-    if (best_index == winner_index) {
-      _Pragma("unroll")
-      for (int j = 0; j < 8; ++j) {
-        if (j * 32 + int(lane) == winner_index) { cand[j] = -INFINITY; }
-      }
-    }
-  }
-  if (lane == 0) {
-    bfloat rounded_denominator = bfloat(0.0f);
-    _Pragma("unroll")
-    for (int output = 0; output < TOPK; ++output) {
-      rounded_denominator = bfloat(
-          float(rounded_denominator) + merged_probabilities[TOPK - 1 - output]);
-    }
-    _Pragma("unroll")
-    for (int output = 0; output < TOPK; ++output) {
-      int source = TOPK - 1 - output;
-      int destination = int(row) * TOPK + output;
-      expert_ids[destination] = uint(merged_indices[source]);
-      route_scores[destination] = bfloat(
-          merged_probabilities[source] / float(rounded_denominator));
-    }
-  }
-}
-""",
+            if (simd_gid == 0) {
+              float cand[8];
+              _Pragma("unroll")
+              for (int j = 0; j < 8; ++j) {
+                cand[j] = probs[j * 32 + int(lane)];
+              }
+              float merged_probabilities[TOPK];
+              int merged_indices[TOPK];
+              _Pragma("unroll")
+              for (int rank = 0; rank < TOPK; ++rank) {
+                float best = -INFINITY;
+                int best_index = -1;
+                _Pragma("unroll")
+                for (int j = 0; j < 8; ++j) {
+                  int index = j * 32 + int(lane);
+                  if (cand[j] > best || (cand[j] == best && index > best_index)) {
+                    best = cand[j];
+                    best_index = index;
+                  }
+                }
+                float winner_probability = simd_max(best);
+                float winner_index_value = simd_max(
+                    best == winner_probability ? float(best_index) : -1.0f);
+                int winner_index = int(winner_index_value);
+                merged_probabilities[rank] = winner_probability;
+                merged_indices[rank] = winner_index;
+                if (best_index == winner_index) {
+                  _Pragma("unroll")
+                  for (int j = 0; j < 8; ++j) {
+                    if (j * 32 + int(lane) == winner_index) { cand[j] = -INFINITY; }
+                  }
+                }
+              }
+              if (lane == 0) {
+                bfloat rounded_denominator = bfloat(0.0f);
+                _Pragma("unroll")
+                for (int output = 0; output < TOPK; ++output) {
+                  rounded_denominator = bfloat(
+                      float(rounded_denominator) + merged_probabilities[TOPK - 1 - output]);
+                }
+                _Pragma("unroll")
+                for (int output = 0; output < TOPK; ++output) {
+                  int source = TOPK - 1 - output;
+                  int destination = int(row) * TOPK + output;
+                  expert_ids[destination] = uint(merged_indices[source]);
+                  route_scores[destination] = bfloat(
+                      merged_probabilities[source] / float(rounded_denominator));
+                }
+              }
+            }
+            """,
         ensureRowContiguous: true)
 
     /// 4 simdgroups/TG, 1 simdgroup/row, 0 TG memory, 0 barriers, coalesced uint2 loads.
@@ -325,88 +325,88 @@ if (simd_gid == 0) {
         inputNames: ["logits"],
         outputNames: ["expert_ids", "route_scores"],
         source: """
-const uint row = threadgroup_position_in_grid.y * 4u + simdgroup_index_in_threadgroup;
-if (row >= uint(R)) {
-  return;
-}
-const uint lane = thread_index_in_simdgroup;
-const device bfloat* in = logits + size_t(row) * 256u + lane * 4u;
-const uint2 v_lo = *((const device uint2*)in);
-const uint2 v_hi = *((const device uint2*)(in + 128u));
-const ushort2 lo0 = as_type<ushort2>(v_lo.x);
-const ushort2 lo1 = as_type<ushort2>(v_lo.y);
-const ushort2 hi0 = as_type<ushort2>(v_hi.x);
-const ushort2 hi1 = as_type<ushort2>(v_hi.y);
-float lo[4] = {
-  float(as_type<bfloat>(lo0.x)), float(as_type<bfloat>(lo0.y)),
-  float(as_type<bfloat>(lo1.x)), float(as_type<bfloat>(lo1.y))
-};
-float hi[4] = {
-  float(as_type<bfloat>(hi0.x)), float(as_type<bfloat>(hi0.y)),
-  float(as_type<bfloat>(hi1.x)), float(as_type<bfloat>(hi1.y))
-};
-float m0 = -metal::numeric_limits<float>::max();
-float m1 = -metal::numeric_limits<float>::max();
-_Pragma("unroll")
-for (int i = 0; i < 4; ++i) {
-  m0 = m0 < lo[i] ? lo[i] : m0;
-  m1 = m1 < hi[i] ? hi[i] : m1;
-}
-m0 = simd_max(m0);
-m1 = simd_max(m1);
-const float m = simd_max(
-    lane == 0 ? m0 : (lane == 1 ? m1 : -metal::numeric_limits<float>::infinity()));
-float n0 = 0.0f, n1 = 0.0f;
-_Pragma("unroll")
-for (int i = 0; i < 4; ++i) {
-  lo[i] = metal::fast::exp(lo[i] - m);
-  n0 += lo[i];
-  hi[i] = metal::fast::exp(hi[i] - m);
-  n1 += hi[i];
-}
-n0 = simd_sum(n0);
-n1 = simd_sum(n1);
-const float inv = 1.0f / simd_sum(lane == 0 ? n0 : (lane == 1 ? n1 : 0.0f));
-uint keys[8];
-_Pragma("unroll")
-for (uint i = 0; i < 4; ++i) {
-  const uint id = lane * 4u + i;
-  keys[i] = (as_type<uint>(float(bfloat(lo[i] * inv))) | id) + 1u;
-  keys[i + 4] = (as_type<uint>(float(bfloat(hi[i] * inv))) | (id + 128u)) + 1u;
-}
-float p[8];
-uint mine = 0u;
-#pragma unroll
-for (int slot = 7; slot >= 0; --slot) {
-  uint best = 0u;
-  _Pragma("unroll")
-  for (int j = 0; j < 8; ++j) {
-    best = keys[j] > best ? keys[j] : best;
-  }
-  const uint winner = simd_max(best);
-  const uint w = winner - 1u;
-  p[slot] = as_type<float>(w & 0xffff0000u);
-  if (lane == uint(slot)) {
-    mine = w;
-  }
-  _Pragma("unroll")
-  for (int j = 0; j < 8; ++j) {
-    if (keys[j] == winner) {
-      keys[j] = 0u;
-    }
-  }
-}
-bfloat total = bfloat(0.0f);
-_Pragma("unroll")
-for (int k = 0; k < 8; ++k) {
-  total = bfloat(float(total) + p[k]);
-}
-if (lane < 8u) {
-  const size_t dst = size_t(row) * 8u + lane;
-  expert_ids[dst] = mine & 0xffffu;
-  route_scores[dst] = bfloat(as_type<float>(mine & 0xffff0000u) / float(total));
-}
-""",
+            const uint row = threadgroup_position_in_grid.y * 4u + simdgroup_index_in_threadgroup;
+            if (row >= uint(R)) {
+              return;
+            }
+            const uint lane = thread_index_in_simdgroup;
+            const device bfloat* in = logits + size_t(row) * 256u + lane * 4u;
+            const uint2 v_lo = *((const device uint2*)in);
+            const uint2 v_hi = *((const device uint2*)(in + 128u));
+            const ushort2 lo0 = as_type<ushort2>(v_lo.x);
+            const ushort2 lo1 = as_type<ushort2>(v_lo.y);
+            const ushort2 hi0 = as_type<ushort2>(v_hi.x);
+            const ushort2 hi1 = as_type<ushort2>(v_hi.y);
+            float lo[4] = {
+              float(as_type<bfloat>(lo0.x)), float(as_type<bfloat>(lo0.y)),
+              float(as_type<bfloat>(lo1.x)), float(as_type<bfloat>(lo1.y))
+            };
+            float hi[4] = {
+              float(as_type<bfloat>(hi0.x)), float(as_type<bfloat>(hi0.y)),
+              float(as_type<bfloat>(hi1.x)), float(as_type<bfloat>(hi1.y))
+            };
+            float m0 = -metal::numeric_limits<float>::max();
+            float m1 = -metal::numeric_limits<float>::max();
+            _Pragma("unroll")
+            for (int i = 0; i < 4; ++i) {
+              m0 = m0 < lo[i] ? lo[i] : m0;
+              m1 = m1 < hi[i] ? hi[i] : m1;
+            }
+            m0 = simd_max(m0);
+            m1 = simd_max(m1);
+            const float m = simd_max(
+                lane == 0 ? m0 : (lane == 1 ? m1 : -metal::numeric_limits<float>::infinity()));
+            float n0 = 0.0f, n1 = 0.0f;
+            _Pragma("unroll")
+            for (int i = 0; i < 4; ++i) {
+              lo[i] = metal::fast::exp(lo[i] - m);
+              n0 += lo[i];
+              hi[i] = metal::fast::exp(hi[i] - m);
+              n1 += hi[i];
+            }
+            n0 = simd_sum(n0);
+            n1 = simd_sum(n1);
+            const float inv = 1.0f / simd_sum(lane == 0 ? n0 : (lane == 1 ? n1 : 0.0f));
+            uint keys[8];
+            _Pragma("unroll")
+            for (uint i = 0; i < 4; ++i) {
+              const uint id = lane * 4u + i;
+              keys[i] = (as_type<uint>(float(bfloat(lo[i] * inv))) | id) + 1u;
+              keys[i + 4] = (as_type<uint>(float(bfloat(hi[i] * inv))) | (id + 128u)) + 1u;
+            }
+            float p[8];
+            uint mine = 0u;
+            #pragma unroll
+            for (int slot = 7; slot >= 0; --slot) {
+              uint best = 0u;
+              _Pragma("unroll")
+              for (int j = 0; j < 8; ++j) {
+                best = keys[j] > best ? keys[j] : best;
+              }
+              const uint winner = simd_max(best);
+              const uint w = winner - 1u;
+              p[slot] = as_type<float>(w & 0xffff0000u);
+              if (lane == uint(slot)) {
+                mine = w;
+              }
+              _Pragma("unroll")
+              for (int j = 0; j < 8; ++j) {
+                if (keys[j] == winner) {
+                  keys[j] = 0u;
+                }
+              }
+            }
+            bfloat total = bfloat(0.0f);
+            _Pragma("unroll")
+            for (int k = 0; k < 8; ++k) {
+              total = bfloat(float(total) + p[k]);
+            }
+            if (lane < 8u) {
+              const size_t dst = size_t(row) * 8u + lane;
+              expert_ids[dst] = mine & 0xffffu;
+              route_scores[dst] = bfloat(as_type<float>(mine & 0xffff0000u) / float(total));
+            }
+            """,
         ensureRowContiguous: true)
 
     // MARK: Route sort
@@ -489,91 +489,91 @@ if (lane < 8u) {
         inputNames: ["flat", "params"],
         outputNames: ["ids", "inv", "rm", "tiles", "tile_count"],
         source: """
-constexpr int E = 256;
-constexpr int TOPK = 8;
-constexpr int CHUNKS = 32;
-threadgroup ushort base[CHUNKS * E];
-threadgroup uint sg_rows[CHUNKS];
-threadgroup uint sg_tiles[CHUNKS];
-const uint lid = thread_index_in_threadgroup;
-const uint sg = simdgroup_index_in_threadgroup;
-const uint lane = thread_index_in_simdgroup;
-const int n = params[0];
-const uint max_tiles = uint(params[1]);
-const int tokens = n / TOPK;
-const int per = (tokens + CHUNKS - 1) / CHUNKS;
-const int t0 = min(tokens, int(sg) * per);
-const int t1 = min(tokens, t0 + per);
+            constexpr int E = 256;
+            constexpr int TOPK = 8;
+            constexpr int CHUNKS = 32;
+            threadgroup ushort base[CHUNKS * E];
+            threadgroup uint sg_rows[CHUNKS];
+            threadgroup uint sg_tiles[CHUNKS];
+            const uint lid = thread_index_in_threadgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint lane = thread_index_in_simdgroup;
+            const int n = params[0];
+            const uint max_tiles = uint(params[1]);
+            const int tokens = n / TOPK;
+            const int per = (tokens + CHUNKS - 1) / CHUNKS;
+            const int t0 = min(tokens, int(sg) * per);
+            const int t1 = min(tokens, t0 + per);
 
-for (int i = int(lid); i < CHUNKS * E; i += 1024) {
-  base[i] = 0;
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int i = int(lid); i < CHUNKS * E; i += 1024) {
+              base[i] = 0;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
 
-for (int t = t0; t < t1; t++) {
-  if (lane < uint(TOPK)) {
-    const uint e = flat[t * TOPK + int(lane)];
-    if (e < uint(E)) {
-      base[sg * E + e] += ushort(1);
-    }
-  }
-  simdgroup_barrier(mem_flags::mem_threadgroup);
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int t = t0; t < t1; t++) {
+              if (lane < uint(TOPK)) {
+                const uint e = flat[t * TOPK + int(lane)];
+                if (e < uint(E)) {
+                  base[sg * E + e] += ushort(1);
+                }
+              }
+              simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
 
-uint total = 0;
-if (lid < uint(E)) {
-  for (int c = 0; c < CHUNKS; c++) {
-    total += uint(base[c * E + int(lid)]);
-  }
-}
-const uint ntiles = (total + uint(BM) - 1) / uint(BM);
-const uint row_prefix = simd_prefix_exclusive_sum(total);
-const uint tile_prefix = simd_prefix_exclusive_sum(ntiles);
-if (lane == 31) {
-  sg_rows[sg] = row_prefix + total;
-  sg_tiles[sg] = tile_prefix + ntiles;
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-if (lid < uint(E)) {
-  uint start = row_prefix;
-  uint first_tile = tile_prefix;
-  for (uint s = 0; s < sg; s++) {
-    start += sg_rows[s];
-    first_tile += sg_tiles[s];
-  }
-  uint running = start;
-  for (int c = 0; c < CHUNKS; c++) {
-    const uint v = uint(base[c * E + int(lid)]);
-    base[c * E + int(lid)] = ushort(running);
-    running += v;
-  }
-  for (uint j = 0; j < ntiles && first_tile + j < max_tiles; j++) {
-    const uint r = start + j * uint(BM);
-    ((device uint4*)tiles)[first_tile + j] =
-        uint4(r, lid, min(uint(BM), start + total - r), 0u);
-  }
-  if (lid == uint(E - 1)) {
-    tile_count[0] = min(first_tile + ntiles, max_tiles);
-  }
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint total = 0;
+            if (lid < uint(E)) {
+              for (int c = 0; c < CHUNKS; c++) {
+                total += uint(base[c * E + int(lid)]);
+              }
+            }
+            const uint ntiles = (total + uint(BM) - 1) / uint(BM);
+            const uint row_prefix = simd_prefix_exclusive_sum(total);
+            const uint tile_prefix = simd_prefix_exclusive_sum(ntiles);
+            if (lane == 31) {
+              sg_rows[sg] = row_prefix + total;
+              sg_tiles[sg] = tile_prefix + ntiles;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (lid < uint(E)) {
+              uint start = row_prefix;
+              uint first_tile = tile_prefix;
+              for (uint s = 0; s < sg; s++) {
+                start += sg_rows[s];
+                first_tile += sg_tiles[s];
+              }
+              uint running = start;
+              for (int c = 0; c < CHUNKS; c++) {
+                const uint v = uint(base[c * E + int(lid)]);
+                base[c * E + int(lid)] = ushort(running);
+                running += v;
+              }
+              for (uint j = 0; j < ntiles && first_tile + j < max_tiles; j++) {
+                const uint r = start + j * uint(BM);
+                ((device uint4*)tiles)[first_tile + j] =
+                    uint4(r, lid, min(uint(BM), start + total - r), 0u);
+              }
+              if (lid == uint(E - 1)) {
+                tile_count[0] = min(first_tile + ntiles, max_tiles);
+              }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
 
-for (int t = t0; t < t1; t++) {
-  if (lane < uint(TOPK)) {
-    const int i = t * TOPK + int(lane);
-    const uint e = flat[i];
-    if (e < uint(E)) {
-      const uint pos = uint(base[sg * E + e]);
-      base[sg * E + e] = ushort(pos + 1);
-      ids[pos] = e;
-      inv[i] = pos;
-      rm[pos] = uint(t);
-    }
-  }
-  simdgroup_barrier(mem_flags::mem_threadgroup);
-}
-""",
+            for (int t = t0; t < t1; t++) {
+              if (lane < uint(TOPK)) {
+                const int i = t * TOPK + int(lane);
+                const uint e = flat[i];
+                if (e < uint(E)) {
+                  const uint pos = uint(base[sg * E + e]);
+                  base[sg * E + e] = ushort(pos + 1);
+                  ids[pos] = e;
+                  inv[i] = pos;
+                  rm[pos] = uint(t);
+                }
+              }
+              simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            """,
         ensureRowContiguous: true)
 
     /// The stock tile scan (the pinned one-threadgroup scan the NAX GEMMs run),

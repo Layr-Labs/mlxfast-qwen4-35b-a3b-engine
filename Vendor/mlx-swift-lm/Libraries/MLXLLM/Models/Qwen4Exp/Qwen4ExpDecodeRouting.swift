@@ -108,122 +108,122 @@ enum Qwen4ExpFusedRouter {
         inputNames: ["logits"],
         outputNames: ["expert_ids", "route_scores"],
         source: """
-constexpr int N = 256;
-constexpr int N_READS = 4;
-constexpr int TOPK = 8;
-uint row = threadgroup_position_in_grid.x;
-uint lid = thread_position_in_threadgroup.x;
-uint simd_gid = simdgroup_index_in_threadgroup;
-uint lane = thread_index_in_simdgroup;
+            constexpr int N = 256;
+            constexpr int N_READS = 4;
+            constexpr int TOPK = 8;
+            uint row = threadgroup_position_in_grid.x;
+            uint lid = thread_position_in_threadgroup.x;
+            uint simd_gid = simdgroup_index_in_threadgroup;
+            uint lane = thread_index_in_simdgroup;
 
-threadgroup float local_max[32];
-threadgroup float local_normalizer[32];
-threadgroup float probs[N];
+            threadgroup float local_max[32];
+            threadgroup float local_normalizer[32];
+            threadgroup float probs[N];
 
-// block_softmax_precise (AccT = float), axis 256, 64 threads.
-float ld[N_READS];
-const device bfloat* in = logits + size_t(row) * N + lid * N_READS;
-for (int i = 0; i < N_READS; i++) {
-  ld[i] = float(in[i]);
-}
-if (simd_gid == 0) {
-  local_max[lane] = -metal::numeric_limits<float>::infinity();
-  local_normalizer[lane] = 0;
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-float maxval = -metal::numeric_limits<float>::max();
-for (int i = 0; i < N_READS; i++) {
-  maxval = (maxval < ld[i]) ? ld[i] : maxval;
-}
-maxval = simd_max(maxval);
-if (lane == 0) {
-  local_max[simd_gid] = maxval;
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-if (simd_gid == 0) {
-  maxval = simd_max(local_max[lane]);
-  if (lane == 0) {
-    local_max[0] = maxval;
-  }
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-maxval = local_max[0];
-float normalizer = 0;
-for (int i = 0; i < N_READS; i++) {
-  float exp_x = metal::fast::exp(ld[i] - maxval);
-  ld[i] = exp_x;
-  normalizer += exp_x;
-}
-normalizer = simd_sum(normalizer);
-if (lane == 0) {
-  local_normalizer[simd_gid] = normalizer;
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-if (simd_gid == 0) {
-  normalizer = simd_sum(local_normalizer[lane]);
-  if (lane == 0) {
-    local_normalizer[0] = normalizer;
-  }
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-normalizer = 1 / local_normalizer[0];
-for (int i = 0; i < N_READS; i++) {
-  probs[lid * N_READS + i] = float(bfloat(ld[i] * normalizer));
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
+            // block_softmax_precise (AccT = float), axis 256, 64 threads.
+            float ld[N_READS];
+            const device bfloat* in = logits + size_t(row) * N + lid * N_READS;
+            for (int i = 0; i < N_READS; i++) {
+              ld[i] = float(in[i]);
+            }
+            if (simd_gid == 0) {
+              local_max[lane] = -metal::numeric_limits<float>::infinity();
+              local_normalizer[lane] = 0;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float maxval = -metal::numeric_limits<float>::max();
+            for (int i = 0; i < N_READS; i++) {
+              maxval = (maxval < ld[i]) ? ld[i] : maxval;
+            }
+            maxval = simd_max(maxval);
+            if (lane == 0) {
+              local_max[simd_gid] = maxval;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (simd_gid == 0) {
+              maxval = simd_max(local_max[lane]);
+              if (lane == 0) {
+                local_max[0] = maxval;
+              }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            maxval = local_max[0];
+            float normalizer = 0;
+            for (int i = 0; i < N_READS; i++) {
+              float exp_x = metal::fast::exp(ld[i] - maxval);
+              ld[i] = exp_x;
+              normalizer += exp_x;
+            }
+            normalizer = simd_sum(normalizer);
+            if (lane == 0) {
+              local_normalizer[simd_gid] = normalizer;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (simd_gid == 0) {
+              normalizer = simd_sum(local_normalizer[lane]);
+              if (lane == 0) {
+                local_normalizer[0] = normalizer;
+              }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            normalizer = 1 / local_normalizer[0];
+            for (int i = 0; i < N_READS; i++) {
+              probs[lid * N_READS + i] = float(bfloat(ld[i] * normalizer));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
 
-// Top-8 by (probability desc, expert id desc), one SIMD group.
-if (simd_gid == 0) {
-  float cand[8];
-  _Pragma("unroll")
-  for (int j = 0; j < 8; ++j) {
-    cand[j] = probs[j * 32 + int(lane)];
-  }
-  float merged_probabilities[TOPK];
-  int merged_indices[TOPK];
-  _Pragma("unroll")
-  for (int rank = 0; rank < TOPK; ++rank) {
-    float best = -INFINITY;
-    int best_index = -1;
-    _Pragma("unroll")
-    for (int j = 0; j < 8; ++j) {
-      int index = j * 32 + int(lane);
-      if (cand[j] > best || (cand[j] == best && index > best_index)) {
-        best = cand[j];
-        best_index = index;
-      }
-    }
-    float winner_probability = simd_max(best);
-    float winner_index_value = simd_max(
-        best == winner_probability ? float(best_index) : -1.0f);
-    int winner_index = int(winner_index_value);
-    merged_probabilities[rank] = winner_probability;
-    merged_indices[rank] = winner_index;
-    if (best_index == winner_index) {
-      _Pragma("unroll")
-      for (int j = 0; j < 8; ++j) {
-        if (j * 32 + int(lane) == winner_index) { cand[j] = -INFINITY; }
-      }
-    }
-  }
-  if (lane == 0) {
-    bfloat rounded_denominator = bfloat(0.0f);
-    _Pragma("unroll")
-    for (int output = 0; output < TOPK; ++output) {
-      rounded_denominator = bfloat(
-          float(rounded_denominator) + merged_probabilities[TOPK - 1 - output]);
-    }
-    _Pragma("unroll")
-    for (int output = 0; output < TOPK; ++output) {
-      int source = TOPK - 1 - output;
-      int destination = int(row) * TOPK + output;
-      expert_ids[destination] = uint(merged_indices[source]);
-      route_scores[destination] = bfloat(
-          merged_probabilities[source] / float(rounded_denominator));
-    }
-  }
-}
-""",
+            // Top-8 by (probability desc, expert id desc), one SIMD group.
+            if (simd_gid == 0) {
+              float cand[8];
+              _Pragma("unroll")
+              for (int j = 0; j < 8; ++j) {
+                cand[j] = probs[j * 32 + int(lane)];
+              }
+              float merged_probabilities[TOPK];
+              int merged_indices[TOPK];
+              _Pragma("unroll")
+              for (int rank = 0; rank < TOPK; ++rank) {
+                float best = -INFINITY;
+                int best_index = -1;
+                _Pragma("unroll")
+                for (int j = 0; j < 8; ++j) {
+                  int index = j * 32 + int(lane);
+                  if (cand[j] > best || (cand[j] == best && index > best_index)) {
+                    best = cand[j];
+                    best_index = index;
+                  }
+                }
+                float winner_probability = simd_max(best);
+                float winner_index_value = simd_max(
+                    best == winner_probability ? float(best_index) : -1.0f);
+                int winner_index = int(winner_index_value);
+                merged_probabilities[rank] = winner_probability;
+                merged_indices[rank] = winner_index;
+                if (best_index == winner_index) {
+                  _Pragma("unroll")
+                  for (int j = 0; j < 8; ++j) {
+                    if (j * 32 + int(lane) == winner_index) { cand[j] = -INFINITY; }
+                  }
+                }
+              }
+              if (lane == 0) {
+                bfloat rounded_denominator = bfloat(0.0f);
+                _Pragma("unroll")
+                for (int output = 0; output < TOPK; ++output) {
+                  rounded_denominator = bfloat(
+                      float(rounded_denominator) + merged_probabilities[TOPK - 1 - output]);
+                }
+                _Pragma("unroll")
+                for (int output = 0; output < TOPK; ++output) {
+                  int source = TOPK - 1 - output;
+                  int destination = int(row) * TOPK + output;
+                  expert_ids[destination] = uint(merged_indices[source]);
+                  route_scores[destination] = bfloat(
+                      merged_probabilities[source] / float(rounded_denominator));
+                }
+              }
+            }
+            """,
         ensureRowContiguous: true)
 }
 
@@ -419,44 +419,44 @@ enum Qwen4ExpRouterGEMV {
             ? "((r < R / 2 ? x : x2) + size_t(r % (R / 2)) * K + bn)"
             : "(x + \(row) * K + bn)"
         return """
-constexpr int TN = 4;
-constexpr int BLOCK_N = 32 * TN;
-const uint lane = thread_index_in_simdgroup;
-const uint n = threadgroup_position_in_grid.y * 2 + simdgroup_index_in_threadgroup;
-if (n >= uint(N)) {
-  return;
-}
-const device T* mat = w + size_t(n) * K;
-float result[R];
-#pragma unroll
-for (int r = 0; r < R; ++r) {
-  result[r] = 0.0f;
-}
-int bn = int(lane) * TN;
-\(pragma)
-for (int i = 0; i < K / BLOCK_N; ++i) {
-  const metal::vec<T, 4> wv = *(const device metal::vec<T, 4>*)(mat + bn);
-  #pragma unroll
-  for (int r = 0; r < R; ++r) {
-    const metal::vec<T, 4> xv = *(const device metal::vec<T, 4>*)\(xAddr);
-    result[r] += wv[0] * float(xv[0]);
-    result[r] += wv[1] * float(xv[1]);
-    result[r] += wv[2] * float(xv[2]);
-    result[r] += wv[3] * float(xv[3]);
-  }
-  bn += BLOCK_N;
-}
-#pragma unroll
-for (int r = 0; r < R; ++r) {
-  float acc = result[r];
-  for (ushort sn = 16; sn >= 1; sn >>= 1) {
-    acc += simd_shuffle_down(acc, sn);
-  }
-  if (lane == 0) {
-    y[\(row) * N + n] = static_cast<T>(acc);
-  }
-}
-"""
+            constexpr int TN = 4;
+            constexpr int BLOCK_N = 32 * TN;
+            const uint lane = thread_index_in_simdgroup;
+            const uint n = threadgroup_position_in_grid.y * 2 + simdgroup_index_in_threadgroup;
+            if (n >= uint(N)) {
+              return;
+            }
+            const device T* mat = w + size_t(n) * K;
+            float result[R];
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+              result[r] = 0.0f;
+            }
+            int bn = int(lane) * TN;
+            \(pragma)
+            for (int i = 0; i < K / BLOCK_N; ++i) {
+              const metal::vec<T, 4> wv = *(const device metal::vec<T, 4>*)(mat + bn);
+              #pragma unroll
+              for (int r = 0; r < R; ++r) {
+                const metal::vec<T, 4> xv = *(const device metal::vec<T, 4>*)\(xAddr);
+                result[r] += wv[0] * float(xv[0]);
+                result[r] += wv[1] * float(xv[1]);
+                result[r] += wv[2] * float(xv[2]);
+                result[r] += wv[3] * float(xv[3]);
+              }
+              bn += BLOCK_N;
+            }
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+              float acc = result[r];
+              for (ushort sn = 16; sn >= 1; sn >>= 1) {
+                acc += simd_shuffle_down(acc, sn);
+              }
+              if (lane == 0) {
+                y[\(row) * N + n] = static_cast<T>(acc);
+              }
+            }
+            """
     }
 
     private static let multiTokenKernel = MLXFast.metalKernel(
@@ -498,56 +498,56 @@ for (int r = 0; r < R; ++r) {
         name: "qwen4_router_fold",
         inputNames: ["x", "w"], outputNames: ["y"],
         source: """
-const uint lane = thread_index_in_simdgroup;
-const uint n = (threadgroup_position_in_grid.y * 4u + simdgroup_index_in_threadgroup) * KN;
-const uint row = threadgroup_position_in_grid.z * R;
-float result[R * KN] = {};
-#pragma clang loop unroll(disable)
-for (uint i = 0; i < K; i += 128u) {
-  const uint bn = i + lane * 4u;
-  float4 mat[KN];
-  _Pragma("clang loop unroll(full)")
-  for (uint c = 0; c < KN; ++c) {
-    mat[c] = float4(*(const device vec<T, 4>*)(w + (n + c) * K + bn));
-  }
-  _Pragma("clang loop unroll(full)")
-  for (uint t = 0; t < R; ++t) {
-    const float4 val = float4(*(const device vec<T, 4>*)(x + (row + t) * K + bn));
-    _Pragma("clang loop unroll(full)")
-    for (uint c = 0; c < KN; ++c) {
-      _Pragma("clang loop unroll(full)")
-      for (uint j = 0; j < 4; ++j) result[t * KN + c] += mat[c][j] * val[j];
-    }
-  }
-}
-const float dot = RouterFold<R * KN, 16>::run(result, lane);
-const uint p = reverse_bits(lane) >> 27u;
-y[(row + p / KN) * N + n + p % KN] = T(dot);
-""",
+            const uint lane = thread_index_in_simdgroup;
+            const uint n = (threadgroup_position_in_grid.y * 4u + simdgroup_index_in_threadgroup) * KN;
+            const uint row = threadgroup_position_in_grid.z * R;
+            float result[R * KN] = {};
+            #pragma clang loop unroll(disable)
+            for (uint i = 0; i < K; i += 128u) {
+              const uint bn = i + lane * 4u;
+              float4 mat[KN];
+              _Pragma("clang loop unroll(full)")
+              for (uint c = 0; c < KN; ++c) {
+                mat[c] = float4(*(const device vec<T, 4>*)(w + (n + c) * K + bn));
+              }
+              _Pragma("clang loop unroll(full)")
+              for (uint t = 0; t < R; ++t) {
+                const float4 val = float4(*(const device vec<T, 4>*)(x + (row + t) * K + bn));
+                _Pragma("clang loop unroll(full)")
+                for (uint c = 0; c < KN; ++c) {
+                  _Pragma("clang loop unroll(full)")
+                  for (uint j = 0; j < 4; ++j) result[t * KN + c] += mat[c][j] * val[j];
+                }
+              }
+            }
+            const float dot = RouterFold<R * KN, 16>::run(result, lane);
+            const uint p = reverse_bits(lane) >> 27u;
+            y[(row + p / KN) * N + n + p % KN] = T(dot);
+            """,
         header: """
-template <int M, int STEP>
-struct RouterFold {
-  __attribute__((always_inline)) static inline float run(const thread float* v, uint lane) {
-    const bool high = (lane & uint(STEP)) != 0;
-    float halfRows[M / 2];
-    _Pragma("clang loop unroll(full)")
-    for (int j = 0; j < M / 2; ++j) {
-      const float a = v[2 * j], b = v[2 * j + 1];
-      halfRows[j] = select(a, b, high) + simd_shuffle_xor(select(b, a, high), ushort(STEP));
-    }
-    return RouterFold<M / 2, STEP / 2>::run(halfRows, lane);
-  }
-};
-template <int STEP>
-struct RouterFold<1, STEP> {
-  __attribute__((always_inline)) static inline float run(const thread float* v, uint lane) {
-    float x = v[0];
-    _Pragma("clang loop unroll(full)")
-    for (int step = STEP; step > 0; step >>= 1) x += simd_shuffle_xor(x, ushort(step));
-    return x;
-  }
-};
-""", ensureRowContiguous: true)
+            template <int M, int STEP>
+            struct RouterFold {
+              __attribute__((always_inline)) static inline float run(const thread float* v, uint lane) {
+                const bool high = (lane & uint(STEP)) != 0;
+                float halfRows[M / 2];
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < M / 2; ++j) {
+                  const float a = v[2 * j], b = v[2 * j + 1];
+                  halfRows[j] = select(a, b, high) + simd_shuffle_xor(select(b, a, high), ushort(STEP));
+                }
+                return RouterFold<M / 2, STEP / 2>::run(halfRows, lane);
+              }
+            };
+            template <int STEP>
+            struct RouterFold<1, STEP> {
+              __attribute__((always_inline)) static inline float run(const thread float* v, uint lane) {
+                float x = v[0];
+                _Pragma("clang loop unroll(full)")
+                for (int step = STEP; step > 0; step >>= 1) x += simd_shuffle_xor(x, ushort(step));
+                return x;
+              }
+            };
+            """, ensureRowContiguous: true)
 
     nonisolated(unsafe) private static var wideScores = [Int: MLXFast.MLXFastKernel.Launch]()
 
@@ -659,36 +659,36 @@ struct RouterFold<1, STEP> {
         inputNames: ["x", "w"],
         outputNames: ["y"],
         source: """
-constexpr int TN = 4;
-constexpr int BLOCK_N = 32 * TN;
-const uint lane = thread_index_in_simdgroup;
-const uint g = threadgroup_position_in_grid.y * 4 + simdgroup_index_in_threadgroup;
-const uint n = g / uint(R);
-const uint row = g % uint(R);
-const device T* mat = w + size_t(n) * K;
-const device T* in_vec = x + size_t(row) * K;
-float result = 0.0f;
-thread T inter[TN];
-thread float v_coeff[TN];
-int bn = int(lane) * TN;
-for (int i = 0; i < K / BLOCK_N; ++i) {
-  for (int tn = 0; tn < TN; tn++) {
-    v_coeff[tn] = static_cast<float>(in_vec[bn + tn]);
-  }
-  for (int tn = 0; tn < TN; tn++) {
-    inter[tn] = mat[bn + tn];
-  }
-  for (int tn = 0; tn < TN; tn++) {
-    result += inter[tn] * v_coeff[tn];
-  }
-  bn += BLOCK_N;
-}
-for (ushort sn = 16; sn >= 1; sn >>= 1) {
-  result += simd_shuffle_down(result, sn);
-}
-if (lane == 0) {
-  y[size_t(row) * N + n] = static_cast<T>(result);
-}
-""",
+            constexpr int TN = 4;
+            constexpr int BLOCK_N = 32 * TN;
+            const uint lane = thread_index_in_simdgroup;
+            const uint g = threadgroup_position_in_grid.y * 4 + simdgroup_index_in_threadgroup;
+            const uint n = g / uint(R);
+            const uint row = g % uint(R);
+            const device T* mat = w + size_t(n) * K;
+            const device T* in_vec = x + size_t(row) * K;
+            float result = 0.0f;
+            thread T inter[TN];
+            thread float v_coeff[TN];
+            int bn = int(lane) * TN;
+            for (int i = 0; i < K / BLOCK_N; ++i) {
+              for (int tn = 0; tn < TN; tn++) {
+                v_coeff[tn] = static_cast<float>(in_vec[bn + tn]);
+              }
+              for (int tn = 0; tn < TN; tn++) {
+                inter[tn] = mat[bn + tn];
+              }
+              for (int tn = 0; tn < TN; tn++) {
+                result += inter[tn] * v_coeff[tn];
+              }
+              bn += BLOCK_N;
+            }
+            for (ushort sn = 16; sn >= 1; sn >>= 1) {
+              result += simd_shuffle_down(result, sn);
+            }
+            if (lane == 0) {
+              y[size_t(row) * N + n] = static_cast<T>(result);
+            }
+            """,
         ensureRowContiguous: true)
 }

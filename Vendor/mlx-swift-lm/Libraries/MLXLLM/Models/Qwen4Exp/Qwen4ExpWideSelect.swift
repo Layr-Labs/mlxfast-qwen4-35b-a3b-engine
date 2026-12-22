@@ -72,130 +72,130 @@ enum Qwen4ExpWideSelect {
     /// The wide score kernel, one batch row per threadgroup y (stage B's
     /// row operands: `pooled0 ...`, `row_params`).
     static let scoreSource = """
-    constexpr int BN = 32;
-    constexpr int SGS = 4;
-    constexpr int H = 4;
-    constexpr int D = 128;
-    constexpr int LDA = H * D + 8;
-    constexpr float kInvSqrtD = 0.08838834764831845f;
-    const float kSentinel = as_type<float>(uint(0xFF7FFFFF));
+            constexpr int BN = 32;
+            constexpr int SGS = 4;
+            constexpr int H = 4;
+            constexpr int D = 128;
+            constexpr int LDA = H * D + 8;
+            constexpr float kInvSqrtD = 0.08838834764831845f;
+            const float kSentinel = as_type<float>(uint(0xFF7FFFFF));
 
-    const uint tid = thread_position_in_threadgroup.x;
-    const uint sg = simdgroup_index_in_threadgroup;
-    const uint lane = thread_index_in_simdgroup;
-    const uint tg_n = threadgroup_position_in_grid.x;
-    const uint tgs_n = threadgroups_per_grid.x;
-    // Threadgroup y is the batch row: its pooled binding, block count,
-    // mask offset, queries and output row (stage B's operands).
-    const uint batch_row = threadgroup_position_in_grid.y;
-    const device T* pooled = pooled0;
-SELECT_ROW_BINDING
-    queries += size_t(batch_row) * size_t(queries_strides[0]);
-    scores += size_t(batch_row) * size_t(row_params[0]);
-    const int M = int(queries_shape[2]);
-    const int N = int(row_params[1u + 2u * batch_row]);
-    const int mask_off = int(row_params[2u + 2u * batch_row]);
-    const int subtiles = (N + BN - 1) / BN;
-    // Uniform per threadgroup: a threadgroup past the row's subtiles
-    // returns whole, before its barrier.
-    if (int(tg_n) * SGS >= subtiles || int(tid) >= 32 * SGS) {
-        return;
-    }
-    const ulong q_h = ulong(queries_strides[1]);
-    const ulong q_m = ulong(queries_strides[2]);
-    const ulong q_d = ulong(queries_strides[3]);
-    // Every binding is row-contiguous [1, 1, N, 128] (ensureRowContiguous).
-    const ulong k_n = ulong(D);
+            const uint tid = thread_position_in_threadgroup.x;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint lane = thread_index_in_simdgroup;
+            const uint tg_n = threadgroup_position_in_grid.x;
+            const uint tgs_n = threadgroups_per_grid.x;
+            // Threadgroup y is the batch row: its pooled binding, block count,
+            // mask offset, queries and output row (stage B's operands).
+            const uint batch_row = threadgroup_position_in_grid.y;
+            const device T* pooled = pooled0;
+        SELECT_ROW_BINDING
+            queries += size_t(batch_row) * size_t(queries_strides[0]);
+            scores += size_t(batch_row) * size_t(row_params[0]);
+            const int M = int(queries_shape[2]);
+            const int N = int(row_params[1u + 2u * batch_row]);
+            const int mask_off = int(row_params[2u + 2u * batch_row]);
+            const int subtiles = (N + BN - 1) / BN;
+            // Uniform per threadgroup: a threadgroup past the row's subtiles
+            // returns whole, before its barrier.
+            if (int(tg_n) * SGS >= subtiles || int(tid) >= 32 * SGS) {
+                return;
+            }
+            const ulong q_h = ulong(queries_strides[1]);
+            const ulong q_m = ulong(queries_strides[2]);
+            const ulong q_d = ulong(queries_strides[3]);
+            // Every binding is row-contiguous [1, 1, N, 128] (ensureRowContiguous).
+            const ulong k_n = ulong(D);
 
-    // Stage B's query strip: rows 0 ..< M of every head, rows M ..< 8 zero.
-    threadgroup T As[8 * LDA];
-    for (int i = int(tid); i < 8 * H * D; i += 32 * SGS) {
-        const int r = i / (H * D);
-        const int c = i - r * (H * D);
-        const int h = c / D;
-        const int d = c - h * D;
-        As[r * LDA + c] = r < M
-            ? queries[ulong(h) * q_h + ulong(r) * q_m + ulong(d) * q_d]
-            : T(0);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+            // Stage B's query strip: rows 0 ..< M of every head, rows M ..< 8 zero.
+            threadgroup T As[8 * LDA];
+            for (int i = int(tid); i < 8 * H * D; i += 32 * SGS) {
+                const int r = i / (H * D);
+                const int c = i - r * (H * D);
+                const int h = c / D;
+                const int d = c - h * D;
+                As[r * LDA + c] = r < M
+                    ? queries[ulong(h) * q_h + ulong(r) * q_m + ulong(d) * q_d]
+                    : T(0);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    using Frag = QsaBaseMMAFrag<float>;
-    const short2 coord = Frag::get_coord(ushort(lane));
-    const short sm = coord.y;
-    const short sn = coord.x;
-    const int row = sm;
-    for (int st = int(tg_n) * SGS + int(sg); st < subtiles; st += int(tgs_n) * SGS) {
-        const int c_col = st * BN;
-        QsaMMATile<float, 1, 4> C0;
-        QsaMMATile<float, 1, 4> C1;
-        QsaMMATile<float, 1, 4> C2;
-        QsaMMATile<float, 1, 4> C3;
-        C0.clear();
-        C1.clear();
-        C2.clear();
-        C3.clear();
-        STEEL_PRAGMA_UNROLL
-        for (int d = 0; d < D; d += 8) {
-            // Stage B's Bs tile element for block c_col + j * 8 + sn + e,
-            // dimension d + sm (zero past the row's blocks), read once for
-            // all four heads.
-            QsaMMATile<float, 1, 4> Btile;
-            STEEL_PRAGMA_UNROLL
-            for (int j = 0; j < 4; ++j) {
+            using Frag = QsaBaseMMAFrag<float>;
+            const short2 coord = Frag::get_coord(ushort(lane));
+            const short sm = coord.y;
+            const short sn = coord.x;
+            const int row = sm;
+            for (int st = int(tg_n) * SGS + int(sg); st < subtiles; st += int(tgs_n) * SGS) {
+                const int c_col = st * BN;
+                QsaMMATile<float, 1, 4> C0;
+                QsaMMATile<float, 1, 4> C1;
+                QsaMMATile<float, 1, 4> C2;
+                QsaMMATile<float, 1, 4> C3;
+                C0.clear();
+                C1.clear();
+                C2.clear();
+                C3.clear();
                 STEEL_PRAGMA_UNROLL
-                for (int e = 0; e < 2; ++e) {
-                    const int gn = c_col + j * 8 + int(sn) + e;
-                    Btile.frag_at(0, j)[e] = gn < N
-                        ? static_cast<float>(pooled[ulong(gn) * k_n + ulong(d + int(sm))])
-                        : 0.0f;
+                for (int d = 0; d < D; d += 8) {
+                    // Stage B's Bs tile element for block c_col + j * 8 + sn + e,
+                    // dimension d + sm (zero past the row's blocks), read once for
+                    // all four heads.
+                    QsaMMATile<float, 1, 4> Btile;
+                    STEEL_PRAGMA_UNROLL
+                    for (int j = 0; j < 4; ++j) {
+                        STEEL_PRAGMA_UNROLL
+                        for (int e = 0; e < 2; ++e) {
+                            const int gn = c_col + j * 8 + int(sn) + e;
+                            Btile.frag_at(0, j)[e] = gn < N
+                                ? static_cast<float>(pooled[ulong(gn) * k_n + ulong(d + int(sm))])
+                                : 0.0f;
+                        }
+                    }
+                    // Each head's chain: stage B's A fragment, the same MMA.
+                    QsaMMATile<float, 1, 1> Atile;
+                    Atile.template load<T, 1, 1, LDA, 1>(&As[sm * LDA + 0 * D + d + sn]);
+                    qsa_tile_matmad<float, 1, 4, 1>(C0, Atile, Btile, C0);
+                    Atile.template load<T, 1, 1, LDA, 1>(&As[sm * LDA + 1 * D + d + sn]);
+                    qsa_tile_matmad<float, 1, 4, 1>(C1, Atile, Btile, C1);
+                    Atile.template load<T, 1, 1, LDA, 1>(&As[sm * LDA + 2 * D + d + sn]);
+                    qsa_tile_matmad<float, 1, 4, 1>(C2, Atile, Btile, C2);
+                    Atile.template load<T, 1, 1, LDA, 1>(&As[sm * LDA + 3 * D + d + sn]);
+                    qsa_tile_matmad<float, 1, 4, 1>(C3, Atile, Btile, C3);
+                }
+                // max(., 0) of each head, added in head order (stage B's Acc).
+                QsaMMATile<float, 1, 4> Acc;
+                Acc.clear();
+                STEEL_PRAGMA_UNROLL
+                for (int t = 0; t < 8; ++t) {
+                    Acc.elems()[t] += metal::max(C0.elems()[t], 0.0f);
+                }
+                STEEL_PRAGMA_UNROLL
+                for (int t = 0; t < 8; ++t) {
+                    Acc.elems()[t] += metal::max(C1.elems()[t], 0.0f);
+                }
+                STEEL_PRAGMA_UNROLL
+                for (int t = 0; t < 8; ++t) {
+                    Acc.elems()[t] += metal::max(C2.elems()[t], 0.0f);
+                }
+                STEEL_PRAGMA_UNROLL
+                for (int t = 0; t < 8; ++t) {
+                    Acc.elems()[t] += metal::max(C3.elems()[t], 0.0f);
+                }
+                STEEL_PRAGMA_UNROLL
+                for (int j = 0; j < 4; ++j) {
+                    const thread auto& frag = Acc.frag_at(0, j);
+                    STEEL_PRAGMA_UNROLL
+                    for (int e = 0; e < 2; ++e) {
+                        const int col = c_col + j * 8 + int(sn) + e;
+                        const bool masked = col >= (mask_off + row + 1) / 4;
+                        if (row < M && col < N) {
+                            scores[size_t(row) * size_t(N) + size_t(col)] =
+                                masked ? kSentinel : frag[e] * kInvSqrtD;
+                        }
+                    }
                 }
             }
-            // Each head's chain: stage B's A fragment, the same MMA.
-            QsaMMATile<float, 1, 1> Atile;
-            Atile.template load<T, 1, 1, LDA, 1>(&As[sm * LDA + 0 * D + d + sn]);
-            qsa_tile_matmad<float, 1, 4, 1>(C0, Atile, Btile, C0);
-            Atile.template load<T, 1, 1, LDA, 1>(&As[sm * LDA + 1 * D + d + sn]);
-            qsa_tile_matmad<float, 1, 4, 1>(C1, Atile, Btile, C1);
-            Atile.template load<T, 1, 1, LDA, 1>(&As[sm * LDA + 2 * D + d + sn]);
-            qsa_tile_matmad<float, 1, 4, 1>(C2, Atile, Btile, C2);
-            Atile.template load<T, 1, 1, LDA, 1>(&As[sm * LDA + 3 * D + d + sn]);
-            qsa_tile_matmad<float, 1, 4, 1>(C3, Atile, Btile, C3);
-        }
-        // max(., 0) of each head, added in head order (stage B's Acc).
-        QsaMMATile<float, 1, 4> Acc;
-        Acc.clear();
-        STEEL_PRAGMA_UNROLL
-        for (int t = 0; t < 8; ++t) {
-            Acc.elems()[t] += metal::max(C0.elems()[t], 0.0f);
-        }
-        STEEL_PRAGMA_UNROLL
-        for (int t = 0; t < 8; ++t) {
-            Acc.elems()[t] += metal::max(C1.elems()[t], 0.0f);
-        }
-        STEEL_PRAGMA_UNROLL
-        for (int t = 0; t < 8; ++t) {
-            Acc.elems()[t] += metal::max(C2.elems()[t], 0.0f);
-        }
-        STEEL_PRAGMA_UNROLL
-        for (int t = 0; t < 8; ++t) {
-            Acc.elems()[t] += metal::max(C3.elems()[t], 0.0f);
-        }
-        STEEL_PRAGMA_UNROLL
-        for (int j = 0; j < 4; ++j) {
-            const thread auto& frag = Acc.frag_at(0, j);
-            STEEL_PRAGMA_UNROLL
-            for (int e = 0; e < 2; ++e) {
-                const int col = c_col + j * 8 + int(sn) + e;
-                const bool masked = col >= (mask_off + row + 1) / 4;
-                if (row < M && col < N) {
-                    scores[size_t(row) * size_t(N) + size_t(col)] =
-                        masked ? kSentinel : frag[e] * kInvSqrtD;
-                }
-            }
-        }
-    }
-"""
+        """
 
     /// The score source for `bindings` pooled bindings: threadgroup y picks
     /// its row's binding (stage B's selection lines).
@@ -224,16 +224,16 @@ SELECT_ROW_BINDING
         replace(
             "atomic_store_explicit(&hist[tid], 0, memory_order_relaxed);",
             """
-if (tid < 256u) {
-                atomic_store_explicit(&hist[tid], 0, memory_order_relaxed);
-            }
-""")
+            if (tid < 256u) {
+                            atomic_store_explicit(&hist[tid], 0, memory_order_relaxed);
+                        }
+            """)
         replace(
             "const uint byte = 255u - tid;",
             """
-const bool walker = tid < 256u;
-            const uint byte = walker ? 255u - tid : 0u;
-""")
+            const bool walker = tid < 256u;
+                        const uint byte = walker ? 255u - tid : 0u;
+            """)
         replace(
             "const uint bucket = atomic_load_explicit(&hist[byte], memory_order_relaxed);",
             "const uint bucket = walker ? atomic_load_explicit(&hist[byte], memory_order_relaxed) : 0u;"

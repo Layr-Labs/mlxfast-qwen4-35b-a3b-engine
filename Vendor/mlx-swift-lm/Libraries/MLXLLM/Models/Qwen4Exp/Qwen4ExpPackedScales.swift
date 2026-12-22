@@ -90,190 +90,190 @@ enum Qwen4ExpPackedScales {
 
     /// Decoder shared by the kernels of every step. Integer work only.
     static let header = """
-inline bool qwen4_sb20_pack(uint s, uint c, int esLo, int dLo, thread uint& p, thread uint& nb) {
-  const int es = int((s >> 7) & 255u), ec = int((c >> 7) & 255u);
-  const int fs = es - esLo, fd = ec - es - dLo + 1;
-  const bool ok = ((s >> 15) != (c >> 15)) && fs >= 0 && fs <= 3 && fd >= 1 && fd <= 7;
-  if (!ok) return false;
-  p = ((uint(fs) & 1u) << 15) | ((s >> 15) << 14) | ((c & 127u) << 7) | (s & 127u);
-  nb = (uint(fd) << 1) | (uint(fs) >> 1);
-  return true;
-}
+        inline bool qwen4_sb20_pack(uint s, uint c, int esLo, int dLo, thread uint& p, thread uint& nb) {
+          const int es = int((s >> 7) & 255u), ec = int((c >> 7) & 255u);
+          const int fs = es - esLo, fd = ec - es - dLo + 1;
+          const bool ok = ((s >> 15) != (c >> 15)) && fs >= 0 && fs <= 3 && fd >= 1 && fd <= 7;
+          if (!ok) return false;
+          p = ((uint(fs) & 1u) << 15) | ((s >> 15) << 14) | ((c & 127u) << 7) | (s & 127u);
+          nb = (uint(fd) << 1) | (uint(fs) >> 1);
+          return true;
+        }
 
-inline uint2 qwen4_sb20_bits(uint p, uint nib, int esLo, int dLo, const device uint* table) {
-  const uint fd = nib >> 1;
-  if (fd == 0) {
-    const uint idx = (p & 0x3fffu) | (((p >> 15) & 1u) << 14) | ((nib & 1u) << 15);
-    const uint t = table[idx];
-    return uint2(t >> 16, t & 0xffffu);
-  }
-  const uint es = uint(esLo) + ((p >> 15) | ((nib & 1u) << 1));
-  const uint eb = es + fd + uint(dLo - 1);
-  const uint sg = (p >> 14) & 1u;
-  return uint2((sg << 15) | (es << 7) | (p & 127u),
-      ((sg ^ 1u) << 15) | (eb << 7) | ((p >> 7) & 127u));
-}
+        inline uint2 qwen4_sb20_bits(uint p, uint nib, int esLo, int dLo, const device uint* table) {
+          const uint fd = nib >> 1;
+          if (fd == 0) {
+            const uint idx = (p & 0x3fffu) | (((p >> 15) & 1u) << 14) | ((nib & 1u) << 15);
+            const uint t = table[idx];
+            return uint2(t >> 16, t & 0xffffu);
+          }
+          const uint es = uint(esLo) + ((p >> 15) | ((nib & 1u) << 1));
+          const uint eb = es + fd + uint(dLo - 1);
+          const uint sg = (p >> 14) & 1u;
+          return uint2((sg << 15) | (es << 7) | (p & 127u),
+              ((sg ^ 1u) << 15) | (eb << 7) | ((p >> 7) & 127u));
+        }
 
-inline float2 qwen4_sb20(uint p, uint nib, int esLo, int dLo, const device uint* table) {
-  const uint2 v = qwen4_sb20_bits(p, nib, esLo, dLo, table);
-  return float2(as_type<float>(v.x << 16), as_type<float>(v.y << 16));
-}
-"""
+        inline float2 qwen4_sb20(uint p, uint nib, int esLo, int dLo, const device uint* table) {
+          const uint2 v = qwen4_sb20_bits(p, nib, esLo, dLo, table);
+          return float2(as_type<float>(v.x << 16), as_type<float>(v.y << 16));
+        }
+        """
 
     /// Routed gate/up pair rows over a packed bank: `pair_rows` with the scale
     /// and bias of each group rebuilt from `pg`/`ng` (and `pu`/`nu`), in the same
     /// order and with the same `qmv_qdot`. `ng` holds a uint32 of nibbles for
     /// every eight pairs; the pointers start at a multiple of eight pairs.
     static let pairHeader = """
-template <typename T, int BITS, int GS, int PPT, int K, int RR>
-inline void pair_rows_sb20(const device T* x_row, const device uint32_t* wg,
-    const device uint16_t* pg, const device uint32_t* ng,
-    const device uint32_t* wu, const device uint16_t* pu, const device uint32_t* nu,
-    int out_row, uint lane, thread float* gate, thread float* up,
-    int esLo, int dLo, const device uint32_t* table) {
-  constexpr int PF = qmv_pack_factor<BITS>();
-  constexpr int BP = qmv_bytes_per_pack<BITS>();
-  constexpr int VPT = PF * PPT;
-  constexpr int BLOCK = VPT * 32;
-  constexpr int STEP = GS / VPT;
-  constexpr int WB = K * BP / PF, WG = K / GS;
-  const device uint8_t* g8 = (const device uint8_t*)wg + out_row * WB + int(lane) * PPT * BP;
-  const device uint8_t* u8 = (const device uint8_t*)wu + out_row * WB + int(lane) * PPT * BP;
-  const int gi = out_row * WG + int(lane) / STEP;
-  const device T* xp = x_row + int(lane) * VPT;
-  for (int k = 0; k < K; k += BLOCK) {
-    float xv[VPT];
-    const float sum = stock_load_vector<T, VPT, BITS>(xp + k, xv);
-    _Pragma("clang loop unroll(full)")
-    for (int r = 0; r < RR; ++r) {
-      const int o = r * WB + k / PF * BP, q = gi + r * WG + k / GS;
-      const uint sh = uint(q & 7) * 4u;
-      const float2 sbg = qwen4_sb20(uint(pg[q]), (ng[q >> 3] >> sh) & 15u, esLo, dLo, table);
-      const float2 sbu = qwen4_sb20(uint(pu[q]), (nu[q >> 3] >> sh) & 15u, esLo, dLo, table);
-      gate[r] += qmv_qdot<VPT, BITS>(g8 + o, xv, sbg.x, sbg.y, sum);
-      up[r] += qmv_qdot<VPT, BITS>(u8 + o, xv, sbu.x, sbu.y, sum);
-    }
-  }
-}
-"""
+        template <typename T, int BITS, int GS, int PPT, int K, int RR>
+        inline void pair_rows_sb20(const device T* x_row, const device uint32_t* wg,
+            const device uint16_t* pg, const device uint32_t* ng,
+            const device uint32_t* wu, const device uint16_t* pu, const device uint32_t* nu,
+            int out_row, uint lane, thread float* gate, thread float* up,
+            int esLo, int dLo, const device uint32_t* table) {
+          constexpr int PF = qmv_pack_factor<BITS>();
+          constexpr int BP = qmv_bytes_per_pack<BITS>();
+          constexpr int VPT = PF * PPT;
+          constexpr int BLOCK = VPT * 32;
+          constexpr int STEP = GS / VPT;
+          constexpr int WB = K * BP / PF, WG = K / GS;
+          const device uint8_t* g8 = (const device uint8_t*)wg + out_row * WB + int(lane) * PPT * BP;
+          const device uint8_t* u8 = (const device uint8_t*)wu + out_row * WB + int(lane) * PPT * BP;
+          const int gi = out_row * WG + int(lane) / STEP;
+          const device T* xp = x_row + int(lane) * VPT;
+          for (int k = 0; k < K; k += BLOCK) {
+            float xv[VPT];
+            const float sum = stock_load_vector<T, VPT, BITS>(xp + k, xv);
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < RR; ++r) {
+              const int o = r * WB + k / PF * BP, q = gi + r * WG + k / GS;
+              const uint sh = uint(q & 7) * 4u;
+              const float2 sbg = qwen4_sb20(uint(pg[q]), (ng[q >> 3] >> sh) & 15u, esLo, dLo, table);
+              const float2 sbu = qwen4_sb20(uint(pu[q]), (nu[q >> 3] >> sh) & 15u, esLo, dLo, table);
+              gate[r] += qmv_qdot<VPT, BITS>(g8 + o, xv, sbg.x, sbg.y, sum);
+              up[r] += qmv_qdot<VPT, BITS>(u8 + o, xv, sbu.x, sbu.y, sum);
+            }
+          }
+        }
+        """
 
     /// `tail_down<T, 4, 1, R>` (one row of input) over a packed down bank. A row
     /// of the down bank has eight groups, so `nib[row]` is its one word.
     static let tailHeader = """
-template <typename T, int R>
-inline void tail_down_sb20(
-    const device T* x, const device uint* w, const device uint16_t* p,
-    const device uint32_t* nib, const device uint32_t* table, const device int32_t* prm,
-    uint first, uint lane, thread vec<T, R>* out) {
-  constexpr int VPT = 16;
-  float acc[R] = {};
-  uint2 words[R];
-  float s[R], b[R];
-  #pragma unroll
-  for (uint r = 0; r < R; ++r) {
-    const uint pw = (first + r) * 64 + lane * 2;
-    const uint g = (first + r) * 8 + lane / 4;
-    words[r] = uint2(*(const device packed_uint2*)(w + pw));
-    const float2 sb = qwen4_sb20(
-        uint(p[g]), (nib[first + r] >> (4u * (lane / 4u))) & 15u, prm[0], prm[1], table);
-    s[r] = sb.x;
-    b[r] = sb.y;
-  }
-  float xv[VPT];
-  const float sum = dedup_qmv_load_vector<T, VPT, 4>(x + lane * VPT, xv);
-  #pragma unroll
-  for (uint r = 0; r < R; ++r) {
-    acc[r] += dedup_qmv_qdot_bytes<VPT, 4>((const thread uint8_t*)&words[r], xv, s[r], b[r], sum);
-  }
-  #pragma unroll
-  for (uint r = 0; r < R; ++r) out[0][r] = T(simd_sum(acc[r]));
-}
-"""
+        template <typename T, int R>
+        inline void tail_down_sb20(
+            const device T* x, const device uint* w, const device uint16_t* p,
+            const device uint32_t* nib, const device uint32_t* table, const device int32_t* prm,
+            uint first, uint lane, thread vec<T, R>* out) {
+          constexpr int VPT = 16;
+          float acc[R] = {};
+          uint2 words[R];
+          float s[R], b[R];
+          #pragma unroll
+          for (uint r = 0; r < R; ++r) {
+            const uint pw = (first + r) * 64 + lane * 2;
+            const uint g = (first + r) * 8 + lane / 4;
+            words[r] = uint2(*(const device packed_uint2*)(w + pw));
+            const float2 sb = qwen4_sb20(
+                uint(p[g]), (nib[first + r] >> (4u * (lane / 4u))) & 15u, prm[0], prm[1], table);
+            s[r] = sb.x;
+            b[r] = sb.y;
+          }
+          float xv[VPT];
+          const float sum = dedup_qmv_load_vector<T, VPT, 4>(x + lane * VPT, xv);
+          #pragma unroll
+          for (uint r = 0; r < R; ++r) {
+            acc[r] += dedup_qmv_qdot_bytes<VPT, 4>((const thread uint8_t*)&words[r], xv, s[r], b[r], sum);
+          }
+          #pragma unroll
+          for (uint r = 0; r < R; ++r) out[0][r] = T(simd_sum(acc[r]));
+        }
+        """
 
     /// `tail_down_lane<T, 4, R>` over a packed down bank (the lane-sum tail).
     static let tailLaneHeader = """
-template <typename T, int R>
-inline T tail_down_lane_sb20(
-    const device T* x, const device uint* w, const device uint16_t* p,
-    const device uint32_t* nib, const device uint32_t* table, const device int32_t* prm,
-    uint first, uint lane) {
-  constexpr int VPT = 16;
-  float acc[R] = {};
-  uint2 words[R];
-  float s[R], b[R];
-  #pragma unroll
-  for (uint r = 0; r < R; ++r) {
-    const uint pw = (first + r) * 64 + lane * 2;
-    const uint g = (first + r) * 8 + lane / 4;
-    words[r] = uint2(*(const device packed_uint2*)(w + pw));
-    const float2 sb = qwen4_sb20(
-        uint(p[g]), (nib[first + r] >> (4u * (lane / 4u))) & 15u, prm[0], prm[1], table);
-    s[r] = sb.x;
-    b[r] = sb.y;
-  }
-  float xv[VPT];
-  const float sum = dedup_qmv_load_vector<T, VPT, 4>(x + lane * VPT, xv);
-  #pragma unroll
-  for (uint r = 0; r < R; ++r) {
-    acc[r] += dedup_qmv_qdot_bytes<VPT, 4>((const thread uint8_t*)&words[r], xv, s[r], b[r], sum);
-  }
-  return T(qwen4_lane_sum<R>(acc, lane));
-}
-"""
+        template <typename T, int R>
+        inline T tail_down_lane_sb20(
+            const device T* x, const device uint* w, const device uint16_t* p,
+            const device uint32_t* nib, const device uint32_t* table, const device int32_t* prm,
+            uint first, uint lane) {
+          constexpr int VPT = 16;
+          float acc[R] = {};
+          uint2 words[R];
+          float s[R], b[R];
+          #pragma unroll
+          for (uint r = 0; r < R; ++r) {
+            const uint pw = (first + r) * 64 + lane * 2;
+            const uint g = (first + r) * 8 + lane / 4;
+            words[r] = uint2(*(const device packed_uint2*)(w + pw));
+            const float2 sb = qwen4_sb20(
+                uint(p[g]), (nib[first + r] >> (4u * (lane / 4u))) & 15u, prm[0], prm[1], table);
+            s[r] = sb.x;
+            b[r] = sb.y;
+          }
+          float xv[VPT];
+          const float sum = dedup_qmv_load_vector<T, VPT, 4>(x + lane * VPT, xv);
+          #pragma unroll
+          for (uint r = 0; r < R; ++r) {
+            acc[r] += dedup_qmv_qdot_bytes<VPT, 4>((const thread uint8_t*)&words[r], xv, s[r], b[r], sum);
+          }
+          return T(qwen4_lane_sum<R>(acc, lane));
+        }
+        """
 
     private static let flagKernel = MLXFast.metalKernel(
         name: "qwen4_sb20_flag", inputNames: ["s", "c", "prm"], outputNames: ["flags"],
         source: """
-const uint w = thread_position_in_grid.x;
-if (w >= uint(prm[2])) return;
-uint anyEscape = 0;
-for (uint j = 0; j < 8; ++j) {
-  uint p = 0, nb = 0;
-  if (!qwen4_sb20_pack(s[8 * w + j], c[8 * w + j], prm[0], prm[1], p, nb)) anyEscape = 1;
-}
-flags[w] = anyEscape;
-""",
+            const uint w = thread_position_in_grid.x;
+            if (w >= uint(prm[2])) return;
+            uint anyEscape = 0;
+            for (uint j = 0; j < 8; ++j) {
+              uint p = 0, nb = 0;
+              if (!qwen4_sb20_pack(s[8 * w + j], c[8 * w + j], prm[0], prm[1], p, nb)) anyEscape = 1;
+            }
+            flags[w] = anyEscape;
+            """,
         header: header, ensureRowContiguous: true)
 
     private static let packKernel = MLXFast.metalKernel(
         name: "qwen4_sb20_pack", inputNames: ["s", "c", "prm", "escmap"],
         outputNames: ["P", "NIB", "table"],
         source: """
-const uint w = thread_position_in_grid.x;
-if (w >= uint(prm[2])) return;
-const uint pos = escmap[w];
-uint word = 0;
-for (uint j = 0; j < 8; ++j) {
-  const uint sv = s[8 * w + j], cv = c[8 * w + j];
-  uint p = 0, nb = 0;
-  if (!qwen4_sb20_pack(sv, cv, prm[0], prm[1], p, nb)) {
-    const uint idx = (pos - 1u) * 8u + j;
-    p = (idx & 0x3fffu) | (((idx >> 14) & 1u) << 15);
-    nb = (idx >> 15) & 1u;
-    table[idx] = (sv << 16) | cv;
-  }
-  P[8 * w + j] = ushort(p);
-  word |= nb << (4u * j);
-}
-NIB[w] = word;
-""",
+            const uint w = thread_position_in_grid.x;
+            if (w >= uint(prm[2])) return;
+            const uint pos = escmap[w];
+            uint word = 0;
+            for (uint j = 0; j < 8; ++j) {
+              const uint sv = s[8 * w + j], cv = c[8 * w + j];
+              uint p = 0, nb = 0;
+              if (!qwen4_sb20_pack(sv, cv, prm[0], prm[1], p, nb)) {
+                const uint idx = (pos - 1u) * 8u + j;
+                p = (idx & 0x3fffu) | (((idx >> 14) & 1u) << 15);
+                nb = (idx >> 15) & 1u;
+                table[idx] = (sv << 16) | cv;
+              }
+              P[8 * w + j] = ushort(p);
+              word |= nb << (4u * j);
+            }
+            NIB[w] = word;
+            """,
         header: header, ensureRowContiguous: true)
 
     private static let verifyKernel = MLXFast.metalKernel(
         name: "qwen4_sb20_verify", inputNames: ["s", "c", "prm", "P", "NIB", "table"],
         outputNames: ["bad_words"],
         source: """
-const uint w = thread_position_in_grid.x;
-if (w >= uint(prm[2])) return;
-uint bad = 0;
-const uint word = NIB[w];
-for (uint j = 0; j < 8; ++j) {
-  const uint2 v = qwen4_sb20_bits(
-      uint(P[8 * w + j]), (word >> (4u * j)) & 15u, prm[0], prm[1], table);
-  bad += (v.x != uint(s[8 * w + j]) || v.y != uint(c[8 * w + j])) ? 1u : 0u;
-}
-bad_words[w] = bad;
-""",
+            const uint w = thread_position_in_grid.x;
+            if (w >= uint(prm[2])) return;
+            uint bad = 0;
+            const uint word = NIB[w];
+            for (uint j = 0; j < 8; ++j) {
+              const uint2 v = qwen4_sb20_bits(
+                  uint(P[8 * w + j]), (word >> (4u * j)) & 15u, prm[0], prm[1], table);
+              bad += (v.x != uint(s[8 * w + j]) || v.y != uint(c[8 * w + j])) ? 1u : 0u;
+            }
+            bad_words[w] = bad;
+            """,
         header: header, ensureRowContiguous: true)
 
     /// Packs one bank. Returns nil (dense) on any failure or check.

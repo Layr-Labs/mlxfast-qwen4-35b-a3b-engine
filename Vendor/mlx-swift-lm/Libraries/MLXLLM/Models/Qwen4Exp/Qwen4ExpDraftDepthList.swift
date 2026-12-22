@@ -411,63 +411,63 @@ enum Qwen4ExpDraftTopK {
 
     /// Order-preserving key of a bf16 value: NaN 0 (last), +0 and -0 equal.
     private static let header = """
-inline uint qwen4_topk_key(ushort b) {
-  const uint u = uint(b), mag = u & 0x7fffu;
-  const uint k = (u & 0x8000u) != 0u ? (0x8000u - mag) : (0x8000u + mag);
-  return mag > 0x7f80u ? 0u : k;
-}
-"""
+        inline uint qwen4_topk_key(ushort b) {
+          const uint u = uint(b), mag = u & 0x7fffu;
+          const uint k = (u & 0x8000u) != 0u ? (0x8000u - mag) : (0x8000u + mag);
+          return mag > 0x7f80u ? 0u : k;
+        }
+        """
 
     /// Behind the selection: the stock 6-bit QMV's terms and order (as the
     /// fused DraftListQMV rescore, `rescoreFusedSource`), then the first maximum.
     private static let rescoreSource = """
-if (sg < 8u) {
-  const device T* xp = x + sg * 256u + lane * 8u;
-  float sum = 0.0f, xt[8];
-  _Pragma("clang loop unroll(full)")
-  for (int i = 0; i < 8; i += 4) {
-    const float x0 = float(xp[i]), x1 = float(xp[i+1]), x2 = float(xp[i+2]), x3 = float(xp[i+3]);
-    sum += x0 + x1 + x2 + x3;
-    xt[i] = x0; xt[i+1] = x1 / 64.0f; xt[i+2] = x2 / 16.0f; xt[i+3] = x3 / 4.0f;
-  }
-  _Pragma("clang loop unroll(full)")
-  for (int i = 0; i < 8; ++i) tg_xt[sg][i][lane] = xt[i];
-  tg_sum[sg][lane] = sum;
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-for (uint ci = sg; ci < uint(K); ci += NSG) {
-  const uint rowi = metal::min(uint(tg_ids[ci]), uint(VOCAB) - 1u);
-  const device uint8_t* ws = ((const device uint8_t*)head_w) + size_t(rowi) * 1536u + lane * 6u;
-  const device T* sl = head_s + size_t(rowi) * 32u + (lane >> 3);
-  const device T* bl = head_b + size_t(rowi) * 32u + (lane >> 3);
-  float acc = 0.0f;
-  _Pragma("clang loop unroll(disable)")
-  for (uint k = 0u; k < 8u; ++k) {
-    const device uint16_t* p = (const device uint16_t*)(ws + k * 192u);
-    const int a = p[0], b = p[1], c = p[2];
-    const float x0 = tg_xt[k][0][lane], x1 = tg_xt[k][1][lane], x2 = tg_xt[k][2][lane], x3 = tg_xt[k][3][lane];
-    const float x4 = tg_xt[k][4][lane], x5 = tg_xt[k][5][lane], x6 = tg_xt[k][6][lane], x7 = tg_xt[k][7][lane];
-    float accum = 0.0f;
-    accum += (a & 0x3f) * x0; accum += (a & 0xc0) * x1; accum += ((a >> 8) & 0x0f) * (x1 * 256.0f);
-    accum += ((a >> 8) & 0xf0) * x2; accum += (b & 0x03) * (x2 * 256.0f); accum += (b & 0xfc) * x3;
-    accum += ((b >> 8) & 0x3f) * x4; accum += ((b >> 8) & 0xc0) * x5; accum += (c & 0x0f) * (x5 * 256.0f);
-    accum += (c & 0xf0) * x6; accum += ((c >> 8) & 0x03) * (x6 * 256.0f); accum += ((c >> 8) & 0xfc) * x7;
-    acc += float(sl[k * 4u]) * accum + tg_sum[k][lane] * float(bl[k * 4u]);
-  }
-  const float score = float(T(simd_sum(acc)));
-  if (lane == 0u) { tg_score[ci] = score; scores[ci] = T(score); }
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-if (tid == 0u) {
-  float bv = tg_score[0];
-  uint bi = 0u;
-  for (uint i = 1u; i < uint(K); ++i) {
-    const float v = tg_score[i];
-    if ((!metal::isnan(bv) && metal::isnan(v)) || v > bv) { bv = v; bi = i; }
-  }
-  token[0] = tg_ids[bi];
-}
-"""
+        if (sg < 8u) {
+          const device T* xp = x + sg * 256u + lane * 8u;
+          float sum = 0.0f, xt[8];
+          _Pragma("clang loop unroll(full)")
+          for (int i = 0; i < 8; i += 4) {
+            const float x0 = float(xp[i]), x1 = float(xp[i+1]), x2 = float(xp[i+2]), x3 = float(xp[i+3]);
+            sum += x0 + x1 + x2 + x3;
+            xt[i] = x0; xt[i+1] = x1 / 64.0f; xt[i+2] = x2 / 16.0f; xt[i+3] = x3 / 4.0f;
+          }
+          _Pragma("clang loop unroll(full)")
+          for (int i = 0; i < 8; ++i) tg_xt[sg][i][lane] = xt[i];
+          tg_sum[sg][lane] = sum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint ci = sg; ci < uint(K); ci += NSG) {
+          const uint rowi = metal::min(uint(tg_ids[ci]), uint(VOCAB) - 1u);
+          const device uint8_t* ws = ((const device uint8_t*)head_w) + size_t(rowi) * 1536u + lane * 6u;
+          const device T* sl = head_s + size_t(rowi) * 32u + (lane >> 3);
+          const device T* bl = head_b + size_t(rowi) * 32u + (lane >> 3);
+          float acc = 0.0f;
+          _Pragma("clang loop unroll(disable)")
+          for (uint k = 0u; k < 8u; ++k) {
+            const device uint16_t* p = (const device uint16_t*)(ws + k * 192u);
+            const int a = p[0], b = p[1], c = p[2];
+            const float x0 = tg_xt[k][0][lane], x1 = tg_xt[k][1][lane], x2 = tg_xt[k][2][lane], x3 = tg_xt[k][3][lane];
+            const float x4 = tg_xt[k][4][lane], x5 = tg_xt[k][5][lane], x6 = tg_xt[k][6][lane], x7 = tg_xt[k][7][lane];
+            float accum = 0.0f;
+            accum += (a & 0x3f) * x0; accum += (a & 0xc0) * x1; accum += ((a >> 8) & 0x0f) * (x1 * 256.0f);
+            accum += ((a >> 8) & 0xf0) * x2; accum += (b & 0x03) * (x2 * 256.0f); accum += (b & 0xfc) * x3;
+            accum += ((b >> 8) & 0x3f) * x4; accum += ((b >> 8) & 0xc0) * x5; accum += (c & 0x0f) * (x5 * 256.0f);
+            accum += (c & 0xf0) * x6; accum += ((c >> 8) & 0x03) * (x6 * 256.0f); accum += ((c >> 8) & 0xfc) * x7;
+            acc += float(sl[k * 4u]) * accum + tg_sum[k][lane] * float(bl[k * 4u]);
+          }
+          const float score = float(T(simd_sum(acc)));
+          if (lane == 0u) { tg_score[ci] = score; scores[ci] = T(score); }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+          float bv = tg_score[0];
+          uint bi = 0u;
+          for (uint i = 1u; i < uint(K); ++i) {
+            const float v = tg_score[i];
+            if ((!metal::isnan(bv) && metal::isnan(v)) || v > bv) { bv = v; bi = i; }
+          }
+          token[0] = tg_ids[bi];
+        }
+        """
 
     private static func source(rescore: Bool, unrolled: Bool) -> String {
         let rescoreSource = unrolled
@@ -476,99 +476,99 @@ if (tid == 0u) {
         let rescoreMemory =
             rescore ? "threadgroup float tg_xt[8][8][32], tg_sum[8][32], tg_score[K];" : ""
         return """
-constexpr uint NT = 512u, NSG = 16u, CAP = 512u, PER = 16u;
-threadgroup uint tg_m[NT];
-threadgroup uint tg_ck[CAP];
-threadgroup uint tg_ci[CAP];
-threadgroup uint tg_rk[NSG];
-threadgroup uint tg_ri[NSG];
-threadgroup uint tg_l, tg_pk, tg_pi;
-threadgroup atomic_uint tg_count;
-threadgroup int tg_ids[K];
-\(rescoreMemory)
-const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
-const uint tid = sg * 32u + lane;
-const device ushort* rb = (const device ushort*)row;
-if (tid == 0u) atomic_store_explicit(&tg_count, 0u, memory_order_relaxed);
-// 1. Each thread's largest key.
-uint mk = 0u;
-_Pragma("clang loop unroll_count(4)")
-for (uint i = tid; i < uint(N); i += NT) mk = metal::max(mk, qwen4_topk_key(rb[i]));
-tg_m[tid] = mk + 1u;
-threadgroup_barrier(mem_flags::mem_threadgroup);
-// 2. L: the K-th largest of those (one removal per round), so at
-// least K rows hold a key >= L and every top-K row does.
-if (sg == 0u) {
-  uint v[PER];
-  _Pragma("clang loop unroll(full)")
-  for (uint j = 0u; j < PER; ++j) v[j] = tg_m[j * 32u + lane];
-  uint m = 1u;
-  for (uint r = 0u; r < uint(K); ++r) {
-    uint lm = 0u;
-    _Pragma("clang loop unroll(full)")
-    for (uint j = 0u; j < PER; ++j) lm = metal::max(lm, v[j]);
-    m = simd_max(lm);
-    const uint who = simd_min(lm == m ? lane : 32u);
-    bool done = lane != who;
-    _Pragma("clang loop unroll(full)")
-    for (uint j = 0u; j < PER; ++j) {
-      if (!done && v[j] == m) { v[j] = 0u; done = true; }
-    }
-  }
-  if (lane == 0u) tg_l = m - 1u;
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-// 3. Every row at or above L.
-const uint lk = tg_l;
-_Pragma("clang loop unroll_count(4)")
-for (uint i = tid; i < uint(N); i += NT) {
-  const uint kk = qwen4_topk_key(rb[i]);
-  if (kk >= lk && atomic_load_explicit(&tg_count, memory_order_relaxed) <= CAP) {
-    const uint slot = atomic_fetch_add_explicit(&tg_count, 1u, memory_order_relaxed);
-    if (slot < CAP) { tg_ck[slot] = kk; tg_ci[slot] = i; }
-  }
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-const uint cnt = atomic_load_explicit(&tg_count, memory_order_relaxed);
-if (cnt <= CAP) {
-  // 4. Rank: key descending, then row ascending (the stable sort's order).
-  for (uint c = tid; c < cnt; c += NT) {
-    const uint ck = tg_ck[c], ci = tg_ci[c];
-    uint rank = 0u;
-    for (uint d = 0u; d < cnt; ++d) {
-      const uint dk = tg_ck[d];
-      rank += (dk > ck || (dk == ck && tg_ci[d] < ci)) ? 1u : 0u;
-    }
-    if (rank < uint(K)) tg_ids[rank] = int(ci);
-  }
-} else {
-  // 4'. Wider ties than the store: K exact extractions in the same order.
-  uint pk = 0u, pi = 0u;
-  for (uint r = 0u; r < uint(K); ++r) {
-    uint bk = 0u, bi = 0xffffffffu;
-    for (uint i = tid; i < uint(N); i += NT) {
-      const uint kk = qwen4_topk_key(rb[i]) + 1u;
-      const bool after = r == 0u || kk < pk || (kk == pk && i > pi);
-      if (after && (kk > bk || (kk == bk && i < bi))) { bk = kk; bi = i; }
-    }
-    const uint sk = simd_max(bk);
-    const uint si = simd_min(bk == sk ? bi : 0xffffffffu);
-    if (lane == 0u) { tg_rk[sg] = sk; tg_ri[sg] = si; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) {
-      const uint ga = lane < NSG ? tg_rk[lane] : 0u;
-      const uint gb = lane < NSG ? tg_ri[lane] : 0xffffffffu;
-      const uint gk = simd_max(ga);
-      const uint gi = simd_min(ga == gk ? gb : 0xffffffffu);
-      if (lane == 0u) { tg_ids[r] = int(gi); tg_pk = gk; tg_pi = gi; }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    pk = tg_pk; pi = tg_pi;
-  }
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-if (tid < uint(K)) ids[tid] = tg_ids[tid];
-\(rescore ? rescoreSource : "")
-"""
+            constexpr uint NT = 512u, NSG = 16u, CAP = 512u, PER = 16u;
+            threadgroup uint tg_m[NT];
+            threadgroup uint tg_ck[CAP];
+            threadgroup uint tg_ci[CAP];
+            threadgroup uint tg_rk[NSG];
+            threadgroup uint tg_ri[NSG];
+            threadgroup uint tg_l, tg_pk, tg_pi;
+            threadgroup atomic_uint tg_count;
+            threadgroup int tg_ids[K];
+            \(rescoreMemory)
+            const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+            const uint tid = sg * 32u + lane;
+            const device ushort* rb = (const device ushort*)row;
+            if (tid == 0u) atomic_store_explicit(&tg_count, 0u, memory_order_relaxed);
+            // 1. Each thread's largest key.
+            uint mk = 0u;
+            _Pragma("clang loop unroll_count(4)")
+            for (uint i = tid; i < uint(N); i += NT) mk = metal::max(mk, qwen4_topk_key(rb[i]));
+            tg_m[tid] = mk + 1u;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            // 2. L: the K-th largest of those (one removal per round), so at
+            // least K rows hold a key >= L and every top-K row does.
+            if (sg == 0u) {
+              uint v[PER];
+              _Pragma("clang loop unroll(full)")
+              for (uint j = 0u; j < PER; ++j) v[j] = tg_m[j * 32u + lane];
+              uint m = 1u;
+              for (uint r = 0u; r < uint(K); ++r) {
+                uint lm = 0u;
+                _Pragma("clang loop unroll(full)")
+                for (uint j = 0u; j < PER; ++j) lm = metal::max(lm, v[j]);
+                m = simd_max(lm);
+                const uint who = simd_min(lm == m ? lane : 32u);
+                bool done = lane != who;
+                _Pragma("clang loop unroll(full)")
+                for (uint j = 0u; j < PER; ++j) {
+                  if (!done && v[j] == m) { v[j] = 0u; done = true; }
+                }
+              }
+              if (lane == 0u) tg_l = m - 1u;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            // 3. Every row at or above L.
+            const uint lk = tg_l;
+            _Pragma("clang loop unroll_count(4)")
+            for (uint i = tid; i < uint(N); i += NT) {
+              const uint kk = qwen4_topk_key(rb[i]);
+              if (kk >= lk && atomic_load_explicit(&tg_count, memory_order_relaxed) <= CAP) {
+                const uint slot = atomic_fetch_add_explicit(&tg_count, 1u, memory_order_relaxed);
+                if (slot < CAP) { tg_ck[slot] = kk; tg_ci[slot] = i; }
+              }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint cnt = atomic_load_explicit(&tg_count, memory_order_relaxed);
+            if (cnt <= CAP) {
+              // 4. Rank: key descending, then row ascending (the stable sort's order).
+              for (uint c = tid; c < cnt; c += NT) {
+                const uint ck = tg_ck[c], ci = tg_ci[c];
+                uint rank = 0u;
+                for (uint d = 0u; d < cnt; ++d) {
+                  const uint dk = tg_ck[d];
+                  rank += (dk > ck || (dk == ck && tg_ci[d] < ci)) ? 1u : 0u;
+                }
+                if (rank < uint(K)) tg_ids[rank] = int(ci);
+              }
+            } else {
+              // 4'. Wider ties than the store: K exact extractions in the same order.
+              uint pk = 0u, pi = 0u;
+              for (uint r = 0u; r < uint(K); ++r) {
+                uint bk = 0u, bi = 0xffffffffu;
+                for (uint i = tid; i < uint(N); i += NT) {
+                  const uint kk = qwen4_topk_key(rb[i]) + 1u;
+                  const bool after = r == 0u || kk < pk || (kk == pk && i > pi);
+                  if (after && (kk > bk || (kk == bk && i < bi))) { bk = kk; bi = i; }
+                }
+                const uint sk = simd_max(bk);
+                const uint si = simd_min(bk == sk ? bi : 0xffffffffu);
+                if (lane == 0u) { tg_rk[sg] = sk; tg_ri[sg] = si; }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg == 0u) {
+                  const uint ga = lane < NSG ? tg_rk[lane] : 0u;
+                  const uint gb = lane < NSG ? tg_ri[lane] : 0xffffffffu;
+                  const uint gk = simd_max(ga);
+                  const uint gi = simd_min(ga == gk ? gb : 0xffffffffu);
+                  if (lane == 0u) { tg_ids[r] = int(gi); tg_pk = gk; tg_pi = gi; }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                pk = tg_pk; pi = tg_pi;
+              }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid < uint(K)) ids[tid] = tg_ids[tid];
+            \(rescore ? rescoreSource : "")
+            """
     }
 }

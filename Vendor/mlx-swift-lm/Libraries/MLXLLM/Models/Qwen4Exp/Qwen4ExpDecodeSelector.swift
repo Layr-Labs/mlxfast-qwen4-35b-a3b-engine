@@ -223,264 +223,264 @@ enum Qwen4ExpDecodeSelector {
 /// `narrowScoreKernel`'s source (also the batched sparse rows' score
 /// kernel's, `Qwen4ExpBatchedSparseSelect`).
 let qwen4NarrowScoreSource = """
-    constexpr int BN = 64;
-    constexpr int H = 4;
-    constexpr int D = 128;
-    constexpr int LDA = H * D + 8;
-    constexpr int LDB = D + 8;
-    constexpr float kInvSqrtD = 0.08838834764831845f;
-    const float kSentinel = as_type<float>(uint(0xFF7FFFFF));
+        constexpr int BN = 64;
+        constexpr int H = 4;
+        constexpr int D = 128;
+        constexpr int LDA = H * D + 8;
+        constexpr int LDB = D + 8;
+        constexpr float kInvSqrtD = 0.08838834764831845f;
+        const float kSentinel = as_type<float>(uint(0xFF7FFFFF));
 
-    const uint tid = thread_position_in_threadgroup.x;
-    const uint sg = simdgroup_index_in_threadgroup;
-    const uint lane = thread_index_in_simdgroup;
-    const uint tile_n = threadgroup_position_in_grid.x;
-    const int M = int(queries_shape[2]);
-    const int N = int(pooled_shape[2]);
-    const int tiles_n = (N + BN - 1) / BN;
-    if (int(tile_n) >= tiles_n || int(tid) >= 64) {
-        return;
-    }
-
-    const int c_col = int(tile_n) * BN;
-    const int sg_n = int(sg) * 32;
-    const int mask_off = int(mask_q_offset[0]);
-    const ulong q_h = ulong(queries_strides[1]);
-    const ulong q_m = ulong(queries_strides[2]);
-    const ulong q_d = ulong(queries_strides[3]);
-    const ulong k_n = ulong(pooled_strides[2]);
-    const ulong k_d = ulong(pooled_strides[3]);
-
-    // Query rows 0 ..< M of every head (rows M ..< 8 zero, as the JIT
-    // kernel's padded rows) and the tile's 64 pooled keys, all of D.
-    threadgroup T As[8 * LDA];
-    threadgroup T Bs[BN * LDB];
-    for (int i = int(tid); i < 8 * H * D; i += 64) {
-        const int r = i / (H * D);
-        const int c = i - r * (H * D);
-        const int h = c / D;
-        const int d = c - h * D;
-        As[r * LDA + c] = r < M
-            ? queries[ulong(h) * q_h + ulong(r) * q_m + ulong(d) * q_d]
-            : T(0);
-    }
-    if (c_col + BN <= N && k_d == 1) {
-        for (int i = int(tid); i < BN * (D / 8); i += 64) {
-            const int r = i / (D / 8);
-            const int d8 = i - r * (D / 8);
-            *((threadgroup uint4*)(Bs + r * LDB) + d8) =
-                *((const device uint4*)(pooled + ulong(c_col + r) * k_n) + d8);
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint tile_n = threadgroup_position_in_grid.x;
+        const int M = int(queries_shape[2]);
+        const int N = int(pooled_shape[2]);
+        const int tiles_n = (N + BN - 1) / BN;
+        if (int(tile_n) >= tiles_n || int(tid) >= 64) {
+            return;
         }
-    } else {
-        for (int i = int(tid); i < BN * D; i += 64) {
-            const int r = i / D;
-            const int d = i - r * D;
-            const int gn = c_col + r;
-            Bs[r * LDB + d] = gn < N ? pooled[ulong(gn) * k_n + ulong(d) * k_d] : T(0);
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    using Frag = QsaBaseMMAFrag<float>;
-    QsaMMATile<float, 1, 4> Acc;
-    Acc.clear();
-    const short2 coord = Frag::get_coord(ushort(lane));
+        const int c_col = int(tile_n) * BN;
+        const int sg_n = int(sg) * 32;
+        const int mask_off = int(mask_q_offset[0]);
+        const ulong q_h = ulong(queries_strides[1]);
+        const ulong q_m = ulong(queries_strides[2]);
+        const ulong q_d = ulong(queries_strides[3]);
+        const ulong k_n = ulong(pooled_strides[2]);
+        const ulong k_d = ulong(pooled_strides[3]);
 
-    STEEL_PRAGMA_UNROLL
-    for (int h = 0; h < H; ++h) {
-        QsaMMATile<float, 1, 4> Ctile;
-        Ctile.clear();
-        // The JIT kernel's chunk order: d0 += 16, then kk = 0, 8.
-        STEEL_PRAGMA_UNROLL
-        for (int d = 0; d < D; d += 8) {
-            QsaMMATile<float, 1, 1> Atile;
-            QsaMMATile<float, 1, 4> Btile;
-            Atile.template load<T, 1, 1, LDA, 1>(
-                &As[coord.y * LDA + h * D + d + coord.x]);
-            Btile.template load<T, 1, 1, 1, LDB>(
-                &Bs[(sg_n + coord.x) * LDB + d + coord.y]);
-            qsa_tile_matmad<float, 1, 4, 1>(Ctile, Atile, Btile, Ctile);
+        // Query rows 0 ..< M of every head (rows M ..< 8 zero, as the JIT
+        // kernel's padded rows) and the tile's 64 pooled keys, all of D.
+        threadgroup T As[8 * LDA];
+        threadgroup T Bs[BN * LDB];
+        for (int i = int(tid); i < 8 * H * D; i += 64) {
+            const int r = i / (H * D);
+            const int c = i - r * (H * D);
+            const int h = c / D;
+            const int d = c - h * D;
+            As[r * LDA + c] = r < M
+                ? queries[ulong(h) * q_h + ulong(r) * q_m + ulong(d) * q_d]
+                : T(0);
         }
-        STEEL_PRAGMA_UNROLL
-        for (int t = 0; t < 8; ++t) {
-            Acc.elems()[t] += metal::max(Ctile.elems()[t], 0.0f);
-        }
-    }
-
-    const short sm = coord.y;
-    const short sn = coord.x;
-    const int row = sm;
-    STEEL_PRAGMA_UNROLL
-    for (int j = 0; j < 4; ++j) {
-        const thread auto& frag = Acc.frag_at(0, j);
-        STEEL_PRAGMA_UNROLL
-        for (int e = 0; e < 2; ++e) {
-            const int col = c_col + sg_n + j * 8 + sn + e;
-            const bool masked = col >= (mask_off + row + 1) / 4;
-            if (row < M && col < N) {
-                scores[size_t(row) * size_t(N) + size_t(col)] =
-                    masked ? kSentinel : frag[e] * kInvSqrtD;
+        if (c_col + BN <= N && k_d == 1) {
+            for (int i = int(tid); i < BN * (D / 8); i += 64) {
+                const int r = i / (D / 8);
+                const int d8 = i - r * (D / 8);
+                *((threadgroup uint4*)(Bs + r * LDB) + d8) =
+                    *((const device uint4*)(pooled + ulong(c_col + r) * k_n) + d8);
+            }
+        } else {
+            for (int i = int(tid); i < BN * D; i += 64) {
+                const int r = i / D;
+                const int d = i - r * D;
+                const int gn = c_col + r;
+                Bs[r * LDB + d] = gn < N ? pooled[ulong(gn) * k_n + ulong(d) * k_d] : T(0);
             }
         }
-    }
-"""
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        using Frag = QsaBaseMMAFrag<float>;
+        QsaMMATile<float, 1, 4> Acc;
+        Acc.clear();
+        const short2 coord = Frag::get_coord(ushort(lane));
+
+        STEEL_PRAGMA_UNROLL
+        for (int h = 0; h < H; ++h) {
+            QsaMMATile<float, 1, 4> Ctile;
+            Ctile.clear();
+            // The JIT kernel's chunk order: d0 += 16, then kk = 0, 8.
+            STEEL_PRAGMA_UNROLL
+            for (int d = 0; d < D; d += 8) {
+                QsaMMATile<float, 1, 1> Atile;
+                QsaMMATile<float, 1, 4> Btile;
+                Atile.template load<T, 1, 1, LDA, 1>(
+                    &As[coord.y * LDA + h * D + d + coord.x]);
+                Btile.template load<T, 1, 1, 1, LDB>(
+                    &Bs[(sg_n + coord.x) * LDB + d + coord.y]);
+                qsa_tile_matmad<float, 1, 4, 1>(Ctile, Atile, Btile, Ctile);
+            }
+            STEEL_PRAGMA_UNROLL
+            for (int t = 0; t < 8; ++t) {
+                Acc.elems()[t] += metal::max(Ctile.elems()[t], 0.0f);
+            }
+        }
+
+        const short sm = coord.y;
+        const short sn = coord.x;
+        const int row = sm;
+        STEEL_PRAGMA_UNROLL
+        for (int j = 0; j < 4; ++j) {
+            const thread auto& frag = Acc.frag_at(0, j);
+            STEEL_PRAGMA_UNROLL
+            for (int e = 0; e < 2; ++e) {
+                const int col = c_col + sg_n + j * 8 + sn + e;
+                const bool masked = col >= (mask_off + row + 1) / 4;
+                if (row < M && col < N) {
+                    scores[size_t(row) * size_t(N) + size_t(col)] =
+                        masked ? kSentinel : frag[e] * kInvSqrtD;
+                }
+            }
+        }
+    """
 
 /// `ascendingTopKKernel`'s source (also the batched sparse rows' top-k
 /// kernel's, `Qwen4ExpBatchedSparseSelect`).
 let qwen4AscendingTopKSource = """
-    constexpr int TOPK = 512;
-    constexpr int THREADS = 256;
-    constexpr uint kSimdgroups = THREADS / 32;
+        constexpr int TOPK = 512;
+        constexpr int THREADS = 256;
+        constexpr uint kSimdgroups = THREADS / 32;
 
-    const uint tid = thread_position_in_threadgroup.x;
-    const uint row = threadgroup_position_in_grid.x;
-    const uint rows = uint(scores_shape[1]);
-    const uint K = uint(scores_shape[2]);
-    if (row >= rows || tid >= uint(THREADS) || K < uint(TOPK)) {
-        return;
-    }
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint row = threadgroup_position_in_grid.x;
+        const uint rows = uint(scores_shape[1]);
+        const uint K = uint(scores_shape[2]);
+        if (row >= rows || tid >= uint(THREADS) || K < uint(TOPK)) {
+            return;
+        }
 
-    threadgroup atomic_uint hist[256];
-    threadgroup uint state[2];
-    threadgroup uint partial_a[kSimdgroups];
-    threadgroup uint partial_b[kSimdgroups];
+        threadgroup atomic_uint hist[256];
+        threadgroup uint state[2];
+        threadgroup uint partial_a[kSimdgroups];
+        threadgroup uint partial_b[kSimdgroups];
 
-    if (tid == 0) {
-        state[0] = 0;
-        state[1] = 0;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const uint lane = tid & 31u;
-    const uint simd = tid >> 5;
-    const uint logical_tid = THREADS - 1 - tid;
-    const uint segment = (K + THREADS - 1) / THREADS;
-    const uint start = logical_tid * segment;
-    const uint stop = metal::min(start + segment, K);
-    const uint count = start < K ? stop - start : 0u;
-    const device float* row_scores =
-        scores + size_t(row) * size_t(scores_strides[1]);
-
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        atomic_store_explicit(&hist[tid], 0, memory_order_relaxed);
+        if (tid == 0) {
+            state[0] = 0;
+            state[1] = 0;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        const uint prefix = state[0];
-        const uint greater_before = state[1];
-        // Integer counts: any visiting order gives the same histogram.
-        for (uint index = tid; index < K; index += uint(THREADS)) {
+        const uint lane = tid & 31u;
+        const uint simd = tid >> 5;
+        const uint logical_tid = THREADS - 1 - tid;
+        const uint segment = (K + THREADS - 1) / THREADS;
+        const uint start = logical_tid * segment;
+        const uint stop = metal::min(start + segment, K);
+        const uint count = start < K ? stop - start : 0u;
+        const device float* row_scores =
+            scores + size_t(row) * size_t(scores_strides[1]);
+
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            atomic_store_explicit(&hist[tid], 0, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const uint prefix = state[0];
+            const uint greater_before = state[1];
+            // Integer counts: any visiting order gives the same histogram.
+            for (uint index = tid; index < K; index += uint(THREADS)) {
+                const uint key = qwen4_ordered_key_32(row_scores[index]);
+                const bool prefix_match = shift == 24 ||
+                    (key >> uint(shift + 8)) == (prefix >> uint(shift + 8));
+                if (prefix_match) {
+                    atomic_fetch_add_explicit(
+                        &hist[(key >> uint(shift)) & 255u],
+                        1, memory_order_relaxed);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            // The top-k kernel's walk from byte 255 down as a suffix scan:
+            // thread t owns byte 255 - t; `above` counts the higher bytes.
+            const uint byte = 255u - tid;
+            const uint bucket = atomic_load_explicit(&hist[byte], memory_order_relaxed);
+            uint above = metal::simd_prefix_exclusive_sum(bucket);
+            if (lane == 31) {
+                partial_a[simd] = above + bucket;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint s = 0; s < simd; ++s) {
+                above += partial_a[s];
+            }
+            if (greater_before + above < uint(TOPK)
+                && greater_before + above + bucket >= uint(TOPK))
+            {
+                state[0] = prefix | (byte << uint(shift));
+                state[1] = greater_before + above;
+            } else if (tid == uint(THREADS) - 1u
+                && greater_before + above + bucket < uint(TOPK))
+            {
+                // No byte reached TOPK: the walk ends at byte 0 with every
+                // bucket counted (as the top-k kernel's loop does).
+                state[1] = greater_before + above + bucket;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        const uint threshold = state[0];
+        const uint greater_total = state[1];
+        uint local_greater = 0;
+        uint local_ties = 0;
+        for (uint step = 0; step < count; ++step) {
+            const uint index = stop - 1 - step;
             const uint key = qwen4_ordered_key_32(row_scores[index]);
-            const bool prefix_match = shift == 24 ||
-                (key >> uint(shift + 8)) == (prefix >> uint(shift + 8));
-            if (prefix_match) {
-                atomic_fetch_add_explicit(
-                    &hist[(key >> uint(shift)) & 255u],
-                    1, memory_order_relaxed);
+            local_greater += key > threshold ? 1u : 0u;
+            local_ties += key == threshold ? 1u : 0u;
+        }
+
+        uint pre_greater = metal::simd_prefix_exclusive_sum(local_greater);
+        uint pre_ties = metal::simd_prefix_exclusive_sum(local_ties);
+        if (lane == 31) {
+            partial_a[simd] = pre_greater + local_greater;
+            partial_b[simd] = pre_ties + local_ties;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd == 0) {
+            const uint group_greater = lane < kSimdgroups ? partial_a[lane] : 0u;
+            const uint group_ties = lane < kSimdgroups ? partial_b[lane] : 0u;
+            const uint group_pre_greater =
+                metal::simd_prefix_exclusive_sum(group_greater);
+            const uint group_pre_ties =
+                metal::simd_prefix_exclusive_sum(group_ties);
+            if (lane < kSimdgroups) {
+                partial_a[lane] = group_pre_greater;
+                partial_b[lane] = group_pre_ties;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        pre_greater += partial_a[simd];
+        pre_ties += partial_b[simd];
+
+        const uint tie_budget = uint(TOPK) - greater_total;
+        const uint selected_ties = pre_ties >= tie_budget
+            ? 0u
+            : metal::min(local_ties, tie_budget - pre_ties);
+        const uint local_selected = local_greater + selected_ties;
+
+        uint pre_selected = metal::simd_prefix_exclusive_sum(local_selected);
+        if (lane == 31) {
+            partial_a[simd] = pre_selected + local_selected;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd == 0) {
+            const uint group_selected = lane < kSimdgroups ? partial_a[lane] : 0u;
+            const uint group_pre_selected =
+                metal::simd_prefix_exclusive_sum(group_selected);
+            if (lane < kSimdgroups) {
+                partial_a[lane] = group_pre_selected;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // The top-k kernel's walk from byte 255 down as a suffix scan:
-        // thread t owns byte 255 - t; `above` counts the higher bytes.
-        const uint byte = 255u - tid;
-        const uint bucket = atomic_load_explicit(&hist[byte], memory_order_relaxed);
-        uint above = metal::simd_prefix_exclusive_sum(bucket);
-        if (lane == 31) {
-            partial_a[simd] = above + bucket;
+        // Positions run in strictly descending block order; slot
+        // TOPK - 1 - position is the ascending order.
+        uint output_pos = partial_a[simd] + pre_selected;
+        uint ties_seen = pre_ties;
+        device int* row_out = indices + size_t(row) * size_t(TOPK);
+        for (uint step = 0; step < count; ++step) {
+            const uint index = stop - 1 - step;
+            const uint key = qwen4_ordered_key_32(row_scores[index]);
+            bool selected = key > threshold;
+            if (key == threshold) {
+                selected = ties_seen < tie_budget;
+                ties_seen++;
+            }
+            if (selected) {
+                row_out[uint(TOPK) - 1u - output_pos] = int(index);
+                output_pos++;
+            }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint s = 0; s < simd; ++s) {
-            above += partial_a[s];
-        }
-        if (greater_before + above < uint(TOPK)
-            && greater_before + above + bucket >= uint(TOPK))
-        {
-            state[0] = prefix | (byte << uint(shift));
-            state[1] = greater_before + above;
-        } else if (tid == uint(THREADS) - 1u
-            && greater_before + above + bucket < uint(TOPK))
-        {
-            // No byte reached TOPK: the walk ends at byte 0 with every
-            // bucket counted (as the top-k kernel's loop does).
-            state[1] = greater_before + above + bucket;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    const uint threshold = state[0];
-    const uint greater_total = state[1];
-    uint local_greater = 0;
-    uint local_ties = 0;
-    for (uint step = 0; step < count; ++step) {
-        const uint index = stop - 1 - step;
-        const uint key = qwen4_ordered_key_32(row_scores[index]);
-        local_greater += key > threshold ? 1u : 0u;
-        local_ties += key == threshold ? 1u : 0u;
-    }
-
-    uint pre_greater = metal::simd_prefix_exclusive_sum(local_greater);
-    uint pre_ties = metal::simd_prefix_exclusive_sum(local_ties);
-    if (lane == 31) {
-        partial_a[simd] = pre_greater + local_greater;
-        partial_b[simd] = pre_ties + local_ties;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (simd == 0) {
-        const uint group_greater = lane < kSimdgroups ? partial_a[lane] : 0u;
-        const uint group_ties = lane < kSimdgroups ? partial_b[lane] : 0u;
-        const uint group_pre_greater =
-            metal::simd_prefix_exclusive_sum(group_greater);
-        const uint group_pre_ties =
-            metal::simd_prefix_exclusive_sum(group_ties);
-        if (lane < kSimdgroups) {
-            partial_a[lane] = group_pre_greater;
-            partial_b[lane] = group_pre_ties;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    pre_greater += partial_a[simd];
-    pre_ties += partial_b[simd];
-
-    const uint tie_budget = uint(TOPK) - greater_total;
-    const uint selected_ties = pre_ties >= tie_budget
-        ? 0u
-        : metal::min(local_ties, tie_budget - pre_ties);
-    const uint local_selected = local_greater + selected_ties;
-
-    uint pre_selected = metal::simd_prefix_exclusive_sum(local_selected);
-    if (lane == 31) {
-        partial_a[simd] = pre_selected + local_selected;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (simd == 0) {
-        const uint group_selected = lane < kSimdgroups ? partial_a[lane] : 0u;
-        const uint group_pre_selected =
-            metal::simd_prefix_exclusive_sum(group_selected);
-        if (lane < kSimdgroups) {
-            partial_a[lane] = group_pre_selected;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // Positions run in strictly descending block order; slot
-    // TOPK - 1 - position is the ascending order.
-    uint output_pos = partial_a[simd] + pre_selected;
-    uint ties_seen = pre_ties;
-    device int* row_out = indices + size_t(row) * size_t(TOPK);
-    for (uint step = 0; step < count; ++step) {
-        const uint index = stop - 1 - step;
-        const uint key = qwen4_ordered_key_32(row_scores[index]);
-        bool selected = key > threshold;
-        if (key == threshold) {
-            selected = ties_seen < tie_budget;
-            ties_seen++;
-        }
-        if (selected) {
-            row_out[uint(TOPK) - 1u - output_pos] = int(index);
-            output_pos++;
-        }
-    }
-"""
+    """
 
 /// `qwen4IndexerScoreKernel` for an 8-row query strip: two SIMD groups of 32
 /// blocks each per 64-block tile; queries and keys staged once per tile.
@@ -497,119 +497,119 @@ private let narrowScoreKernel = MLXFast.metalKernel(
 /// indexer score kernel holding the 4 heads' `1 x 4` MMA tiles in registers
 /// across `DK` chunks so each `(h, d)` MMA runs in exact order.
 let qwen4NarrowScoreLowTGSource = """
-    constexpr int BN = 64;
-    constexpr int H = 4;
-    constexpr int D = 128;
-    constexpr int LDA = DK + 8;
-    constexpr int LDB = DK + 8;
-    constexpr float kInvSqrtD = 0.08838834764831845f;
-    const float kSentinel = as_type<float>(uint(0xFF7FFFFF));
+        constexpr int BN = 64;
+        constexpr int H = 4;
+        constexpr int D = 128;
+        constexpr int LDA = DK + 8;
+        constexpr int LDB = DK + 8;
+        constexpr float kInvSqrtD = 0.08838834764831845f;
+        const float kSentinel = as_type<float>(uint(0xFF7FFFFF));
 
-    const uint tid = thread_position_in_threadgroup.x;
-    const uint sg = simdgroup_index_in_threadgroup;
-    const uint lane = thread_index_in_simdgroup;
-    const uint tile_n = threadgroup_position_in_grid.x;
-    const int M = int(queries_shape[2]);
-    const int N = int(pooled_shape[2]);
-    const int tiles_n = (N + BN - 1) / BN;
-    if (int(tile_n) >= tiles_n || int(tid) >= 64) {
-        return;
-    }
-
-    const int c_col = int(tile_n) * BN;
-    const int sg_n = int(sg) * 32;
-    const int mask_off = int(mask_q_offset[0]);
-    const ulong q_h = ulong(queries_strides[1]);
-    const ulong q_m = ulong(queries_strides[2]);
-    const ulong q_d = ulong(queries_strides[3]);
-    const ulong k_n = ulong(pooled_strides[2]);
-    const ulong k_d = ulong(pooled_strides[3]);
-
-    threadgroup T Bs[BN * LDB];
-    threadgroup T As[H * 8 * LDA];
-
-    using Frag = QsaBaseMMAFrag<float>;
-    QsaMMATile<float, 1, 4> Ctile[H];
-    STEEL_PRAGMA_UNROLL
-    for (int h = 0; h < H; ++h) {
-        Ctile[h].clear();
-    }
-    const short2 coord = Frag::get_coord(ushort(lane));
-
-    for (int d0 = 0; d0 < D; d0 += DK) {
-        for (int i = int(tid); i < H * 8 * DK; i += 64) {
-            const int h = i / (8 * DK);
-            const int rem = i - h * (8 * DK);
-            const int r = rem / DK;
-            const int d = rem - r * DK;
-            As[(h * 8 + r) * LDA + d] = r < M
-                ? queries[ulong(h) * q_h + ulong(r) * q_m + ulong(d0 + d) * q_d]
-                : T(0);
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint tile_n = threadgroup_position_in_grid.x;
+        const int M = int(queries_shape[2]);
+        const int N = int(pooled_shape[2]);
+        const int tiles_n = (N + BN - 1) / BN;
+        if (int(tile_n) >= tiles_n || int(tid) >= 64) {
+            return;
         }
-        if (c_col + BN <= N && k_d == 1) {
-            for (int i = int(tid); i < BN * (DK / 8); i += 64) {
-                const int r = i / (DK / 8);
-                const int d8 = i - r * (DK / 8);
-                *((threadgroup uint4*)(Bs + r * LDB) + d8) =
-                    *((const device uint4*)(pooled + ulong(c_col + r) * k_n + ulong(d0)) + d8);
-            }
-        } else {
-            for (int i = int(tid); i < BN * DK; i += 64) {
-                const int r = i / DK;
-                const int d = i - r * DK;
-                const int gn = c_col + r;
-                Bs[r * LDB + d] = gn < N
-                    ? pooled[ulong(gn) * k_n + ulong(d0 + d) * k_d]
+
+        const int c_col = int(tile_n) * BN;
+        const int sg_n = int(sg) * 32;
+        const int mask_off = int(mask_q_offset[0]);
+        const ulong q_h = ulong(queries_strides[1]);
+        const ulong q_m = ulong(queries_strides[2]);
+        const ulong q_d = ulong(queries_strides[3]);
+        const ulong k_n = ulong(pooled_strides[2]);
+        const ulong k_d = ulong(pooled_strides[3]);
+
+        threadgroup T Bs[BN * LDB];
+        threadgroup T As[H * 8 * LDA];
+
+        using Frag = QsaBaseMMAFrag<float>;
+        QsaMMATile<float, 1, 4> Ctile[H];
+        STEEL_PRAGMA_UNROLL
+        for (int h = 0; h < H; ++h) {
+            Ctile[h].clear();
+        }
+        const short2 coord = Frag::get_coord(ushort(lane));
+
+        for (int d0 = 0; d0 < D; d0 += DK) {
+            for (int i = int(tid); i < H * 8 * DK; i += 64) {
+                const int h = i / (8 * DK);
+                const int rem = i - h * (8 * DK);
+                const int r = rem / DK;
+                const int d = rem - r * DK;
+                As[(h * 8 + r) * LDA + d] = r < M
+                    ? queries[ulong(h) * q_h + ulong(r) * q_m + ulong(d0 + d) * q_d]
                     : T(0);
             }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (c_col + BN <= N && k_d == 1) {
+                for (int i = int(tid); i < BN * (DK / 8); i += 64) {
+                    const int r = i / (DK / 8);
+                    const int d8 = i - r * (DK / 8);
+                    *((threadgroup uint4*)(Bs + r * LDB) + d8) =
+                        *((const device uint4*)(pooled + ulong(c_col + r) * k_n + ulong(d0)) + d8);
+                }
+            } else {
+                for (int i = int(tid); i < BN * DK; i += 64) {
+                    const int r = i / DK;
+                    const int d = i - r * DK;
+                    const int gn = c_col + r;
+                    Bs[r * LDB + d] = gn < N
+                        ? pooled[ulong(gn) * k_n + ulong(d0 + d) * k_d]
+                        : T(0);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
 
+            STEEL_PRAGMA_UNROLL
+            for (int h = 0; h < H; ++h) {
+                STEEL_PRAGMA_UNROLL
+                for (int d = 0; d < DK; d += 8) {
+                    QsaMMATile<float, 1, 1> Atile;
+                    QsaMMATile<float, 1, 4> Btile;
+                    Atile.template load<T, 1, 1, LDA, 1>(
+                        &As[(h * 8 + coord.y) * LDA + d + coord.x]);
+                    Btile.template load<T, 1, 1, 1, LDB>(
+                        &Bs[(sg_n + coord.x) * LDB + d + coord.y]);
+                    qsa_tile_matmad<float, 1, 4, 1>(Ctile[h], Atile, Btile, Ctile[h]);
+                }
+            }
+            if (d0 + DK < D) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+
+        QsaMMATile<float, 1, 4> Acc;
+        Acc.clear();
         STEEL_PRAGMA_UNROLL
         for (int h = 0; h < H; ++h) {
             STEEL_PRAGMA_UNROLL
-            for (int d = 0; d < DK; d += 8) {
-                QsaMMATile<float, 1, 1> Atile;
-                QsaMMATile<float, 1, 4> Btile;
-                Atile.template load<T, 1, 1, LDA, 1>(
-                    &As[(h * 8 + coord.y) * LDA + d + coord.x]);
-                Btile.template load<T, 1, 1, 1, LDB>(
-                    &Bs[(sg_n + coord.x) * LDB + d + coord.y]);
-                qsa_tile_matmad<float, 1, 4, 1>(Ctile[h], Atile, Btile, Ctile[h]);
+            for (int t = 0; t < 8; ++t) {
+                Acc.elems()[t] += metal::max(Ctile[h].elems()[t], 0.0f);
             }
         }
-        if (d0 + DK < D) {
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-    }
 
-    QsaMMATile<float, 1, 4> Acc;
-    Acc.clear();
-    STEEL_PRAGMA_UNROLL
-    for (int h = 0; h < H; ++h) {
+        const short sm = coord.y;
+        const short sn = coord.x;
+        const int row = sm;
         STEEL_PRAGMA_UNROLL
-        for (int t = 0; t < 8; ++t) {
-            Acc.elems()[t] += metal::max(Ctile[h].elems()[t], 0.0f);
-        }
-    }
-
-    const short sm = coord.y;
-    const short sn = coord.x;
-    const int row = sm;
-    STEEL_PRAGMA_UNROLL
-    for (int j = 0; j < 4; ++j) {
-        const thread auto& frag = Acc.frag_at(0, j);
-        STEEL_PRAGMA_UNROLL
-        for (int e = 0; e < 2; ++e) {
-            const int col = c_col + sg_n + j * 8 + sn + e;
-            const bool masked = col >= (mask_off + row + 1) / 4;
-            if (row < M && col < N) {
-                scores[size_t(row) * size_t(N) + size_t(col)] =
-                    masked ? kSentinel : frag[e] * kInvSqrtD;
+        for (int j = 0; j < 4; ++j) {
+            const thread auto& frag = Acc.frag_at(0, j);
+            STEEL_PRAGMA_UNROLL
+            for (int e = 0; e < 2; ++e) {
+                const int col = c_col + sg_n + j * 8 + sn + e;
+                const bool masked = col >= (mask_off + row + 1) / 4;
+                if (row < M && col < N) {
+                    scores[size_t(row) * size_t(N) + size_t(col)] =
+                        masked ? kSentinel : frag[e] * kInvSqrtD;
+                }
             }
         }
-    }
-"""
+    """
 
 private let narrowScoreLowTGKernel = MLXFast.metalKernel(
     name: "darkbloom_qwen4_qsa_indexer_score_narrow_low_tg",

@@ -309,290 +309,290 @@ public enum CBv2TopKFirstDraw {
     }
 
     static let header = """
-// MLX ArgMax's comparator (arg_reduce.metal): whether `(cv, ci)`
-// replaces the best `(bv, bi)`.
-inline bool cbv2_draw_takes(float bv, uint bi, float cv, uint ci) {
-  return (metal::isnan(cv) && (!metal::isnan(bv) || bi > ci))
-      || (!metal::isnan(bv) && (bv < cv || (bv == cv && bi > ci)));
-}
-inline void cbv2_draw_simd(thread float& bv, thread uint& bi) {
-  for (ushort offset = 16; offset > 0; offset /= 2) {
-    const float nv = simd_shuffle_down(bv, offset);
-    const uint ni = simd_shuffle_down(bi, offset);
-    if (cbv2_draw_takes(bv, bi, nv, ni)) {
-      bv = nv;
-      bi = ni;
-    }
-  }
-}
-// MLX's threefry2x32 (random.metal).
-inline uint2 cbv2_threefry(uint2 key, uint2 count) {
-  constexpr uint rot[2][4] = {{13, 15, 26, 6}, {17, 29, 16, 24}};
-  const uint ks[3] = {key.x, key.y, key.x ^ key.y ^ 0x1BD11BDAu};
-  uint2 v;
-  v.x = count.x + ks[0];
-  v.y = count.y + ks[1];
-  for (int i = 0; i < 5; ++i) {
-    for (int j = 0; j < 4; ++j) {
-      const uint r = rot[i % 2][j];
-      v.x += v.y;
-      v.y = (v.y << r) | (v.y >> (32 - r));
-      v.y ^= v.x;
-    }
-    v.x += ks[(i + 1) % 3];
-    v.y += ks[(i + 2) % 3] + uint(i) + 1u;
-  }
-  return v;
-}
-// MLX's Maximum / Minimum for floats (binary_ops.h).
-inline float cbv2_maximum(float x, float y) { return metal::isnan(x) ? x : (x > y ? x : y); }
-inline float cbv2_minimum(float x, float y) { return metal::isnan(x) ? x : (x < y ? x : y); }
-// Element `v` of MLX's `bits([1, V], 4, key)` (rbitsc: threads
-// y < V / 2 (+1 when V is odd) hash (y, y + grid) and write word 0 to
-// element y, word 1 to element y + grid; an odd V's last thread hashes
-// (y, 0) and drops word 1).
-inline uint cbv2_bits(uint2 key, uint v, uint V) {
-  const uint half_size = V / 2;
-  const bool odd = (V & 1u) != 0u;
-  const uint gy = half_size + (odd ? 1u : 0u);
-  if (v < gy) {
-    return cbv2_threefry(key, uint2(v, (odd && v == half_size) ? 0u : v + gy)).x;
-  }
-  const uint y = v - gy;
-  return cbv2_threefry(key, uint2(y, y + gy)).y;
-}
-// `-maximum(u, 2^-33)` for MLX's `uniform` from those bits:
-// float(bits) / float(UINT32_MAX) (2^32: exact), min with
-// nextafter(1, 0), * 1, + 0, then the noise's first maximum and
-// negation. Every step is exact.
-inline float cbv2_neg_uniform(uint bits) {
-  float u = static_cast<float>(bits) / 4294967295.0f;
-  u = cbv2_minimum(u, 0x1.fffffep-1f);
-  u = 1.0f * u;
-  u = u + 0.0f;
-  return -cbv2_maximum(u, 0x1p-33f);
-}
-"""
+        // MLX ArgMax's comparator (arg_reduce.metal): whether `(cv, ci)`
+        // replaces the best `(bv, bi)`.
+        inline bool cbv2_draw_takes(float bv, uint bi, float cv, uint ci) {
+          return (metal::isnan(cv) && (!metal::isnan(bv) || bi > ci))
+              || (!metal::isnan(bv) && (bv < cv || (bv == cv && bi > ci)));
+        }
+        inline void cbv2_draw_simd(thread float& bv, thread uint& bi) {
+          for (ushort offset = 16; offset > 0; offset /= 2) {
+            const float nv = simd_shuffle_down(bv, offset);
+            const uint ni = simd_shuffle_down(bi, offset);
+            if (cbv2_draw_takes(bv, bi, nv, ni)) {
+              bv = nv;
+              bi = ni;
+            }
+          }
+        }
+        // MLX's threefry2x32 (random.metal).
+        inline uint2 cbv2_threefry(uint2 key, uint2 count) {
+          constexpr uint rot[2][4] = {{13, 15, 26, 6}, {17, 29, 16, 24}};
+          const uint ks[3] = {key.x, key.y, key.x ^ key.y ^ 0x1BD11BDAu};
+          uint2 v;
+          v.x = count.x + ks[0];
+          v.y = count.y + ks[1];
+          for (int i = 0; i < 5; ++i) {
+            for (int j = 0; j < 4; ++j) {
+              const uint r = rot[i % 2][j];
+              v.x += v.y;
+              v.y = (v.y << r) | (v.y >> (32 - r));
+              v.y ^= v.x;
+            }
+            v.x += ks[(i + 1) % 3];
+            v.y += ks[(i + 2) % 3] + uint(i) + 1u;
+          }
+          return v;
+        }
+        // MLX's Maximum / Minimum for floats (binary_ops.h).
+        inline float cbv2_maximum(float x, float y) { return metal::isnan(x) ? x : (x > y ? x : y); }
+        inline float cbv2_minimum(float x, float y) { return metal::isnan(x) ? x : (x < y ? x : y); }
+        // Element `v` of MLX's `bits([1, V], 4, key)` (rbitsc: threads
+        // y < V / 2 (+1 when V is odd) hash (y, y + grid) and write word 0 to
+        // element y, word 1 to element y + grid; an odd V's last thread hashes
+        // (y, 0) and drops word 1).
+        inline uint cbv2_bits(uint2 key, uint v, uint V) {
+          const uint half_size = V / 2;
+          const bool odd = (V & 1u) != 0u;
+          const uint gy = half_size + (odd ? 1u : 0u);
+          if (v < gy) {
+            return cbv2_threefry(key, uint2(v, (odd && v == half_size) ? 0u : v + gy)).x;
+          }
+          const uint y = v - gy;
+          return cbv2_threefry(key, uint2(y, y + gy)).y;
+        }
+        // `-maximum(u, 2^-33)` for MLX's `uniform` from those bits:
+        // float(bits) / float(UINT32_MAX) (2^32: exact), min with
+        // nextafter(1, 0), * 1, + 0, then the noise's first maximum and
+        // negation. Every step is exact.
+        inline float cbv2_neg_uniform(uint bits) {
+          float u = static_cast<float>(bits) / 4294967295.0f;
+          u = cbv2_minimum(u, 0x1.fffffep-1f);
+          u = 1.0f * u;
+          u = u + 0.0f;
+          return -cbv2_maximum(u, 0x1p-33f);
+        }
+        """
 
     static let keptSource = """
-constexpr uint L = uint(TPB);
-constexpr uint N = uint(NREADS);
-constexpr uint OWNED = uint(OWN_MAX);
-constexpr uint EMPTY = 0xFFFFFFFFu;
-// The kept candidates' tokens (EMPTY where not kept) in the first W
-// words, or the scan's token bitmap over all WORDS words.
-threadgroup atomic_uint scratch[WORDS];
-threadgroup atomic_uint crowded;
-threadgroup float local_max[32];
-threadgroup float local_normalizer[32];
-threadgroup uint local_idx[32];
-threadgroup uint local_count[32];
-const uint tid = thread_position_in_threadgroup.x;
-const uint simd_lane_id = thread_index_in_simdgroup;
-const uint simd_group_id = simdgroup_index_in_threadgroup;
-const uint row = threadgroup_position_in_grid.z;
-const uint V = uint(x_shape[1]);
-const uint W = uint(sidx_shape[1]);
-const size_t base = size_t(row) * size_t(V);
-const size_t cbase = size_t(row) * size_t(W);
-if (modes[row] != 0) {
-  // A greedy row keeps its logits: MLX's argmax over the whole row.
-  float bv = -metal::numeric_limits<float>::infinity();
-  uint bi = EMPTY;
-  for (uint v = tid; v < V; v += L) {
-    const float c = x[base + v];
-    if (cbv2_draw_takes(bv, bi, c, v)) {
-      bv = c;
-      bi = v;
-    }
-  }
-  cbv2_draw_simd(bv, bi);
-  if (simd_lane_id == 0) {
-    local_max[simd_group_id] = bv;
-    local_idx[simd_group_id] = bi;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (simd_group_id == 0) {
-    bv = local_max[simd_lane_id];
-    bi = local_idx[simd_lane_id];
-    cbv2_draw_simd(bv, bi);
-    if (simd_lane_id == 0) {
-      special[row] = (bi == EMPTY) ? 0 : int(bi);
-    }
-  }
-  for (uint j = tid; j < W; j += L) {
-    idx[cbase + j] = 0;
-    t[cbase + j] = -0.5f;
-    p[cbase + j] = 0.0f;
-  }
-  return;
-}
-// 1. The kept candidates, and each thread's own kept tokens: MLX's
-//    softmax_looped reads token v in thread (v mod L * N) / N.
-if (tid == 0) {
-  atomic_store_explicit(&crowded, 0u, memory_order_relaxed);
-}
-uint kept_here = 0;
-for (uint j = tid; j < W; j += L) {
-  const bool k = keep[cbase + j];
-  atomic_store_explicit(&scratch[j], k ? sidx[cbase + j] : EMPTY, memory_order_relaxed);
-  kept_here += k ? 1u : 0u;
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-uint mine[OWNED];
-uint count = 0;
-for (uint j = 0; j < W; j++) {
-  const uint v = atomic_load_explicit(&scratch[j], memory_order_relaxed);
-  if (v != EMPTY && (v % (L * N)) / N == tid) {
-    if (count < OWNED) {
-      uint at = count;
-      while (at > 0 && mine[at - 1] > v) {
-        mine[at] = mine[at - 1];
-        at--;
-      }
-      mine[at] = v;
-    }
-    count++;
-  }
-}
-if (count > OWNED) {
-  atomic_store_explicit(&crowded, 1u, memory_order_relaxed);
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-const bool scan = atomic_load_explicit(&crowded, memory_order_relaxed) != 0u;
-// 2. softmax_looped over the masked row, statement for statement; a
-//    block with no kept token is skipped (no bit changes).
-float prevmax;
-float maxval = -metal::numeric_limits<float>::max();
-float normalizer = 0;
-if (!scan) {
-  // Only the blocks of this thread's kept tokens, in block order.
-  uint at = 0;
-  while (at < count) {
-    const uint r = mine[at] / (L * N);
-    float vals[N];
-    for (int i = 0; i < int(N); i++) {
-      vals[i] = -metal::numeric_limits<float>::infinity();
-    }
-    while (at < count && mine[at] / (L * N) == r) {
-      vals[mine[at] % N] = x[base + mine[at]];
-      at++;
-    }
-    prevmax = maxval;
-    for (int i = 0; i < int(N); i++) {
-      maxval = (maxval < vals[i]) ? vals[i] : maxval;
-    }
-    normalizer *= metal::fast::exp(prevmax - maxval);
-    for (int i = 0; i < int(N); i++) {
-      normalizer += metal::fast::exp(vals[i] - maxval);
-    }
-  }
-} else {
-  // A thread owns more than OWNED kept tokens: the kept set as a token
-  // bitmap, then every block in order.
-  for (uint w = tid; w < uint(WORDS); w += L) {
-    atomic_store_explicit(&scratch[w], 0u, memory_order_relaxed);
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint j = tid; j < W; j += L) {
-    if (keep[cbase + j]) {
-      const uint v = sidx[cbase + j];
-      atomic_fetch_or_explicit(&scratch[v >> 5], 1u << (v & 31u), memory_order_relaxed);
-    }
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (int r = 0; r < int((V + N * L - 1) / (N * L)); r++) {
-    const int offset = r * int(L) * int(N) + int(tid) * int(N);
-    float vals[N];
-    bool any = false;
-    for (int i = 0; i < int(N); i++) {
-      const uint v = uint(offset + i);
-      const bool in = v < V
-          && ((atomic_load_explicit(&scratch[v >> 5], memory_order_relaxed) >> (v & 31u)) & 1u);
-      any = any || in;
-      vals[i] = in ? x[base + v] : -metal::numeric_limits<float>::infinity();
-    }
-    if (!any) {
-      continue;
-    }
-    prevmax = maxval;
-    for (int i = 0; i < int(N); i++) {
-      maxval = (maxval < vals[i]) ? vals[i] : maxval;
-    }
-    normalizer *= metal::fast::exp(prevmax - maxval);
-    for (int i = 0; i < int(N); i++) {
-      normalizer += metal::fast::exp(vals[i] - maxval);
-    }
-  }
-}
-prevmax = maxval;
-maxval = simd_max(maxval);
-normalizer *= metal::fast::exp(prevmax - maxval);
-normalizer = simd_sum(normalizer);
-prevmax = maxval;
-if (simd_lane_id == 0) {
-  local_max[simd_group_id] = maxval;
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-maxval = simd_max(local_max[simd_lane_id]);
-normalizer *= metal::fast::exp(prevmax - maxval);
-if (simd_lane_id == 0) {
-  local_normalizer[simd_group_id] = normalizer;
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-normalizer = simd_sum(local_normalizer[simd_lane_id]);
-normalizer = 1 / normalizer;
-// How many are kept, across the threadgroup.
-const uint kept_group = simd_sum(kept_here);
-if (simd_lane_id == 0) {
-  local_count[simd_group_id] = kept_group;
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-const uint total = simd_sum(simd_lane_id < L / 32 ? local_count[simd_lane_id] : 0u);
-// 3. Each candidate slot: its token, p and t (not kept: 0, 0, -0.5).
-const uint2 key = uint2(keys[2 * row], keys[2 * row + 1]);
-for (uint j = tid; j < W; j += L) {
-  if (keep[cbase + j]) {
-    const uint v = sidx[cbase + j];
-    idx[cbase + j] = int(v);
-    t[cbase + j] = cbv2_neg_uniform(cbv2_bits(key, v, V));
-    p[cbase + j] = metal::fast::exp(x[base + v] - maxval) * normalizer;
-  } else {
-    idx[cbase + j] = 0;
-    t[cbase + j] = -0.5f;
-    p[cbase + j] = 0.0f;
-  }
-}
-if (tid == 0) {
-  // Nothing kept (non-finite logits) or a normalizer that is not
-  // finite: MLX's masked row is NaN or -infinity at every token, so
-  // token 0.
-  special[row] = (total == 0u || !metal::isfinite(normalizer)) ? 0 : (scan ? -2 : -1);
-}
-"""
+        constexpr uint L = uint(TPB);
+        constexpr uint N = uint(NREADS);
+        constexpr uint OWNED = uint(OWN_MAX);
+        constexpr uint EMPTY = 0xFFFFFFFFu;
+        // The kept candidates' tokens (EMPTY where not kept) in the first W
+        // words, or the scan's token bitmap over all WORDS words.
+        threadgroup atomic_uint scratch[WORDS];
+        threadgroup atomic_uint crowded;
+        threadgroup float local_max[32];
+        threadgroup float local_normalizer[32];
+        threadgroup uint local_idx[32];
+        threadgroup uint local_count[32];
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint simd_lane_id = thread_index_in_simdgroup;
+        const uint simd_group_id = simdgroup_index_in_threadgroup;
+        const uint row = threadgroup_position_in_grid.z;
+        const uint V = uint(x_shape[1]);
+        const uint W = uint(sidx_shape[1]);
+        const size_t base = size_t(row) * size_t(V);
+        const size_t cbase = size_t(row) * size_t(W);
+        if (modes[row] != 0) {
+          // A greedy row keeps its logits: MLX's argmax over the whole row.
+          float bv = -metal::numeric_limits<float>::infinity();
+          uint bi = EMPTY;
+          for (uint v = tid; v < V; v += L) {
+            const float c = x[base + v];
+            if (cbv2_draw_takes(bv, bi, c, v)) {
+              bv = c;
+              bi = v;
+            }
+          }
+          cbv2_draw_simd(bv, bi);
+          if (simd_lane_id == 0) {
+            local_max[simd_group_id] = bv;
+            local_idx[simd_group_id] = bi;
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          if (simd_group_id == 0) {
+            bv = local_max[simd_lane_id];
+            bi = local_idx[simd_lane_id];
+            cbv2_draw_simd(bv, bi);
+            if (simd_lane_id == 0) {
+              special[row] = (bi == EMPTY) ? 0 : int(bi);
+            }
+          }
+          for (uint j = tid; j < W; j += L) {
+            idx[cbase + j] = 0;
+            t[cbase + j] = -0.5f;
+            p[cbase + j] = 0.0f;
+          }
+          return;
+        }
+        // 1. The kept candidates, and each thread's own kept tokens: MLX's
+        //    softmax_looped reads token v in thread (v mod L * N) / N.
+        if (tid == 0) {
+          atomic_store_explicit(&crowded, 0u, memory_order_relaxed);
+        }
+        uint kept_here = 0;
+        for (uint j = tid; j < W; j += L) {
+          const bool k = keep[cbase + j];
+          atomic_store_explicit(&scratch[j], k ? sidx[cbase + j] : EMPTY, memory_order_relaxed);
+          kept_here += k ? 1u : 0u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint mine[OWNED];
+        uint count = 0;
+        for (uint j = 0; j < W; j++) {
+          const uint v = atomic_load_explicit(&scratch[j], memory_order_relaxed);
+          if (v != EMPTY && (v % (L * N)) / N == tid) {
+            if (count < OWNED) {
+              uint at = count;
+              while (at > 0 && mine[at - 1] > v) {
+                mine[at] = mine[at - 1];
+                at--;
+              }
+              mine[at] = v;
+            }
+            count++;
+          }
+        }
+        if (count > OWNED) {
+          atomic_store_explicit(&crowded, 1u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const bool scan = atomic_load_explicit(&crowded, memory_order_relaxed) != 0u;
+        // 2. softmax_looped over the masked row, statement for statement; a
+        //    block with no kept token is skipped (no bit changes).
+        float prevmax;
+        float maxval = -metal::numeric_limits<float>::max();
+        float normalizer = 0;
+        if (!scan) {
+          // Only the blocks of this thread's kept tokens, in block order.
+          uint at = 0;
+          while (at < count) {
+            const uint r = mine[at] / (L * N);
+            float vals[N];
+            for (int i = 0; i < int(N); i++) {
+              vals[i] = -metal::numeric_limits<float>::infinity();
+            }
+            while (at < count && mine[at] / (L * N) == r) {
+              vals[mine[at] % N] = x[base + mine[at]];
+              at++;
+            }
+            prevmax = maxval;
+            for (int i = 0; i < int(N); i++) {
+              maxval = (maxval < vals[i]) ? vals[i] : maxval;
+            }
+            normalizer *= metal::fast::exp(prevmax - maxval);
+            for (int i = 0; i < int(N); i++) {
+              normalizer += metal::fast::exp(vals[i] - maxval);
+            }
+          }
+        } else {
+          // A thread owns more than OWNED kept tokens: the kept set as a token
+          // bitmap, then every block in order.
+          for (uint w = tid; w < uint(WORDS); w += L) {
+            atomic_store_explicit(&scratch[w], 0u, memory_order_relaxed);
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          for (uint j = tid; j < W; j += L) {
+            if (keep[cbase + j]) {
+              const uint v = sidx[cbase + j];
+              atomic_fetch_or_explicit(&scratch[v >> 5], 1u << (v & 31u), memory_order_relaxed);
+            }
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          for (int r = 0; r < int((V + N * L - 1) / (N * L)); r++) {
+            const int offset = r * int(L) * int(N) + int(tid) * int(N);
+            float vals[N];
+            bool any = false;
+            for (int i = 0; i < int(N); i++) {
+              const uint v = uint(offset + i);
+              const bool in = v < V
+                  && ((atomic_load_explicit(&scratch[v >> 5], memory_order_relaxed) >> (v & 31u)) & 1u);
+              any = any || in;
+              vals[i] = in ? x[base + v] : -metal::numeric_limits<float>::infinity();
+            }
+            if (!any) {
+              continue;
+            }
+            prevmax = maxval;
+            for (int i = 0; i < int(N); i++) {
+              maxval = (maxval < vals[i]) ? vals[i] : maxval;
+            }
+            normalizer *= metal::fast::exp(prevmax - maxval);
+            for (int i = 0; i < int(N); i++) {
+              normalizer += metal::fast::exp(vals[i] - maxval);
+            }
+          }
+        }
+        prevmax = maxval;
+        maxval = simd_max(maxval);
+        normalizer *= metal::fast::exp(prevmax - maxval);
+        normalizer = simd_sum(normalizer);
+        prevmax = maxval;
+        if (simd_lane_id == 0) {
+          local_max[simd_group_id] = maxval;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        maxval = simd_max(local_max[simd_lane_id]);
+        normalizer *= metal::fast::exp(prevmax - maxval);
+        if (simd_lane_id == 0) {
+          local_normalizer[simd_group_id] = normalizer;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        normalizer = simd_sum(local_normalizer[simd_lane_id]);
+        normalizer = 1 / normalizer;
+        // How many are kept, across the threadgroup.
+        const uint kept_group = simd_sum(kept_here);
+        if (simd_lane_id == 0) {
+          local_count[simd_group_id] = kept_group;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint total = simd_sum(simd_lane_id < L / 32 ? local_count[simd_lane_id] : 0u);
+        // 3. Each candidate slot: its token, p and t (not kept: 0, 0, -0.5).
+        const uint2 key = uint2(keys[2 * row], keys[2 * row + 1]);
+        for (uint j = tid; j < W; j += L) {
+          if (keep[cbase + j]) {
+            const uint v = sidx[cbase + j];
+            idx[cbase + j] = int(v);
+            t[cbase + j] = cbv2_neg_uniform(cbv2_bits(key, v, V));
+            p[cbase + j] = metal::fast::exp(x[base + v] - maxval) * normalizer;
+          } else {
+            idx[cbase + j] = 0;
+            t[cbase + j] = -0.5f;
+            p[cbase + j] = 0.0f;
+          }
+        }
+        if (tid == 0) {
+          // Nothing kept (non-finite logits) or a normalizer that is not
+          // finite: MLX's masked row is NaN or -infinity at every token, so
+          // token 0.
+          special[row] = (total == 0u || !metal::isfinite(normalizer)) ? 0 : (scan ? -2 : -1);
+        }
+        """
 
     static let pickSource = """
-constexpr uint EMPTY = 0xFFFFFFFFu;
-const uint lane = thread_index_in_simdgroup;
-const uint row = threadgroup_position_in_grid.z;
-const uint K = uint(ratio_shape[1]);
-const size_t base = size_t(row) * size_t(K);
-float bv = -metal::numeric_limits<float>::infinity();
-uint bi = EMPTY;
-for (uint s = lane; s < K; s += 32) {
-  const float r = ratio[base + s];
-  const uint v = uint(idx[base + s]);
-  if (cbv2_draw_takes(bv, bi, r, v)) {
-    bv = r;
-    bi = v;
-  }
-}
-cbv2_draw_simd(bv, bi);
-if (lane == 0) {
-  const int sp = special[row];
-  tokens[row] = sp >= 0 ? sp : int(bi);
-}
-"""
+        constexpr uint EMPTY = 0xFFFFFFFFu;
+        const uint lane = thread_index_in_simdgroup;
+        const uint row = threadgroup_position_in_grid.z;
+        const uint K = uint(ratio_shape[1]);
+        const size_t base = size_t(row) * size_t(K);
+        float bv = -metal::numeric_limits<float>::infinity();
+        uint bi = EMPTY;
+        for (uint s = lane; s < K; s += 32) {
+          const float r = ratio[base + s];
+          const uint v = uint(idx[base + s]);
+          if (cbv2_draw_takes(bv, bi, r, v)) {
+            bv = r;
+            bi = v;
+          }
+        }
+        cbv2_draw_simd(bv, bi);
+        if (lane == 0) {
+          const int sp = special[row];
+          tokens[row] = sp >= 0 ? sp : int(bi);
+        }
+        """
 
     private static let keptKernel = MLXFast.metalKernel(
         name: "cbv2_topk_first_draw_kept",
@@ -628,21 +628,21 @@ extension CBv2TopKFirstDraw {
     private static let negUniformKernel = MLXFast.metalKernel(
         name: "cbv2_topk_first_draw_neg_uniform_test", inputNames: ["bits"], outputNames: ["t"],
         source: """
-const uint i = thread_position_in_grid.x;
-t[i] = cbv2_neg_uniform(bits[i]);
-""",
+            const uint i = thread_position_in_grid.x;
+            t[i] = cbv2_neg_uniform(bits[i]);
+            """,
         header: header, ensureRowContiguous: true)
 
     private static let keyedNegUniformKernel = MLXFast.metalKernel(
         name: "cbv2_topk_first_draw_keyed_neg_uniform_test", inputNames: ["key", "dims"],
         outputNames: ["t"],
         source: """
-const uint v = thread_position_in_grid.x;
-const uint V = uint(dims[0]);
-if (v < V) {
-  t[v] = cbv2_neg_uniform(cbv2_bits(uint2(key[0], key[1]), v, V));
-}
-""",
+            const uint v = thread_position_in_grid.x;
+            const uint V = uint(dims[0]);
+            if (v < V) {
+              t[v] = cbv2_neg_uniform(cbv2_bits(uint2(key[0], key[1]), v, V));
+            }
+            """,
         header: header, ensureRowContiguous: true)
 }
 

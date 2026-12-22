@@ -272,407 +272,407 @@ enum Qwen4ExpPrefillMoENax {
         _ scope: String, bm: Int, bn: Int, bk: Int, wm: Int, registers: Bool
     ) -> String {
         """
-#define QWEN4_PFMOE_REGISTERS \(registers ? 1 : 0)
-using namespace metal;
-using namespace mlx::steel;
+        #define QWEN4_PFMOE_REGISTERS \(registers ? 1 : 0)
+        using namespace metal;
+        using namespace mlx::steel;
 
-namespace \(scope) {
-STEEL_CONST int kBM = \(bm);
-STEEL_CONST int kBN = \(bn);
-STEEL_CONST int kBK = \(bk);
-STEEL_CONST int kWM = \(wm);
-STEEL_CONST int kWN = \(bn / 32);
+        namespace \(scope) {
+        STEEL_CONST int kBM = \(bm);
+        STEEL_CONST int kBN = \(bn);
+        STEEL_CONST int kBK = \(bk);
+        STEEL_CONST int kWM = \(wm);
+        STEEL_CONST int kWN = \(bn / 32);
 
-""" + header + "\n"
+        """ + header + "\n"
     }
 
     // The loader comments describe the 64-column base case. The same
     // gate/up pairing repeats every 32 columns for kBN of 32 or 128.
     private static let header = #"""
-STEEL_CONST int kThreads = kWM * kWN * 32;
-STEEL_CONST short kSK = 32;
-STEEL_CONST short kSM = kBM / kWM;
-STEEL_CONST short kSN = kBN / kWN;
-STEEL_CONST short kTM = kSM / 16;
-STEEL_CONST short kTN = kSN / 16;
-// Affine 4-bit, group 64: every loader thread dequantizes kVPT
-// consecutive values of one weight row per K step (one group).
-STEEL_CONST int kGS = 64;
-STEEL_CONST int kVPT = kBN * kBK / kThreads;
-STEEL_CONST int kTPR = kBK / kVPT;
-STEEL_CONST int kWords = kVPT / 8;
-static_assert(kGS % kVPT == 0, "one group per loader thread and K step");
-static_assert(kWords * 8 == kVPT, "whole packed words per loader thread");
-static_assert(kTN == 2, "paired 16x32x16 tensor ops");
+        STEEL_CONST int kThreads = kWM * kWN * 32;
+        STEEL_CONST short kSK = 32;
+        STEEL_CONST short kSM = kBM / kWM;
+        STEEL_CONST short kSN = kBN / kWN;
+        STEEL_CONST short kTM = kSM / 16;
+        STEEL_CONST short kTN = kSN / 16;
+        // Affine 4-bit, group 64: every loader thread dequantizes kVPT
+        // consecutive values of one weight row per K step (one group).
+        STEEL_CONST int kGS = 64;
+        STEEL_CONST int kVPT = kBN * kBK / kThreads;
+        STEEL_CONST int kTPR = kBK / kVPT;
+        STEEL_CONST int kWords = kVPT / 8;
+        static_assert(kGS % kVPT == 0, "one group per loader thread and K step");
+        static_assert(kWords * 8 == kVPT, "whole packed words per loader thread");
+        static_assert(kTN == 2, "paired 16x32x16 tensor ops");
 
-#if QWEN4_PFMOE_REGISTERS
-static_assert(kWM == 1 && kBK == kGS && kTPR == 1, "one group per lane");
-// The four lanes sharing sc.y differ in bits 3 and 0. Lane j holds
-// row sc.y + 8*j. Transpose their 4 x 4 packed halfwords so lane j
-// gets nibble columns 4*j .. 4*j+3 from each of the four rows.
-METAL_FUNC ushort4 transpose_packs(uint2 raw, uint lane) {
-  const bool high = (lane & 8u) != 0;
-  const bool odd = (lane & 1u) != 0;
-  const uint other = simd_shuffle_xor(high ? raw.x : raw.y, ushort(8));
-  const ushort2 lo = as_type<ushort2>(high ? other : raw.x);
-  const ushort2 hi = as_type<ushort2>(high ? raw.y : other);
-  const ushort2 send = odd ? ushort2(lo.x, hi.x) : ushort2(lo.y, hi.y);
-  const ushort2 recv = as_type<ushort2>(simd_shuffle_xor(as_type<uint>(send), ushort(1)));
-  return odd ? ushort4(recv.x, lo.y, recv.y, hi.y) : ushort4(lo.x, recv.x, hi.x, recv.y);
-}
-#endif
-
-// The pinned MLX functors of the compiled silu(gate) * up (our MLX fork
-// 72dffa2d, unary_ops.h Sigmoid and binary_ops.h Multiply), renamed.
-struct Qwen4NAXSigmoid {
-  template <typename T>
-  T operator()(T x) thread {
-    auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
-    return (x < 0) ? y : 1 - y;
-  }
-};
-struct Qwen4NAXMultiply {
-  template <typename T>
-  T operator()(T x, T y) thread {
-    return x * y;
-  }
-};
-
-// Weight-tile loader. Thread lid owns tile row lid / kTPR and the kVPT
-// values from column (lid % kTPR) * kVPT of each 64-deep K step. Plain
-// tiles hold weight rows col_block * 64 + r. SwiGLU tiles (a fused
-// [gate; up] bank of N = 2 n rows) hold 16-row blocks alternating the
-// gate and up rows of the same 16 outputs: block b of 4 is row
-// (b & 1) * n + col_block * 32 + (b >> 1) * 16 + r % 16.
-template <typename T, bool EPI>
-struct AffineTileLoader {
-  const device uint32_t* src;
-  const device T* scales;
-  const device T* biases;
-  const short row;
-  const short col;
-  uint32_t raw[kWords];
-  float s;
-  float b;
-
-  METAL_FUNC AffineTileLoader(
-      const device uint32_t* w,
-      const device T* scales_,
-      const device T* biases_,
-      const uint expert,
-      const int N,
-      const int K,
-      const int col_block,
-      const uint lid) thread
-      : row(short(lid / kTPR)), col(short((lid % kTPR) * kVPT)) {
-    int r;
-    if constexpr (EPI) {
-      const int blk = row / 16;
-      r = (blk & 1) * (N / 2) + col_block * (kBN / 2) + (blk >> 1) * 16 +
-          (row & 15);
-    } else {
-      r = col_block * kBN + row;
-    }
-    const size_t wr = size_t(expert) * size_t(N) + size_t(r);
-    src = w + wr * size_t(K / 8) + col / 8;
-    scales = scales_ + wr * size_t(K / kGS);
-    biases = biases_ + wr * size_t(K / kGS);
-  }
-
-  METAL_FUNC void fetch(const int kb) thread {
-    const device uint32_t* p = src + kb * (kBK / 8);
-    STEEL_PRAGMA_UNROLL
-    for (short i = 0; i < kWords; i++) {
-      raw[i] = p[i];
-    }
-    const int g = (kb * kBK + col) / kGS;
-    s = float(scales[g]);
-    b = float(biases[g]);
-  }
-
-  METAL_FUNC void store(threadgroup T* Ws) const thread {
-    constexpr int BKP = kBK + 16 / sizeof(T);
-    threadgroup T* dst = Ws + row * BKP + col;
-    STEEL_PRAGMA_UNROLL
-    for (short i = 0; i < kWords; i++) {
-      vec<T, 8> v;
-      STEEL_PRAGMA_UNROLL
-      for (short j = 0; j < 8; j++) {
-        v[j] = static_cast<T>(s * float((raw[i] >> (4 * j)) & 0xfu) + b);
-      }
-      *(threadgroup vec<T, 8>*)(dst + i * 8) = v;
-    }
-  }
-};
-
-// One single-expert tile of up to kBM sorted rows x 64 weight rows.
-// DB: double-buffered weight tiles (one barrier per K step) instead of
-// MLX's single buffer between two barriers. ROW_MAP: activation row i of
-// the tile is token row row_map[i] of x instead of row i of a replicated
-// copy. EPI: the fused [gate; up] bank with silu(gate) * up applied after
-// the two projections are rounded where the plain store rounds them.
-// Activation fragments are read straight from device memory; rows past
-// the tile are clamped to its last row and never stored; 16-row fragments
-// without rows are skipped.
-template <typename T, bool DB, bool ROW_MAP, bool EPI>
-METAL_FUNC void gather_tile(
-    const device T* x,
-    const device uint32_t* w,
-    const device T* scales,
-    const device T* biases,
-    const device uint32_t* tiles,
-    const device uint32_t* row_map,
-    device T* y,
-    const int N,
-    const int K,
-    const int tile,
-    const int col_block,
-    threadgroup T* Ws,
-    const uint sgid,
-    const uint lane) {
-  constexpr int BKP = kBK + 16 / sizeof(T);
-  constexpr int kTile = kBN * BKP;
-  const uint4 desc = *((const device uint4*)tiles + tile);
-  const int row_start = int(desc.x);
-  const uint expert = desc.y;
-  const int tile_rows = int(desc.z);
-  const int K_it = K / kBK;
-
-  const int m0 = kSM * int(sgid / kWN);
-  const int rows = min(int(kSM), tile_rows - m0);
-  const short m_frags = rows > 0 ? short((rows + 15) / 16) : short(0);
-  const short2 sc = BaseNAXFrag::get_coord();
-  #if QWEN4_PFMOE_REGISTERS
-  const uint lid = sgid * 32 + uint(sc.y + 2 * sc.x);
-  using XOffset = uint;
-  #else
-  const uint lid = sgid * 32 + lane;
-  using XOffset = size_t;
-  #endif
-  AffineTileLoader<T, EPI> loader(w, scales, biases, expert, N, K, col_block, lid);
-  XOffset x_off[kTM][2];
-  STEEL_PRAGMA_UNROLL
-  for (short i = 0; i < kTM; i++) {
-    STEEL_PRAGMA_UNROLL
-    for (short h = 0; h < 2; h++) {
-      size_t off = 0;
-      if (QWEN4_PFMOE_REGISTERS ? i < m_frags : rows > 0) {
-        const int r = min(int(i * 16 + sc.y + h * 8), rows - 1);
-        const int sorted_row = row_start + m0 + r;
-        const size_t xr =
-            ROW_MAP ? size_t(row_map[sorted_row]) : size_t(sorted_row);
-        off = xr * size_t(K) + size_t(sc.x);
-      }
-      x_off[i][h] = XOffset(off);
-    }
-  }
-  NAXTile<float, kTM, kTN> D;
-  D.clear();
-
-  auto k_step = [&](const threadgroup T* wb, const int kb) {
-    #if QWEN4_PFMOE_REGISTERS
-    loader.fetch(kb);
-    float4 scale, bias;
-    STEEL_PRAGMA_UNROLL
-    for (short r = 0; r < 4; r++) {
-      const ushort src = ushort((lane & ~9u) | uint((r & 1) + (r >> 1) * 8));
-      scale[r] = simd_shuffle(loader.s, src);
-      bias[r] = simd_shuffle(loader.b, src);
-    }
-    STEEL_PRAGMA_UNROLL
-    #else
-    STEEL_PRAGMA_NO_UNROLL
-    #endif
-    for (short kk1 = 0; kk1 < kBK; kk1 += kSK) {
-      NAXTile<T, kTN, 2> Btile;
-      #if QWEN4_PFMOE_REGISTERS
-      STEEL_PRAGMA_UNROLL
-      for (short kk = 0; kk < 2; kk++) {
-        const short p = kk1 / 8 + kk * 2;
-        const ushort4 packs = transpose_packs(uint2(loader.raw[p], loader.raw[p + 1]), lane);
-        STEEL_PRAGMA_UNROLL
-        for (short r = 0; r < 4; r++) {
-          STEEL_PRAGMA_UNROLL
-          for (short j = 0; j < 4; j++) {
-            const uint q = (uint(packs[r]) >> (4 * j)) & 0xfu;
-            Btile.frag_at(r / 2, kk)[(r & 1) * 4 + j] =
-                static_cast<T>(scale[r] * float(q) + bias[r]);
-          }
+        #if QWEN4_PFMOE_REGISTERS
+        static_assert(kWM == 1 && kBK == kGS && kTPR == 1, "one group per lane");
+        // The four lanes sharing sc.y differ in bits 3 and 0. Lane j holds
+        // row sc.y + 8*j. Transpose their 4 x 4 packed halfwords so lane j
+        // gets nibble columns 4*j .. 4*j+3 from each of the four rows.
+        METAL_FUNC ushort4 transpose_packs(uint2 raw, uint lane) {
+          const bool high = (lane & 8u) != 0;
+          const bool odd = (lane & 1u) != 0;
+          const uint other = simd_shuffle_xor(high ? raw.x : raw.y, ushort(8));
+          const ushort2 lo = as_type<ushort2>(high ? other : raw.x);
+          const ushort2 hi = as_type<ushort2>(high ? raw.y : other);
+          const ushort2 send = odd ? ushort2(lo.x, hi.x) : ushort2(lo.y, hi.y);
+          const ushort2 recv = as_type<ushort2>(simd_shuffle_xor(as_type<uint>(send), ushort(1)));
+          return odd ? ushort4(recv.x, lo.y, recv.y, hi.y) : ushort4(lo.x, recv.x, hi.x, recv.y);
         }
-      }
-      #else
-      Btile.template load<T, BKP, 1>(wb + kk1);
-      #endif
-      const int k = kb * kBK + kk1;
-      STEEL_PRAGMA_UNROLL
-      for (short i = 0; i < kTM; i++) {
-        if (i < m_frags) {
-          NAXTile<T, 1, 2> Atile;
-          STEEL_PRAGMA_UNROLL
-          for (short h = 0; h < 2; h++) {
-            const device T* xp = x + x_off[i][h] + k;
-            const vec<T, 4> a0 = *(const device vec<T, 4>*)(xp);
-            const vec<T, 4> a1 = *(const device vec<T, 4>*)(xp + 16);
+        #endif
+
+        // The pinned MLX functors of the compiled silu(gate) * up (our MLX fork
+        // 72dffa2d, unary_ops.h Sigmoid and binary_ops.h Multiply), renamed.
+        struct Qwen4NAXSigmoid {
+          template <typename T>
+          T operator()(T x) thread {
+            auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
+            return (x < 0) ? y : 1 - y;
+          }
+        };
+        struct Qwen4NAXMultiply {
+          template <typename T>
+          T operator()(T x, T y) thread {
+            return x * y;
+          }
+        };
+
+        // Weight-tile loader. Thread lid owns tile row lid / kTPR and the kVPT
+        // values from column (lid % kTPR) * kVPT of each 64-deep K step. Plain
+        // tiles hold weight rows col_block * 64 + r. SwiGLU tiles (a fused
+        // [gate; up] bank of N = 2 n rows) hold 16-row blocks alternating the
+        // gate and up rows of the same 16 outputs: block b of 4 is row
+        // (b & 1) * n + col_block * 32 + (b >> 1) * 16 + r % 16.
+        template <typename T, bool EPI>
+        struct AffineTileLoader {
+          const device uint32_t* src;
+          const device T* scales;
+          const device T* biases;
+          const short row;
+          const short col;
+          uint32_t raw[kWords];
+          float s;
+          float b;
+
+          METAL_FUNC AffineTileLoader(
+              const device uint32_t* w,
+              const device T* scales_,
+              const device T* biases_,
+              const uint expert,
+              const int N,
+              const int K,
+              const int col_block,
+              const uint lid) thread
+              : row(short(lid / kTPR)), col(short((lid % kTPR) * kVPT)) {
+            int r;
+            if constexpr (EPI) {
+              const int blk = row / 16;
+              r = (blk & 1) * (N / 2) + col_block * (kBN / 2) + (blk >> 1) * 16 +
+                  (row & 15);
+            } else {
+              r = col_block * kBN + row;
+            }
+            const size_t wr = size_t(expert) * size_t(N) + size_t(r);
+            src = w + wr * size_t(K / 8) + col / 8;
+            scales = scales_ + wr * size_t(K / kGS);
+            biases = biases_ + wr * size_t(K / kGS);
+          }
+
+          METAL_FUNC void fetch(const int kb) thread {
+            const device uint32_t* p = src + kb * (kBK / 8);
             STEEL_PRAGMA_UNROLL
-            for (short c = 0; c < 4; c++) {
-              Atile.frag_at(0, 0)[h * 4 + c] = a0[c];
-              Atile.frag_at(0, 1)[h * 4 + c] = a1[c];
+            for (short i = 0; i < kWords; i++) {
+              raw[i] = p[i];
+            }
+            const int g = (kb * kBK + col) / kGS;
+            s = float(scales[g]);
+            b = float(biases[g]);
+          }
+
+          METAL_FUNC void store(threadgroup T* Ws) const thread {
+            constexpr int BKP = kBK + 16 / sizeof(T);
+            threadgroup T* dst = Ws + row * BKP + col;
+            STEEL_PRAGMA_UNROLL
+            for (short i = 0; i < kWords; i++) {
+              vec<T, 8> v;
+              STEEL_PRAGMA_UNROLL
+              for (short j = 0; j < 8; j++) {
+                v[j] = static_cast<T>(s * float((raw[i] >> (4 * j)) & 0xfu) + b);
+              }
+              *(threadgroup vec<T, 8>*)(dst + i * 8) = v;
             }
           }
+        };
+
+        // One single-expert tile of up to kBM sorted rows x 64 weight rows.
+        // DB: double-buffered weight tiles (one barrier per K step) instead of
+        // MLX's single buffer between two barriers. ROW_MAP: activation row i of
+        // the tile is token row row_map[i] of x instead of row i of a replicated
+        // copy. EPI: the fused [gate; up] bank with silu(gate) * up applied after
+        // the two projections are rounded where the plain store rounds them.
+        // Activation fragments are read straight from device memory; rows past
+        // the tile are clamped to its last row and never stored; 16-row fragments
+        // without rows are skipped.
+        template <typename T, bool DB, bool ROW_MAP, bool EPI>
+        METAL_FUNC void gather_tile(
+            const device T* x,
+            const device uint32_t* w,
+            const device T* scales,
+            const device T* biases,
+            const device uint32_t* tiles,
+            const device uint32_t* row_map,
+            device T* y,
+            const int N,
+            const int K,
+            const int tile,
+            const int col_block,
+            threadgroup T* Ws,
+            const uint sgid,
+            const uint lane) {
+          constexpr int BKP = kBK + 16 / sizeof(T);
+          constexpr int kTile = kBN * BKP;
+          const uint4 desc = *((const device uint4*)tiles + tile);
+          const int row_start = int(desc.x);
+          const uint expert = desc.y;
+          const int tile_rows = int(desc.z);
+          const int K_it = K / kBK;
+
+          const int m0 = kSM * int(sgid / kWN);
+          const int rows = min(int(kSM), tile_rows - m0);
+          const short m_frags = rows > 0 ? short((rows + 15) / 16) : short(0);
+          const short2 sc = BaseNAXFrag::get_coord();
+          #if QWEN4_PFMOE_REGISTERS
+          const uint lid = sgid * 32 + uint(sc.y + 2 * sc.x);
+          using XOffset = uint;
+          #else
+          const uint lid = sgid * 32 + lane;
+          using XOffset = size_t;
+          #endif
+          AffineTileLoader<T, EPI> loader(w, scales, biases, expert, N, K, col_block, lid);
+          XOffset x_off[kTM][2];
           STEEL_PRAGMA_UNROLL
-          for (short kk = 0; kk < 2; kk++) {
-            BaseNAXFrag::mma(
-                D.frag_at(i, 0),
-                D.frag_at(i, 1),
-                Atile.frag_at(0, kk),
-                metal::bool_constant<false>{},
-                Btile.frag_at(0, kk),
-                Btile.frag_at(1, kk),
-                metal::bool_constant<true>{});
+          for (short i = 0; i < kTM; i++) {
+            STEEL_PRAGMA_UNROLL
+            for (short h = 0; h < 2; h++) {
+              size_t off = 0;
+              if (QWEN4_PFMOE_REGISTERS ? i < m_frags : rows > 0) {
+                const int r = min(int(i * 16 + sc.y + h * 8), rows - 1);
+                const int sorted_row = row_start + m0 + r;
+                const size_t xr =
+                    ROW_MAP ? size_t(row_map[sorted_row]) : size_t(sorted_row);
+                off = xr * size_t(K) + size_t(sc.x);
+              }
+              x_off[i][h] = XOffset(off);
+            }
+          }
+          NAXTile<float, kTM, kTN> D;
+          D.clear();
+
+          auto k_step = [&](const threadgroup T* wb, const int kb) {
+            #if QWEN4_PFMOE_REGISTERS
+            loader.fetch(kb);
+            float4 scale, bias;
+            STEEL_PRAGMA_UNROLL
+            for (short r = 0; r < 4; r++) {
+              const ushort src = ushort((lane & ~9u) | uint((r & 1) + (r >> 1) * 8));
+              scale[r] = simd_shuffle(loader.s, src);
+              bias[r] = simd_shuffle(loader.b, src);
+            }
+            STEEL_PRAGMA_UNROLL
+            #else
+            STEEL_PRAGMA_NO_UNROLL
+            #endif
+            for (short kk1 = 0; kk1 < kBK; kk1 += kSK) {
+              NAXTile<T, kTN, 2> Btile;
+              #if QWEN4_PFMOE_REGISTERS
+              STEEL_PRAGMA_UNROLL
+              for (short kk = 0; kk < 2; kk++) {
+                const short p = kk1 / 8 + kk * 2;
+                const ushort4 packs = transpose_packs(uint2(loader.raw[p], loader.raw[p + 1]), lane);
+                STEEL_PRAGMA_UNROLL
+                for (short r = 0; r < 4; r++) {
+                  STEEL_PRAGMA_UNROLL
+                  for (short j = 0; j < 4; j++) {
+                    const uint q = (uint(packs[r]) >> (4 * j)) & 0xfu;
+                    Btile.frag_at(r / 2, kk)[(r & 1) * 4 + j] =
+                        static_cast<T>(scale[r] * float(q) + bias[r]);
+                  }
+                }
+              }
+              #else
+              Btile.template load<T, BKP, 1>(wb + kk1);
+              #endif
+              const int k = kb * kBK + kk1;
+              STEEL_PRAGMA_UNROLL
+              for (short i = 0; i < kTM; i++) {
+                if (i < m_frags) {
+                  NAXTile<T, 1, 2> Atile;
+                  STEEL_PRAGMA_UNROLL
+                  for (short h = 0; h < 2; h++) {
+                    const device T* xp = x + x_off[i][h] + k;
+                    const vec<T, 4> a0 = *(const device vec<T, 4>*)(xp);
+                    const vec<T, 4> a1 = *(const device vec<T, 4>*)(xp + 16);
+                    STEEL_PRAGMA_UNROLL
+                    for (short c = 0; c < 4; c++) {
+                      Atile.frag_at(0, 0)[h * 4 + c] = a0[c];
+                      Atile.frag_at(0, 1)[h * 4 + c] = a1[c];
+                    }
+                  }
+                  STEEL_PRAGMA_UNROLL
+                  for (short kk = 0; kk < 2; kk++) {
+                    BaseNAXFrag::mma(
+                        D.frag_at(i, 0),
+                        D.frag_at(i, 1),
+                        Atile.frag_at(0, kk),
+                        metal::bool_constant<false>{},
+                        Btile.frag_at(0, kk),
+                        Btile.frag_at(1, kk),
+                        metal::bool_constant<true>{});
+                  }
+                }
+              }
+            }
+          };
+
+          #if QWEN4_PFMOE_REGISTERS
+          for (int kb = 0; kb < K_it; kb++) {
+            k_step(Ws, kb);
+          }
+          #else
+          const threadgroup T* wsg = Ws + (sgid % kWN) * kSN * BKP;
+          if constexpr (DB) {
+            loader.fetch(0);
+            loader.store(Ws);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int kb = 0; kb < K_it; kb++) {
+              const bool more = kb + 1 < K_it;
+              if (more) {
+                loader.fetch(kb + 1);
+              }
+              k_step(wsg + (kb & 1) * kTile, kb);
+              if (more) {
+                loader.store(Ws + ((kb + 1) & 1) * kTile);
+              }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+          } else {
+            for (int kb = 0; kb < K_it; kb++) {
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              loader.fetch(kb);
+              loader.store(Ws);
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              k_step(wsg, kb);
+            }
+          }
+          #endif
+
+          if (rows <= 0) {
+            return;
+          }
+          if constexpr (EPI) {
+            const int NO = N / 2;
+            NAXTile<T, kTM, 1> act;
+            STEEL_PRAGMA_UNROLL
+            for (short i = 0; i < kTM; i++) {
+              #if QWEN4_PFMOE_REGISTERS
+              if (i >= m_frags) {
+                act.frag_at(i, 0) = vec<T, 8>(0);
+                continue;
+              }
+              #endif
+              STEEL_PRAGMA_UNROLL
+              for (short e = 0; e < BaseNAXFrag::kElemsPerFrag; e++) {
+                const T g = static_cast<T>(D.frag_at(i, 0)[e]);
+                const T u = static_cast<T>(D.frag_at(i, 1)[e]);
+                act.frag_at(i, 0)[e] =
+                    Qwen4NAXMultiply()(Qwen4NAXMultiply()(g, Qwen4NAXSigmoid()(g)), u);
+              }
+            }
+            device T* yb = y + size_t(row_start + m0) * size_t(NO) + col_block * (kBN / 2) +
+                16 * (sgid % kWN);
+            if (rows >= kSM) {
+              act.store(yb, NO);
+            } else {
+              act.store_safe(yb, NO, short2(16, short(rows)));
+            }
+          } else {
+            device T* yb = y + size_t(row_start + m0) * size_t(N) + col_block * kBN +
+                kSN * (sgid % kWN);
+            if (rows >= kSM) {
+              D.store(yb, N);
+            } else {
+              D.store_safe(yb, N, short2(kSN, short(rows)));
+            }
           }
         }
-      }
-    }
-  };
 
-  #if QWEN4_PFMOE_REGISTERS
-  for (int kb = 0; kb < K_it; kb++) {
-    k_step(Ws, kb);
-  }
-  #else
-  const threadgroup T* wsg = Ws + (sgid % kWN) * kSN * BKP;
-  if constexpr (DB) {
-    loader.fetch(0);
-    loader.store(Ws);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int kb = 0; kb < K_it; kb++) {
-      const bool more = kb + 1 < K_it;
-      if (more) {
-        loader.fetch(kb + 1);
-      }
-      k_step(wsg + (kb & 1) * kTile, kb);
-      if (more) {
-        loader.store(Ws + ((kb + 1) & 1) * kTile);
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-  } else {
-    for (int kb = 0; kb < K_it; kb++) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      loader.fetch(kb);
-      loader.store(Ws);
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      k_step(wsg, kb);
-    }
-  }
-  #endif
-
-  if (rows <= 0) {
-    return;
-  }
-  if constexpr (EPI) {
-    const int NO = N / 2;
-    NAXTile<T, kTM, 1> act;
-    STEEL_PRAGMA_UNROLL
-    for (short i = 0; i < kTM; i++) {
-      #if QWEN4_PFMOE_REGISTERS
-      if (i >= m_frags) {
-        act.frag_at(i, 0) = vec<T, 8>(0);
-        continue;
-      }
-      #endif
-      STEEL_PRAGMA_UNROLL
-      for (short e = 0; e < BaseNAXFrag::kElemsPerFrag; e++) {
-        const T g = static_cast<T>(D.frag_at(i, 0)[e]);
-        const T u = static_cast<T>(D.frag_at(i, 1)[e]);
-        act.frag_at(i, 0)[e] =
-            Qwen4NAXMultiply()(Qwen4NAXMultiply()(g, Qwen4NAXSigmoid()(g)), u);
-      }
-    }
-    device T* yb = y + size_t(row_start + m0) * size_t(NO) + col_block * (kBN / 2) +
-        16 * (sgid % kWN);
-    if (rows >= kSM) {
-      act.store(yb, NO);
-    } else {
-      act.store_safe(yb, NO, short2(16, short(rows)));
-    }
-  } else {
-    device T* yb = y + size_t(row_start + m0) * size_t(N) + col_block * kBN +
-        kSN * (sgid % kWN);
-    if (rows >= kSM) {
-      D.store(yb, N);
-    } else {
-      D.store_safe(yb, N, short2(kSN, short(rows)));
-    }
-  }
-}
-
-} // namespace
-"""#
+        } // namespace
+        """#
 
     static let source = #"""
-    #if QWEN4_PFMOE_REGISTERS
-    threadgroup T* Ws = nullptr;
-    #else
-    constexpr int BKP = qwen4_gqmm::kBK + 16 / sizeof(T);
-    threadgroup T Ws[(DB ? 2 : 1) * qwen4_gqmm::kBN * BKP];
-    #endif
-    const int N = params[0];
-    const int K = params[1];
-    const int col_blocks = N / qwen4_gqmm::kBN;
-    const uint3 tg = threadgroup_position_in_grid;
-    int tile;
-    int col_block;
-    if (GX > 0) {
-        tile = int(tg.y / uint(col_blocks)) * GX + int(tg.x);
-        col_block = int(tg.y % uint(col_blocks));
-    } else {
-        tile = int(tg.y);
-        col_block = int(tg.x);
-    }
-    if (tile >= int(tile_count[0])) {
-        return;
-    }
-    qwen4_gqmm::gather_tile<T, DB, ROW_MAP, EPI>(
-        x, w, scales, biases, tiles, row_map, y, N, K, tile, col_block, Ws,
-        simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
-"""#
+            #if QWEN4_PFMOE_REGISTERS
+            threadgroup T* Ws = nullptr;
+            #else
+            constexpr int BKP = qwen4_gqmm::kBK + 16 / sizeof(T);
+            threadgroup T Ws[(DB ? 2 : 1) * qwen4_gqmm::kBN * BKP];
+            #endif
+            const int N = params[0];
+            const int K = params[1];
+            const int col_blocks = N / qwen4_gqmm::kBN;
+            const uint3 tg = threadgroup_position_in_grid;
+            int tile;
+            int col_block;
+            if (GX > 0) {
+                tile = int(tg.y / uint(col_blocks)) * GX + int(tg.x);
+                col_block = int(tg.y % uint(col_blocks));
+            } else {
+                tile = int(tg.y);
+                col_block = int(tg.x);
+            }
+            if (tile >= int(tile_count[0])) {
+                return;
+            }
+            qwen4_gqmm::gather_tile<T, DB, ROW_MAP, EPI>(
+                x, w, scales, biases, tiles, row_map, y, N, K, tile, col_block, Ws,
+                simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+        """#
 
     private static let stripeSource = #"""
-    // Four SIMD groups. All lanes select the same path and participate
-    // in every staged fetch, even when the last 16 rows are empty.
-    threadgroup T Ws[64 * (128 + 8)];
-    const int N = params[0];
-    const int K = params[1];
-    const int blocks = N / 128;
-    const uint3 tg = threadgroup_position_in_grid;
-    const int tile = int(tg.y / uint(blocks)) * GX + int(tg.x);
-    if (tile >= int(tile_count[0])) {
-        return;
-    }
-    const int block = int(tg.y % uint(blocks));
-    const uint sg = simdgroup_index_in_threadgroup;
-    const uint lane = thread_index_in_simdgroup;
-    const uint rows = tiles[tile * 4 + 2];
-    if (rows <= 16) {
-        qwen4_one::gather_tile<T, false, ROW_MAP, EPI>(
-            x, w, scales, biases, tiles, row_map, y, N, K, tile, block, Ws, sg, lane);
-    } else if (rows <= 32) {
-        STEEL_PRAGMA_NO_UNROLL
-        for (int j = 0; j < 2; j++) {
-            qwen4_two::gather_tile<T, false, ROW_MAP, EPI>(
-                x, w, scales, biases, tiles, row_map, y, N, K, tile,
-                block * 2 + j, Ws, sg, lane);
-        }
-    } else {
-        STEEL_PRAGMA_NO_UNROLL
-        for (int j = 0; j < 4; j++) {
-            qwen4_four::gather_tile<T, false, ROW_MAP, EPI>(
-                x, w, scales, biases, tiles, row_map, y, N, K, tile,
-                block * 4 + j, Ws, sg, lane);
-        }
-    }
-"""#
+            // Four SIMD groups. All lanes select the same path and participate
+            // in every staged fetch, even when the last 16 rows are empty.
+            threadgroup T Ws[64 * (128 + 8)];
+            const int N = params[0];
+            const int K = params[1];
+            const int blocks = N / 128;
+            const uint3 tg = threadgroup_position_in_grid;
+            const int tile = int(tg.y / uint(blocks)) * GX + int(tg.x);
+            if (tile >= int(tile_count[0])) {
+                return;
+            }
+            const int block = int(tg.y % uint(blocks));
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint lane = thread_index_in_simdgroup;
+            const uint rows = tiles[tile * 4 + 2];
+            if (rows <= 16) {
+                qwen4_one::gather_tile<T, false, ROW_MAP, EPI>(
+                    x, w, scales, biases, tiles, row_map, y, N, K, tile, block, Ws, sg, lane);
+            } else if (rows <= 32) {
+                STEEL_PRAGMA_NO_UNROLL
+                for (int j = 0; j < 2; j++) {
+                    qwen4_two::gather_tile<T, false, ROW_MAP, EPI>(
+                        x, w, scales, biases, tiles, row_map, y, N, K, tile,
+                        block * 2 + j, Ws, sg, lane);
+                }
+            } else {
+                STEEL_PRAGMA_NO_UNROLL
+                for (int j = 0; j < 4; j++) {
+                    qwen4_four::gather_tile<T, false, ROW_MAP, EPI>(
+                        x, w, scales, biases, tiles, row_map, y, N, K, tile,
+                        block * 4 + j, Ws, sg, lane);
+                }
+            }
+        """#
 }
 
 // For Qwen4ExpPrefillMoERegFast: the record's load-time layout choice, and its

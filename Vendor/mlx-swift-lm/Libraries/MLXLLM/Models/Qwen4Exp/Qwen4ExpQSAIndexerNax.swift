@@ -69,74 +69,74 @@ enum Qwen4ExpQSAIndexerNax {
     // Threadgroup (query tile x, key tile y): 64 queries x 64 blocks, 2x2
     // simdgroups of 32x32. The key tile is staged once for the four heads.
     private static let source = #"""
-        constexpr int D = 128;
-        constexpr int KLD = D + 8;
-        const float kInvSqrtD = 0.08838834764831845f;
-        const float kSentinel = as_type<float>(uint(0xFF7FFFFF));
-        threadgroup T Ks[64 * KLD];
-        const int M = int(queries_shape[2]);
-        const int N = int(pooled_shape[2]);
-        const uint t = thread_index_in_threadgroup;
-        const uint sg = simdgroup_index_in_threadgroup;
-        const ushort lane = ushort(thread_index_in_simdgroup);
-        const int c_row = int(threadgroup_position_in_grid.x) * 64;
-        const int c_col = int(threadgroup_position_in_grid.y) * 64;
-        for (int i = int(t); i < 64 * (D / 8); i += 128) {
-            const int r = i / (D / 8);
-            const int c8 = (i % (D / 8)) * 8;
-            vec<T, 8> v = vec<T, 8>(0);
-            if (c_col + r < N) {
-                v = *(const device vec<T, 8>*)(pooled + (size_t)(c_col + r) * D + c8);
-            }
-            *(threadgroup vec<T, 8>*)(Ks + r * KLD + c8) = v;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const short tm = 32 * short(sg / 2);
-        const short tn = 32 * short(sg % 2);
-        const short2 fc = hcn_frag_coord(lane);
-        const int rows = M - (c_row + tm);
-        hcn_acc acc[2][2] = {{hcn_acc(0), hcn_acc(0)}, {hcn_acc(0), hcn_acc(0)}};
-        for (int h = 0; h < 4; ++h) {
-            const device T* qa = queries + ((size_t)h * M + (size_t)(c_row + tm)) * D;
-            hcn_acc C[2][2] = {{hcn_acc(0), hcn_acc(0)}, {hcn_acc(0), hcn_acc(0)}};
-            for (int k = 0; k < D; k += 16) {
-                vec<T, 8> A[2];
-                vec<T, 8> B[2];
-                if (c_row + tm + 32 <= M) {
-                    A[0] = hcn_load_a<T, true>(qa + k, D, fc, rows);
-                    A[1] = hcn_load_a<T, true>(qa + 16 * D + k, D, fc, rows - 16);
-                } else {
-                    A[0] = hcn_load_a<T, false>(qa + k, D, fc, rows);
-                    A[1] = hcn_load_a<T, false>(qa + 16 * D + k, D, fc, rows - 16);
+                constexpr int D = 128;
+                constexpr int KLD = D + 8;
+                const float kInvSqrtD = 0.08838834764831845f;
+                const float kSentinel = as_type<float>(uint(0xFF7FFFFF));
+                threadgroup T Ks[64 * KLD];
+                const int M = int(queries_shape[2]);
+                const int N = int(pooled_shape[2]);
+                const uint t = thread_index_in_threadgroup;
+                const uint sg = simdgroup_index_in_threadgroup;
+                const ushort lane = ushort(thread_index_in_simdgroup);
+                const int c_row = int(threadgroup_position_in_grid.x) * 64;
+                const int c_col = int(threadgroup_position_in_grid.y) * 64;
+                for (int i = int(t); i < 64 * (D / 8); i += 128) {
+                    const int r = i / (D / 8);
+                    const int c8 = (i % (D / 8)) * 8;
+                    vec<T, 8> v = vec<T, 8>(0);
+                    if (c_col + r < N) {
+                        v = *(const device vec<T, 8>*)(pooled + (size_t)(c_col + r) * D + c8);
+                    }
+                    *(threadgroup vec<T, 8>*)(Ks + r * KLD + c8) = v;
                 }
-                B[0] = hcn_load_b<T, KLD>(Ks + tn * KLD + k, fc);
-                B[1] = hcn_load_b<T, KLD>(Ks + (tn + 16) * KLD + k, fc);
-                hcn_mma<T>(C[0][0], C[0][1], A[0], B[0], B[1]);
-                hcn_mma<T>(C[1][0], C[1][1], A[1], B[0], B[1]);
-            }
-            for (short mm = 0; mm < 2; ++mm) {
-                for (short nn = 0; nn < 2; ++nn) {
-                    for (short e = 0; e < 8; ++e) {
-                        acc[mm][nn][e] += metal::max(C[mm][nn][e], 0.0f);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const short tm = 32 * short(sg / 2);
+                const short tn = 32 * short(sg % 2);
+                const short2 fc = hcn_frag_coord(lane);
+                const int rows = M - (c_row + tm);
+                hcn_acc acc[2][2] = {{hcn_acc(0), hcn_acc(0)}, {hcn_acc(0), hcn_acc(0)}};
+                for (int h = 0; h < 4; ++h) {
+                    const device T* qa = queries + ((size_t)h * M + (size_t)(c_row + tm)) * D;
+                    hcn_acc C[2][2] = {{hcn_acc(0), hcn_acc(0)}, {hcn_acc(0), hcn_acc(0)}};
+                    for (int k = 0; k < D; k += 16) {
+                        vec<T, 8> A[2];
+                        vec<T, 8> B[2];
+                        if (c_row + tm + 32 <= M) {
+                            A[0] = hcn_load_a<T, true>(qa + k, D, fc, rows);
+                            A[1] = hcn_load_a<T, true>(qa + 16 * D + k, D, fc, rows - 16);
+                        } else {
+                            A[0] = hcn_load_a<T, false>(qa + k, D, fc, rows);
+                            A[1] = hcn_load_a<T, false>(qa + 16 * D + k, D, fc, rows - 16);
+                        }
+                        B[0] = hcn_load_b<T, KLD>(Ks + tn * KLD + k, fc);
+                        B[1] = hcn_load_b<T, KLD>(Ks + (tn + 16) * KLD + k, fc);
+                        hcn_mma<T>(C[0][0], C[0][1], A[0], B[0], B[1]);
+                        hcn_mma<T>(C[1][0], C[1][1], A[1], B[0], B[1]);
+                    }
+                    for (short mm = 0; mm < 2; ++mm) {
+                        for (short nn = 0; nn < 2; ++nn) {
+                            for (short e = 0; e < 8; ++e) {
+                                acc[mm][nn][e] += metal::max(C[mm][nn][e], 0.0f);
+                            }
+                        }
                     }
                 }
-            }
-        }
-        const int mask_off = int(mask_q_offset[0]);
-        for (short mm = 0; mm < 2; ++mm) {
-            for (short r = 0; r < 2; ++r) {
-                const int row = c_row + tm + mm * 16 + fc.y + r * 8;
-                if (row >= M) continue;
-                for (short nn = 0; nn < 2; ++nn) {
-                    for (short c = 0; c < 4; ++c) {
-                        const int col = c_col + tn + nn * 16 + fc.x + c;
-                        if (col >= N) continue;
-                        const bool masked = col >= (mask_off + row + 1) / 4;
-                        scores[(size_t)row * (size_t)N + (size_t)col] =
-                            masked ? kSentinel : acc[mm][nn][r * 4 + c] * kInvSqrtD;
+                const int mask_off = int(mask_q_offset[0]);
+                for (short mm = 0; mm < 2; ++mm) {
+                    for (short r = 0; r < 2; ++r) {
+                        const int row = c_row + tm + mm * 16 + fc.y + r * 8;
+                        if (row >= M) continue;
+                        for (short nn = 0; nn < 2; ++nn) {
+                            for (short c = 0; c < 4; ++c) {
+                                const int col = c_col + tn + nn * 16 + fc.x + c;
+                                if (col >= N) continue;
+                                const bool masked = col >= (mask_off + row + 1) / 4;
+                                scores[(size_t)row * (size_t)N + (size_t)col] =
+                                    masked ? kSentinel : acc[mm][nn][r * 4 + c] * kInvSqrtD;
+                            }
+                        }
                     }
                 }
-            }
-        }
-"""#
+        """#
 }

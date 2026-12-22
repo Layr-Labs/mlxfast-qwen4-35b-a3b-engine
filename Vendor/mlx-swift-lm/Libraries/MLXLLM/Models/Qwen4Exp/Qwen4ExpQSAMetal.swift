@@ -421,239 +421,260 @@ public enum Qwen4ExpVerifyPartitionInvocation {
 /// original source byte for byte.
 func qwen4SparseGQAScalarHeader(gqa: Int) -> String {
     """
-    template <typename T>
-    inline void darkbloom_qwen4_qsa_load8(
-        const device T* ptr,
-        ulong stride,
-        thread float out[8]
-    ) {
-        for (int i = 0; i < 8; ++i) {
-            out[i] = float(ptr[ulong(i) * stride]);
-        }
-    }
-
-    template <>
-    inline void darkbloom_qwen4_qsa_load8<half>(
-        const device half* ptr,
-        ulong stride,
-        thread float out[8]
-    ) {
-        if (stride == 1) {
-            uint4 packed = *((const device uint4*)(ptr));
-            ushort2 a = as_type<ushort2>(packed.x);
-            ushort2 b = as_type<ushort2>(packed.y);
-            ushort2 c = as_type<ushort2>(packed.z);
-            ushort2 d = as_type<ushort2>(packed.w);
-            out[0] = float(as_type<half>(a.x));
-            out[1] = float(as_type<half>(a.y));
-            out[2] = float(as_type<half>(b.x));
-            out[3] = float(as_type<half>(b.y));
-            out[4] = float(as_type<half>(c.x));
-            out[5] = float(as_type<half>(c.y));
-            out[6] = float(as_type<half>(d.x));
-            out[7] = float(as_type<half>(d.y));
-        } else {
+        template <typename T>
+        inline void darkbloom_qwen4_qsa_load8(
+            const device T* ptr,
+            ulong stride,
+            thread float out[8]
+        ) {
             for (int i = 0; i < 8; ++i) {
                 out[i] = float(ptr[ulong(i) * stride]);
             }
         }
-    }
 
-    template <>
-    inline void darkbloom_qwen4_qsa_load8<bfloat16_t>(
-        const device bfloat16_t* ptr,
-        ulong stride,
-        thread float out[8]
-    ) {
-        if (stride == 1) {
-            uint4 packed = *((const device uint4*)(ptr));
-            ushort2 a = as_type<ushort2>(packed.x);
-            ushort2 b = as_type<ushort2>(packed.y);
-            ushort2 c = as_type<ushort2>(packed.z);
-            ushort2 d = as_type<ushort2>(packed.w);
-            out[0] = float(as_type<bfloat16_t>(a.x));
-            out[1] = float(as_type<bfloat16_t>(a.y));
-            out[2] = float(as_type<bfloat16_t>(b.x));
-            out[3] = float(as_type<bfloat16_t>(b.y));
-            out[4] = float(as_type<bfloat16_t>(c.x));
-            out[5] = float(as_type<bfloat16_t>(c.y));
-            out[6] = float(as_type<bfloat16_t>(d.x));
-            out[7] = float(as_type<bfloat16_t>(d.y));
-        } else {
-            for (int i = 0; i < 8; ++i) {
-                out[i] = float(ptr[ulong(i) * stride]);
+        template <>
+        inline void darkbloom_qwen4_qsa_load8<half>(
+            const device half* ptr,
+            ulong stride,
+            thread float out[8]
+        ) {
+            if (stride == 1) {
+                uint4 packed = *((const device uint4*)(ptr));
+                ushort2 a = as_type<ushort2>(packed.x);
+                ushort2 b = as_type<ushort2>(packed.y);
+                ushort2 c = as_type<ushort2>(packed.z);
+                ushort2 d = as_type<ushort2>(packed.w);
+                out[0] = float(as_type<half>(a.x));
+                out[1] = float(as_type<half>(a.y));
+                out[2] = float(as_type<half>(b.x));
+                out[3] = float(as_type<half>(b.y));
+                out[4] = float(as_type<half>(c.x));
+                out[5] = float(as_type<half>(c.y));
+                out[6] = float(as_type<half>(d.x));
+                out[7] = float(as_type<half>(d.y));
+            } else {
+                for (int i = 0; i < 8; ++i) {
+                    out[i] = float(ptr[ulong(i) * stride]);
+                }
             }
         }
-    }
 
-    template <>
-    inline void darkbloom_qwen4_qsa_load8<float>(
-        const device float* ptr,
-        ulong stride,
-        thread float out[8]
-    ) {
-        if (stride == 1) {
-            float4 a = *((const device float4*)(ptr));
-            float4 b = *((const device float4*)(ptr + 4));
-            out[0] = a.x; out[1] = a.y; out[2] = a.z; out[3] = a.w;
-            out[4] = b.x; out[5] = b.y; out[6] = b.z; out[7] = b.w;
-        } else {
-            for (int i = 0; i < 8; ++i) {
-                out[i] = float(ptr[ulong(i) * stride]);
+        template <>
+        inline void darkbloom_qwen4_qsa_load8<bfloat16_t>(
+            const device bfloat16_t* ptr,
+            ulong stride,
+            thread float out[8]
+        ) {
+            if (stride == 1) {
+                uint4 packed = *((const device uint4*)(ptr));
+                ushort2 a = as_type<ushort2>(packed.x);
+                ushort2 b = as_type<ushort2>(packed.y);
+                ushort2 c = as_type<ushort2>(packed.z);
+                ushort2 d = as_type<ushort2>(packed.w);
+                out[0] = float(as_type<bfloat16_t>(a.x));
+                out[1] = float(as_type<bfloat16_t>(a.y));
+                out[2] = float(as_type<bfloat16_t>(b.x));
+                out[3] = float(as_type<bfloat16_t>(b.y));
+                out[4] = float(as_type<bfloat16_t>(c.x));
+                out[5] = float(as_type<bfloat16_t>(c.y));
+                out[6] = float(as_type<bfloat16_t>(d.x));
+                out[7] = float(as_type<bfloat16_t>(d.y));
+            } else {
+                for (int i = 0; i < 8; ++i) {
+                    out[i] = float(ptr[ulong(i) * stride]);
+                }
             }
         }
-    }
 
-    template <typename T>
-    inline void darkbloom_qwen4_qsa_store8(
-        device T* ptr,
-        thread const float acc[8],
-        float inv
-    ) {
-        for (int i = 0; i < 8; ++i) {
-            ptr[i] = T(acc[i] * inv);
-        }
-    }
-
-    template <>
-    inline void darkbloom_qwen4_qsa_store8<half>(
-        device half* ptr,
-        thread const float acc[8],
-        float inv
-    ) {
-        ushort2 a = ushort2(
-            as_type<ushort>(half(acc[0] * inv)),
-            as_type<ushort>(half(acc[1] * inv)));
-        ushort2 b = ushort2(
-            as_type<ushort>(half(acc[2] * inv)),
-            as_type<ushort>(half(acc[3] * inv)));
-        ushort2 c = ushort2(
-            as_type<ushort>(half(acc[4] * inv)),
-            as_type<ushort>(half(acc[5] * inv)));
-        ushort2 d = ushort2(
-            as_type<ushort>(half(acc[6] * inv)),
-            as_type<ushort>(half(acc[7] * inv)));
-        uint4 packed;
-        packed.x = as_type<uint>(a);
-        packed.y = as_type<uint>(b);
-        packed.z = as_type<uint>(c);
-        packed.w = as_type<uint>(d);
-        *((device uint4*)(ptr)) = packed;
-    }
-
-    template <>
-    inline void darkbloom_qwen4_qsa_store8<bfloat16_t>(
-        device bfloat16_t* ptr,
-        thread const float acc[8],
-        float inv
-    ) {
-        ushort2 a = ushort2(
-            as_type<ushort>(bfloat16_t(acc[0] * inv)),
-            as_type<ushort>(bfloat16_t(acc[1] * inv)));
-        ushort2 b = ushort2(
-            as_type<ushort>(bfloat16_t(acc[2] * inv)),
-            as_type<ushort>(bfloat16_t(acc[3] * inv)));
-        ushort2 c = ushort2(
-            as_type<ushort>(bfloat16_t(acc[4] * inv)),
-            as_type<ushort>(bfloat16_t(acc[5] * inv)));
-        ushort2 d = ushort2(
-            as_type<ushort>(bfloat16_t(acc[6] * inv)),
-            as_type<ushort>(bfloat16_t(acc[7] * inv)));
-        uint4 packed;
-        packed.x = as_type<uint>(a);
-        packed.y = as_type<uint>(b);
-        packed.z = as_type<uint>(c);
-        packed.w = as_type<uint>(d);
-        *((device uint4*)(ptr)) = packed;
-    }
-
-    template <>
-    inline void darkbloom_qwen4_qsa_store8<float>(
-        device float* ptr,
-        thread const float acc[8],
-        float inv
-    ) {
-        *((device float4*)(ptr)) = float4(
-            acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv);
-        *((device float4*)(ptr + 4)) = float4(
-            acc[4] * inv, acc[5] * inv, acc[6] * inv, acc[7] * inv);
-    }
-
-    inline void darkbloom_qwen4_qsa_accumulate(
-        thread float acc[\(gqa)][8],
-        thread float m[\(gqa)],
-        thread float l[\(gqa)],
-        thread const float q_reg[\(gqa)][8],
-        thread const float k_reg[8],
-        thread const float v_reg[8],
-        float scale
-    ) {
-        for (uint h = 0; h < \(gqa)u; ++h) {
-            float local = 0.0f;
-            for (int i = 0; i < 8; ++i) {
-                local += q_reg[h][i] * k_reg[i];
+        template <>
+        inline void darkbloom_qwen4_qsa_load8<float>(
+            const device float* ptr,
+            ulong stride,
+            thread float out[8]
+        ) {
+            if (stride == 1) {
+                float4 a = *((const device float4*)(ptr));
+                float4 b = *((const device float4*)(ptr + 4));
+                out[0] = a.x; out[1] = a.y; out[2] = a.z; out[3] = a.w;
+                out[4] = b.x; out[5] = b.y; out[6] = b.z; out[7] = b.w;
+            } else {
+                for (int i = 0; i < 8; ++i) {
+                    out[i] = float(ptr[ulong(i) * stride]);
+                }
             }
-            float score = simd_sum(local) * scale;
-            float new_m = m[h] == -INFINITY ? score : max(m[h], score);
-            float alpha = m[h] == -INFINITY ? 0.0f : exp(m[h] - new_m);
-            float w = exp(score - new_m);
-            l[h] = l[h] * alpha + w;
-            for (int i = 0; i < 8; ++i) {
-                acc[h][i] = acc[h][i] * alpha + w * v_reg[i];
-            }
-            m[h] = new_m;
         }
-    }
-"""
+
+        template <typename T>
+        inline void darkbloom_qwen4_qsa_store8(
+            device T* ptr,
+            thread const float acc[8],
+            float inv
+        ) {
+            for (int i = 0; i < 8; ++i) {
+                ptr[i] = T(acc[i] * inv);
+            }
+        }
+
+        template <>
+        inline void darkbloom_qwen4_qsa_store8<half>(
+            device half* ptr,
+            thread const float acc[8],
+            float inv
+        ) {
+            ushort2 a = ushort2(
+                as_type<ushort>(half(acc[0] * inv)),
+                as_type<ushort>(half(acc[1] * inv)));
+            ushort2 b = ushort2(
+                as_type<ushort>(half(acc[2] * inv)),
+                as_type<ushort>(half(acc[3] * inv)));
+            ushort2 c = ushort2(
+                as_type<ushort>(half(acc[4] * inv)),
+                as_type<ushort>(half(acc[5] * inv)));
+            ushort2 d = ushort2(
+                as_type<ushort>(half(acc[6] * inv)),
+                as_type<ushort>(half(acc[7] * inv)));
+            uint4 packed;
+            packed.x = as_type<uint>(a);
+            packed.y = as_type<uint>(b);
+            packed.z = as_type<uint>(c);
+            packed.w = as_type<uint>(d);
+            *((device uint4*)(ptr)) = packed;
+        }
+
+        template <>
+        inline void darkbloom_qwen4_qsa_store8<bfloat16_t>(
+            device bfloat16_t* ptr,
+            thread const float acc[8],
+            float inv
+        ) {
+            ushort2 a = ushort2(
+                as_type<ushort>(bfloat16_t(acc[0] * inv)),
+                as_type<ushort>(bfloat16_t(acc[1] * inv)));
+            ushort2 b = ushort2(
+                as_type<ushort>(bfloat16_t(acc[2] * inv)),
+                as_type<ushort>(bfloat16_t(acc[3] * inv)));
+            ushort2 c = ushort2(
+                as_type<ushort>(bfloat16_t(acc[4] * inv)),
+                as_type<ushort>(bfloat16_t(acc[5] * inv)));
+            ushort2 d = ushort2(
+                as_type<ushort>(bfloat16_t(acc[6] * inv)),
+                as_type<ushort>(bfloat16_t(acc[7] * inv)));
+            uint4 packed;
+            packed.x = as_type<uint>(a);
+            packed.y = as_type<uint>(b);
+            packed.z = as_type<uint>(c);
+            packed.w = as_type<uint>(d);
+            *((device uint4*)(ptr)) = packed;
+        }
+
+        template <>
+        inline void darkbloom_qwen4_qsa_store8<float>(
+            device float* ptr,
+            thread const float acc[8],
+            float inv
+        ) {
+            *((device float4*)(ptr)) = float4(
+                acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv);
+            *((device float4*)(ptr + 4)) = float4(
+                acc[4] * inv, acc[5] * inv, acc[6] * inv, acc[7] * inv);
+        }
+
+        inline void darkbloom_qwen4_qsa_accumulate(
+            thread float acc[\(gqa)][8],
+            thread float m[\(gqa)],
+            thread float l[\(gqa)],
+            thread const float q_reg[\(gqa)][8],
+            thread const float k_reg[8],
+            thread const float v_reg[8],
+            float scale
+        ) {
+            for (uint h = 0; h < \(gqa)u; ++h) {
+                float local = 0.0f;
+                for (int i = 0; i < 8; ++i) {
+                    local += q_reg[h][i] * k_reg[i];
+                }
+                float score = simd_sum(local) * scale;
+                float new_m = m[h] == -INFINITY ? score : max(m[h], score);
+                float alpha = m[h] == -INFINITY ? 0.0f : exp(m[h] - new_m);
+                float w = exp(score - new_m);
+                l[h] = l[h] * alpha + w;
+                for (int i = 0; i < 8; ++i) {
+                    acc[h][i] = acc[h][i] * alpha + w * v_reg[i];
+                }
+                m[h] = new_m;
+            }
+        }
+    """
 }
 
 /// Scalar c8s body for `gqa` query heads per KV head. At GQA 12 the text is
 /// the original source byte for byte.
 func qwen4SparseGQAScalarSource(gqa: Int) -> String {
     """
-    uint qi = threadgroup_position_in_grid.x;
-    uint kv_head = threadgroup_position_in_grid.y;
-    uint lane = thread_index_in_threadgroup;
-    uint qL = uint(queries_shape[2]);
-    uint kL = uint(keys_shape[2]);
-    if (qi >= qL || kv_head >= 2u || lane >= 32u) {
-        return;
-    }
-
-    uint head0 = kv_head * \(gqa)u;
-    uint d0 = lane * 8u;
-    int q_abs = int(q_offset[0]) + int(qi);
-    int complete_blocks = (q_abs + 1) / 4;
-    int valid_blocks = complete_blocks < 512 ? complete_blocks : 512;
-    float scale = 1.0f / 16.0f;
-
-    float q_reg[\(gqa)][8];
-    float acc[\(gqa)][8];
-    float m[\(gqa)];
-    float l[\(gqa)];
-    for (uint h = 0; h < \(gqa)u; ++h) {
-        ulong q_base = ulong(head0 + h) * ulong(queries_strides[1])
-            + ulong(qi) * ulong(queries_strides[2])
-            + ulong(d0) * ulong(queries_strides[3]);
-        m[h] = -INFINITY;
-        l[h] = 0.0f;
-        darkbloom_qwen4_qsa_load8(
-            queries + q_base, ulong(queries_strides[3]), q_reg[h]);
-        for (int i = 0; i < 8; ++i) {
-            acc[h][i] = 0.0f;
+        uint qi = threadgroup_position_in_grid.x;
+        uint kv_head = threadgroup_position_in_grid.y;
+        uint lane = thread_index_in_threadgroup;
+        uint qL = uint(queries_shape[2]);
+        uint kL = uint(keys_shape[2]);
+        if (qi >= qL || kv_head >= 2u || lane >= 32u) {
+            return;
         }
-    }
 
-    for (int block_slot = 0; block_slot < 512; ++block_slot) {
-        int pos0 = -1;
-        if (block_slot < valid_blocks) {
-            ulong sel = ulong(qi) * ulong(selected_strides[2])
-                + ulong(block_slot) * ulong(selected_strides[3]);
-            pos0 = int(selected[sel]) * 4;
+        uint head0 = kv_head * \(gqa)u;
+        uint d0 = lane * 8u;
+        int q_abs = int(q_offset[0]) + int(qi);
+        int complete_blocks = (q_abs + 1) / 4;
+        int valid_blocks = complete_blocks < 512 ? complete_blocks : 512;
+        float scale = 1.0f / 16.0f;
+
+        float q_reg[\(gqa)][8];
+        float acc[\(gqa)][8];
+        float m[\(gqa)];
+        float l[\(gqa)];
+        for (uint h = 0; h < \(gqa)u; ++h) {
+            ulong q_base = ulong(head0 + h) * ulong(queries_strides[1])
+                + ulong(qi) * ulong(queries_strides[2])
+                + ulong(d0) * ulong(queries_strides[3]);
+            m[h] = -INFINITY;
+            l[h] = 0.0f;
+            darkbloom_qwen4_qsa_load8(
+                queries + q_base, ulong(queries_strides[3]), q_reg[h]);
+            for (int i = 0; i < 8; ++i) {
+                acc[h][i] = 0.0f;
+            }
         }
-        for (int t = 0; t < 4; ++t) {
-            int pos = pos0 + t;
-            if (pos0 < 0 || pos >= int(kL) || pos > q_abs) {
+
+        for (int block_slot = 0; block_slot < 512; ++block_slot) {
+            int pos0 = -1;
+            if (block_slot < valid_blocks) {
+                ulong sel = ulong(qi) * ulong(selected_strides[2])
+                    + ulong(block_slot) * ulong(selected_strides[3]);
+                pos0 = int(selected[sel]) * 4;
+            }
+            for (int t = 0; t < 4; ++t) {
+                int pos = pos0 + t;
+                if (pos0 < 0 || pos >= int(kL) || pos > q_abs) {
+                    continue;
+                }
+                ulong k_base = ulong(kv_head) * ulong(keys_strides[1])
+                    + ulong(pos) * ulong(keys_strides[2])
+                    + ulong(d0) * ulong(keys_strides[3]);
+                ulong v_base = ulong(kv_head) * ulong(values_strides[1])
+                    + ulong(pos) * ulong(values_strides[2])
+                    + ulong(d0) * ulong(values_strides[3]);
+                float k_reg[8];
+                float v_reg[8];
+                darkbloom_qwen4_qsa_load8(
+                    keys + k_base, ulong(keys_strides[3]), k_reg);
+                darkbloom_qwen4_qsa_load8(
+                    values + v_base, ulong(values_strides[3]), v_reg);
+                darkbloom_qwen4_qsa_accumulate(acc, m, l, q_reg, k_reg, v_reg, scale);
+            }
+        }
+
+        for (int t = 0; t < 3; ++t) {
+            int pos = complete_blocks * 4 + t;
+            if (pos >= int(kL) || pos > q_abs) {
                 continue;
             }
             ulong k_base = ulong(kv_head) * ulong(keys_strides[1])
@@ -670,35 +691,14 @@ func qwen4SparseGQAScalarSource(gqa: Int) -> String {
                 values + v_base, ulong(values_strides[3]), v_reg);
             darkbloom_qwen4_qsa_accumulate(acc, m, l, q_reg, k_reg, v_reg, scale);
         }
-    }
 
-    for (int t = 0; t < 3; ++t) {
-        int pos = complete_blocks * 4 + t;
-        if (pos >= int(kL) || pos > q_abs) {
-            continue;
+        for (uint h = 0; h < \(gqa)u; ++h) {
+            ulong o_base = ((ulong(head0 + h) * ulong(qL)) + ulong(qi)) * ulong(256)
+                + ulong(d0);
+            float inv = l[h] > 0.0f ? 1.0f / l[h] : 0.0f;
+            darkbloom_qwen4_qsa_store8(output + o_base, acc[h], inv);
         }
-        ulong k_base = ulong(kv_head) * ulong(keys_strides[1])
-            + ulong(pos) * ulong(keys_strides[2])
-            + ulong(d0) * ulong(keys_strides[3]);
-        ulong v_base = ulong(kv_head) * ulong(values_strides[1])
-            + ulong(pos) * ulong(values_strides[2])
-            + ulong(d0) * ulong(values_strides[3]);
-        float k_reg[8];
-        float v_reg[8];
-        darkbloom_qwen4_qsa_load8(
-            keys + k_base, ulong(keys_strides[3]), k_reg);
-        darkbloom_qwen4_qsa_load8(
-            values + v_base, ulong(values_strides[3]), v_reg);
-        darkbloom_qwen4_qsa_accumulate(acc, m, l, q_reg, k_reg, v_reg, scale);
-    }
-
-    for (uint h = 0; h < \(gqa)u; ++h) {
-        ulong o_base = ((ulong(head0 + h) * ulong(qL)) + ulong(qi)) * ulong(256)
-            + ulong(d0);
-        float inv = l[h] > 0.0f ? 1.0f / l[h] : 0.0f;
-        darkbloom_qwen4_qsa_store8(output + o_base, acc[h], inv);
-    }
-"""
+    """
 }
 
 private func makeQwen4SparseGQAScalar(gqa: Int) -> MLXFast.MLXFastKernel {

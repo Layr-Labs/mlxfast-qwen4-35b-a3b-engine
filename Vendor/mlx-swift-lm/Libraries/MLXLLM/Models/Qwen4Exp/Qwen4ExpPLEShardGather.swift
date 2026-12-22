@@ -512,34 +512,34 @@ final class Qwen4ExpPLEShardGather {
                 "    \(keyword) (\(condition)) { w = w\(k); sc = s\(k); bi = b\(k); local = row - meta[\(k + 2)]; }"
         }.joined(separator: "\n")
         return """
-    const uint j = thread_position_in_grid.x;
-    const uint n = thread_position_in_grid.y;
-    const int64_t row = idx[int64_t(n) * meta[1] + meta[0]];
-    const bool valid = row >= meta[2] && row < meta[\(window + 2)];
-    const device uint32_t* w = w0;
-    const device T* sc = s0;
-    const device T* bi = b0;
-    int64_t local = 0;
-    if (valid) {
-\(select)
-    }
-    const uint32_t word = valid ? w[local * WORDS + int64_t(j)] : 0u;
-    const int e0 = int(j) * 8;
-    const int g = e0 / GS;
-    const T scale = valid ? sc[local * GROUPS + g] : T(0.0f);
-    const T bias = valid ? bi[local * GROUPS + g] : T(0.0f);
-    const T weight_scale = ws[0];
-    device T* dst = out + (size_t(n) * size_t(WORDS) + size_t(j)) * 8;
-    {
-        #pragma clang fp reassociate(off)
-        _Pragma("clang loop unroll(full)")
-        for (int i = 0; i < 8; ++i) {
-            const uint8_t d = uint8_t((word >> (4 * i)) & 0x0fu);
-            const T v = scale * d + bias;
-            dst[i] = v * weight_scale;
-        }
-    }
-"""
+                const uint j = thread_position_in_grid.x;
+                const uint n = thread_position_in_grid.y;
+                const int64_t row = idx[int64_t(n) * meta[1] + meta[0]];
+                const bool valid = row >= meta[2] && row < meta[\(window + 2)];
+                const device uint32_t* w = w0;
+                const device T* sc = s0;
+                const device T* bi = b0;
+                int64_t local = 0;
+                if (valid) {
+            \(select)
+                }
+                const uint32_t word = valid ? w[local * WORDS + int64_t(j)] : 0u;
+                const int e0 = int(j) * 8;
+                const int g = e0 / GS;
+                const T scale = valid ? sc[local * GROUPS + g] : T(0.0f);
+                const T bias = valid ? bi[local * GROUPS + g] : T(0.0f);
+                const T weight_scale = ws[0];
+                device T* dst = out + (size_t(n) * size_t(WORDS) + size_t(j)) * 8;
+                {
+                    #pragma clang fp reassociate(off)
+                    _Pragma("clang loop unroll(full)")
+                    for (int i = 0; i < 8; ++i) {
+                        const uint8_t d = uint8_t((word >> (4 * i)) & 0x0fu);
+                        const T v = scale * d + bias;
+                        dst[i] = v * weight_scale;
+                    }
+                }
+            """
     }
 
     // MARK: Binding
@@ -676,24 +676,24 @@ final class Qwen4ExpPLEShardGather {
                 "    \(keyword) (\(condition)) { w = w\(k); sc = s\(k); bi = b\(k); local = row - meta[\(k + 2)]; }"
         }.joined(separator: "\n")
         return """
-    const uint n = thread_position_in_grid.x;
-    const int64_t rows = threads_per_grid.x;
-    const int64_t row = idx[int64_t(n) * meta[1] + meta[0]];
-    const bool valid = row >= meta[2] && row < meta[\(window + 2)];
-    const device uint32_t* w = w0;
-    const device T* sc = s0;
-    const device T* bi = b0;
-    int64_t local = 0;
-    if (valid) {
-\(select)
-    }
-    for (int j = 0; j < WORDS; ++j) {
-        packed[int64_t(n) * WORDS + j] = valid ? w[local * WORDS + j] : 0u;
-    }
-    for (int g = 0; g < GROUPS; ++g) {
-        sb[int64_t(n) * GROUPS + g] = valid ? sc[local * GROUPS + g] : T(0.0f);
-        sb[(rows + n) * GROUPS + g] = valid ? bi[local * GROUPS + g] : T(0.0f);
-    }
-"""
+                const uint n = thread_position_in_grid.x;
+                const int64_t rows = threads_per_grid.x;
+                const int64_t row = idx[int64_t(n) * meta[1] + meta[0]];
+                const bool valid = row >= meta[2] && row < meta[\(window + 2)];
+                const device uint32_t* w = w0;
+                const device T* sc = s0;
+                const device T* bi = b0;
+                int64_t local = 0;
+                if (valid) {
+            \(select)
+                }
+                for (int j = 0; j < WORDS; ++j) {
+                    packed[int64_t(n) * WORDS + j] = valid ? w[local * WORDS + j] : 0u;
+                }
+                for (int g = 0; g < GROUPS; ++g) {
+                    sb[int64_t(n) * GROUPS + g] = valid ? sc[local * GROUPS + g] : T(0.0f);
+                    sb[(rows + n) * GROUPS + g] = valid ? bi[local * GROUPS + g] : T(0.0f);
+                }
+            """
     }
 }

@@ -72,60 +72,60 @@ enum Qwen4ExpRouteOnce {
         name: "qwen4_route_once_bf16",
         inputNames: ["logits"], outputNames: ["ids", "scores"],
         source: """
-const uint row = threadgroup_position_in_grid.x;
-const uint lane = thread_index_in_simdgroup;
-const device bfloat* in = logits + row * 256 + lane * 4;
-float lo[4], hi[4];
-float m0 = -metal::numeric_limits<float>::max();
-float m1 = -metal::numeric_limits<float>::max();
-for (int i = 0; i < 4; ++i) {
-  lo[i] = float(in[i]);
-  hi[i] = float(in[128 + i]);
-  m0 = m0 < lo[i] ? lo[i] : m0;
-  m1 = m1 < hi[i] ? hi[i] : m1;
-}
-m0 = simd_max(m0);
-m1 = simd_max(m1);
-const float m = simd_max(
-    lane == 0 ? m0 : (lane == 1 ? m1 : -metal::numeric_limits<float>::infinity()));
-float n0 = 0.0f, n1 = 0.0f;
-for (int i = 0; i < 4; ++i) {
-  lo[i] = metal::fast::exp(lo[i] - m);
-  n0 += lo[i];
-  hi[i] = metal::fast::exp(hi[i] - m);
-  n1 += hi[i];
-}
-n0 = simd_sum(n0);
-n1 = simd_sum(n1);
-const float inv = 1 / simd_sum(lane == 0 ? n0 : (lane == 1 ? n1 : 0.0f));
-uint keys[8];
-for (uint i = 0; i < 4; ++i) {
-  const uint id = lane * 4 + i;
-  keys[i] = (as_type<uint>(float(bfloat(lo[i] * inv))) | id) + 1u;
-  keys[i + 4] = (as_type<uint>(float(bfloat(hi[i] * inv))) | (id + 128u)) + 1u;
-}
-// Larger id wins a rounded tie. Zero marks removed keys. Lane
-// k keeps slot k's key, so all eight final divisions run together.
-float p[8];
-uint mine = 0u;
-#pragma unroll
-for (int slot = 7; slot >= 0; --slot) {
-  uint best = 0u;
-  for (int j = 0; j < 8; ++j) best = keys[j] > best ? keys[j] : best;
-  const uint winner = simd_max(best);
-  const uint w = winner - 1u;
-  p[slot] = as_type<float>(w & 0xffff0000u);
-  if (lane == uint(slot)) mine = w;
-  for (int j = 0; j < 8; ++j) {
-    if (keys[j] == winner) keys[j] = 0u;
-  }
-}
-bfloat total = bfloat(0.0f);
-for (int k = 0; k < 8; ++k) total = bfloat(float(total) + p[k]);
-if (lane < 8) {
-  ids[row * 8 + lane] = mine & 0xffffu;
-  scores[row * 8 + lane] = bfloat(as_type<float>(mine & 0xffff0000u) / float(total));
-}
-""",
+            const uint row = threadgroup_position_in_grid.x;
+            const uint lane = thread_index_in_simdgroup;
+            const device bfloat* in = logits + row * 256 + lane * 4;
+            float lo[4], hi[4];
+            float m0 = -metal::numeric_limits<float>::max();
+            float m1 = -metal::numeric_limits<float>::max();
+            for (int i = 0; i < 4; ++i) {
+              lo[i] = float(in[i]);
+              hi[i] = float(in[128 + i]);
+              m0 = m0 < lo[i] ? lo[i] : m0;
+              m1 = m1 < hi[i] ? hi[i] : m1;
+            }
+            m0 = simd_max(m0);
+            m1 = simd_max(m1);
+            const float m = simd_max(
+                lane == 0 ? m0 : (lane == 1 ? m1 : -metal::numeric_limits<float>::infinity()));
+            float n0 = 0.0f, n1 = 0.0f;
+            for (int i = 0; i < 4; ++i) {
+              lo[i] = metal::fast::exp(lo[i] - m);
+              n0 += lo[i];
+              hi[i] = metal::fast::exp(hi[i] - m);
+              n1 += hi[i];
+            }
+            n0 = simd_sum(n0);
+            n1 = simd_sum(n1);
+            const float inv = 1 / simd_sum(lane == 0 ? n0 : (lane == 1 ? n1 : 0.0f));
+            uint keys[8];
+            for (uint i = 0; i < 4; ++i) {
+              const uint id = lane * 4 + i;
+              keys[i] = (as_type<uint>(float(bfloat(lo[i] * inv))) | id) + 1u;
+              keys[i + 4] = (as_type<uint>(float(bfloat(hi[i] * inv))) | (id + 128u)) + 1u;
+            }
+            // Larger id wins a rounded tie. Zero marks removed keys. Lane
+            // k keeps slot k's key, so all eight final divisions run together.
+            float p[8];
+            uint mine = 0u;
+            #pragma unroll
+            for (int slot = 7; slot >= 0; --slot) {
+              uint best = 0u;
+              for (int j = 0; j < 8; ++j) best = keys[j] > best ? keys[j] : best;
+              const uint winner = simd_max(best);
+              const uint w = winner - 1u;
+              p[slot] = as_type<float>(w & 0xffff0000u);
+              if (lane == uint(slot)) mine = w;
+              for (int j = 0; j < 8; ++j) {
+                if (keys[j] == winner) keys[j] = 0u;
+              }
+            }
+            bfloat total = bfloat(0.0f);
+            for (int k = 0; k < 8; ++k) total = bfloat(float(total) + p[k]);
+            if (lane < 8) {
+              ids[row * 8 + lane] = mine & 0xffffu;
+              scores[row * 8 + lane] = bfloat(as_type<float>(mine & 0xffff0000u) / float(total));
+            }
+            """,
         ensureRowContiguous: true)
 }

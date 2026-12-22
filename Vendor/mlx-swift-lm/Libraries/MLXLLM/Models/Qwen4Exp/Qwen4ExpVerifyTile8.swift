@@ -672,8 +672,8 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
         use: "v8", name: "qwen4_verify_q8_gdn_vec_r2", source: gdnW23VecSource, rows: "2",
         store: #"if \(lane == 0\) y\[t \* N_SIZE \+ row \+ r\] = T\(value\);"#,
         laneStore: """
-if (lane < uint(NV)) y[(lane / 2u) * N_SIZE + row + lane % 2u] = T(value);
-""")
+            if (lane < uint(NV)) y[(lane / 2u) * N_SIZE + row + lane % 2u] = T(value);
+            """)
 
     // VerifyFold8-style vectorized R=2 kernel for K % 2048 == 0 (GDN in_proj
     // K=2048/N=12352 and GDN+QSA out_proj K=4096/N=2048, TC=2|3):
@@ -681,76 +681,76 @@ if (lane < uint(NV)) y[(lane / 2u) * N_SIZE + row + lane % 2u] = T(value);
     // weight loads, half4(uchar4) expansion, packed_ushort4 activation loads,
     // qwen4_lane_sum closing reduction (42-59 GPR, 0 B spill, 0 B TGP on g17s).
     private static let gdnW23VecSource = """
-static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2,
-              "packed loads need only scalar alignment");
-static_assert(K_SIZE % 2048 == 0 && N_SIZE % 4 == 0, "whole strip tiles");
-const uint lane = thread_index_in_simdgroup;
-const uint row = threadgroup_position_in_grid.z * 4u + simdgroup_index_in_threadgroup * 2u;
-float result[TC][2] = {};
-#pragma clang loop unroll(disable)
-for (uint strip = 0u; strip < uint(K_SIZE); strip += 2048u) {
-  uint factors[2];
-  _Pragma("clang loop unroll(full)")
-  for (int r = 0; r < 2; ++r) {
-    const uint gi = (row + uint(r)) * (uint(K_SIZE) / 64u) + (strip >> 6u) + lane;
-    factors[r] = as_type<uint>(ushort2(
-        as_type<ushort>(scales[gi]), as_type<ushort>(biases[gi])));
-  }
-  #pragma clang loop unroll(disable)
-  for (uint step = 0u; step < 8u; ++step) {
-    const uint col = strip + step * 256u + lane * 8u;
-    const ushort owner = ushort(step * 4u + (lane >> 3u));
-    uint2 pw[2];
-    _Pragma("clang loop unroll(full)")
-    for (int r = 0; r < 2; ++r) {
-      pw[r] = uint2(*(const device packed_uint2*)(
-          w + (row + uint(r)) * (uint(K_SIZE) / 4u) + (col >> 2u)));
-    }
-    half4 bytes[2][2];
-    float s[2], b[2];
-    _Pragma("clang loop unroll(full)")
-    for (int r = 0; r < 2; ++r) {
-      const half4 ev = as_type<half4>((pw[r] & 0x00ff00ffu) | 0x64006400u) - half(1024);
-      const half4 od = as_type<half4>(((pw[r] >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
-      bytes[r][0] = half4(ev.x, od.x, ev.y, od.y);
-      bytes[r][1] = half4(ev.z, od.z, ev.w, od.w);
-      const ushort2 sb = as_type<ushort2>(simd_shuffle(factors[r], owner));
-      s[r] = float(as_type<T>(sb.x));
-      b[r] = float(as_type<T>(sb.y));
-    }
-    _Pragma("clang loop unroll(full)")
-    for (int t = 0; t < TC; ++t) {
-      const device packed_ushort4* a =
-          (const device packed_ushort4*)(x + uint(t) * uint(K_SIZE) + col);
-      float sum = 0.0f;
-      float dots[2] = {};
-      _Pragma("clang loop unroll(full)")
-      for (int h = 0; h < 2; ++h) {
-        const float4 v = float4(as_type<vec<T, 4>>(ushort4(a[h])));
-        _Pragma("clang loop unroll(full)")
-        for (int j = 0; j < 4; ++j) {
-          sum += v[j];
+        static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2,
+                      "packed loads need only scalar alignment");
+        static_assert(K_SIZE % 2048 == 0 && N_SIZE % 4 == 0, "whole strip tiles");
+        const uint lane = thread_index_in_simdgroup;
+        const uint row = threadgroup_position_in_grid.z * 4u + simdgroup_index_in_threadgroup * 2u;
+        float result[TC][2] = {};
+        #pragma clang loop unroll(disable)
+        for (uint strip = 0u; strip < uint(K_SIZE); strip += 2048u) {
+          uint factors[2];
           _Pragma("clang loop unroll(full)")
-          for (int r = 0; r < 2; ++r) dots[r] += v[j] * float(bytes[r][h][j]);
+          for (int r = 0; r < 2; ++r) {
+            const uint gi = (row + uint(r)) * (uint(K_SIZE) / 64u) + (strip >> 6u) + lane;
+            factors[r] = as_type<uint>(ushort2(
+                as_type<ushort>(scales[gi]), as_type<ushort>(biases[gi])));
+          }
+          #pragma clang loop unroll(disable)
+          for (uint step = 0u; step < 8u; ++step) {
+            const uint col = strip + step * 256u + lane * 8u;
+            const ushort owner = ushort(step * 4u + (lane >> 3u));
+            uint2 pw[2];
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < 2; ++r) {
+              pw[r] = uint2(*(const device packed_uint2*)(
+                  w + (row + uint(r)) * (uint(K_SIZE) / 4u) + (col >> 2u)));
+            }
+            half4 bytes[2][2];
+            float s[2], b[2];
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < 2; ++r) {
+              const half4 ev = as_type<half4>((pw[r] & 0x00ff00ffu) | 0x64006400u) - half(1024);
+              const half4 od = as_type<half4>(((pw[r] >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+              bytes[r][0] = half4(ev.x, od.x, ev.y, od.y);
+              bytes[r][1] = half4(ev.z, od.z, ev.w, od.w);
+              const ushort2 sb = as_type<ushort2>(simd_shuffle(factors[r], owner));
+              s[r] = float(as_type<T>(sb.x));
+              b[r] = float(as_type<T>(sb.y));
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int t = 0; t < TC; ++t) {
+              const device packed_ushort4* a =
+                  (const device packed_ushort4*)(x + uint(t) * uint(K_SIZE) + col);
+              float sum = 0.0f;
+              float dots[2] = {};
+              _Pragma("clang loop unroll(full)")
+              for (int h = 0; h < 2; ++h) {
+                const float4 v = float4(as_type<vec<T, 4>>(ushort4(a[h])));
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < 4; ++j) {
+                  sum += v[j];
+                  _Pragma("clang loop unroll(full)")
+                  for (int r = 0; r < 2; ++r) dots[r] += v[j] * float(bytes[r][h][j]);
+                }
+              }
+              _Pragma("clang loop unroll(full)")
+              for (int r = 0; r < 2; ++r) {
+                const float term = s[r] * dots[r] + sum * b[r];
+                result[t][r] += term;
+              }
+            }
+          }
         }
-      }
-      _Pragma("clang loop unroll(full)")
-      for (int r = 0; r < 2; ++r) {
-        const float term = s[r] * dots[r] + sum * b[r];
-        result[t][r] += term;
-      }
-    }
-  }
-}
-_Pragma("clang loop unroll(full)")
-for (int t = 0; t < TC; ++t) {
-  _Pragma("clang loop unroll(full)")
-  for (int r = 0; r < 2; ++r) {
-    const float value = simd_sum(result[t][r]);
-    if (lane == 0) y[t * N_SIZE + row + r] = T(value);
-  }
-}
-"""
+        _Pragma("clang loop unroll(full)")
+        for (int t = 0; t < TC; ++t) {
+          _Pragma("clang loop unroll(full)")
+          for (int r = 0; r < 2; ++r) {
+            const float value = simd_sum(result[t][r]);
+            if (lane == 0) y[t * N_SIZE + row + r] = T(value);
+          }
+        }
+        """
 
     private static func makeShuffle(k: Int, n: Int, rows: Int) -> Window? {
         try? withError { probe in
@@ -774,88 +774,88 @@ for (int t = 0; t < TC; ++t) {
         use: "v8s", name: "qwen4_verify_q8_shuffle", source: shuffleSource, rows: "ROWS",
         store: #"if \(lane == 0 && base \+ r >= start\) y\[t \* N_SIZE \+ base \+ r\] = T\(value\);"#,
         laneStore: """
-if (lane < uint(NV)) {
-    const uint t = lane / uint(ROWS);
-    const uint r = lane % uint(ROWS);
-    if (base + r >= start) y[t * N_SIZE + base + r] = T(value);
-  }
-""")
+            if (lane < uint(NV)) {
+                const uint t = lane / uint(ROWS);
+                const uint r = lane % uint(ROWS);
+                if (base + r >= start) y[t * N_SIZE + base + r] = T(value);
+              }
+            """)
 
     // A 2048-column strip has 32 groups. Each lane loads one exact BF16
     // pair per row. In each step, eight lanes need the same 32-bit word.
     // Slide the last strip of rows back into bounds and mask duplicate stores.
     private static let shuffleSource = """
-static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2,
-              "packed loads need only scalar alignment");
-static_assert(K_SIZE % 2048 == 0 && N_SIZE >= ROWS, "whole factor strips");
-const uint lane = thread_index_in_simdgroup;
-const uint start = (threadgroup_position_in_grid.z * 2 + simdgroup_index_in_threadgroup) * ROWS;
-const uint base = min(start, uint(N_SIZE - ROWS));
-float result[TC][ROWS] = {};
-for (uint strip = 0; strip < K_SIZE; strip += 2048) {
-  uint factors[ROWS];
-  _Pragma("clang loop unroll(full)")
-  for (int r = 0; r < ROWS; ++r) {
-    const uint gi = (base + r) * (K_SIZE / 64) + strip / 64 + lane;
-    factors[r] = as_type<uint>(ushort2(as_type<ushort>(scales[gi]), as_type<ushort>(biases[gi])));
-  }
-  for (uint step = 0; step < 8; ++step) {
-    const uint col = strip + step * 256 + lane * 8;
-    const ushort owner = ushort(step * 4 + lane / 8);
-    half4 bytes[ROWS][2];
-    float s[ROWS], b[ROWS];
-    _Pragma("clang loop unroll(full)")
-    for (int r = 0; r < ROWS; ++r) {
-      const uint wi = (base + r) * (K_SIZE / 4) + col / 4;
-      const uint2 p = uint2(*(const device packed_uint2*)(w + wi));
-      const half4 ev = as_type<half4>((p & 0x00ff00ffu) | 0x64006400u) - half(1024);
-      const half4 od = as_type<half4>(((p >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
-      bytes[r][0] = half4(ev.x, od.x, ev.y, od.y);
-      bytes[r][1] = half4(ev.z, od.z, ev.w, od.w);
-      const ushort2 sb = as_type<ushort2>(simd_shuffle(factors[r], owner));
-      s[r] = float(as_type<T>(sb.x));
-      b[r] = float(as_type<T>(sb.y));
-    }
-    _Pragma("clang loop unroll(full)")
-    for (int t = 0; t < TC; ++t) {
-      const device packed_ushort4* a = (const device packed_ushort4*)(x + t * K_SIZE + col);
-      float sum = 0.0f;
-      float dots[ROWS] = {};
-      _Pragma("clang loop unroll(full)")
-      for (int h = 0; h < 2; ++h) {
-        const float4 v = float4(as_type<vec<T, 4>>(ushort4(a[h])));
-        _Pragma("clang loop unroll(full)")
-        for (int j = 0; j < 4; ++j) {
-          sum += v[j];
+        static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2,
+                      "packed loads need only scalar alignment");
+        static_assert(K_SIZE % 2048 == 0 && N_SIZE >= ROWS, "whole factor strips");
+        const uint lane = thread_index_in_simdgroup;
+        const uint start = (threadgroup_position_in_grid.z * 2 + simdgroup_index_in_threadgroup) * ROWS;
+        const uint base = min(start, uint(N_SIZE - ROWS));
+        float result[TC][ROWS] = {};
+        for (uint strip = 0; strip < K_SIZE; strip += 2048) {
+          uint factors[ROWS];
           _Pragma("clang loop unroll(full)")
-          for (int r = 0; r < ROWS; ++r) dots[r] += v[j] * float(bytes[r][h][j]);
+          for (int r = 0; r < ROWS; ++r) {
+            const uint gi = (base + r) * (K_SIZE / 64) + strip / 64 + lane;
+            factors[r] = as_type<uint>(ushort2(as_type<ushort>(scales[gi]), as_type<ushort>(biases[gi])));
+          }
+          for (uint step = 0; step < 8; ++step) {
+            const uint col = strip + step * 256 + lane * 8;
+            const ushort owner = ushort(step * 4 + lane / 8);
+            half4 bytes[ROWS][2];
+            float s[ROWS], b[ROWS];
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < ROWS; ++r) {
+              const uint wi = (base + r) * (K_SIZE / 4) + col / 4;
+              const uint2 p = uint2(*(const device packed_uint2*)(w + wi));
+              const half4 ev = as_type<half4>((p & 0x00ff00ffu) | 0x64006400u) - half(1024);
+              const half4 od = as_type<half4>(((p >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+              bytes[r][0] = half4(ev.x, od.x, ev.y, od.y);
+              bytes[r][1] = half4(ev.z, od.z, ev.w, od.w);
+              const ushort2 sb = as_type<ushort2>(simd_shuffle(factors[r], owner));
+              s[r] = float(as_type<T>(sb.x));
+              b[r] = float(as_type<T>(sb.y));
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int t = 0; t < TC; ++t) {
+              const device packed_ushort4* a = (const device packed_ushort4*)(x + t * K_SIZE + col);
+              float sum = 0.0f;
+              float dots[ROWS] = {};
+              _Pragma("clang loop unroll(full)")
+              for (int h = 0; h < 2; ++h) {
+                const float4 v = float4(as_type<vec<T, 4>>(ushort4(a[h])));
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < 4; ++j) {
+                  sum += v[j];
+                  _Pragma("clang loop unroll(full)")
+                  for (int r = 0; r < ROWS; ++r) dots[r] += v[j] * float(bytes[r][h][j]);
+                }
+              }
+              _Pragma("clang loop unroll(full)")
+              for (int r = 0; r < ROWS; ++r) {
+                const float term = s[r] * dots[r] + sum * b[r];
+                result[t][r] += term;
+              }
+            }
+          }
         }
-      }
-      _Pragma("clang loop unroll(full)")
-      for (int r = 0; r < ROWS; ++r) {
-        const float term = s[r] * dots[r] + sum * b[r];
-        result[t][r] += term;
-      }
-    }
-  }
-}
-_Pragma("clang loop unroll(full)")
-for (int t = 0; t < TC; ++t) {
-  _Pragma("clang loop unroll(full)")
-  for (int r = 0; r < ROWS; ++r) {
-    const float value = simd_sum(result[t][r]);
-    if (lane == 0 && base + r >= start) y[t * N_SIZE + base + r] = T(value);
-  }
-}
-"""
+        _Pragma("clang loop unroll(full)")
+        for (int t = 0; t < TC; ++t) {
+          _Pragma("clang loop unroll(full)")
+          for (int r = 0; r < ROWS; ++r) {
+            const float value = simd_sum(result[t][r]);
+            if (lane == 0 && base + r >= start) y[t * N_SIZE + base + r] = T(value);
+          }
+        }
+        """
 
     private static let kernel = laneSummed(
         use: "v8", name: "qwen4_verify_q8_packed_load",
         source: readsFirstEnabled ? readsFirstSource : source, rows: "2",
         store: #"if \(lane == 0\) y\[t \* N_SIZE \+ row \+ r\] = T\(value\);"#,
         laneStore: """
-if (lane < uint(NV)) y[(lane / 2u) * N_SIZE + row + lane % 2u] = T(value);
-""")
+            if (lane < uint(NV)) y[(lane / 2u) * N_SIZE + row + lane % 2u] = T(value);
+            """)
 
     /// `DARKBLOOM_QWEN4_MTP_PAIR_ROWS=0` keeps two output rows per SIMD group
     /// in the shared eight-row projections.
@@ -943,99 +943,99 @@ if (lane < uint(NV)) y[(lane / 2u) * N_SIZE + row + lane % 2u] = T(value);
         MLXFast.metalKernel(
             name: name, inputNames: inputs + ["w", "scales", "biases"], outputNames: ["y"],
             source: """
-static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2,
-              "packed loads need only scalar alignment");
-static_assert(K_SIZE % 256 == 0 && N_SIZE % 4 == 0 && TC == 8, "whole tiles only");
-const uint lane = thread_index_in_simdgroup;
-const uint row = threadgroup_position_in_grid.z * 4;
-float result[TC][4] = {};
-for (uint k = 0; k < K_SIZE; k += 256) {
-  const uint col = k + lane * 8;
-  half4 lo[4], hi[4];
-  float s[4], b[4];
-  _Pragma("clang loop unroll(full)")
-  for (int r = 0; r < 4; ++r) {
-    const uint wi = (row + r) * (K_SIZE / 4) + col / 4;
-    const uint gi = (row + r) * (K_SIZE / 64) + col / 64;
-    const uint2 p = uint2(*(const device packed_uint2*)(w + wi));
-    const half4 ev = as_type<half4>((p & 0x00ff00ffu) | 0x64006400u) - half(1024);
-    const half4 od = as_type<half4>(((p >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
-    lo[r] = half4(ev.x, od.x, ev.y, od.y);
-    hi[r] = half4(ev.z, od.z, ev.w, od.w);
-    s[r] = float(scales[gi]);
-    b[r] = float(biases[gi]);
-  }
-  _Pragma("clang loop unroll(full)")
-  for (int t = 0; t < TC; ++t) {
-    const device packed_ushort4* a = (const device packed_ushort4*)(\(token) + col);
-    const float4 u = float4(as_type<vec<T, 4>>(ushort4(a[0])));
-    const float4 v = float4(as_type<vec<T, 4>>(ushort4(a[1])));
-    float sum = 0.0f;
-    for (int j = 0; j < 4; ++j) sum += u[j];
-    for (int j = 0; j < 4; ++j) sum += v[j];
-    _Pragma("clang loop unroll(full)")
-    for (int r = 0; r < 4; ++r) {
-      float dot8 = 0.0f;
-      for (int j = 0; j < 4; ++j) dot8 += u[j] * float(lo[r][j]);
-      for (int j = 0; j < 4; ++j) dot8 += v[j] * float(hi[r][j]);
-      const float term = s[r] * dot8 + sum * b[r];
-      result[t][r] += term;
-    }
-  }
-}
-// Two rounds of sixteen closing sums (`Qwen4ExpLaneSums`).
-_Pragma("clang loop unroll(full)")
-for (int h = 0; h < 2; ++h) {
-  float flat[16];
-  _Pragma("clang loop unroll(full)")
-  for (int i = 0; i < 16; ++i) flat[i] = result[h * 4 + i / 4][i % 4];
-  const float value = qwen4_lane_sum<16>(flat, lane);
-  if (lane < 16u) y[(uint(h) * 4u + lane / 4u) * N_SIZE + row + lane % 4u] = T(value);
-}
-""",
+                static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2,
+                              "packed loads need only scalar alignment");
+                static_assert(K_SIZE % 256 == 0 && N_SIZE % 4 == 0 && TC == 8, "whole tiles only");
+                const uint lane = thread_index_in_simdgroup;
+                const uint row = threadgroup_position_in_grid.z * 4;
+                float result[TC][4] = {};
+                for (uint k = 0; k < K_SIZE; k += 256) {
+                  const uint col = k + lane * 8;
+                  half4 lo[4], hi[4];
+                  float s[4], b[4];
+                  _Pragma("clang loop unroll(full)")
+                  for (int r = 0; r < 4; ++r) {
+                    const uint wi = (row + r) * (K_SIZE / 4) + col / 4;
+                    const uint gi = (row + r) * (K_SIZE / 64) + col / 64;
+                    const uint2 p = uint2(*(const device packed_uint2*)(w + wi));
+                    const half4 ev = as_type<half4>((p & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                    const half4 od = as_type<half4>(((p >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                    lo[r] = half4(ev.x, od.x, ev.y, od.y);
+                    hi[r] = half4(ev.z, od.z, ev.w, od.w);
+                    s[r] = float(scales[gi]);
+                    b[r] = float(biases[gi]);
+                  }
+                  _Pragma("clang loop unroll(full)")
+                  for (int t = 0; t < TC; ++t) {
+                    const device packed_ushort4* a = (const device packed_ushort4*)(\(token) + col);
+                    const float4 u = float4(as_type<vec<T, 4>>(ushort4(a[0])));
+                    const float4 v = float4(as_type<vec<T, 4>>(ushort4(a[1])));
+                    float sum = 0.0f;
+                    for (int j = 0; j < 4; ++j) sum += u[j];
+                    for (int j = 0; j < 4; ++j) sum += v[j];
+                    _Pragma("clang loop unroll(full)")
+                    for (int r = 0; r < 4; ++r) {
+                      float dot8 = 0.0f;
+                      for (int j = 0; j < 4; ++j) dot8 += u[j] * float(lo[r][j]);
+                      for (int j = 0; j < 4; ++j) dot8 += v[j] * float(hi[r][j]);
+                      const float term = s[r] * dot8 + sum * b[r];
+                      result[t][r] += term;
+                    }
+                  }
+                }
+                // Two rounds of sixteen closing sums (`Qwen4ExpLaneSums`).
+                _Pragma("clang loop unroll(full)")
+                for (int h = 0; h < 2; ++h) {
+                  float flat[16];
+                  _Pragma("clang loop unroll(full)")
+                  for (int i = 0; i < 16; ++i) flat[i] = result[h * 4 + i / 4][i % 4];
+                  const float value = qwen4_lane_sum<16>(flat, lane);
+                  if (lane < 16u) y[(uint(h) * 4u + lane / 4u) * N_SIZE + row + lane % 4u] = T(value);
+                }
+                """,
             header: Qwen4ExpLaneSums.header, ensureRowContiguous: true)
     }
 
     private static let readsFirstSource = source.replacingOccurrences(
         of: """
-          half4 lo[2], hi[2];
-          float s[2], b[2];
-          _Pragma("clang loop unroll(full)")
-          for (int r = 0; r < 2; ++r) {
-            const uint wi = (row + r) * (K_SIZE / 4) + col / 4;
-            const uint gi = (row + r) * (K_SIZE / 64) + col / 64;
-            const uint2 p = uint2(*(const device packed_uint2*)(w + wi));
-            const half4 ev = as_type<half4>((p & 0x00ff00ffu) | 0x64006400u) - half(1024);
-            const half4 od = as_type<half4>(((p >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
-            lo[r] = half4(ev.x, od.x, ev.y, od.y);
-            hi[r] = half4(ev.z, od.z, ev.w, od.w);
-            s[r] = float(scales[gi]);
-            b[r] = float(biases[gi]);
-          }
-""",
+                  half4 lo[2], hi[2];
+                  float s[2], b[2];
+                  _Pragma("clang loop unroll(full)")
+                  for (int r = 0; r < 2; ++r) {
+                    const uint wi = (row + r) * (K_SIZE / 4) + col / 4;
+                    const uint gi = (row + r) * (K_SIZE / 64) + col / 64;
+                    const uint2 p = uint2(*(const device packed_uint2*)(w + wi));
+                    const half4 ev = as_type<half4>((p & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                    const half4 od = as_type<half4>(((p >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                    lo[r] = half4(ev.x, od.x, ev.y, od.y);
+                    hi[r] = half4(ev.z, od.z, ev.w, od.w);
+                    s[r] = float(scales[gi]);
+                    b[r] = float(biases[gi]);
+                  }
+        """,
         with: """
-          uint2 pw[2];
-          T sc_raw[2], bs_raw[2];
-          _Pragma("clang loop unroll(full)")
-          for (int r = 0; r < 2; ++r) {
-            const uint wi = (row + r) * (K_SIZE / 4) + col / 4;
-            const uint gi = (row + r) * (K_SIZE / 64) + col / 64;
-            pw[r] = uint2(*(const device packed_uint2*)(w + wi));
-            sc_raw[r] = scales[gi];
-            bs_raw[r] = biases[gi];
-          }
-          half4 lo[2], hi[2];
-          float s[2], b[2];
-          _Pragma("clang loop unroll(full)")
-          for (int r = 0; r < 2; ++r) {
-            const half4 ev = as_type<half4>((pw[r] & 0x00ff00ffu) | 0x64006400u) - half(1024);
-            const half4 od = as_type<half4>(((pw[r] >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
-            lo[r] = half4(ev.x, od.x, ev.y, od.y);
-            hi[r] = half4(ev.z, od.z, ev.w, od.w);
-            s[r] = float(sc_raw[r]);
-            b[r] = float(bs_raw[r]);
-          }
-""")
+                  uint2 pw[2];
+                  T sc_raw[2], bs_raw[2];
+                  _Pragma("clang loop unroll(full)")
+                  for (int r = 0; r < 2; ++r) {
+                    const uint wi = (row + r) * (K_SIZE / 4) + col / 4;
+                    const uint gi = (row + r) * (K_SIZE / 64) + col / 64;
+                    pw[r] = uint2(*(const device packed_uint2*)(w + wi));
+                    sc_raw[r] = scales[gi];
+                    bs_raw[r] = biases[gi];
+                  }
+                  half4 lo[2], hi[2];
+                  float s[2], b[2];
+                  _Pragma("clang loop unroll(full)")
+                  for (int r = 0; r < 2; ++r) {
+                    const half4 ev = as_type<half4>((pw[r] & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                    const half4 od = as_type<half4>(((pw[r] >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                    lo[r] = half4(ev.x, od.x, ev.y, od.y);
+                    hi[r] = half4(ev.z, od.z, ev.w, od.w);
+                    s[r] = float(sc_raw[r]);
+                    b[r] = float(bs_raw[r]);
+                  }
+        """)
 
     /// `DARKBLOOM_QWEN4_MTP_PAIR_SUMS=0` keeps the running sum of each lane's
     /// eight activations in every SIMD group of the eight-row launches.
@@ -1081,17 +1081,17 @@ for (int h = 0; h < 2; ++h) {
 
     private static func laneSumsSource(token: String) -> String {
         """
-const uint i = thread_position_in_grid.x;
-if (i >= uint(TC) * (K_SIZE / 8)) return;
-const uint t = i / (K_SIZE / 8), c = i % (K_SIZE / 8);
-const device packed_ushort4* a = (const device packed_ushort4*)(\(token) + c * 8);
-const float4 u = float4(as_type<vec<T, 4>>(ushort4(a[0])));
-const float4 v = float4(as_type<vec<T, 4>>(ushort4(a[1])));
-float sum = 0.0f;
-for (int j = 0; j < 4; ++j) sum += u[j];
-for (int j = 0; j < 4; ++j) sum += v[j];
-sums[i] = sum;
-"""
+        const uint i = thread_position_in_grid.x;
+        if (i >= uint(TC) * (K_SIZE / 8)) return;
+        const uint t = i / (K_SIZE / 8), c = i % (K_SIZE / 8);
+        const device packed_ushort4* a = (const device packed_ushort4*)(\(token) + c * 8);
+        const float4 u = float4(as_type<vec<T, 4>>(ushort4(a[0])));
+        const float4 v = float4(as_type<vec<T, 4>>(ushort4(a[1])));
+        float sum = 0.0f;
+        for (int j = 0; j < 4; ++j) sum += u[j];
+        for (int j = 0; j < 4; ++j) sum += v[j];
+        sums[i] = sum;
+        """
     }
 
     private static let laneSumsKernel = MLXFast.metalKernel(
@@ -1129,8 +1129,8 @@ sums[i] = sum;
             use: "v8", name: name, source: text, rows: "2",
             store: #"if \(lane == 0\) y\[t \* N_SIZE \+ row \+ r\] = T\(value\);"#,
             laneStore: """
-if (lane < uint(NV)) y[(lane / 2u) * N_SIZE + row + lane % 2u] = T(value);
-""",
+                if (lane < uint(NV)) y[(lane / 2u) * N_SIZE + row + lane % 2u] = T(value);
+                """,
             inputs: inputs)
     }
 
@@ -1158,88 +1158,88 @@ if (lane < uint(NV)) y[(lane / 2u) * N_SIZE + row + lane % 2u] = T(value);
             name: name, inputNames: inputs + ["sums", "w", "scales", "biases"],
             outputNames: ["y"],
             source: """
-static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2,
-              "packed loads need only scalar alignment");
-constexpr int R = \(rows);
-static_assert(K_SIZE % 256 == 0 && TC == 8 && N_SIZE >= R, "whole strips, eight tokens");
-static_assert(R == 3 || (R == 4 && N_SIZE % 8 == 0), "three rows or full tiles");
-const uint lane = thread_index_in_simdgroup;
-const uint start =
-    (threadgroup_position_in_grid.z * 2 + simdgroup_index_in_threadgroup) * R;
-if (start >= uint(N_SIZE)) return;
-const uint base = min(start, uint(N_SIZE - R));
-float result[TC][R] = {};
-for (uint k = 0; k < K_SIZE; k += 256) {
-  const uint col = k + lane * 8;
-  uint2 pw[R];
-  T sc_raw[R], bs_raw[R];
-  _Pragma("clang loop unroll(full)")
-  for (int r = 0; r < R; ++r) {
-    const uint wi = (base + r) * (K_SIZE / 4) + col / 4;
-    const uint gi = (base + r) * (K_SIZE / 64) + col / 64;
-    pw[r] = uint2(*(const device packed_uint2*)(w + wi));
-    sc_raw[r] = scales[gi];
-    bs_raw[r] = biases[gi];
-  }
-  half4 lo[R], hi[R];
-  float s[R], b[R];
-  _Pragma("clang loop unroll(full)")
-  for (int r = 0; r < R; ++r) {
-    const half4 ev = as_type<half4>((pw[r] & 0x00ff00ffu) | 0x64006400u) - half(1024);
-    const half4 od = as_type<half4>(((pw[r] >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
-    lo[r] = half4(ev.x, od.x, ev.y, od.y);
-    hi[r] = half4(ev.z, od.z, ev.w, od.w);
-    s[r] = float(sc_raw[r]);
-    b[r] = float(bs_raw[r]);
-  }
-  _Pragma("clang loop unroll(full)")
-  for (int t = 0; t < TC; ++t) {
-    const device packed_ushort4* a =
-        (const device packed_ushort4*)(\(token) + col);
-    const float4 u = float4(as_type<vec<T, 4>>(ushort4(a[0])));
-    const float4 v = float4(as_type<vec<T, 4>>(ushort4(a[1])));
-    const float sum = sums[t * (K_SIZE / 8) + col / 8];
-    _Pragma("clang loop unroll(full)")
-    for (int r = 0; r < R; ++r) {
-      float dot8 = 0.0f;
-      for (int j = 0; j < 4; ++j) dot8 += u[j] * float(lo[r][j]);
-      for (int j = 0; j < 4; ++j) dot8 += v[j] * float(hi[r][j]);
-      const float term = s[r] * dot8 + sum * b[r];
-      result[t][r] += term;
-    }
-  }
-}
-if constexpr (R == 4) {
-  float flat[32];
-  _Pragma("clang loop unroll(full)")
-  for (int i = 0; i < 32; ++i) flat[i] = result[i / 4][i % 4];
-  const float value = qwen4_lane_sum<32>(flat, lane);
-  y[(lane / 4u) * uint(N_SIZE) + base + lane % 4u] = T(value);
-} else {
-  // Twenty-four closing sums in two rounds (`Qwen4ExpLaneSums`): lane i
-  // of the first round keeps value i, lane i of the second value 16 + i.
-  {
-    float flat[16];
-    _Pragma("clang loop unroll(full)")
-    for (int i = 0; i < 16; ++i) flat[i] = result[i / 3][i % 3];
-    const float value = qwen4_lane_sum<16>(flat, lane);
-    if (lane < 16u) {
-      const uint t = lane / 3u, r = lane % 3u;
-      if (base + r >= start) y[t * uint(N_SIZE) + base + r] = T(value);
-    }
-  }
-  {
-    float rest[8];
-    _Pragma("clang loop unroll(full)")
-    for (int i = 0; i < 8; ++i) rest[i] = result[(16 + i) / 3][(16 + i) % 3];
-    const float value = qwen4_lane_sum<8>(rest, lane);
-    if (lane < 8u) {
-      const uint t = (16u + lane) / 3u, r = (16u + lane) % 3u;
-      if (base + r >= start) y[t * uint(N_SIZE) + base + r] = T(value);
-    }
-  }
-}
-""",
+                static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2,
+                              "packed loads need only scalar alignment");
+                constexpr int R = \(rows);
+                static_assert(K_SIZE % 256 == 0 && TC == 8 && N_SIZE >= R, "whole strips, eight tokens");
+                static_assert(R == 3 || (R == 4 && N_SIZE % 8 == 0), "three rows or full tiles");
+                const uint lane = thread_index_in_simdgroup;
+                const uint start =
+                    (threadgroup_position_in_grid.z * 2 + simdgroup_index_in_threadgroup) * R;
+                if (start >= uint(N_SIZE)) return;
+                const uint base = min(start, uint(N_SIZE - R));
+                float result[TC][R] = {};
+                for (uint k = 0; k < K_SIZE; k += 256) {
+                  const uint col = k + lane * 8;
+                  uint2 pw[R];
+                  T sc_raw[R], bs_raw[R];
+                  _Pragma("clang loop unroll(full)")
+                  for (int r = 0; r < R; ++r) {
+                    const uint wi = (base + r) * (K_SIZE / 4) + col / 4;
+                    const uint gi = (base + r) * (K_SIZE / 64) + col / 64;
+                    pw[r] = uint2(*(const device packed_uint2*)(w + wi));
+                    sc_raw[r] = scales[gi];
+                    bs_raw[r] = biases[gi];
+                  }
+                  half4 lo[R], hi[R];
+                  float s[R], b[R];
+                  _Pragma("clang loop unroll(full)")
+                  for (int r = 0; r < R; ++r) {
+                    const half4 ev = as_type<half4>((pw[r] & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                    const half4 od = as_type<half4>(((pw[r] >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                    lo[r] = half4(ev.x, od.x, ev.y, od.y);
+                    hi[r] = half4(ev.z, od.z, ev.w, od.w);
+                    s[r] = float(sc_raw[r]);
+                    b[r] = float(bs_raw[r]);
+                  }
+                  _Pragma("clang loop unroll(full)")
+                  for (int t = 0; t < TC; ++t) {
+                    const device packed_ushort4* a =
+                        (const device packed_ushort4*)(\(token) + col);
+                    const float4 u = float4(as_type<vec<T, 4>>(ushort4(a[0])));
+                    const float4 v = float4(as_type<vec<T, 4>>(ushort4(a[1])));
+                    const float sum = sums[t * (K_SIZE / 8) + col / 8];
+                    _Pragma("clang loop unroll(full)")
+                    for (int r = 0; r < R; ++r) {
+                      float dot8 = 0.0f;
+                      for (int j = 0; j < 4; ++j) dot8 += u[j] * float(lo[r][j]);
+                      for (int j = 0; j < 4; ++j) dot8 += v[j] * float(hi[r][j]);
+                      const float term = s[r] * dot8 + sum * b[r];
+                      result[t][r] += term;
+                    }
+                  }
+                }
+                if constexpr (R == 4) {
+                  float flat[32];
+                  _Pragma("clang loop unroll(full)")
+                  for (int i = 0; i < 32; ++i) flat[i] = result[i / 4][i % 4];
+                  const float value = qwen4_lane_sum<32>(flat, lane);
+                  y[(lane / 4u) * uint(N_SIZE) + base + lane % 4u] = T(value);
+                } else {
+                  // Twenty-four closing sums in two rounds (`Qwen4ExpLaneSums`): lane i
+                  // of the first round keeps value i, lane i of the second value 16 + i.
+                  {
+                    float flat[16];
+                    _Pragma("clang loop unroll(full)")
+                    for (int i = 0; i < 16; ++i) flat[i] = result[i / 3][i % 3];
+                    const float value = qwen4_lane_sum<16>(flat, lane);
+                    if (lane < 16u) {
+                      const uint t = lane / 3u, r = lane % 3u;
+                      if (base + r >= start) y[t * uint(N_SIZE) + base + r] = T(value);
+                    }
+                  }
+                  {
+                    float rest[8];
+                    _Pragma("clang loop unroll(full)")
+                    for (int i = 0; i < 8; ++i) rest[i] = result[(16 + i) / 3][(16 + i) % 3];
+                    const float value = qwen4_lane_sum<8>(rest, lane);
+                    if (lane < 8u) {
+                      const uint t = (16u + lane) / 3u, r = (16u + lane) % 3u;
+                      if (base + r >= start) y[t * uint(N_SIZE) + base + r] = T(value);
+                    }
+                  }
+                }
+                """,
             header: Qwen4ExpLaneSums.header, ensureRowContiguous: true)
     }
 
@@ -1393,8 +1393,8 @@ if constexpr (R == 4) {
             rows: "2",
             store: #"if \(lane == 0\) y\[t \* N_SIZE \+ row \+ r\] = T\(value\);"#,
             laneStore: """
-if (lane < uint(NV)) y[(lane / 2u) * N_SIZE + row + lane % 2u] = T(value);
-""",
+                if (lane < uint(NV)) y[(lane / 2u) * N_SIZE + row + lane % 2u] = T(value);
+                """,
             inputs: ["x", "x2"])
     }()
 
@@ -1417,17 +1417,17 @@ if (lane < uint(NV)) y[(lane / 2u) * N_SIZE + row + lane % 2u] = T(value);
             ? Qwen4ExpLaneSums.replacingMatches(
                 source, loop,
                 """
-{
-  constexpr int NV = TC * \(rows);
-  constexpr int NP = NV <= 2 ? 2 : (NV <= 4 ? 4 : (NV <= 8 ? 8 : 16));
-  static_assert(NV <= 16, "lane sums: at most 16 values");
-  float flat[NP];
-  _Pragma("clang loop unroll(full)")
-  for (int i = 0; i < NP; ++i) flat[i] = i < NV ? result[i / \(rows)][i % \(rows)] : 0.0f;
-  const float value = qwen4_lane_sum<NP>(flat, lane);
-  \(laneStore)
-}
-""", count: 1) : nil
+                {
+                  constexpr int NV = TC * \(rows);
+                  constexpr int NP = NV <= 2 ? 2 : (NV <= 4 ? 4 : (NV <= 8 ? 8 : 16));
+                  static_assert(NV <= 16, "lane sums: at most 16 values");
+                  float flat[NP];
+                  _Pragma("clang loop unroll(full)")
+                  for (int i = 0; i < NP; ++i) flat[i] = i < NV ? result[i / \(rows)][i % \(rows)] : 0.0f;
+                  const float value = qwen4_lane_sum<NP>(flat, lane);
+                  \(laneStore)
+                }
+                """, count: 1) : nil
         if Qwen4ExpLaneSums.on(use) { Qwen4ExpLaneSums.report(name, applied: summed != nil) }
         return MLXFast.metalKernel(
             name: name, inputNames: inputs + ["w", "scales", "biases"], outputNames: ["y"],
@@ -1439,55 +1439,55 @@ if (lane < uint(NV)) y[(lane / 2u) * N_SIZE + row + lane % 2u] = T(value);
     // Packed vectors allow views at any native element offset. An unsigned
     // byte fits exactly in half. All multiply-adds and reductions stay float.
     private static let source = """
-static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2,
-              "packed loads need only scalar alignment");
-static_assert(K_SIZE % 256 == 0 && N_SIZE % 4 == 0, "whole tiles only");
-const uint lane = thread_index_in_simdgroup;
-const uint row = threadgroup_position_in_grid.z * 4 + simdgroup_index_in_threadgroup * 2;
-float result[TC][2] = {};
-for (uint k = 0; k < K_SIZE; k += 256) {
-  const uint col = k + lane * 8;
-  half4 lo[2], hi[2];
-  float s[2], b[2];
-  _Pragma("clang loop unroll(full)")
-  for (int r = 0; r < 2; ++r) {
-    const uint wi = (row + r) * (K_SIZE / 4) + col / 4;
-    const uint gi = (row + r) * (K_SIZE / 64) + col / 64;
-    const uint2 p = uint2(*(const device packed_uint2*)(w + wi));
-    const half4 ev = as_type<half4>((p & 0x00ff00ffu) | 0x64006400u) - half(1024);
-    const half4 od = as_type<half4>(((p >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
-    lo[r] = half4(ev.x, od.x, ev.y, od.y);
-    hi[r] = half4(ev.z, od.z, ev.w, od.w);
-    s[r] = float(scales[gi]);
-    b[r] = float(biases[gi]);
-  }
-  _Pragma("clang loop unroll(full)")
-  for (int t = 0; t < TC; ++t) {
-    const device packed_ushort4* a = (const device packed_ushort4*)(x + t * K_SIZE + col);
-    const float4 u = float4(as_type<vec<T, 4>>(ushort4(a[0])));
-    const float4 v = float4(as_type<vec<T, 4>>(ushort4(a[1])));
-    float sum = 0.0f;
-    for (int j = 0; j < 4; ++j) sum += u[j];
-    for (int j = 0; j < 4; ++j) sum += v[j];
-    _Pragma("clang loop unroll(full)")
-    for (int r = 0; r < 2; ++r) {
-      float dot8 = 0.0f;
-      for (int j = 0; j < 4; ++j) dot8 += u[j] * float(lo[r][j]);
-      for (int j = 0; j < 4; ++j) dot8 += v[j] * float(hi[r][j]);
-      const float term = s[r] * dot8 + sum * b[r];
-      result[t][r] += term;
-    }
-  }
-}
-_Pragma("clang loop unroll(full)")
-for (int t = 0; t < TC; ++t) {
-  _Pragma("clang loop unroll(full)")
-  for (int r = 0; r < 2; ++r) {
-    const float value = simd_sum(result[t][r]);
-    if (lane == 0) y[t * N_SIZE + row + r] = T(value);
-  }
-}
-"""
+        static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2,
+                      "packed loads need only scalar alignment");
+        static_assert(K_SIZE % 256 == 0 && N_SIZE % 4 == 0, "whole tiles only");
+        const uint lane = thread_index_in_simdgroup;
+        const uint row = threadgroup_position_in_grid.z * 4 + simdgroup_index_in_threadgroup * 2;
+        float result[TC][2] = {};
+        for (uint k = 0; k < K_SIZE; k += 256) {
+          const uint col = k + lane * 8;
+          half4 lo[2], hi[2];
+          float s[2], b[2];
+          _Pragma("clang loop unroll(full)")
+          for (int r = 0; r < 2; ++r) {
+            const uint wi = (row + r) * (K_SIZE / 4) + col / 4;
+            const uint gi = (row + r) * (K_SIZE / 64) + col / 64;
+            const uint2 p = uint2(*(const device packed_uint2*)(w + wi));
+            const half4 ev = as_type<half4>((p & 0x00ff00ffu) | 0x64006400u) - half(1024);
+            const half4 od = as_type<half4>(((p >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+            lo[r] = half4(ev.x, od.x, ev.y, od.y);
+            hi[r] = half4(ev.z, od.z, ev.w, od.w);
+            s[r] = float(scales[gi]);
+            b[r] = float(biases[gi]);
+          }
+          _Pragma("clang loop unroll(full)")
+          for (int t = 0; t < TC; ++t) {
+            const device packed_ushort4* a = (const device packed_ushort4*)(x + t * K_SIZE + col);
+            const float4 u = float4(as_type<vec<T, 4>>(ushort4(a[0])));
+            const float4 v = float4(as_type<vec<T, 4>>(ushort4(a[1])));
+            float sum = 0.0f;
+            for (int j = 0; j < 4; ++j) sum += u[j];
+            for (int j = 0; j < 4; ++j) sum += v[j];
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < 2; ++r) {
+              float dot8 = 0.0f;
+              for (int j = 0; j < 4; ++j) dot8 += u[j] * float(lo[r][j]);
+              for (int j = 0; j < 4; ++j) dot8 += v[j] * float(hi[r][j]);
+              const float term = s[r] * dot8 + sum * b[r];
+              result[t][r] += term;
+            }
+          }
+        }
+        _Pragma("clang loop unroll(full)")
+        for (int t = 0; t < TC; ++t) {
+          _Pragma("clang loop unroll(full)")
+          for (int r = 0; r < 2; ++r) {
+            const float value = simd_sum(result[t][r]);
+            if (lane == 0) y[t * N_SIZE + row + r] = T(value);
+          }
+        }
+        """
 }
 
 // MARK: - Pair-1 only (r<=4) lossless Q8 scale/bias compression (inter uint32 & Qwen4ExpSB20Interleaved)

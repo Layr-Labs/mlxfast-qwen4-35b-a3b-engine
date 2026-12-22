@@ -172,73 +172,73 @@ public enum CBv2Qwen4CausalSoftmax {
         inputNames: ["inp"],
         outputNames: ["out"],
         source: """
-constexpr int N_READS = 4;
-constexpr int SIMD_SIZE = 32;
-const int axis_size = KL;
-const uint gid = threadgroup_position_in_grid.x;
-const int lid = int(thread_position_in_threadgroup.x);
-const uint simd_lane_id = thread_index_in_simdgroup;
-const uint simd_group_id = simdgroup_index_in_threadgroup;
-const int q_pos = int(gid % uint(QL)) + (KL - QL);
-const T masked = as_type<T>(ushort(0xFF7F));
+            constexpr int N_READS = 4;
+            constexpr int SIMD_SIZE = 32;
+            const int axis_size = KL;
+            const uint gid = threadgroup_position_in_grid.x;
+            const int lid = int(thread_position_in_threadgroup.x);
+            const uint simd_lane_id = thread_index_in_simdgroup;
+            const uint simd_group_id = simdgroup_index_in_threadgroup;
+            const int q_pos = int(gid % uint(QL)) + (KL - QL);
+            const T masked = as_type<T>(ushort(0xFF7F));
 
-threadgroup float local_max[SIMD_SIZE];
-threadgroup float local_normalizer[SIMD_SIZE];
+            threadgroup float local_max[SIMD_SIZE];
+            threadgroup float local_normalizer[SIMD_SIZE];
 
-float ld[N_READS];
+            float ld[N_READS];
 
-const device T* in = inp + gid * size_t(axis_size) + lid * N_READS;
-if (lid * N_READS + N_READS <= axis_size) {
-  for (int i = 0; i < N_READS; i++) {
-    const int j = lid * N_READS + i;
-    ld[i] = float(q_pos >= j ? in[i] : masked);
-  }
-} else {
-  for (int i = 0; i < N_READS; i++) {
-    const int j = lid * N_READS + i;
-    ld[i] = (j < axis_size) ? float(q_pos >= j ? in[i] : masked)
-                            : Limits<float>::min;
-  }
-}
-// Lane i reads the partial belonging to SIMD group i.
-// Each SIMD group finishes the identical second reduction.
-// Pad the unused entries in registers, so there is no startup
-// barrier or subsequent broadcast through threadgroup memory.
-constexpr uint groups = (KL + 127u) / 128u;
-float maxval = Limits<float>::finite_min;
-for (int i = 0; i < N_READS; i++) {
-  maxval = (maxval < ld[i]) ? ld[i] : maxval;
-}
-maxval = simd_max(maxval);
-if (simd_lane_id == 0) {
-  local_max[simd_group_id] = maxval;
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-maxval = simd_max(simd_lane_id < groups ? local_max[simd_lane_id] : Limits<float>::min);
-float normalizer = 0;
-for (int i = 0; i < N_READS; i++) {
-  float exp_x = fast::exp(ld[i] - maxval);
-  ld[i] = exp_x;
-  normalizer += exp_x;
-}
-normalizer = simd_sum(normalizer);
-if (simd_lane_id == 0) {
-  local_normalizer[simd_group_id] = normalizer;
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-normalizer = 1 / simd_sum(simd_lane_id < groups ? local_normalizer[simd_lane_id] : 0.0f);
-device T* o = out + gid * size_t(axis_size) + lid * N_READS;
-if (lid * N_READS + N_READS <= axis_size) {
-  for (int i = 0; i < N_READS; i++) {
-    o[i] = T(ld[i] * normalizer);
-  }
-} else {
-  for (int i = 0; i < N_READS; i++) {
-    if ((lid * N_READS + i) < axis_size) {
-      o[i] = T(ld[i] * normalizer);
-    }
-  }
-}
-""",
+            const device T* in = inp + gid * size_t(axis_size) + lid * N_READS;
+            if (lid * N_READS + N_READS <= axis_size) {
+              for (int i = 0; i < N_READS; i++) {
+                const int j = lid * N_READS + i;
+                ld[i] = float(q_pos >= j ? in[i] : masked);
+              }
+            } else {
+              for (int i = 0; i < N_READS; i++) {
+                const int j = lid * N_READS + i;
+                ld[i] = (j < axis_size) ? float(q_pos >= j ? in[i] : masked)
+                                        : Limits<float>::min;
+              }
+            }
+            // Lane i reads the partial belonging to SIMD group i.
+            // Each SIMD group finishes the identical second reduction.
+            // Pad the unused entries in registers, so there is no startup
+            // barrier or subsequent broadcast through threadgroup memory.
+            constexpr uint groups = (KL + 127u) / 128u;
+            float maxval = Limits<float>::finite_min;
+            for (int i = 0; i < N_READS; i++) {
+              maxval = (maxval < ld[i]) ? ld[i] : maxval;
+            }
+            maxval = simd_max(maxval);
+            if (simd_lane_id == 0) {
+              local_max[simd_group_id] = maxval;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            maxval = simd_max(simd_lane_id < groups ? local_max[simd_lane_id] : Limits<float>::min);
+            float normalizer = 0;
+            for (int i = 0; i < N_READS; i++) {
+              float exp_x = fast::exp(ld[i] - maxval);
+              ld[i] = exp_x;
+              normalizer += exp_x;
+            }
+            normalizer = simd_sum(normalizer);
+            if (simd_lane_id == 0) {
+              local_normalizer[simd_group_id] = normalizer;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            normalizer = 1 / simd_sum(simd_lane_id < groups ? local_normalizer[simd_lane_id] : 0.0f);
+            device T* o = out + gid * size_t(axis_size) + lid * N_READS;
+            if (lid * N_READS + N_READS <= axis_size) {
+              for (int i = 0; i < N_READS; i++) {
+                o[i] = T(ld[i] * normalizer);
+              }
+            } else {
+              for (int i = 0; i < N_READS; i++) {
+                if ((lid * N_READS + i) < axis_size) {
+                  o[i] = T(ld[i] * normalizer);
+                }
+              }
+            }
+            """,
         ensureRowContiguous: true)
 }

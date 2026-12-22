@@ -378,39 +378,39 @@ enum Qwen4ExpLocalTileFold {
     }
 
     private static let kernelHeader = """
-using namespace metal;
+        using namespace metal;
 
-template <typename T, int N>
-inline float local_qmv8_load_vector(const device T* x, thread float* xt) {
-    float sum = 0.0f;
-    for (int i = 0; i < N; ++i) {
-        sum += x[i];
-        xt[i] = x[i];
-    }
-    return sum;
-}
+        template <typename T, int N>
+        inline float local_qmv8_load_vector(const device T* x, thread float* xt) {
+            float sum = 0.0f;
+            for (int i = 0; i < N; ++i) {
+                sum += x[i];
+                xt[i] = x[i];
+            }
+            return sum;
+        }
 
-template <int N>
-inline void local_qmv8_unpack(const device uint8_t* w, thread float* wf) {
-    for (int i = 0; i < N; ++i) {
-        wf[i] = w[i];
-    }
-}
+        template <int N>
+        inline void local_qmv8_unpack(const device uint8_t* w, thread float* wf) {
+            for (int i = 0; i < N; ++i) {
+                wf[i] = w[i];
+            }
+        }
 
-template <int N>
-inline float local_qmv8_qdot_unpacked(
-    const thread float* wf,
-    const thread float* xt,
-    float scale,
-    float bias,
-    float sum) {
-    float accum = 0.0f;
-    for (int i = 0; i < N; ++i) {
-        accum += xt[i] * wf[i];
-    }
-    return scale * accum + sum * bias;
-}
-"""
+        template <int N>
+        inline float local_qmv8_qdot_unpacked(
+            const thread float* wf,
+            const thread float* xt,
+            float scale,
+            float bias,
+            float sum) {
+            float accum = 0.0f;
+            for (int i = 0; i < N; ++i) {
+                accum += xt[i] * wf[i];
+            }
+            return scale * accum + sum * bias;
+        }
+        """
 
     private static let kernel = makeKernel(pair: false)
     /// Token group 0 reads `x`, token group 1 reads `x2`.
@@ -429,98 +429,98 @@ inline float local_qmv8_qdot_unpacked(
         ],
         outputNames: ["y0", "y1", "y2", "y3"],
         source: """
-constexpr int PF = qmv_pack_factor<BITS>();
-constexpr int BP = qmv_bytes_per_pack<BITS>();
-constexpr int PPT = 2;
-constexpr int VPT = PF * PPT;
-constexpr int WPT = qmv_unpacked_count<VPT, BITS>();
-constexpr int BLOCK = VPT * 32;
-constexpr int GS = 64;
-constexpr int SCALE_STEP = GS / VPT;
-constexpr int R = ROWS;
-constexpr int TC = TOKENS_PER_TG;
-constexpr int BN = 2 * R;
-static_assert(K_SIZE % BLOCK == 0, "whole blocks only");
-constexpr bool N_TAIL = (N0 % BN) != 0 || (N1 % BN) != 0
-    || (N2 % BN) != 0 || (N3 % BN) != 0;
-const uint tile_all = threadgroup_position_in_grid.z;
-const int proj = tile_all < uint(T1) ? 0
-    : (tile_all < uint(T2) ? 1 : (tile_all < uint(T3) ? 2 : 3));
-const int N_SIZE = proj == 0 ? N0 : (proj == 1 ? N1 : (proj == 2 ? N2 : N3));
-const device uint32_t* w = proj == 0 ? w0 : (proj == 1 ? w1 : (proj == 2 ? w2 : w3));
-const device T* scales = proj == 0 ? scales0
-    : (proj == 1 ? scales1 : (proj == 2 ? scales2 : scales3));
-const device T* biases = proj == 0 ? biases0
-    : (proj == 1 ? biases1 : (proj == 2 ? biases2 : biases3));
-device T* y = proj == 0 ? y0 : (proj == 1 ? y1 : (proj == 2 ? y2 : y3));
-uint n_tile = tile_all - uint(proj == 0 ? 0 : (proj == 1 ? T1 : (proj == 2 ? T2 : T3)));
-uint chunk = threadgroup_position_in_grid.y;
-uint sg = simdgroup_index_in_threadgroup;
-uint lane = thread_index_in_simdgroup;
-int out_row = int(n_tile) * BN + int(sg) * R;
-if (N_TAIL && out_row >= N_SIZE) {
-  return;
-}
-const int rows_here = N_TAIL ? min(R, N_SIZE - out_row) : R;
-int in_vec_size_w = K_SIZE * BP / PF;
-int in_vec_size_g = K_SIZE / GS;
-const device uint8_t* ws = (const device uint8_t*)w
-    + out_row * in_vec_size_w + int(lane) * PPT * BP;
-auto sc = scales + out_row * in_vec_size_g + int(lane) / SCALE_STEP;
-auto bs = biases + out_row * in_vec_size_g + int(lane) / SCALE_STEP;
-const device T* xp = x + int(chunk) * TC * K_SIZE + int(lane) * VPT;
-const int count = PARTIAL ? min(TC, int(tokens) - int(chunk) * TC) : TC;
-float result[TC][R];
-_Pragma("clang loop unroll(full)")
-for (int t = 0; t < TC; ++t) {
-  _Pragma("clang loop unroll(full)")
-  for (int row = 0; row < R; ++row) result[t][row] = 0.0f;
-}
-for (int k = 0; k < K_SIZE; k += BLOCK) {
-  float wf[R][WPT];
-  float s[R];
-  float b[R];
-  _Pragma("clang loop unroll(full)")
-  for (int row = 0; row < R; ++row) {
-    if (!N_TAIL || row < rows_here) {
-      qmv_unpack<VPT, BITS>(ws + row * in_vec_size_w, wf[row]);
-      s[row] = float(sc[row * in_vec_size_g]);
-      b[row] = float(bs[row * in_vec_size_g]);
-    }
-  }
-  _Pragma("clang loop unroll(full)")
-  for (int t = 0; t < TC; ++t) {
-    if (!PARTIAL || t < count) {
-      float xv[VPT];
-      const float sum = qmv_load_vector<T, VPT, BITS>(xp + t * K_SIZE, xv);
-      _Pragma("clang loop unroll(full)")
-      for (int row = 0; row < R; ++row) {
-        if (!N_TAIL || row < rows_here) {
-          result[t][row] += qmv_qdot_unpacked<VPT, BITS>(wf[row], xv, s[row], b[row], sum);
-        }
-      }
-    }
-  }
-  ws += BLOCK * BP / PF;
-  sc += BLOCK / GS;
-  bs += BLOCK / GS;
-  xp += BLOCK;
-}
-_Pragma("clang loop unroll(full)")
-for (int t = 0; t < TC; ++t) {
-  if (PARTIAL && t >= count) {
-    break;
-  }
-  _Pragma("clang loop unroll(full)")
-  for (int row = 0; row < R; ++row) {
-    int n = out_row + row;
-    float r = simd_sum(result[t][row]);
-    if (lane == 0 && (!N_TAIL || row < rows_here)) {
-      y[(int(chunk) * TC + t) * N_SIZE + n] = T(r);
-    }
-  }
-}
-""",
+            constexpr int PF = qmv_pack_factor<BITS>();
+            constexpr int BP = qmv_bytes_per_pack<BITS>();
+            constexpr int PPT = 2;
+            constexpr int VPT = PF * PPT;
+            constexpr int WPT = qmv_unpacked_count<VPT, BITS>();
+            constexpr int BLOCK = VPT * 32;
+            constexpr int GS = 64;
+            constexpr int SCALE_STEP = GS / VPT;
+            constexpr int R = ROWS;
+            constexpr int TC = TOKENS_PER_TG;
+            constexpr int BN = 2 * R;
+            static_assert(K_SIZE % BLOCK == 0, "whole blocks only");
+            constexpr bool N_TAIL = (N0 % BN) != 0 || (N1 % BN) != 0
+                || (N2 % BN) != 0 || (N3 % BN) != 0;
+            const uint tile_all = threadgroup_position_in_grid.z;
+            const int proj = tile_all < uint(T1) ? 0
+                : (tile_all < uint(T2) ? 1 : (tile_all < uint(T3) ? 2 : 3));
+            const int N_SIZE = proj == 0 ? N0 : (proj == 1 ? N1 : (proj == 2 ? N2 : N3));
+            const device uint32_t* w = proj == 0 ? w0 : (proj == 1 ? w1 : (proj == 2 ? w2 : w3));
+            const device T* scales = proj == 0 ? scales0
+                : (proj == 1 ? scales1 : (proj == 2 ? scales2 : scales3));
+            const device T* biases = proj == 0 ? biases0
+                : (proj == 1 ? biases1 : (proj == 2 ? biases2 : biases3));
+            device T* y = proj == 0 ? y0 : (proj == 1 ? y1 : (proj == 2 ? y2 : y3));
+            uint n_tile = tile_all - uint(proj == 0 ? 0 : (proj == 1 ? T1 : (proj == 2 ? T2 : T3)));
+            uint chunk = threadgroup_position_in_grid.y;
+            uint sg = simdgroup_index_in_threadgroup;
+            uint lane = thread_index_in_simdgroup;
+            int out_row = int(n_tile) * BN + int(sg) * R;
+            if (N_TAIL && out_row >= N_SIZE) {
+              return;
+            }
+            const int rows_here = N_TAIL ? min(R, N_SIZE - out_row) : R;
+            int in_vec_size_w = K_SIZE * BP / PF;
+            int in_vec_size_g = K_SIZE / GS;
+            const device uint8_t* ws = (const device uint8_t*)w
+                + out_row * in_vec_size_w + int(lane) * PPT * BP;
+            auto sc = scales + out_row * in_vec_size_g + int(lane) / SCALE_STEP;
+            auto bs = biases + out_row * in_vec_size_g + int(lane) / SCALE_STEP;
+            const device T* xp = x + int(chunk) * TC * K_SIZE + int(lane) * VPT;
+            const int count = PARTIAL ? min(TC, int(tokens) - int(chunk) * TC) : TC;
+            float result[TC][R];
+            _Pragma("clang loop unroll(full)")
+            for (int t = 0; t < TC; ++t) {
+              _Pragma("clang loop unroll(full)")
+              for (int row = 0; row < R; ++row) result[t][row] = 0.0f;
+            }
+            for (int k = 0; k < K_SIZE; k += BLOCK) {
+              float wf[R][WPT];
+              float s[R];
+              float b[R];
+              _Pragma("clang loop unroll(full)")
+              for (int row = 0; row < R; ++row) {
+                if (!N_TAIL || row < rows_here) {
+                  qmv_unpack<VPT, BITS>(ws + row * in_vec_size_w, wf[row]);
+                  s[row] = float(sc[row * in_vec_size_g]);
+                  b[row] = float(bs[row * in_vec_size_g]);
+                }
+              }
+              _Pragma("clang loop unroll(full)")
+              for (int t = 0; t < TC; ++t) {
+                if (!PARTIAL || t < count) {
+                  float xv[VPT];
+                  const float sum = qmv_load_vector<T, VPT, BITS>(xp + t * K_SIZE, xv);
+                  _Pragma("clang loop unroll(full)")
+                  for (int row = 0; row < R; ++row) {
+                    if (!N_TAIL || row < rows_here) {
+                      result[t][row] += qmv_qdot_unpacked<VPT, BITS>(wf[row], xv, s[row], b[row], sum);
+                    }
+                  }
+                }
+              }
+              ws += BLOCK * BP / PF;
+              sc += BLOCK / GS;
+              bs += BLOCK / GS;
+              xp += BLOCK;
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int t = 0; t < TC; ++t) {
+              if (PARTIAL && t >= count) {
+                break;
+              }
+              _Pragma("clang loop unroll(full)")
+              for (int row = 0; row < R; ++row) {
+                int n = out_row + row;
+                float r = simd_sum(result[t][row]);
+                if (lane == 0 && (!N_TAIL || row < rows_here)) {
+                  y[(int(chunk) * TC + t) * N_SIZE + n] = T(r);
+                }
+              }
+            }
+            """,
         header: aluCopyAffineQMVHeader + aluCopyMultiTokenHeader,
         ensureRowContiguous: true)
 
@@ -533,96 +533,96 @@ for (int t = 0; t < TC; ++t) {
         ],
         outputNames: ["y0", "y1", "y2", "y3"],
         source: """
-constexpr int PF = 4;
-constexpr int BP = 4;
-constexpr int PPT = 2;
-constexpr int VPT = PF * PPT;
-constexpr int BLOCK = VPT * 32;
-constexpr int GS = 64;
-constexpr int SCALE_STEP = GS / VPT;
-constexpr int R = ROWS;
-constexpr int TC = TOKENS_PER_TG;
-constexpr int BN = 2 * R;
-static_assert(K_SIZE % BLOCK == 0, "whole blocks only");
-constexpr bool N_TAIL = (N0 % BN) != 0 || (N1 % BN) != 0
-    || (N2 % BN) != 0 || (N3 % BN) != 0;
-const uint tile_all = threadgroup_position_in_grid.z;
-const int proj = tile_all < uint(T1) ? 0
-    : (tile_all < uint(T2) ? 1 : (tile_all < uint(T3) ? 2 : 3));
-const int N_SIZE = proj == 0 ? N0 : (proj == 1 ? N1 : (proj == 2 ? N2 : N3));
-const device uint32_t* w = proj == 0 ? w0 : (proj == 1 ? w1 : (proj == 2 ? w2 : w3));
-const device T* scales = proj == 0 ? scales0
-    : (proj == 1 ? scales1 : (proj == 2 ? scales2 : scales3));
-const device T* biases = proj == 0 ? biases0
-    : (proj == 1 ? biases1 : (proj == 2 ? biases2 : biases3));
-device T* y = proj == 0 ? y0 : (proj == 1 ? y1 : (proj == 2 ? y2 : y3));
-uint n_tile = tile_all - uint(proj == 0 ? 0 : (proj == 1 ? T1 : (proj == 2 ? T2 : T3)));
-uint chunk = threadgroup_position_in_grid.y;
-uint sg = simdgroup_index_in_threadgroup;
-uint lane = thread_index_in_simdgroup;
-int out_row = int(n_tile) * BN + int(sg) * R;
-if (N_TAIL && out_row >= N_SIZE) {
-  return;
-}
-const int rows_here = N_TAIL ? min(R, N_SIZE - out_row) : R;
-int in_vec_size_w = K_SIZE * BP / PF;
-int in_vec_size_g = K_SIZE / GS;
-const device uint8_t* ws = (const device uint8_t*)w
-    + out_row * in_vec_size_w + int(lane) * PPT * BP;
-auto sc = scales + out_row * in_vec_size_g + int(lane) / SCALE_STEP;
-auto bs = biases + out_row * in_vec_size_g + int(lane) / SCALE_STEP;
-const device T* xp = \(pair ? "(chunk == 0u ? x : x2)" : "x + int(chunk) * TC * K_SIZE") + int(lane) * VPT;
-const int count = PARTIAL ? min(TC, int(tokens) - int(chunk) * TC) : TC;
-float result[TC][R];
-_Pragma("clang loop unroll(full)")
-for (int t = 0; t < TC; ++t) {
-  _Pragma("clang loop unroll(full)")
-  for (int row = 0; row < R; ++row) result[t][row] = 0.0f;
-}
-for (int k = 0; k < K_SIZE; k += BLOCK) {
-  float xv[TC][VPT];
-  float sums[TC];
-  _Pragma("clang loop unroll(full)")
-  for (int t = 0; t < TC; ++t) {
-    if (!PARTIAL || t < count) {
-      sums[t] = local_qmv8_load_vector<T, VPT>(xp + t * K_SIZE, xv[t]);
-    }
-  }
-  _Pragma("clang loop unroll(full)")
-  for (int row = 0; row < R; ++row) {
-    if (row < rows_here) {
-      float wf[VPT];
-      local_qmv8_unpack<VPT>(ws + row * in_vec_size_w, wf);
-      const float s = float(sc[row * in_vec_size_g]);
-      const float b = float(bs[row * in_vec_size_g]);
-      _Pragma("clang loop unroll(full)")
-      for (int t = 0; t < TC; ++t) {
-        if (!PARTIAL || t < count) {
-          result[t][row] += local_qmv8_qdot_unpacked<VPT>(wf, xv[t], s, b, sums[t]);
-        }
-      }
-    }
-  }
-  ws += BLOCK * BP / PF;
-  sc += BLOCK / GS;
-  bs += BLOCK / GS;
-  xp += BLOCK;
-}
-_Pragma("clang loop unroll(full)")
-for (int t = 0; t < TC; ++t) {
-  if (PARTIAL && t >= count) {
-    break;
-  }
-  _Pragma("clang loop unroll(full)")
-  for (int row = 0; row < R; ++row) {
-    int n = out_row + row;
-    float r = simd_sum(result[t][row]);
-    if (lane == 0 && row < rows_here) {
-      y[(int(chunk) * TC + t) * N_SIZE + n] = T(r);
-    }
-  }
-}
-""",
+            constexpr int PF = 4;
+            constexpr int BP = 4;
+            constexpr int PPT = 2;
+            constexpr int VPT = PF * PPT;
+            constexpr int BLOCK = VPT * 32;
+            constexpr int GS = 64;
+            constexpr int SCALE_STEP = GS / VPT;
+            constexpr int R = ROWS;
+            constexpr int TC = TOKENS_PER_TG;
+            constexpr int BN = 2 * R;
+            static_assert(K_SIZE % BLOCK == 0, "whole blocks only");
+            constexpr bool N_TAIL = (N0 % BN) != 0 || (N1 % BN) != 0
+                || (N2 % BN) != 0 || (N3 % BN) != 0;
+            const uint tile_all = threadgroup_position_in_grid.z;
+            const int proj = tile_all < uint(T1) ? 0
+                : (tile_all < uint(T2) ? 1 : (tile_all < uint(T3) ? 2 : 3));
+            const int N_SIZE = proj == 0 ? N0 : (proj == 1 ? N1 : (proj == 2 ? N2 : N3));
+            const device uint32_t* w = proj == 0 ? w0 : (proj == 1 ? w1 : (proj == 2 ? w2 : w3));
+            const device T* scales = proj == 0 ? scales0
+                : (proj == 1 ? scales1 : (proj == 2 ? scales2 : scales3));
+            const device T* biases = proj == 0 ? biases0
+                : (proj == 1 ? biases1 : (proj == 2 ? biases2 : biases3));
+            device T* y = proj == 0 ? y0 : (proj == 1 ? y1 : (proj == 2 ? y2 : y3));
+            uint n_tile = tile_all - uint(proj == 0 ? 0 : (proj == 1 ? T1 : (proj == 2 ? T2 : T3)));
+            uint chunk = threadgroup_position_in_grid.y;
+            uint sg = simdgroup_index_in_threadgroup;
+            uint lane = thread_index_in_simdgroup;
+            int out_row = int(n_tile) * BN + int(sg) * R;
+            if (N_TAIL && out_row >= N_SIZE) {
+              return;
+            }
+            const int rows_here = N_TAIL ? min(R, N_SIZE - out_row) : R;
+            int in_vec_size_w = K_SIZE * BP / PF;
+            int in_vec_size_g = K_SIZE / GS;
+            const device uint8_t* ws = (const device uint8_t*)w
+                + out_row * in_vec_size_w + int(lane) * PPT * BP;
+            auto sc = scales + out_row * in_vec_size_g + int(lane) / SCALE_STEP;
+            auto bs = biases + out_row * in_vec_size_g + int(lane) / SCALE_STEP;
+            const device T* xp = \(pair ? "(chunk == 0u ? x : x2)" : "x + int(chunk) * TC * K_SIZE") + int(lane) * VPT;
+            const int count = PARTIAL ? min(TC, int(tokens) - int(chunk) * TC) : TC;
+            float result[TC][R];
+            _Pragma("clang loop unroll(full)")
+            for (int t = 0; t < TC; ++t) {
+              _Pragma("clang loop unroll(full)")
+              for (int row = 0; row < R; ++row) result[t][row] = 0.0f;
+            }
+            for (int k = 0; k < K_SIZE; k += BLOCK) {
+              float xv[TC][VPT];
+              float sums[TC];
+              _Pragma("clang loop unroll(full)")
+              for (int t = 0; t < TC; ++t) {
+                if (!PARTIAL || t < count) {
+                  sums[t] = local_qmv8_load_vector<T, VPT>(xp + t * K_SIZE, xv[t]);
+                }
+              }
+              _Pragma("clang loop unroll(full)")
+              for (int row = 0; row < R; ++row) {
+                if (row < rows_here) {
+                  float wf[VPT];
+                  local_qmv8_unpack<VPT>(ws + row * in_vec_size_w, wf);
+                  const float s = float(sc[row * in_vec_size_g]);
+                  const float b = float(bs[row * in_vec_size_g]);
+                  _Pragma("clang loop unroll(full)")
+                  for (int t = 0; t < TC; ++t) {
+                    if (!PARTIAL || t < count) {
+                      result[t][row] += local_qmv8_qdot_unpacked<VPT>(wf, xv[t], s, b, sums[t]);
+                    }
+                  }
+                }
+              }
+              ws += BLOCK * BP / PF;
+              sc += BLOCK / GS;
+              bs += BLOCK / GS;
+              xp += BLOCK;
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int t = 0; t < TC; ++t) {
+              if (PARTIAL && t >= count) {
+                break;
+              }
+              _Pragma("clang loop unroll(full)")
+              for (int row = 0; row < R; ++row) {
+                int n = out_row + row;
+                float r = simd_sum(result[t][row]);
+                if (lane == 0 && row < rows_here) {
+                  y[(int(chunk) * TC + t) * N_SIZE + n] = T(r);
+                }
+              }
+            }
+            """,
         header: kernelHeader,
         ensureRowContiguous: true)
     }

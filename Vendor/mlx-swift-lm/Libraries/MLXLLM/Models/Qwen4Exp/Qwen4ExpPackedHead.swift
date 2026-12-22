@@ -278,17 +278,17 @@ final class Qwen4ExpPackedHead: @unchecked Sendable {
                 + #"const float value = simd_sum\(result\[t\]\[r\]\);\s*"#
                 + #"if \(lane == 0\) y\[t \* N_SIZE \+ tile \* 4 \+ r\] = T\(value\);\s*\}\s*\}"#,
             """
-{
-  constexpr int NV = TC * 4;
-  constexpr int NP = NV <= 4 ? 4 : (NV <= 8 ? 8 : 16);
-  static_assert(NV <= 16, "lane sums: at most 16 values");
-  float flat[NP];
-  _Pragma("clang loop unroll(full)")
-  for (int i = 0; i < NP; ++i) flat[i] = i < NV ? result[i / 4][i % 4] : 0.0f;
-  const float value = qwen4_lane_sum<NP>(flat, lane);
-  if (lane < uint(NV)) y[(lane / 4u) * N_SIZE + tile * 4 + lane % 4u] = T(value);
-}
-""", count: 1) : nil
+            {
+              constexpr int NV = TC * 4;
+              constexpr int NP = NV <= 4 ? 4 : (NV <= 8 ? 8 : 16);
+              static_assert(NV <= 16, "lane sums: at most 16 values");
+              float flat[NP];
+              _Pragma("clang loop unroll(full)")
+              for (int i = 0; i < NP; ++i) flat[i] = i < NV ? result[i / 4][i % 4] : 0.0f;
+              const float value = qwen4_lane_sum<NP>(flat, lane);
+              if (lane < uint(NV)) y[(lane / 4u) * N_SIZE + tile * 4 + lane % 4u] = T(value);
+            }
+            """, count: 1) : nil
 
     private static let tile: MLXFast.MLXFastKernel = {
         if Qwen4ExpLaneSums.on("head") {
@@ -343,139 +343,139 @@ final class Qwen4ExpPackedHead: @unchecked Sendable {
     // One lane's uint4 and ushort4 contain bytes 0...3 and 4...5 for all four rows.
     // Putting the factors last keeps every payload at a 256-byte offset.
     private static let packSource = """
-const uint lane = thread_position_in_grid.x;
-const uint block = thread_position_in_grid.y;
-const uint tile = thread_position_in_grid.z;
-device uint* base = bank + tile * 1664;
-device uint* p = base + block * 192;
-const device ushort* src = (const device ushort*)w
-    + tile * 4 * 768 + block * 96 + lane * 3;
-uint4 first;
-ushort4 last;
-_Pragma("clang loop unroll(full)")
-for (int r = 0; r < 4; ++r) {
-  const device ushort* v = src + r * 768;
-  first[r] = as_type<uint>(ushort2(v[0], v[1]));
-  last[r] = v[2];
-}
-((device uint4*)p)[lane] = first;
-((device ushort4*)(p + 128))[lane] = last;
-if (lane < 16) {
-  const uint index = (tile * 4 + lane % 4) * 32 + block * 4 + lane / 4;
-  base[1536 + block * 16 + lane] = as_type<uint>(ushort2(
-      as_type<ushort>(scales[index]), as_type<ushort>(biases[index])));
-}
-"""
+        const uint lane = thread_position_in_grid.x;
+        const uint block = thread_position_in_grid.y;
+        const uint tile = thread_position_in_grid.z;
+        device uint* base = bank + tile * 1664;
+        device uint* p = base + block * 192;
+        const device ushort* src = (const device ushort*)w
+            + tile * 4 * 768 + block * 96 + lane * 3;
+        uint4 first;
+        ushort4 last;
+        _Pragma("clang loop unroll(full)")
+        for (int r = 0; r < 4; ++r) {
+          const device ushort* v = src + r * 768;
+          first[r] = as_type<uint>(ushort2(v[0], v[1]));
+          last[r] = v[2];
+        }
+        ((device uint4*)p)[lane] = first;
+        ((device ushort4*)(p + 128))[lane] = last;
+        if (lane < 16) {
+          const uint index = (tile * 4 + lane % 4) * 32 + block * 4 + lane / 4;
+          base[1536 + block * 16 + lane] = as_type<uint>(ushort2(
+              as_type<ushort>(scales[index]), as_type<ushort>(biases[index])));
+        }
+        """
 
     // One 256-column block has 32 pairs of float4 and 32 contiguous lane sums.
     private static let prepSource = """
-const uint lane = thread_position_in_grid.x;
-const uint block = thread_position_in_grid.z * 8 + thread_position_in_grid.y;
-device float* p = terms + block * 288;
-float xt[8];
-p[256 + lane] = load_head_input(x, block, lane, xt);
-device float4* v = (device float4*)p + 2 * lane;
-v[0] = float4(xt[0], xt[1], xt[2], xt[3]);
-v[1] = float4(xt[4], xt[5], xt[6], xt[7]);
-"""
+        const uint lane = thread_position_in_grid.x;
+        const uint block = thread_position_in_grid.z * 8 + thread_position_in_grid.y;
+        device float* p = terms + block * 288;
+        float xt[8];
+        p[256 + lane] = load_head_input(x, block, lane, xt);
+        device float4* v = (device float4*)p + 2 * lane;
+        v[0] = float4(xt[0], xt[1], xt[2], xt[3]);
+        v[1] = float4(xt[4], xt[5], xt[6], xt[7]);
+        """
 
     // Qwen4ExpAffineQMV and TileR4 specialized to two 6-bit packs.
     // MLX is Copyright © 2023 Apple Inc. and licensed under the MIT License.
     private static let dotHeader = """
-using namespace metal;
+        using namespace metal;
 
-template <typename T>
-inline float load_head_input(const device T* src, uint block, uint lane, thread float* xt) {
-    const device T* x = src + block * 256 + lane * 8;
-    float sum = 0.0f;
-    for (int i = 0; i < 8; i += 4) {
-        sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
-        xt[i] = x[i];
-        xt[i + 1] = x[i + 1] / 64.0f;
-        xt[i + 2] = x[i + 2] / 16.0f;
-        xt[i + 3] = x[i + 3] / 4.0f;
-    }
-    return sum;
-}
+        template <typename T>
+        inline float load_head_input(const device T* src, uint block, uint lane, thread float* xt) {
+            const device T* x = src + block * 256 + lane * 8;
+            float sum = 0.0f;
+            for (int i = 0; i < 8; i += 4) {
+                sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
+                xt[i] = x[i];
+                xt[i + 1] = x[i + 1] / 64.0f;
+                xt[i + 2] = x[i + 2] / 16.0f;
+                xt[i + 3] = x[i + 3] / 4.0f;
+            }
+            return sum;
+        }
 
-// MLX specializes the same tile launch on the input dtype. Only the
-// temporary FP32 buffer uses this overload. Factors and output stay T.
-inline float load_head_input(const device float* src, uint block, uint lane, thread float* xt) {
-    const device float* p = src + block * 288;
-    const device float4* v = (const device float4*)p + 2 * lane;
-    const float4 a = v[0], b = v[1];
-    xt[0] = a.x; xt[1] = a.y; xt[2] = a.z; xt[3] = a.w;
-    xt[4] = b.x; xt[5] = b.y; xt[6] = b.z; xt[7] = b.w;
-    return p[256 + lane];
-}
+        // MLX specializes the same tile launch on the input dtype. Only the
+        // temporary FP32 buffer uses this overload. Factors and output stay T.
+        inline float load_head_input(const device float* src, uint block, uint lane, thread float* xt) {
+            const device float* p = src + block * 288;
+            const device float4* v = (const device float4*)p + 2 * lane;
+            const float4 a = v[0], b = v[1];
+            xt[0] = a.x; xt[1] = a.y; xt[2] = a.z; xt[3] = a.w;
+            xt[4] = b.x; xt[5] = b.y; xt[6] = b.z; xt[7] = b.w;
+            return p[256 + lane];
+        }
 
-inline float head_dot(const thread float* wf, const thread float* xt,
-                      float scale, float bias, float sum) {
-    float accum = 0.0f;
-    for (int i = 0; i < 2; ++i) {
-        const thread float* x4 = xt + 4 * i;
-        const thread float* w6 = wf + 6 * i;
-        accum += w6[0] * x4[0];
-        accum += w6[1] * x4[1];
-        accum += w6[2] * (x4[1] * 256.0f);
-        accum += w6[3] * x4[2];
-        accum += w6[4] * (x4[2] * 256.0f);
-        accum += w6[5] * x4[3];
-    }
-    return scale * accum + sum * bias;
-}
-"""
+        inline float head_dot(const thread float* wf, const thread float* xt,
+                              float scale, float bias, float sum) {
+            float accum = 0.0f;
+            for (int i = 0; i < 2; ++i) {
+                const thread float* x4 = xt + 4 * i;
+                const thread float* w6 = wf + 6 * i;
+                accum += w6[0] * x4[0];
+                accum += w6[1] * x4[1];
+                accum += w6[2] * (x4[1] * 256.0f);
+                accum += w6[3] * x4[2];
+                accum += w6[4] * (x4[2] * 256.0f);
+                accum += w6[5] * x4[3];
+            }
+            return scale * accum + sum * bias;
+        }
+        """
 
     private static let tileSource = """
-const uint tile = threadgroup_position_in_grid.z * 2 + simdgroup_index_in_threadgroup;
-const uint lane = thread_index_in_simdgroup;
-const device uint* base = bank + tile * 1664;
-float result[TC][4] = {};
-for (int k = 0; k < 8; ++k) {
-  const device uint* p = base + k * 192;
-  const uint4 first = ((const device uint4*)p)[lane];
-  const ushort4 last = ((const device ushort4*)(p + 128))[lane];
-  const uint4 factors = ((const device uint4*)(base + 1536))[k * 4 + lane / 8];
-  float xv[TC][8];
-  float sums[TC];
-  _Pragma("clang loop unroll(full)")
-  for (int t = 0; t < TC; ++t) {
-    sums[t] = load_head_input(x, t * 8 + k, lane, xv[t]);
-  }
-  _Pragma("clang loop unroll(full)")
-  for (int r = 0; r < 4; ++r) {
-    // The twelve original fragments in qmv_unpack<8, 6> order.
-    const uchar4 a = as_type<uchar4>(first[r]);
-    const uchar2 b = as_type<uchar2>(last[r]);
-    float wf[12];
-    wf[0] = a.x & 0x3f;
-    wf[1] = a.x & 0xc0;
-    wf[2] = a.y & 0x0f;
-    wf[3] = a.y & 0xf0;
-    wf[4] = a.z & 0x03;
-    wf[5] = a.z & 0xfc;
-    wf[6] = a.w & 0x3f;
-    wf[7] = a.w & 0xc0;
-    wf[8] = b.x & 0x0f;
-    wf[9] = b.x & 0xf0;
-    wf[10] = b.y & 0x03;
-    wf[11] = b.y & 0xfc;
-    const ushort2 pair = as_type<ushort2>(factors[r]);
-    const float s = float(as_type<T>(pair.x));
-    const float bias = float(as_type<T>(pair.y));
-    _Pragma("clang loop unroll(full)")
-    for (int t = 0; t < TC; ++t) {
-      result[t][r] += head_dot(wf, xv[t], s, bias, sums[t]);
-    }
-  }
-}
-_Pragma("clang loop unroll(full)")
-for (int t = 0; t < TC; ++t) {
-  _Pragma("clang loop unroll(full)")
-  for (int r = 0; r < 4; ++r) {
-    const float value = simd_sum(result[t][r]);
-    if (lane == 0) y[t * N_SIZE + tile * 4 + r] = T(value);
-  }
-}
-"""
+        const uint tile = threadgroup_position_in_grid.z * 2 + simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const device uint* base = bank + tile * 1664;
+        float result[TC][4] = {};
+        for (int k = 0; k < 8; ++k) {
+          const device uint* p = base + k * 192;
+          const uint4 first = ((const device uint4*)p)[lane];
+          const ushort4 last = ((const device ushort4*)(p + 128))[lane];
+          const uint4 factors = ((const device uint4*)(base + 1536))[k * 4 + lane / 8];
+          float xv[TC][8];
+          float sums[TC];
+          _Pragma("clang loop unroll(full)")
+          for (int t = 0; t < TC; ++t) {
+            sums[t] = load_head_input(x, t * 8 + k, lane, xv[t]);
+          }
+          _Pragma("clang loop unroll(full)")
+          for (int r = 0; r < 4; ++r) {
+            // The twelve original fragments in qmv_unpack<8, 6> order.
+            const uchar4 a = as_type<uchar4>(first[r]);
+            const uchar2 b = as_type<uchar2>(last[r]);
+            float wf[12];
+            wf[0] = a.x & 0x3f;
+            wf[1] = a.x & 0xc0;
+            wf[2] = a.y & 0x0f;
+            wf[3] = a.y & 0xf0;
+            wf[4] = a.z & 0x03;
+            wf[5] = a.z & 0xfc;
+            wf[6] = a.w & 0x3f;
+            wf[7] = a.w & 0xc0;
+            wf[8] = b.x & 0x0f;
+            wf[9] = b.x & 0xf0;
+            wf[10] = b.y & 0x03;
+            wf[11] = b.y & 0xfc;
+            const ushort2 pair = as_type<ushort2>(factors[r]);
+            const float s = float(as_type<T>(pair.x));
+            const float bias = float(as_type<T>(pair.y));
+            _Pragma("clang loop unroll(full)")
+            for (int t = 0; t < TC; ++t) {
+              result[t][r] += head_dot(wf, xv[t], s, bias, sums[t]);
+            }
+          }
+        }
+        _Pragma("clang loop unroll(full)")
+        for (int t = 0; t < TC; ++t) {
+          _Pragma("clang loop unroll(full)")
+          for (int r = 0; r < 4; ++r) {
+            const float value = simd_sum(result[t][r]);
+            if (lane == 0) y[t * N_SIZE + tile * 4 + r] = T(value);
+          }
+        }
+        """
 }

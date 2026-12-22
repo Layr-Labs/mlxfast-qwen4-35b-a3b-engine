@@ -41,21 +41,21 @@ enum PagedSelectedGather {
         inputNames: ["keys", "values", "table", "indices", "length", "previous"],
         outputNames: ["output", "fence"],
         source: """
-const int d = int(thread_position_in_grid.x);
-const int h = int(thread_position_in_grid.y);
-const int r = int(thread_position_in_grid.z);
-const int token = indices[r];
-const size_t target = ((size_t)h * R + r) * D + d;
-T k = T(0), v = T(0);
-if (token >= 0 && token < length[0]) {
-    const int page = table[token / S];
-    const size_t source = (((size_t)page * H + h) * S + token % S) * D + d;
-    k = keys[source]; v = values[source];
-}
-output[target] = k;
-output[(size_t)H * R * D + target] = v;
-if (h == 0 && d == 0 && r == 0) fence[0] = previous[0] + 1;
-""", ensureRowContiguous: true)
+            const int d = int(thread_position_in_grid.x);
+            const int h = int(thread_position_in_grid.y);
+            const int r = int(thread_position_in_grid.z);
+            const int token = indices[r];
+            const size_t target = ((size_t)h * R + r) * D + d;
+            T k = T(0), v = T(0);
+            if (token >= 0 && token < length[0]) {
+                const int page = table[token / S];
+                const size_t source = (((size_t)page * H + h) * S + token % S) * D + d;
+                k = keys[source]; v = values[source];
+            }
+            output[target] = k;
+            output[(size_t)H * R * D + target] = v;
+            if (h == 0 && d == 0 && r == 0) fence[0] = previous[0] + 1;
+            """, ensureRowContiguous: true)
 
     private static let kernelLock = NSLock()
     nonisolated(unsafe) private static var segmentedKernels: [Int: MLXFast.MLXFastKernel] = [:]
@@ -65,23 +65,23 @@ if (h == 0 && d == 0 && r == 0) fence[0] = previous[0] + 1;
         inputNames: ["storage", "table", "indices", "length", "output", "previous"],
         outputNames: ["fence"],
         source: """
-const int d = int(thread_position_in_grid.x);
-const int h = int(thread_position_in_grid.y);
-const int r = int(thread_position_in_grid.z);
-const int token = indices[r];
-if (token >= 0 && token < length[0]) {
-    const int page = table[token / S];
-    if (page > FIRST && page < END) {
-        const int local = page - FIRST;
-        const size_t source = (((size_t)local * H + h) * S + token % S) * D + d;
-        const size_t target = ((size_t)h * R + r) * D + d;
-        device T* destination = output;
-        destination[target] = storage[source];
-        destination[(size_t)H * R * D + target] = storage[VBASE + source];
-    }
-}
-if (h == 0 && d == 0 && r == 0) fence[0] = previous[0] + 1;
-""", ensureRowContiguous: true, mutableInputs: ["output"])
+            const int d = int(thread_position_in_grid.x);
+            const int h = int(thread_position_in_grid.y);
+            const int r = int(thread_position_in_grid.z);
+            const int token = indices[r];
+            if (token >= 0 && token < length[0]) {
+                const int page = table[token / S];
+                if (page > FIRST && page < END) {
+                    const int local = page - FIRST;
+                    const size_t source = (((size_t)local * H + h) * S + token % S) * D + d;
+                    const size_t target = ((size_t)h * R + r) * D + d;
+                    device T* destination = output;
+                    destination[target] = storage[source];
+                    destination[(size_t)H * R * D + target] = storage[VBASE + source];
+                }
+            }
+            if (h == 0 && d == 0 && r == 0) fence[0] = previous[0] + 1;
+            """, ensureRowContiguous: true, mutableInputs: ["output"])
 
     static func bindingBatches(segmentIDs: [Int]) -> [[Int]] {
         precondition(segmentIDs == Array(Set(segmentIDs)).sorted())
@@ -104,28 +104,28 @@ if (h == 0 && d == 0 && r == 0) fence[0] = previous[0] + 1;
         let copies = (0 ..< bindings).map { index in
             let branch = index == 0 ? "if" : "else if"
             return """
-    \(branch) (page > bounds[\(2 * index)] && page < bounds[\(2 * index + 1)]) {
-        const int local = page - bounds[\(2 * index)];
-        const size_t source = (((size_t)local * H + h) * S + token % S) * D + d;
-        destination[target] = segment\(index)[source];
-        destination[(size_t)H * R * D + target] =
-            segment\(index)[size_t(value_offsets[\(index)]) + source];
-    }
-"""
+                    \(branch) (page > bounds[\(2 * index)] && page < bounds[\(2 * index + 1)]) {
+                        const int local = page - bounds[\(2 * index)];
+                        const size_t source = (((size_t)local * H + h) * S + token % S) * D + d;
+                        destination[target] = segment\(index)[source];
+                        destination[(size_t)H * R * D + target] =
+                            segment\(index)[size_t(value_offsets[\(index)]) + source];
+                    }
+                """
         }.joined(separator: "\n")
         return """
-const int d = int(thread_position_in_grid.x);
-const int h = int(thread_position_in_grid.y);
-const int r = int(thread_position_in_grid.z);
-const int token = indices[r];
-const size_t target = ((size_t)h * R + r) * D + d;
-device T* destination = output;
-if (token >= 0 && token < length[0]) {
-    const int page = table[token / S];
-\(copies)
-}
-if (h == 0 && d == 0 && r == 0) fence[0] = previous[0] + 1;
-"""
+            const int d = int(thread_position_in_grid.x);
+            const int h = int(thread_position_in_grid.y);
+            const int r = int(thread_position_in_grid.z);
+            const int token = indices[r];
+            const size_t target = ((size_t)h * R + r) * D + d;
+            device T* destination = output;
+            if (token >= 0 && token < length[0]) {
+                const int page = table[token / S];
+            \(copies)
+            }
+            if (h == 0 && d == 0 && r == 0) fence[0] = previous[0] + 1;
+            """
     }
 
     private static func segmentedKernel(bindings: Int) -> MLXFast.MLXFastKernel {
@@ -413,53 +413,53 @@ enum PagedSelectedBlockGather {
 
     /// The slot's token (or -1) and the copy or zero of every output row.
     private static let slotToken = """
-    constexpr int kBudget = 512;
-    constexpr int kRatio = 4;
-    constexpr int kSlots = kBudget * kRatio + kRatio - 1;
-    const int q = r / kSlots;
-    const int slot = r - q * kSlots;
-    const int q_abs = q_offset[0] + q;
-    const int complete_blocks = (q_abs + 1) / kRatio;
-    const int valid_blocks = complete_blocks < kBudget ? complete_blocks : kBudget;
-    int token = -1;
-    if (slot < kBudget * kRatio) {
-        const int block_slot = slot / kRatio;
-        if (block_slot < valid_blocks) {
-            const ulong candidate =
-                ulong(uint(selected[q * kBudget + block_slot])) * ulong(kRatio)
-                + ulong(slot % kRatio);
-            if (candidate < ulong(q_offset[1]) && candidate <= ulong(q_abs)) {
-                token = int(candidate);
+            constexpr int kBudget = 512;
+            constexpr int kRatio = 4;
+            constexpr int kSlots = kBudget * kRatio + kRatio - 1;
+            const int q = r / kSlots;
+            const int slot = r - q * kSlots;
+            const int q_abs = q_offset[0] + q;
+            const int complete_blocks = (q_abs + 1) / kRatio;
+            const int valid_blocks = complete_blocks < kBudget ? complete_blocks : kBudget;
+            int token = -1;
+            if (slot < kBudget * kRatio) {
+                const int block_slot = slot / kRatio;
+                if (block_slot < valid_blocks) {
+                    const ulong candidate =
+                        ulong(uint(selected[q * kBudget + block_slot])) * ulong(kRatio)
+                        + ulong(slot % kRatio);
+                    if (candidate < ulong(q_offset[1]) && candidate <= ulong(q_abs)) {
+                        token = int(candidate);
+                    }
+                }
+            } else {
+                const int candidate = complete_blocks * kRatio + (slot - kBudget * kRatio);
+                if (candidate < q_offset[1] && candidate <= q_abs) {
+                    token = candidate;
+                }
             }
-        }
-    } else {
-        const int candidate = complete_blocks * kRatio + (slot - kBudget * kRatio);
-        if (candidate < q_offset[1] && candidate <= q_abs) {
-            token = candidate;
-        }
-    }
-"""
+        """
 
     private static let monolithic = MLXFast.metalKernel(
         name: "cbv2_paged_selected_block_gather",
         inputNames: ["keys", "values", "table", "selected", "q_offset", "length", "previous"],
         outputNames: ["output", "fence"],
         source: """
-const int d = int(thread_position_in_grid.x);
-const int h = int(thread_position_in_grid.y);
-const int r = int(thread_position_in_grid.z);
-\(slotToken)
-const size_t target = ((size_t)h * R + r) * D + d;
-T k = T(0), v = T(0);
-if (token >= 0 && token < length[0]) {
-    const int page = table[token / S];
-    const size_t source = (((size_t)page * H + h) * S + token % S) * D + d;
-    k = keys[source]; v = values[source];
-}
-output[target] = k;
-output[(size_t)H * R * D + target] = v;
-if (h == 0 && d == 0 && r == 0) fence[0] = previous[0] + 1;
-""", ensureRowContiguous: true)
+            const int d = int(thread_position_in_grid.x);
+            const int h = int(thread_position_in_grid.y);
+            const int r = int(thread_position_in_grid.z);
+            \(slotToken)
+            const size_t target = ((size_t)h * R + r) * D + d;
+            T k = T(0), v = T(0);
+            if (token >= 0 && token < length[0]) {
+                const int page = table[token / S];
+                const size_t source = (((size_t)page * H + h) * S + token % S) * D + d;
+                k = keys[source]; v = values[source];
+            }
+            output[target] = k;
+            output[(size_t)H * R * D + target] = v;
+            if (h == 0 && d == 0 && r == 0) fence[0] = previous[0] + 1;
+            """, ensureRowContiguous: true)
 
     private static let kernelLock = NSLock()
     nonisolated(unsafe) private static var segmentedKernels: [String: MLXFast.MLXFastKernel] = [:]
@@ -470,33 +470,33 @@ if (h == 0 && d == 0 && r == 0) fence[0] = previous[0] + 1;
         let copies = (0 ..< bindings).map { index in
             let branch = index == 0 ? "if" : "else if"
             return """
-    \(branch) (page > bounds[\(2 * index)] && page < bounds[\(2 * index + 1)]) {
-        const int local = page - bounds[\(2 * index)];
-        const size_t source = (((size_t)local * H + h) * S + token % S) * D + d;
-        k = segment\(index)[source];
-        v = segment\(index)[size_t(value_offsets[\(index)]) + source];
-        owned = true;
-    }
-"""
+                    \(branch) (page > bounds[\(2 * index)] && page < bounds[\(2 * index + 1)]) {
+                        const int local = page - bounds[\(2 * index)];
+                        const size_t source = (((size_t)local * H + h) * S + token % S) * D + d;
+                        k = segment\(index)[source];
+                        v = segment\(index)[size_t(value_offsets[\(index)]) + source];
+                        owned = true;
+                    }
+                """
         }.joined(separator: "\n")
         return """
-const int d = int(thread_position_in_grid.x);
-const int h = int(thread_position_in_grid.y);
-const int r = int(thread_position_in_grid.z);
-\(slotToken)
-const size_t target = \(batched ? "size_t(row_base[0]) + " : "")((size_t)h * R + r) * D + d;
-T k = T(0), v = T(0);
-bool owned = false;
-if (token >= 0 && token < length[0]) {
-    const int page = table[token / S];
-\(copies)
-}
-if (\(zeroElse ? "true" : "owned")) {
-    output[target] = k;
-    output[\(batched ? "size_t(row_base[1])" : "(size_t)H * R * D") + target] = v;
-}
-if (h == 0 && d == 0 && r == 0) fence[0] = previous[0] + 1;
-"""
+            const int d = int(thread_position_in_grid.x);
+            const int h = int(thread_position_in_grid.y);
+            const int r = int(thread_position_in_grid.z);
+            \(slotToken)
+            const size_t target = \(batched ? "size_t(row_base[0]) + " : "")((size_t)h * R + r) * D + d;
+            T k = T(0), v = T(0);
+            bool owned = false;
+            if (token >= 0 && token < length[0]) {
+                const int page = table[token / S];
+            \(copies)
+            }
+            if (\(zeroElse ? "true" : "owned")) {
+                output[target] = k;
+                output[\(batched ? "size_t(row_base[1])" : "(size_t)H * R * D") + target] = v;
+            }
+            if (h == 0 && d == 0 && r == 0) fence[0] = previous[0] + 1;
+            """
     }
 
     /// `first`: writes every slot into a fresh output; otherwise writes its

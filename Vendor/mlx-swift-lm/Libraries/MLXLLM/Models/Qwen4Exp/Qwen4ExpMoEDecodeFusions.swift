@@ -322,34 +322,34 @@ enum Qwen4ExpMoEDecodeFolds {
         inputNames: ["routed", "scores", "gate", "shared"],
         outputNames: ["combined"],
         source: """
-constexpr int TOPK = 8;
-constexpr int HIDDEN = 2048;
-uint output_index = thread_position_in_grid.x;
-uint row = output_index / HIDDEN;
-uint column = output_index - row * HIDDEN;
-bfloat accumulator = bfloat(0.0f);
-_Pragma("unroll")
-for (int expert = 0; expert < TOPK; ++expert) {
-    uint routed_index = (row * TOPK + uint(expert)) * HIDDEN + column;
-    uint score_index = row * TOPK + uint(expert);
-    bfloat product = bfloat(
-        float(routed[routed_index]) * float(scores[score_index]));
-    accumulator = bfloat(float(accumulator) + float(product));
-}
-const bfloat g = gate[row];
-const bfloat s = Qwen4CombineSigmoid()(g);
-const bfloat weighted = s * shared[output_index];
-combined[output_index] = accumulator + weighted;
-""",
+            constexpr int TOPK = 8;
+            constexpr int HIDDEN = 2048;
+            uint output_index = thread_position_in_grid.x;
+            uint row = output_index / HIDDEN;
+            uint column = output_index - row * HIDDEN;
+            bfloat accumulator = bfloat(0.0f);
+            _Pragma("unroll")
+            for (int expert = 0; expert < TOPK; ++expert) {
+                uint routed_index = (row * TOPK + uint(expert)) * HIDDEN + column;
+                uint score_index = row * TOPK + uint(expert);
+                bfloat product = bfloat(
+                    float(routed[routed_index]) * float(scores[score_index]));
+                accumulator = bfloat(float(accumulator) + float(product));
+            }
+            const bfloat g = gate[row];
+            const bfloat s = Qwen4CombineSigmoid()(g);
+            const bfloat weighted = s * shared[output_index];
+            combined[output_index] = accumulator + weighted;
+            """,
         header: """
-struct Qwen4CombineSigmoid {
-  template <typename U>
-  U operator()(U x) thread {
-    auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
-    return (x < 0) ? y : 1 - y;
-  }
-};
-""",
+            struct Qwen4CombineSigmoid {
+              template <typename U>
+              U operator()(U x) thread {
+                auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
+                return (x < 0) ? y : 1 - y;
+              }
+            };
+            """,
         ensureRowContiguous: true)
 }
 

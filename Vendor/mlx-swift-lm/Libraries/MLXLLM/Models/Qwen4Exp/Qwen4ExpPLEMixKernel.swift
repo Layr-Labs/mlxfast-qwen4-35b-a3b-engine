@@ -230,174 +230,174 @@ enum Qwen4ExpPLEMixKernel {
     }
 
     private static let header = """
-struct Qwen4PLEMixSigmoid {
-  template <typename U>
-  U operator()(U x) thread {
-    auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
-    return (x < 0) ? y : 1 - y;
-  }
-};
-struct Qwen4PLEMixSign {
-  template <typename U>
-  U operator()(U x) thread {
-    return static_cast<U>((x > U(0)) - (x < U(0)));
-  }
-};
-struct Qwen4PLEMixMax {
-  template <typename U>
-  U operator()(U x, U y) thread {
-    if (metal::isnan(x)) { return x; }
-    return x > y ? x : y;
-  }
-};
-"""
+        struct Qwen4PLEMixSigmoid {
+          template <typename U>
+          U operator()(U x) thread {
+            auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
+            return (x < 0) ? y : 1 - y;
+          }
+        };
+        struct Qwen4PLEMixSign {
+          template <typename U>
+          U operator()(U x) thread {
+            return static_cast<U>((x > U(0)) - (x < U(0)));
+          }
+        };
+        struct Qwen4PLEMixMax {
+          template <typename U>
+          U operator()(U x, U y) thread {
+            if (metal::isnan(x)) { return x; }
+            return x > y ? x : y;
+          }
+        };
+        """
 
     private static let kernel = MLXFast.metalKernel(
         name: "qwen4_ple_mix_fused",
         inputNames: ["h", "rk", "val", "wk", "wq", "wc", "eps", "div_c", "flr_c"],
         outputNames: ["out_gated", "out_normed"],
         source: """
-constexpr int N_READS = 4;
-constexpr int NS = TG / 32;
-constexpr int BLOCKS = D / (TG * N_READS);
-constexpr int PER_THREAD = BLOCKS * N_READS;
-threadgroup float part_k[NS];
-threadgroup float part_q[NS];
-threadgroup T part_dot[NS];
-const uint lane = thread_index_in_simdgroup;
-const uint v = simdgroup_index_in_threadgroup;
-const uint row = threadgroup_position_in_grid.z;
-const uint bt = row / uint(HC);
-const uint hc = row % uint(HC);
-const int t = int(v) * 32 + int(lane);
+            constexpr int N_READS = 4;
+            constexpr int NS = TG / 32;
+            constexpr int BLOCKS = D / (TG * N_READS);
+            constexpr int PER_THREAD = BLOCKS * N_READS;
+            threadgroup float part_k[NS];
+            threadgroup float part_q[NS];
+            threadgroup T part_dot[NS];
+            const uint lane = thread_index_in_simdgroup;
+            const uint v = simdgroup_index_in_threadgroup;
+            const uint row = threadgroup_position_in_grid.z;
+            const uint bt = row / uint(HC);
+            const uint hc = row % uint(HC);
+            const int t = int(v) * 32 + int(lane);
 
-const device T* h_row = h + size_t(row) * D;
-const device T* rk_row = rk + size_t(row) * D;
-const device T* val_row = val + size_t(bt) * D;
-const size_t w_off = size_t(hc) * D;
+            const device T* h_row = h + size_t(row) * D;
+            const device T* rk_row = rk + size_t(row) * D;
+            const device T* val_row = val + size_t(bt) * D;
+            const size_t w_off = size_t(hc) * D;
 
-float q_vals[PER_THREAD];
-float k_vals[PER_THREAD];
-float tot_q = 0.0f;
-float tot_k = 0.0f;
-{
-  #pragma clang fp reassociate(off)
-  #pragma clang fp contract(off)
-  for (int blk = 0; blk < BLOCKS; ++blk) {
-    for (int i = 0; i < N_READS; ++i) {
-      const int idx = blk * TG * N_READS + t * N_READS + i;
-      const float qv = static_cast<float>(h_row[idx]);
-      const float kv = static_cast<float>(rk_row[idx]);
-      q_vals[blk * N_READS + i] = qv;
-      k_vals[blk * N_READS + i] = kv;
-      tot_q = (qv * qv) + tot_q;
-      tot_k = (kv * kv) + tot_k;
-    }
-  }
-  tot_q = 0.0f + tot_q;
-  tot_k = 0.0f + tot_k;
-}
-const float pq = simd_sum(tot_q);
-const float pk = simd_sum(tot_k);
-if (lane == 0) {
-  part_q[v] = pq;
-  part_k[v] = pk;
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
+            float q_vals[PER_THREAD];
+            float k_vals[PER_THREAD];
+            float tot_q = 0.0f;
+            float tot_k = 0.0f;
+            {
+              #pragma clang fp reassociate(off)
+              #pragma clang fp contract(off)
+              for (int blk = 0; blk < BLOCKS; ++blk) {
+                for (int i = 0; i < N_READS; ++i) {
+                  const int idx = blk * TG * N_READS + t * N_READS + i;
+                  const float qv = static_cast<float>(h_row[idx]);
+                  const float kv = static_cast<float>(rk_row[idx]);
+                  q_vals[blk * N_READS + i] = qv;
+                  k_vals[blk * N_READS + i] = kv;
+                  tot_q = (qv * qv) + tot_q;
+                  tot_k = (kv * kv) + tot_k;
+                }
+              }
+              tot_q = 0.0f + tot_q;
+              tot_k = 0.0f + tot_k;
+            }
+            const float pq = simd_sum(tot_q);
+            const float pk = simd_sum(tot_k);
+            if (lane == 0) {
+              part_q[v] = pq;
+              part_k[v] = pk;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
 
-const float sum_q = simd_sum(int(lane) < NS ? part_q[lane] : 0.0f);
-const float sum_k = simd_sum(int(lane) < NS ? part_k[lane] : 0.0f);
-float inv_q;
-float inv_k;
-{
-  #pragma clang fp reassociate(off)
-  #pragma clang fp contract(off)
-  inv_q = metal::precise::rsqrt(sum_q * (1.0f / float(D)) + eps[0]);
-  inv_k = metal::precise::rsqrt(sum_k * (1.0f / float(D)) + eps[0]);
-}
+            const float sum_q = simd_sum(int(lane) < NS ? part_q[lane] : 0.0f);
+            const float sum_k = simd_sum(int(lane) < NS ? part_k[lane] : 0.0f);
+            float inv_q;
+            float inv_k;
+            {
+              #pragma clang fp reassociate(off)
+              #pragma clang fp contract(off)
+              inv_q = metal::precise::rsqrt(sum_q * (1.0f / float(D)) + eps[0]);
+              inv_k = metal::precise::rsqrt(sum_k * (1.0f / float(D)) + eps[0]);
+            }
 
-T dot_tot = static_cast<T>(0);
-{
-  #pragma clang fp reassociate(off)
-  #pragma clang fp contract(off)
-  for (int blk = 0; blk < BLOCKS; ++blk) {
-    for (int i = 0; i < N_READS; ++i) {
-      const int idx = blk * TG * N_READS + t * N_READS + i;
-      const float sq = 1.0f + static_cast<float>(wq[w_off + idx]);
-      const float sk = 1.0f + static_cast<float>(wk[w_off + idx]);
-      const T qn = static_cast<T>((q_vals[blk * N_READS + i] * inv_q) * sq);
-      const T kn = static_cast<T>((k_vals[blk * N_READS + i] * inv_k) * sk);
-      const T prod = kn * qn;
-      dot_tot = prod + dot_tot;
-    }
-  }
-  dot_tot = static_cast<T>(0) + dot_tot;
-}
-const T pdot = static_cast<T>(simd_sum(static_cast<float>(dot_tot)));
-if (lane == 0) {
-  part_dot[v] = pdot;
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
+            T dot_tot = static_cast<T>(0);
+            {
+              #pragma clang fp reassociate(off)
+              #pragma clang fp contract(off)
+              for (int blk = 0; blk < BLOCKS; ++blk) {
+                for (int i = 0; i < N_READS; ++i) {
+                  const int idx = blk * TG * N_READS + t * N_READS + i;
+                  const float sq = 1.0f + static_cast<float>(wq[w_off + idx]);
+                  const float sk = 1.0f + static_cast<float>(wk[w_off + idx]);
+                  const T qn = static_cast<T>((q_vals[blk * N_READS + i] * inv_q) * sq);
+                  const T kn = static_cast<T>((k_vals[blk * N_READS + i] * inv_k) * sk);
+                  const T prod = kn * qn;
+                  dot_tot = prod + dot_tot;
+                }
+              }
+              dot_tot = static_cast<T>(0) + dot_tot;
+            }
+            const T pdot = static_cast<T>(simd_sum(static_cast<float>(dot_tot)));
+            if (lane == 0) {
+              part_dot[v] = pdot;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
 
-const T dot = static_cast<T>(
-    simd_sum(static_cast<float>(int(lane) < NS ? part_dot[lane] : static_cast<T>(0))));
-T s_gate;
-{
-  #pragma clang fp reassociate(off)
-  #pragma clang fp contract(off)
-  T g = dot / div_c[0];
-  const T ag = metal::abs(g);
-  const T mg = Qwen4PLEMixMax()(ag, flr_c[0]);
-  const T sqg = static_cast<T>(metal::precise::sqrt(static_cast<float>(mg)));
-  const T sg = Qwen4PLEMixSign()(g);
-  g = sg * sqg;
-  s_gate = Qwen4PLEMixSigmoid()(g);
-}
+            const T dot = static_cast<T>(
+                simd_sum(static_cast<float>(int(lane) < NS ? part_dot[lane] : static_cast<T>(0))));
+            T s_gate;
+            {
+              #pragma clang fp reassociate(off)
+              #pragma clang fp contract(off)
+              T g = dot / div_c[0];
+              const T ag = metal::abs(g);
+              const T mg = Qwen4PLEMixMax()(ag, flr_c[0]);
+              const T sqg = static_cast<T>(metal::precise::sqrt(static_cast<float>(mg)));
+              const T sg = Qwen4PLEMixSign()(g);
+              g = sg * sqg;
+              s_gate = Qwen4PLEMixSigmoid()(g);
+            }
 
-device T* dst_gated = out_gated + size_t(row) * D;
-device T* dst_normed = out_normed + size_t(row) * D;
-float g_vals[PER_THREAD];
-float tot_c = 0.0f;
-{
-  #pragma clang fp reassociate(off)
-  #pragma clang fp contract(off)
-  for (int blk = 0; blk < BLOCKS; ++blk) {
-    for (int i = 0; i < N_READS; ++i) {
-      const int idx = blk * TG * N_READS + t * N_READS + i;
-      const T gv = s_gate * val_row[idx];
-      dst_gated[idx] = gv;
-      const float gf = static_cast<float>(gv);
-      g_vals[blk * N_READS + i] = gf;
-      tot_c = (gf * gf) + tot_c;
-    }
-  }
-  tot_c = 0.0f + tot_c;
-}
-const float pc = simd_sum(tot_c);
-if (lane == 0) {
-  part_k[v] = pc;
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
+            device T* dst_gated = out_gated + size_t(row) * D;
+            device T* dst_normed = out_normed + size_t(row) * D;
+            float g_vals[PER_THREAD];
+            float tot_c = 0.0f;
+            {
+              #pragma clang fp reassociate(off)
+              #pragma clang fp contract(off)
+              for (int blk = 0; blk < BLOCKS; ++blk) {
+                for (int i = 0; i < N_READS; ++i) {
+                  const int idx = blk * TG * N_READS + t * N_READS + i;
+                  const T gv = s_gate * val_row[idx];
+                  dst_gated[idx] = gv;
+                  const float gf = static_cast<float>(gv);
+                  g_vals[blk * N_READS + i] = gf;
+                  tot_c = (gf * gf) + tot_c;
+                }
+              }
+              tot_c = 0.0f + tot_c;
+            }
+            const float pc = simd_sum(tot_c);
+            if (lane == 0) {
+              part_k[v] = pc;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
 
-const float sum_c = simd_sum(int(lane) < NS ? part_k[lane] : 0.0f);
-float inv_c;
-{
-  #pragma clang fp reassociate(off)
-  #pragma clang fp contract(off)
-  inv_c = metal::precise::rsqrt(sum_c * (1.0f / float(D)) + eps[0]);
-}
-{
-  #pragma clang fp reassociate(off)
-  #pragma clang fp contract(off)
-  for (int blk = 0; blk < BLOCKS; ++blk) {
-    for (int i = 0; i < N_READS; ++i) {
-      const int idx = blk * TG * N_READS + t * N_READS + i;
-      const float sc = 1.0f + static_cast<float>(wc[w_off + idx]);
-      dst_normed[idx] = static_cast<T>((g_vals[blk * N_READS + i] * inv_c) * sc);
-    }
-  }
-}
-""",
+            const float sum_c = simd_sum(int(lane) < NS ? part_k[lane] : 0.0f);
+            float inv_c;
+            {
+              #pragma clang fp reassociate(off)
+              #pragma clang fp contract(off)
+              inv_c = metal::precise::rsqrt(sum_c * (1.0f / float(D)) + eps[0]);
+            }
+            {
+              #pragma clang fp reassociate(off)
+              #pragma clang fp contract(off)
+              for (int blk = 0; blk < BLOCKS; ++blk) {
+                for (int i = 0; i < N_READS; ++i) {
+                  const int idx = blk * TG * N_READS + t * N_READS + i;
+                  const float sc = 1.0f + static_cast<float>(wc[w_off + idx]);
+                  dst_normed[idx] = static_cast<T>((g_vals[blk * N_READS + i] * inv_c) * sc);
+                }
+              }
+            }
+            """,
         header: header,
         ensureRowContiguous: true)
 }

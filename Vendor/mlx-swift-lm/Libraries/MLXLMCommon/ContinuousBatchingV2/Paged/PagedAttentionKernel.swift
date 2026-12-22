@@ -86,66 +86,66 @@ enum PagedAttentionMSL {
     /// never-read `knew`/`vnew` parameters (dead code under
     /// HAS_WRITE=false).
     static let partBody: String = """
-    const int kvh = kcache_shape[1];
-    const int maxp = tables_shape[1];
-    // grid z extent == the partial buffers' partition capacity
-    // (output `_shape` params are not injected by MLX, only inputs').
-    const int maxpart = threadgroups_per_grid.z;
-    // Advance the slab group's write-fence chain: this dispatch
-    // wrote the step's K/V tiles in place, and later slab readers
-    // consume the fence to order after it.
-    if (thread_position_in_grid.x == 0 && thread_position_in_grid.y == 0
-        && thread_position_in_grid.z == 0) {
-        fence[0] = wfence[0] + 1;
-    }
-    threadgroup float q_smem[HPT * D];
-    threadgroup float red_smem[NSG * HPT * (D + 2)];
-    cbv2::paged_attention_part_impl<T, D, S, GQA, HPT, NSG, PTOK, true, HAS_SOFTCAP>(
-        q, knew, vnew, kcache, vcache, tables, seqinfo, params,
-        kvh, maxp, maxpart, q_smem, red_smem, partials, meta,
-        threadgroup_position_in_grid,
-        thread_position_in_threadgroup,
-        simdgroup_index_in_threadgroup,
-        thread_index_in_simdgroup);
-"""
+            const int kvh = kcache_shape[1];
+            const int maxp = tables_shape[1];
+            // grid z extent == the partial buffers' partition capacity
+            // (output `_shape` params are not injected by MLX, only inputs').
+            const int maxpart = threadgroups_per_grid.z;
+            // Advance the slab group's write-fence chain: this dispatch
+            // wrote the step's K/V tiles in place, and later slab readers
+            // consume the fence to order after it.
+            if (thread_position_in_grid.x == 0 && thread_position_in_grid.y == 0
+                && thread_position_in_grid.z == 0) {
+                fence[0] = wfence[0] + 1;
+            }
+            threadgroup float q_smem[HPT * D];
+            threadgroup float red_smem[NSG * HPT * (D + 2)];
+            cbv2::paged_attention_part_impl<T, D, S, GQA, HPT, NSG, PTOK, true, HAS_SOFTCAP>(
+                q, knew, vnew, kcache, vcache, tables, seqinfo, params,
+                kvh, maxp, maxpart, q_smem, red_smem, partials, meta,
+                threadgroup_position_in_grid,
+                thread_position_in_threadgroup,
+                simdgroup_index_in_threadgroup,
+                thread_index_in_simdgroup);
+        """
 
     static let partBodyNoWrite: String = """
-    const int kvh = kcache_shape[1];
-    const int maxp = tables_shape[1];
-    // grid z extent == the partial buffers' partition capacity
-    // (output `_shape` params are not injected by MLX, only inputs').
-    const int maxpart = threadgroups_per_grid.z;
-    threadgroup float q_smem[HPT * D];
-    threadgroup float red_smem[NSG * HPT * (D + 2)];
-    cbv2::paged_attention_part_impl<T, D, S, GQA, HPT, NSG, PTOK, false, HAS_SOFTCAP>(
-        q, q, q, kcache, vcache, tables, seqinfo, params,
-        kvh, maxp, maxpart, q_smem, red_smem, partials, meta,
-        threadgroup_position_in_grid,
-        thread_position_in_threadgroup,
-        simdgroup_index_in_threadgroup,
-        thread_index_in_simdgroup);
-"""
+            const int kvh = kcache_shape[1];
+            const int maxp = tables_shape[1];
+            // grid z extent == the partial buffers' partition capacity
+            // (output `_shape` params are not injected by MLX, only inputs').
+            const int maxpart = threadgroups_per_grid.z;
+            threadgroup float q_smem[HPT * D];
+            threadgroup float red_smem[NSG * HPT * (D + 2)];
+            cbv2::paged_attention_part_impl<T, D, S, GQA, HPT, NSG, PTOK, false, HAS_SOFTCAP>(
+                q, q, q, kcache, vcache, tables, seqinfo, params,
+                kvh, maxp, maxpart, q_smem, red_smem, partials, meta,
+                threadgroup_position_in_grid,
+                thread_position_in_threadgroup,
+                simdgroup_index_in_threadgroup,
+                thread_index_in_simdgroup);
+        """
 
     /// Bulk in-place KV write: scatters `[KVH, N, D]` tiles into the slabs
     /// and emits the next fence in the group's write chain.
     static let writeBody: String = """
-    const int kvh = ktile_shape[0];
-    const int n = ktile_shape[1];
-    const int d = ktile_shape[2];
-    cbv2::paged_kv_write_impl<T, S>(
-        ktile, vtile, slots, prev, kcache, vcache,
-        kvh, n, d, fence,
-        thread_position_in_grid);
-"""
+            const int kvh = ktile_shape[0];
+            const int n = ktile_shape[1];
+            const int d = ktile_shape[2];
+            cbv2::paged_kv_write_impl<T, S>(
+                ktile, vtile, slots, prev, kcache, vcache,
+                kvh, n, d, fence,
+                thread_position_in_grid);
+        """
 
     static let mergeBody: String = """
-    const int heads = partials_shape[1];
-    const int maxpart = partials_shape[2];
-    cbv2::paged_attention_merge_impl<T, D, PTOK, HAS_SINKS>(
-        partials, meta, seqinfo, sinks, heads, maxpart, out,
-        threadgroup_position_in_grid,
-        thread_index_in_simdgroup);
-"""
+            const int heads = partials_shape[1];
+            const int maxpart = partials_shape[2];
+            cbv2::paged_attention_merge_impl<T, D, PTOK, HAS_SINKS>(
+                partials, meta, seqinfo, sinks, heads, maxpart, out,
+                threadgroup_position_in_grid,
+                thread_index_in_simdgroup);
+        """
 }
 
 /// Batched single-token (decode) paged attention.
