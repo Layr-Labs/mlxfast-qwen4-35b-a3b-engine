@@ -20,6 +20,10 @@ enum Qwen4ExpAccelTail {
 
     static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_TAIL_ACCEL")
 
+    /// The rounding of the activations is held against centered codes (at most 8 instead of 15): 8 times its signed sum goes into the
+    /// result. Fewer values have to be computed again. `DARKBLOOM_QWEN4_WIDE_TAIL_CENTER=0`: the codes as stored.
+    static let center = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_TAIL_CENTER")
+
     // MARK: Tables
 
     /// One word for each output row and 64 columns of every layer's bank: the sum of the codes and two norms.
@@ -215,10 +219,12 @@ enum Qwen4ExpAccelTail {
             for (uint16_t j = 0; j < VEC; ++j) {
               pv[j] = il[VEC * c + j];
             }
-            const Real t = fma(pv, sv, as_type<float>(gx.y) * bv);
+            // The one rounding of `whole` is counted below, with the first |s|.
+            const Real whole = pv + 8.0f * as_type<float>(gx.w & 0xffff0000u);
+            const Real t = fma(whole, sv, as_type<float>(gx.y) * bv);
               tot[c] += t;
-              run[c] += abs(sv) * (as_type<float>(gx.x) + as_type<float>(gx.z << 16u) * Real((info >> 10u) & 255u) + as_type<float>(gx.z & 0xffff0000u) * Real((info >> 18u) & 255u))
-                + 2.0f * (abs(bv) * as_type<float>(gx.w) + 16.0f * abs(t));
+              run[c] += abs(sv) * (4.0f * abs(whole) + as_type<float>(gx.x) + as_type<float>(gx.z << 16u) * Real((info >> 10u) & 255u) + as_type<float>(gx.z & 0xffff0000u) * Real((info >> 18u) & 255u))
+                + 2.0f * (abs(bv) * as_type<float>(gx.w << 16u) + 16.0f * abs(t));
             }
           }
           if (sid == 0u && lane == 0u) atomic_store_explicit(tally, 0u, memory_order_relaxed);
@@ -305,7 +311,7 @@ enum Qwen4ExpAccelTail {
         if ((pl >> 31) == 0u) return;
         const uint q = pl & 0xffffu;
         const device bfloat4* src = (const device bfloat4*)(xr + slot * 512u + lane * 16u);
-        float4 x[4]; float sum = 0.0f, l1 = 0.0f, sq = 0.0f, big = 0.0f, low = INFINITY, wq = 0.0f;
+        float4 x[4]; float sum = 0.0f, l1 = 0.0f, sq = 0.0f, big = 0.0f, low = INFINITY, wq = 0.0f, plus = 0.0f, minus = 0.0f;
         const float4 inner(3.0f, 3.0f, 2.0f, 1.0f);
         _Pragma("clang loop unroll(full)")
         for (int j = 0; j < 4; ++j) {
@@ -314,6 +320,8 @@ enum Qwen4ExpAccelTail {
           sum += float(s4);                                   // the packets' own sum of 16, in its order and types
           x[j] = float4(v);
           const float4 a = abs(x[j]), wt = a * (inner + inner[j]), nz = select(a, float4(INFINITY), a == 0.0f);
+          const float4 p = max(x[j], 0.0f), n = max(-x[j], 0.0f);
+          plus += (p.x + p.y) + (p.z + p.w); minus += (n.x + n.y) + (n.z + n.w);
           l1 += (a.x + a.y) + (a.z + a.w); sq += dot(a, a); wq += dot(wt, wt);
           big = max(big, max(max(a.x, a.y), max(a.z, a.w)));
           low = min(low, min(min(nz.x, nz.y), min(nz.z, nz.w)));
@@ -327,34 +335,42 @@ enum Qwen4ExpAccelTail {
         // leaves fewer than 2^20 units before rounding. Check the actual
         // rounded mass too. At most 15 * 1048640 units in any partial dot.
         const float total = quad_sum(l1);
-        const int e = int(as_type<uint>(total) >> 23) - 127;
+        // SIDES: at most 2^20 units of positive and of negative mass each, see the front's rows.
+        const int e = int(as_type<uint>(SIDES ? max(quad_sum(plus), quad_sum(minus)) * (1.0f + 0x1p-13f) : total) >> 23) - 127;
         const bool active = usable && m > 0.0f && e > -60 && e < 80;
         const float unit = active ? as_type<float>(uint(e - 19 + 127) << 23) : 1.0f;
         const float inv = active ? as_type<float>(uint(19 - e + 127) << 23) : 0.0f;
-        float rq = 0.0f, units = 0.0f;
+        float rq = 0.0f, units = 0.0f, rest = 0.0f;
         _Pragma("clang loop unroll(full)")
         for (int j = 0; j < 4; ++j) {
           const float4 t = active ? rint(x[j] * inv) : float4(0.0f);
           const float4 r = t * unit, left = abs(x[j] - r), u = abs(t);
           rq += (left.x + left.y) + (left.z + left.w);
+          const float4 lost = x[j] * inv - t;
+          rest += (lost.x + lost.y) + (lost.z + lost.w);
           units += (u.x + u.y) + (u.z + u.w);
           ((device bfloat4*)(rounded + q * 512u + lane * 16u))[j] = bfloat4(r);
         }
         const float mass = quad_sum(units);
-        const bool ok = usable && (m == 0.0f || active) && mass <= 1048640.0f;
+        const bool ok = usable && (m == 0.0f || active) && mass <= (SIDES ? 2097152.0f : 1048640.0f);
         const float up = 1.0f + 0x1p-9f;
-        // Uncentered codes, so the absolute residual costs at most 15
+        // CENTER: sum((x - rounded) c) = 8 sum(x - rounded) + sum((x - rounded) (c - 8)). The first part goes into the result, as a bf16
+        // number whose own error joins the second, which costs at most 8 times the absolute scale times the sum of discarded magnitudes.
+        const float whole = CENTER && active ? quad_sum(rest) * unit : 0.0f, kept = float(bfloat(whole));
+        const float slack = CENTER ? abs(whole - kept) + (active ? 0x1p-16f * unit : 0.0f) : 0.0f;
+        // Otherwise uncentered codes, so the absolute residual costs at most 15
         // times the absolute scale times the sum of discarded magnitudes.
         // run is in units of 2^-25. The old packet allowances stay intact.
-        const float err = (quad_sum(rq) + 0x1p-74f) * 15.0f * 0x1p25f * up;
+        const float err = (quad_sum(rq) + slack + 0x1p-74f) * (CENTER ? 8.0f : 15.0f) * 0x1p25f * up;
         const float nx = sqrt(quad_sum(sq)) * up, nw = sqrt(quad_sum(exact ? 0.0f : wq)) * up;
         float x4 = sum; x4 += quad_shuffle_xor(x4, 1); x4 += quad_shuffle_xor(x4, 2);   // two additions deep, whichever lane reads it
         const float lx = quad_sum(abs(sum)), all = total;
         if ((lane & 3u) == 0u) {
-          // absolute residual allowance; sum of x; the allowance's factors of the norm of c and of the norm of c + b / s; its factor of |b|. NaN: every value is computed again.
+          // absolute residual allowance; sum of x; the allowance's factors of the norm of c and of the norm of c + b / s; its factor of |b| (low half) and `kept` (high half). NaN: every value is computed again.
           const float a0 = nw, a1 = 3.0f * nx;
           ((device uint4*)grp)[q * 8u + (lane >> 2u)] = uint4(as_type<uint>(err), as_type<uint>(ok ? x4 : NAN),
-            usable ? uint(TAIL_UP16(a0)) | (uint(TAIL_UP16(a1)) << 16u) : 0u, as_type<uint>(usable ? (4.0f * lx + 2.0f * abs(x4) + 0x1.4p-5f * all) * up : 0.0f));
+            usable ? uint(TAIL_UP16(a0)) | (uint(TAIL_UP16(a1)) << 16u) : 0u,
+            uint(TAIL_UP16(usable ? (4.0f * lx + 2.0f * abs(x4) + 0x1.4p-5f * all) * up : 0.0f)) | (uint(as_type<ushort>(bfloat(kept))) << 16u));
         }
         """
     private static let rowsKernel = MLXFast.metalKernel(
@@ -362,7 +378,7 @@ enum Qwen4ExpAccelTail {
         source: rowsSource, header: "using namespace metal;\n" + rowsHeader + "\n", ensureRowContiguous: true)
     private static let rowsHeader = """
         #define TAIL_UP16(v) ushort((as_type<uint>(v) + 0xffffu) >> 16)
-        """
+        """ + "\n#define SIDES \(Qwen4ExpAccelFront.sides)\n#define CENTER \(center)\n"
 
     static let mainSource = """
         // The routed down projection: the packets of the experts with few slots, then the tiles of the busy ones, in one list of work items.

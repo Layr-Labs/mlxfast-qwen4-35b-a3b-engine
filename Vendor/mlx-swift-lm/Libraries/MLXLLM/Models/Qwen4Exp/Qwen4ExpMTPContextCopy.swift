@@ -283,6 +283,61 @@ final class Qwen4ExpMTPContextCopy {
         return selected
     }
 
+    /// The `width` tokens of the wide window after an opening whose `drafts`
+    /// all held and whose bonus was `bonus`: that bonus and what follows it.
+    /// As `unambiguousOpening`, over the long sources (`minLength`) that
+    /// continue with `drafts` and `bonus` (a source the bonus rules out is
+    /// none): nil unless all of them agree on the window and have room for it.
+    func openingWindow(
+        drafts: [Int], bonus: Int, width: Int, minLength: Int, margin: Int
+    ) -> [Int]? {
+        let tail = tokens.count - 1
+        let depth = drafts.count
+        let lookahead = depth + width
+        guard quiet == 0, minLength >= Self.enterMatch, tail >= minLength, width > 0, margin >= 0,
+            let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])]
+        else { return nil }
+        var selected: ArraySlice<Int32>?
+        var seen = 0
+        for raw in ends.reversed() {
+            let end = Int(raw)
+            if end >= tail { continue }
+            seen += 1
+            if seen > Self.candidates { return nil }
+            var length = 3
+            while end >= length && tokens[end - length] == tokens[tail - length] { length += 1 }
+            guard length >= minLength else { continue }
+            // A source the drafts or the bonus rule out is not a candidate.
+            guard end + 1 + depth <= tail,
+                drafts.indices.allSatisfy({ Int(tokens[end + 1 + $0]) == drafts[$0] }),
+                Int(tokens[end + 1 + depth]) == bonus
+            else { continue }
+            guard (tail - end) - length - 2 >= lookahead + margin else { return nil }
+            let next = tokens[(end + 1)...(end + lookahead)]
+            if let selected, !selected.elementsEqual(next) { return nil }
+            selected = next
+        }
+        // As `unambiguousOpening`: a common start in repeated rows is weak evidence.
+        guard let selected, selected.count == lookahead, lookahead >= 6 else { return nil }
+        let start = selected.startIndex
+        let key = Self.key(tokens[start], tokens[start + 1], tokens[start + 2])
+        if let matches = index[key], matches.count >= 3 {
+            if matches.count > Self.candidates { return nil }
+            var occurrences = 0
+            for raw in matches {
+                let end = Int(raw)
+                guard end + 3 < tokens.count else { continue }
+                if tokens[end + 1] == tokens[start + 3],
+                    tokens[end + 2] == tokens[start + 4], tokens[end + 3] == tokens[start + 5]
+                {
+                    occurrences += 1
+                    if occurrences >= 3 { return nil }
+                }
+            }
+        }
+        return selected.dropFirst(depth).map(Int.init)
+    }
+
     /// Pre-carry mirror of `unambiguousOpening`: called at the end of prompt
     /// prefill (one token before the carry is appended). Matches `minLength`
     /// and `requiredRun` one token earlier and checks the identical post-carry

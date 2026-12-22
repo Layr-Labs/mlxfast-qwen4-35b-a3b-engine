@@ -108,6 +108,24 @@ package enum CBv2CopiedVerify {
     }
 }
 
+/// `DARKBLOOM_QWEN4_MTP_LATE_OPENING_LEAD=0`: off. When the copied opening's
+/// sources part exactly at its bonus, the 104-row window after it cannot be
+/// named while the opening is built (no opening lead). Finalize reads the
+/// bonus anyway; once all drafts and that bonus hold and every source agrees
+/// on the window after it, the window's first layer is built and submitted
+/// there, before the host plans the round, instead of after. The adopting
+/// round checks every token, position, width and state as for any lead.
+package struct CBv2LateOpeningLead {
+    package static let enabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_LATE_OPENING_LEAD"]?
+        .trimmingCharacters(in: .whitespacesAndNewlines) != "0"
+    let requestID: CBv2RequestID
+    let width: Int
+    let expectedPosition: Int
+    let sortMinimumAssignments: Int?
+    let after: MLXArray
+}
+
 package enum CBv2CopiedWide {
     package static let defaultWindows = 8
     package static let windows: Int = {
@@ -184,12 +202,13 @@ enum CBv2WidePrewarm {
     /// Ids repeat across requests: a claim whose generated count did not grow starts a new set.
     nonisolated(unsafe) private static var done: (id: CBv2RequestID, generated: Int, widths: Set<Int>)?
 
-    /// Keep the opening warm-up, but avoid competing with that short
-    /// GPU pass for memory bandwidth to prepare the next block of buffers.
-    /// Set to 1 to restore the second allocation pass during verification.
+    /// Also warm the buffers of the wide round after the copied opening while
+    /// the opening runs: the host waits there for 12 ms, and that round's
+    /// first submission otherwise creates its 104-row buffers (0.16 ms on
+    /// the critical path). `DARKBLOOM_QWEN4_WIDE_PREWARM_DURING_OPENING=0`: off.
     static let warmDuringOpening =
         ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_WIDE_PREWARM_DURING_OPENING"]?
-        .trimmingCharacters(in: .whitespacesAndNewlines) == "1"
+        .trimmingCharacters(in: .whitespacesAndNewlines) != "0"
 
     static func claim(id: CBv2RequestID, after width: Int, generated: Int, maxTokens: Int) -> Int? {
         let next = generated + width

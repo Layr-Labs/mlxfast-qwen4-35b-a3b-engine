@@ -4913,6 +4913,27 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
         requestState: any CBv2MTPRequestState, width: Int, remaining: Int,
         stopTokens: Set<Int>
     ) -> [Int]? {
+        wideLeadWindow(
+            requestState: requestState, width: width, remaining: remaining, stopTokens: stopTokens,
+            bonus: nil)
+    }
+
+    package func predictOpeningLeadWindow(
+        requestState: any CBv2MTPRequestState, width: Int, remaining: Int,
+        stopTokens: Set<Int>, bonus: Int
+    ) -> [Int]? {
+        wideLeadWindow(
+            requestState: requestState, width: width, remaining: remaining, stopTokens: stopTokens,
+            bonus: bonus)
+    }
+
+    /// `bonus`: the opening's bonus, read. Only the projected opening takes it:
+    /// its window is then named from the sources that continue with the drafts
+    /// and that bonus, all of which must agree.
+    private func wideLeadWindow(
+        requestState: any CBv2MTPRequestState, width: Int, remaining: Int,
+        stopTokens: Set<Int>, bonus: Int?
+    ) -> [Int]? {
         guard Qwen4ExpCopyPrefix.wideLeadLayers > 0 else { return nil }
         guard CBv2CopiedWide.widths.contains(width), remaining >= width,
             !Self.forceDoubleForward,
@@ -4972,6 +4993,15 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
             state.copyPrefixMissCooldown,
             state.postBreakCleanWindows, state.postBreakWideBurst, state.postBreakBurstsCompleted
         ) = saved
+        if let bonus {
+            guard projectedOpening, opens, seamOpens,
+                let window = copy.openingWindow(
+                    drafts: state.roundCopy, bonus: bonus, width: width,
+                    minLength: Qwen4ExpMTPContextCopy.maximumMatch, margin: Self.wideSeamMargin),
+                !window.contains(where: stopTokens.contains)
+            else { return nil }
+            return window
+        }
         guard opens, !early, let next = copy.wideContinuation(after: state.roundCopy, width: width),
             !next.contains(where: stopTokens.contains)
         else { return nil }

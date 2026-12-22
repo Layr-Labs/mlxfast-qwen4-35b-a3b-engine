@@ -393,6 +393,40 @@ enum Qwen4ExpGDNWideSplit {
             Qwen4ExpWideWindows.report("gdn input parts \(w)", same ? "bit-exact on \(layers.count) layers, used" : "MISMATCH, off\(note)")
         }
         Qwen4ExpAccelQ8.serveParts(passed)
+        chooseOut(layers)
+    }
+
+    /// Load only. The output projection, timed on the steps' own results with their sums given, four layers one after the other.
+    /// The attention's output projection has the same shape and is served with it.
+    private static func chooseOut(_ layers: [Qwen35GatedDeltaNet]) {
+        for w in Qwen4ExpAccelQ8.outWidths where covers(w) && Qwen4ExpAccelQ8.plans(w, k: 4096, n: 2048) {
+            let x = Qwen4ExpAccelQ8.probes(w: w, k: 2048)[0]
+            let conv = (MLXRandom.normal([1, 3, 8192], key: MLXRandom.key(0x5752_5100)) * 0.1).asType(.bfloat16)
+            let state = (MLXRandom.normal([1, 32, 128, 128], key: MLXRandom.key(0x5752_6100)) * 0.05).asType(.float32)
+            Qwen4ExpWideWindow.$rows.withValue(w) {
+                var cases = [(gdn: Qwen35GatedDeltaNet, normed: MLXArray, sums: MLXArray)]()
+                for i in 0 ..< min(8, layers.count) {
+                    let gdn = layers[i * layers.count / min(8, layers.count)], v = gdn.projectInputs(x, B: 1, S: w)
+                    guard let r = Qwen4ExpGDNDeferred.wideStep(
+                        gdn, qkv: v.qkv, z: v.z, a: v.a, b: v.b, convState: conv, ssm: state, checking: true, split: true) else { return }
+                    cases.append((gdn, r.step.normed.reshaped(1, w, -1), r.normedSums))
+                }
+                guard (try? checkedEval(cases.flatMap { [$0.normed, $0.sums] })) != nil else { return }
+                var last: MLXArray?
+                Qwen4ExpAccelQ8.chooseOut(w, outputs: 4) { t in
+                    if t == 0 { last = nil }
+                    var made = [MLXArray]()
+                    for j in 0 ..< 4 {
+                        let c = cases[(4 * t + j) % cases.count]
+                        guard let y = Qwen4ExpWideWindow.applyWideQ8(
+                            c.gdn.outProj, last.map { c.normed + $0 } ?? c.normed, plain: true, sums: c.sums) else { return [] }
+                        last = Qwen4ExpAccelQ8.link(after: y)
+                        made.append(y)
+                    }
+                    return made
+                }
+            }
+        }
     }
 
     private static let header = Qwen4ExpGDNPackedWindow.header

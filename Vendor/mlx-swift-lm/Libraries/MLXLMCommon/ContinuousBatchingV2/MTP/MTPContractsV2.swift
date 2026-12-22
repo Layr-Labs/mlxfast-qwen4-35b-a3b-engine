@@ -1415,6 +1415,14 @@ package protocol CBv2MTPCopyPrefixPredicting: AnyObject {
         stopTokens: Set<Int>
     ) -> [Int]?
 
+    /// The wide window after a copied opening, once the opening's bonus has
+    /// been read: nil unless every long source that continues with the
+    /// opening's drafts and this bonus names the same window. Reads state only.
+    func predictOpeningLeadWindow(
+        requestState: any CBv2MTPRequestState, width: Int, remaining: Int,
+        stopTokens: Set<Int>, bonus: Int
+    ) -> [Int]?
+
     /// A wide lead was staged / adopted. One never adopted ends wide leads for
     /// the request (one strike); no other state changes.
     func noteWideLeadStaged(requestState: any CBv2MTPRequestState)
@@ -1422,6 +1430,10 @@ package protocol CBv2MTPCopyPrefixPredicting: AnyObject {
 }
 
 extension CBv2MTPCopyPrefixPredicting {
+    package func predictOpeningLeadWindow(
+        requestState: any CBv2MTPRequestState, width: Int, remaining: Int,
+        stopTokens: Set<Int>, bonus: Int
+    ) -> [Int]? { nil }
     package func predictCopyVerifyWindow(
         requestState: any CBv2MTPRequestState, depth: Int, ahead: Int
     ) -> [Int]? {
