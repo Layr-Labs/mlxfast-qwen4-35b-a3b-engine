@@ -3589,11 +3589,10 @@ if (sid < Out) {
 			func cost(_ w: Int) -> Double { (tot[w] ?? 0) * 0.5 + (sdpaAdd[w] ?? 0) }
 			let base = split.reduce(0.0) { $0 + cost($1) }
 			let ratio = base > 0 ? cost(128) / base : 9.9
-			let fixed = Qwen4ExpKernelChoice.fixed("wide round 128 vs split")
-			if !split.allSatisfy({ passed.contains($0) }) || !(ratio > 0 && (fixed ?? (ratio < 0.955))) {
+			if !split.allSatisfy({ passed.contains($0) }) || !(ratio > 0 && ratio < 0.955) {
 				passed.remove(128)
 			}
-			FileHandle.standardError.write(Data(String(format: "[qwen4-wide-race] 128 vs split %.4f -> %@%@\n", ratio, passed.contains(128) ? "used" : "split", fixed == nil ? "" : ", fixed").utf8))
+			FileHandle.standardError.write(Data(String(format: "[qwen4-wide-race] 128 vs split %.4f -> %@\n", ratio, passed.contains(128) ? "used" : "split").utf8))
 		}
 		stateLock.withLock { racedOK = passed }
 		planeHead.resetPair8State()

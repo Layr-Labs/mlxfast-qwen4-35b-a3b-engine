@@ -89,9 +89,16 @@ enum Qwen4ExpHCFront {
 		/// The two SIMD groups that make a row's activations fill a half of the list of open outputs each, without waiting for the other's
 		/// count; six groups instead of eight close a row at 104 rows. `DARKBLOOM_QWEN4_HC_CLOSE_HALVES=0`: no.
 		case halves
+		/// Each SIMD group uses a column of injection weights on four consecutive tokens.
+		/// The four accumulators retain their original lane order and reduction tree.
+		case injectFour
+		/// Spread the open down outputs over twelve SIMD groups per row.
+		case closeTwelve
 		var enabled: Bool { Detail.on.contains(self) }
 		private static let on = Set([
 			Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_CLOSE_HALVES") ? Detail.halves : nil,
+			Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_INJECT_FOUR") && Qwen4ExpHCFront.splitInject ? Detail.injectFour : nil,
+			Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_CLOSE_TWELVE") ? Detail.closeTwelve : nil,
 		].compactMap { $0 })
 	}
 
@@ -115,7 +122,7 @@ enum Qwen4ExpHCFront {
 	private static let runsGroup = TileGroup(tm: 4, tn: 1)
 	static let runsGroups: [TileGroup] =
 		[runsGroup] + (Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_2D")
-			? [TileGroup(tm: 2, tn: 2), TileGroup(tm: 4, tn: 2), TileGroup(tm: 2, tn: 4)] : [])
+			? [TileGroup(tm: 2, tn: 2), TileGroup(tm: 4, tn: 2), TileGroup(tm: 2, tn: 4), TileGroup(tm: 1, tn: 2), TileGroup(tm: 1, tn: 4)] : [])
 	/// Four SIMD groups a row for the injection, one a stream, from `305d5c6b` (dadon) by way of `32cabb39`.
 	/// `DARKBLOOM_QWEN4_HC_FRONT_SPLIT_INJECT=0`: one for all four.
 	private static let splitInject = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_SPLIT_INJECT")
@@ -195,7 +202,7 @@ enum Qwen4ExpHCFront {
 
 		/// The same plan with one more of the forms below, nil where it has no place.
 		func refined(_ detail: Detail) -> Plan? {
-			guard detail.enabled else { return nil }
+			guard detail.enabled, detail != .closeTwelve || form == .runs else { return nil }
 			return makePlan(rows: width, tables: tables, group: group, pairedNorm: pairedNorm, details: details.union([detail]))
 		}
 		var label: String {
@@ -292,7 +299,8 @@ enum Qwen4ExpHCFront {
 			let text = Qwen4ExpHCFused.frontNormSource else { return nil }
 		let split = tables.form == .pieces, blocks = (w + tile.rows - 1) / tile.rows, suffix = split ? "" : "_runs", sgs = group.sgs
 		let paired = pairSteps && w == 104, halves = details.contains(.halves)
-		let strips = split && closeFour && w == 128 ? 4 : (halves && w == 104 ? 6 : 8)
+		let ordinary = split && closeFour && w == 128 ? 4 : (halves && w == 104 ? 6 : 8)
+		let strips = details.contains(.closeTwelve) ? 12 : ordinary
 		let one = pairedNorm && !split, threads = one ? 256 : 512
 		let normKernel = MLXFast.metalKernel(
 			name: "qwen4_hc_front_norm" + suffix + (one ? "_pair" : ""), inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv"],
@@ -329,9 +337,13 @@ enum Qwen4ExpHCFront {
 				outputShapes: [[w, pieces, 2, n]], outputDTypes: [.float32])
 		}
 		// Typed one by one: the judge's compiler gives up on long expressions.
-		let injectName: String = splitInject ? "qwen4_hc_front_inject_split" : "qwen4_hc_front_inject"
+		let four = details.contains(.injectFour)
+		let splitName = four ? "qwen4_hc_front_inject_four" : "qwen4_hc_front_inject_split"
+		let injectName: String = splitInject ? splitName : "qwen4_hc_front_inject"
 		let injectLanes: Int = splitInject ? 128 : 32
-		let injectSource: String = splitInject
+		let injectSource: String = four
+			? "hc_lane_project<T, 4, 256, 1, 4>(x, inject_w, inject_s, inject_b, combined, combined, simdgroup_index_in_threadgroup, threadgroup_position_in_grid.y * 4u, thread_index_in_simdgroup);"
+			: splitInject
 			? "hc_lane_project<T, 4, 256, 1, 1>(x, inject_w, inject_s, inject_b, combined, combined, simdgroup_index_in_threadgroup, threadgroup_position_in_grid.y, thread_index_in_simdgroup);"
 			: "hc_lane_project<T, 4, 256, 4, 1>(x, inject_w, inject_s, inject_b, combined, combined, 0u, threadgroup_position_in_grid.y, thread_index_in_simdgroup);"
 		let injectHeader: String = "#include <metal_simdgroup_matrix>\n" + Qwen4ExpHCFused.frontLaneHeader
@@ -340,7 +352,7 @@ enum Qwen4ExpHCFront {
 			inputNames: ["x", "inject_w", "inject_s", "inject_b"], outputNames: ["combined"],
 			source: injectSource, header: injectHeader, ensureRowContiguous: true
 		).prepare(
-			template: [("T", DType.bfloat16)], grid: (injectLanes, w, 1), threadGroup: (injectLanes, 1, 1),
+			template: [("T", DType.bfloat16)], grid: (injectLanes, four ? w / 4 : w, 1), threadGroup: (injectLanes, 1, 1),
 			outputShapes: [[1, w, 260]], outputDTypes: [.bfloat16])
 		let close = MLXFast.metalKernel(
 			name: "qwen4_hc_front_close" + suffix + (halves ? "_halves" : ""), inputNames: ["x", "w", "sc", "bi"] + (split ? ["parts"] : ["sums", "sizes", "bounds"]) + ["octets"],

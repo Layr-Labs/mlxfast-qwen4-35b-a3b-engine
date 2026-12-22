@@ -450,6 +450,71 @@ extension EngineLoopV2 {
                     }
                 }
             }
+            // Prompt lead: the opening's first layer behind the prompt's last step, on the first token the
+            // prompt's own copy names. It is a command buffer of its own behind the one that makes the first
+            // token, so that token waits for nothing. Another first token: the round finds other tokens than
+            // the lead's and runs from layer 0.
+            if graph.verify == nil, pendingMTPCopyPrefix == nil, work.count == 1,
+                graph.sampledRows.count == 1, let id = graph.sampledRows.first,
+                let first = graph.sampledTokens, first.size == 1,
+                CBv2PromptLead.enabled,
+                CBv2DeferredHostFill.current == nil,
+                mtp.config.acceptance == .exact,
+                mtp.config.verificationMode != .serialTarget,
+                logitDiagnostic == nil, !CBv2StepProfiler.enabled,
+                scheduler.runningCount == 1, scheduler.waitingCount == 0,
+                let targetProvider = mtp.model as? any CBv2MTPCopyPrefixTargetProviding,
+                targetProvider.cbv2MTPCopyPrefixEnabled,
+                targetProvider.cbv2MTPWideLeadLayers == 1,
+                let server = mtp.model as? any CBv2MTPWideVerifyServing,
+                let predictor = mtp.drafter as? any CBv2MTPCopyPrefixPredicting,
+                let assistantState = graph.committedObservationRows.last(where: { $0.id == id })?
+                    .assistantState,
+                let record = scheduler.record(for: id),
+                record.generatedTokenCount == 0, !record.cancelRequested, !record.isPaused,
+                record.request.tokenConstraint == nil,
+                record.request.multimodal == nil,
+                record.request.positionState == nil,
+                record.request.sampling.temperature == 0,
+                record.request.sampling.topLogprobs == 0,
+                record.request.sampling.logitBias.isEmpty,
+                !CBv2MTPVerifyPenalties.appliesAny(record.request.sampling),
+                let kvState = kvStates[id],
+                let recurrentState = recurrentStates[id],
+                let window = predictor.predictPromptLeadWindow(
+                    requestState: assistantState, stopTokens: record.request.stopTokens),
+                CBv2CopiedWide.fits(
+                    width: window.count, generated: 1, remaining: record.request.maxTokens - 1),
+                server.cbv2ServesWideVerify(
+                    width: window.count, position: Self.positionOffset(kvState)),
+                let detachedEvaluation = recurrentState.makeDetachedEvaluationBehindLatest(
+                    layerIndices: targetProvider.cbv2MTPWideLeadStateIndices),
+                (try? requireNativeWork()) != nil,
+                let prefix = targetProvider.cbv2BuildMTPWideLead(
+                    requestID: id,
+                    tokens: window,
+                    expectedPosition: Self.positionOffset(kvState),
+                    detachedEvaluation: detachedEvaluation,
+                    sortMinimumAssignments: CBv2CopiedWide.sortMinimumAssignments(
+                        rows: 1, width: window.count,
+                        drafter: mtp.drafter.verifySortMinimumAssignments),
+                    after: first)
+            {
+                if let handle = retainNativeWork(prefix.evaluationRoots, owners: [prefix]) {
+                    step.nativeRootIDs.append(handle)
+                }
+                do {
+                    try withError { fault in
+                        asyncEval(prefix.evaluationRoots)
+                        try fault.check()
+                    }
+                    _ = try? nativeWorkSubmitted()
+                    // Not counted as a wide lead: a wrong first token says nothing about the copy.
+                    pendingMTPCopyPrefix = prefix
+                } catch {
+                    // Not staged: the opening runs from layer 0.
+                }
+            }
             // Wide lead: when the next round will be a wide copied window, its
             // first recurrent layers run behind this round's result, in the gap
             // the GPU otherwise idles. `DARKBLOOM_QWEN4_MTP_WIDE_LEAD=0`: off.

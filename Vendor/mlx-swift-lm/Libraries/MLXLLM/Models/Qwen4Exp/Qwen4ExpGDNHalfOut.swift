@@ -28,9 +28,11 @@ enum Qwen4ExpGDNHalfOut {
 	}
 
 	/// `x` `[M, K]` bf16 -> `[M, N]`.
-	static func launch(_ x: MLXArray, _ q: QuantizedLinear) -> MLXArray {
+	static func launch(_ x: MLXArray, _ q: QuantizedLinear, besideRecurrence: Bool = false) -> MLXArray {
 		// Launch order (`Qwen4ExpPrefillDense`).
-		if Qwen4ExpPrefillDense.active, let y = Qwen4ExpPrefillDense.applyGDNOut(x, q) { return y }
+		if Qwen4ExpPrefillDense.active,
+			let y = Qwen4ExpPrefillDense.applyGDNOut(x, q, besideRecurrence: besideRecurrence)
+		{ return y }
 		let n = q.weight.dim(0)
 		let k = q.weight.dim(1) * 4
 		let m = x.dim(0)
@@ -54,7 +56,7 @@ enum Qwen4ExpGDNHalfOut {
 				let want = Qwen4ExpAffineQMM.apply(linear, x).reshaped([512, -1])
 				let flat = x.reshaped([512, k])
 				let got = concatenated(
-					[launch(flat[..<256], q), launch(flat[256...], q)], axis: 0)
+					[launch(flat[..<256], q, besideRecurrence: true), launch(flat[256...], q)], axis: 0)
 				try error.check()
 				try checkedEval(want, got)
 				guard Qwen4ExpPrefillMoE.sameBits(want, got) else { return false }

@@ -15,8 +15,7 @@ import MLXNN
 ///   order from this file's kernel (no bank has that many blocks), a control.
 /// - `DARKBLOOM_QWEN4_PREFILL_DENSE_BANKS`: which banks, a comma list of
 ///   `gdn_in`, `gdn_out`, `qsa_q`, `qsa_o`, `ple_key`, `ple_value`, `qsa_k`, `qsa_v` (default: all). `ple_key` and `ple_value` are
-///   the per-layer embedding's projections. Use the resident product for each bank that matches MLX
-///   on the full window and both halves. `DARKBLOOM_QWEN4_PREFILL_DENSE_PLE=0` keeps MLX's product. `qsa_k` and `qsa_v`
+///   the per-layer embedding's projections; `DARKBLOOM_QWEN4_PREFILL_DENSE_PLE=0` leaves them on MLX's product. `qsa_k` and `qsa_v`
 ///   are the attention's keys and values: MLX takes two launches each there, the second behind a barrier, so the values' product ran
 ///   behind the query instead of beside it. `DARKBLOOM_QWEN4_PREFILL_DENSE_KV=0` leaves them on it.
 /// - `DARKBLOOM_QWEN4_PREFILL_DENSE_BCF`: `0|off` keeps the 18.4 KiB staged
@@ -119,12 +118,18 @@ enum Qwen4ExpPrefillDense {
 	}
 
 	/// First statement of `Qwen4ExpGDNHalfOut.launch`: `x` `[rows, 4096]`.
-	static func applyGDNOut(_ x: MLXArray, _ bank: QuantizedLinear) -> MLXArray? {
+	static func applyGDNOut(_ x: MLXArray, _ bank: QuantizedLinear, besideRecurrence: Bool) -> MLXArray? {
 		guard let e = entry(for: bank), e.kind == .gdnOut, x.dtype == .bfloat16, x.ndim == 2,
 			x.dim(1) == e.kind.k, parts.contains(x.dim(0))
 		else { return nil }
-		return run(e.kind, e.bank, x, variant: e.variant, expanded: e.expanded, panel: e.panel)
+		return run(e.kind, e.bank, x, variant: e.variant, expanded: e.expanded, panel: e.panel,
+			besideRecurrence: besideRecurrence)
 	}
+
+	// Only A's output projection overlaps B's recurrence. Give a threadgroup all
+	// eight 32-row tiles of one column block there, retaining the K16 chain.
+	private static let eightBesideRecurrence =
+		delayZ
 
 	private static let smallInputGroups =
 		Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_INPUT_SG2"] == "1"
@@ -132,15 +137,19 @@ enum Qwen4ExpPrefillDense {
 	/// `x` `[rows, K]` bf16 -> `[rows, N]`.
 	private static func run(
 		_ kind: Kind, _ bank: QuantizedLinear, _ x: MLXArray, variant: Variant = .stock,
-		expanded: MLXArray? = nil, panel: Panel? = nil
+		expanded: MLXArray? = nil, panel: Panel? = nil, besideRecurrence: Bool = false
 	) -> MLXArray {
 		let rows = x.dim(0)
 		if let expanded {
-			if let panel { return project(panel, kind, x, expanded) }
+			if let panel {
+				let wide = besideRecurrence && eightBesideRecurrence && kind == .gdnOut && rows == 256 && panel == .rows64
+				return project(panel, kind, x, expanded, groups: wide ? 8 : panel.sg)
+			}
 			let sm = 32
 			// Reduce rows per group on small input projections without changing K order.
 			let small = smallInputGroups && kind == .gdnIn && rows <= 8 * sm
-			let sg = kind.k == 2048 && !small ? 4 : 2
+			let eight = besideRecurrence && eightBesideRecurrence && kind == .gdnOut && rows == 256
+			let sg = eight ? 8 : (kind.k == 2048 && !small ? 4 : 2)
 			if rows % (sm * sg) == 0 {
 				if kind.runs > 1 {
 					return directRuns(
@@ -268,6 +277,7 @@ enum Qwen4ExpPrefillDense {
 		}
 		lock.withLock { table = next }
 		preparePhases(inputs, banks: next)
+		if delayZ { prepareDelayedZ(inputs, banks: next) }
 		let cached = next.values.filter { $0.expanded != nil }.count
 		FileHandle.standardError.write(Data("[qwen4-prefill-dense] resident BF16 \(cached)/\(next.count)\n".utf8))
 		let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
@@ -559,16 +569,17 @@ if constexpr (BAND > 0) {
 	}
 
 	private static func project(
-		_ panel: Panel, _ kind: Kind, _ x: MLXArray, _ w: MLXArray
+		_ panel: Panel, _ kind: Kind, _ x: MLXArray, _ w: MLXArray, groups: Int? = nil
 	) -> MLXArray {
 		let m = x.dim(0)
-		let bm = panel.rows
+		let sg: Int = groups ?? panel.sg
+		let bm = panel.sm * sg
 		return directPanel(
 			[x, w], template: [
 				("T", x.dtype), ("K", kind.k), ("N", kind.n),
-				("SM", panel.sm), ("SN", panel.sn), ("SG", panel.sg), ("BAND", panel.band),
-			], grid: (32 * panel.sg * (kind.n / panel.sn), m / bm, 1),
-			threadGroup: (32 * panel.sg, 1, 1), outputShapes: [[m, kind.n]],
+				("SM", panel.sm), ("SN", panel.sn), ("SG", sg), ("BAND", panel.band),
+			], grid: (32 * sg * (kind.n / panel.sn), m / bm, 1),
+			threadGroup: (32 * sg, 1, 1), outputShapes: [[m, kind.n]],
 			outputDTypes: [x.dtype])[0]
 	}
 
@@ -577,8 +588,12 @@ if constexpr (BAND > 0) {
 	) throws -> Bool {
 		guard let flat = bank.expanded else { return false }
 		let rows = [x, x[..<256], x[256...]]
-		let a = rows.map { project(panel, kind, $0, packed) }
-		let b = rows.map { run(kind, bank.bank, $0, expanded: flat) }
+		var a = rows.map { project(panel, kind, $0, packed) }
+		var b = rows.map { run(kind, bank.bank, $0, expanded: flat) }
+		if panel == .rows64, kind == .gdnOut {
+			a.append(project(panel, kind, rows[1], packed, groups: 8))
+			b.append(b[1])
+		}
 		return try Qwen4ExpGDNPrefill.sameBits(a, b)
 	}
 
@@ -721,6 +736,89 @@ tile.store(y+m0*N+n0,N);
 		name: "qwen4_prompt_dense_panel", inputNames: ["x", "w"], outputNames: ["y"],
 		source: directPanelSource, header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n",
 		ensureRowContiguous: true)
+
+	// The first projection has 8192 QKV, 1024 Z, 64 BA. In the middle,
+	// B takes 8192 QKV, 2048 Z and 64 BA, with A's final 3072 Z before BA.
+	// B's remaining 2048 Z run beside its recurrence and A's output.
+	static let delayZ = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_DELAY_Z")
+	// The columns of all three launches begin at a multiple of 32, and the lane order moves values within 16 of them only.
+	private static func delayedColumns(_ source: String) -> String {
+		var text: String = source.replacingOccurrences(of: "const uint n0 = gx * SN;", with: """
+			const uint col = gx * SN;
+			const bool az = PHASE == 1 && col >= 10240u && col < 13312u;
+			const uint n0 = PHASE == 2 ? col + 10240u
+				: col >= N - 64u ? col + 12352u - N : az ? col - 1024u : col;
+			const uint offx = PHASE == 0 || az ? 0u : 256u * K;
+			""")
+		text = text.replacingOccurrences(of: "(x+base)", with: "(x+offx+base)")
+		return text.replacingOccurrences(of: "m0*N+n0,N", with: "m0*N+col,N")
+	}
+	private static let delayedKernel = MLXFast.metalKernel(
+		name: "qwen4_gdn_delayed_z", inputNames: ["x", "w"], outputNames: ["y"],
+		source: delayedColumns(directSource), header: splitHeader, ensureRowContiguous: true)
+	private static let delayedLaneKernel = MLXFast.metalKernel(
+		name: "qwen4_gdn_delayed_z_lanes", inputNames: ["x", "w"], outputNames: ["y"],
+		source: delayedColumns(directPanelSource), header: splitHeader, ensureRowContiguous: true)
+
+	struct DelayedZ {
+		let w: MLXArray
+		/// The bank is in the lane order of `Panel`.
+		let lanes: Bool
+		private static func prepared(_ kernel: MLXFast.MLXFastKernel) -> [MLXFast.MLXFastKernel.Launch] {
+			let widths: [Int] = [9280, 13376, 2048]
+			return widths.enumerated().map { phase, n -> MLXFast.MLXFastKernel.Launch in
+				kernel.prepare(
+					template: [
+						("T", DType.bfloat16), ("K", 2048), ("N", n), ("PHASE", phase),
+						("SM", 32), ("SN", 32), ("SG", 4), ("BAND", 0),
+					], grid: (4 * n, 2, 1), threadGroup: (128, 1, 1),
+					outputShapes: [[1, 256, n]], outputDTypes: [.bfloat16])
+			}
+		}
+		nonisolated(unsafe) private static let plain: [MLXFast.MLXFastKernel.Launch] = prepared(delayedKernel)
+		nonisolated(unsafe) private static let laned: [MLXFast.MLXFastKernel.Launch] = prepared(delayedLaneKernel)
+
+		func project(_ x: MLXArray, _ phase: Int) -> MLXArray {
+			let calls: [MLXFast.MLXFastKernel.Launch] = lanes ? Self.laned : Self.plain
+			return calls[phase]([x, w])[0]
+		}
+	}
+
+	nonisolated(unsafe) private static var delayedBanks = [ObjectIdentifier: (Qwen35GatedDeltaNet, DelayedZ)]()
+
+	static func delayedZ(_ layer: Qwen35GatedDeltaNet) -> DelayedZ? {
+		lock.withLock { delayedBanks[ObjectIdentifier(layer)]?.1 }
+	}
+
+	private static func prepareDelayedZ(_ inputs: [(Qwen35GatedDeltaNet, Linear)], banks: [ObjectIdentifier: Bank]) {
+		var ready = [ObjectIdentifier: (Qwen35GatedDeltaNet, DelayedZ)]()
+		defer { lock.withLock { delayedBanks = ready } }
+		for (i, pair) in inputs.enumerated() {
+			let (layer, linear) = pair
+			guard layer.keyDim == 2048, layer.valueDim == 4096, layer.numVHeads == 32, layer.headVDim == 128,
+				let bank = banks[ObjectIdentifier(linear)], bank.kind == .gdnIn,
+				let w = bank.expanded, w.dtype == .bfloat16, w.shape == [12352, 2048]
+			else { continue }
+			let plan = DelayedZ(w: w, lanes: bank.panel != nil)
+			let ok = try? withError { fault -> Bool in
+				let x = MLXRandom.normal([1, 512, 2048], key: MLXRandom.key(UInt64(8070 + i))).asType(.bfloat16)
+				let want = layer.projectInputs(x, B: 1, S: 512)
+				let a = plan.project(x, 0), b = plan.project(x, 1), c = plan.project(x, 2)
+				let qkv = concatenated([a[0..., 0..., ..<8192], b[0..., 0..., ..<8192]], axis: 1)
+				let za = concatenated([a[0..., 0..., 8192..<9216], b[0..., 0..., 10240..<13312]], axis: 2)
+				let zb = concatenated([b[0..., 0..., 8192..<10240], c], axis: 2)
+				let z = concatenated([za, zb], axis: 1).reshaped(1, 512, 32, 128)
+				let ba = concatenated([a[0..., 0..., 9216...], b[0..., 0..., 13312...]], axis: 1)
+				let got = [qkv, z, ba[0..., 0..., ..<32], ba[0..., 0..., 32...]]
+				let ref = [want.qkv, want.z, want.b, want.a]
+				guard try Qwen4ExpGDNPrefill.sameBits(got, ref) else { return false }
+				try fault.check()
+				return true
+			}
+			if ok == true { ready[ObjectIdentifier(layer)] = (layer, plan) }
+		}
+		FileHandle.standardError.write(Data("[qwen4-gdn-delay-z] projections \(ready.count)/\(inputs.count)\n".utf8))
+	}
 
 	// The input product of half a prompt in two launches: q k v with both gates, and z. The delayed z is from #818.
 	// The first one steps over z's 4096 rows of the resident bank, so no second copy of the weights is kept.

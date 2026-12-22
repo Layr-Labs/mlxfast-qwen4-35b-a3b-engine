@@ -490,8 +490,8 @@ if (lane < 8u) {
 
 	private static let maskSortEnabled = flag("DARKBLOOM_QWEN4_PFMOE_MASK_SORT")
 	private static let maskSortTokenLimit = 16 * UInt32.bitWidth
-	/// Tiles of 32 rows, 257 to 512 tokens: no race behind the bit check. Its ratio lies around the cutoff (0.947 to 0.964 against 0.96), while whole
-	/// prompts are 0.138 ms (standard error 0.012) shorter, by `4bff0e20`'s author. `DARKBLOOM_QWEN4_PFMOE_MASK_SORT_PIN=0`: the race.
+	/// Tiles of 32 rows, 257 to 512 tokens: no race behind the bit check. In 3 of 37 loads on one M5 Max a ratio lay over the cutoff of 0.96, and the
+	/// slower sort served; inside one load the masks save 0.161 ms +- 0.036 of the prompt pass. `DARKBLOOM_QWEN4_PFMOE_MASK_SORT_PIN=0`: the race.
 	private static let maskSortPinned = flag("DARKBLOOM_QWEN4_PFMOE_MASK_SORT_PIN")
 	private struct MaskSortGeometry: Hashable {
 		let tileRows: Int
@@ -625,8 +625,8 @@ if (lane < 8u) {
 			constexpr uint THREADS = 32u * CHUNKS;
 			threadgroup atomic_uint masks[CHUNKS * E];
 			threadgroup ushort bases[CHUNKS * E];
-			threadgroup uint sg_rows[E / 32u];
-			threadgroup uint sg_tiles[E / 32u];
+			threadgroup ushort rows[E];
+			threadgroup uint totals[E / 32u];
 			const uint lid = thread_index_in_threadgroup;
 			const uint sg = simdgroup_index_in_threadgroup;
 			const uint lane = thread_index_in_simdgroup;
@@ -636,12 +636,17 @@ if (lane < 8u) {
 			const uint per = (tokens + CHUNKS - 1u) / CHUNKS;
 			const uint start = min(tokens, sg * per);
 			const uint end = min(tokens, start + per);
+			// Up to 32 tokens per chunk and 8 IDs per token give at most 8 per lane.
+			// Keep local chunk offsets in bases, and add the expert prefix only at placement.
+			uint picked[8];
+			uint jx = 0;
 			for (uint i = lid; i < CHUNKS * E; i += THREADS) {
 			  atomic_store_explicit(&masks[i], 0u, memory_order_relaxed);
 			}
 			threadgroup_barrier(mem_flags::mem_threadgroup);
 			for (uint i = start * TOPK + lane; i < end * TOPK; i += 32u) {
 			  const uint e = flat[i];
+			  picked[jx++] = e;
 			  if (e < E) {
 			    const uint bit = 1u << (i / TOPK - start);
 			    atomic_fetch_or_explicit(&masks[sg * E + e], bit, memory_order_relaxed);
@@ -660,22 +665,17 @@ if (lane < 8u) {
 			    count += popcount(mask);
 			  }
 			  ntiles = (count + uint(BM) - 1u) / uint(BM);
-			  first_row = simd_prefix_exclusive_sum(count);
-			  first_tile = simd_prefix_exclusive_sum(ntiles);
-			  if (lane == 31u) {
-			    sg_rows[sg] = first_row + count;
-			    sg_tiles[sg] = first_tile + ntiles;
-			  }
+			  // Both prefixes are at most 4096. A single 32-bit scan cannot carry between the halves.
+			  const uint joined = count | (ntiles << 16u);
+			  first_row = simd_prefix_exclusive_sum(joined);
+			  if (lane == 31u) totals[sg] = first_row + joined;
 			}
 			threadgroup_barrier(mem_flags::mem_threadgroup);
 			if (lid < E) {
-			  for (uint s = 0; s < sg; ++s) {
-			    first_row += sg_rows[s];
-			    first_tile += sg_tiles[s];
-			  }
-			  for (uint c = 0; c < CHUNKS; ++c) {
-			    bases[c * E + lid] += ushort(first_row);
-			  }
+			  for (uint s = 0; s < sg; ++s) first_row += totals[s];
+			  first_tile = first_row >> 16u;
+			  first_row &= 65535u;
+			  rows[lid] = ushort(first_row);
 			  for (uint j = 0; j < ntiles && first_tile + j < max_tiles; ++j) {
 			    const uint r = first_row + j * uint(BM);
 			    ((device uint4*)tiles)[first_tile + j] =
@@ -686,14 +686,15 @@ if (lane < 8u) {
 			  }
 			}
 			threadgroup_barrier(mem_flags::mem_threadgroup);
+			jx = 0;
 			for (uint i = start * TOPK + lane; i < end * TOPK; i += 32u) {
-			  const uint e = flat[i];
+			  const uint e = picked[jx++];
 			  if (e < E) {
 			    const uint token = i / TOPK;
 			    const uint before = (1u << (token - start)) - 1u;
 			    const uint index = sg * E + e;
 			    const uint mask = atomic_load_explicit(&masks[index], memory_order_relaxed);
-			    const uint pos = uint(bases[index]) + popcount(mask & before);
+			    const uint pos = uint(rows[e]) + uint(bases[index]) + popcount(mask & before);
 			    ids[pos] = e;
 			    inv[i] = pos;
 			    rm[pos] = token;
