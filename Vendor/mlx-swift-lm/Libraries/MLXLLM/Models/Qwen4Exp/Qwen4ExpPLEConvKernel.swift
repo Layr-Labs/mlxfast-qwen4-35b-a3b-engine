@@ -249,59 +249,59 @@ enum Qwen4ExpPLEConvKernel {
     }
 
     private static let sharedHeader = """
-        inline bfloat16_t qwen4_ple_conv_silu_elem(
-            const device bfloat16_t* st_b,
-            const device bfloat16_t* nm_b,
-            const device bfloat16_t* w_c,
-            uint c,
-            uint t,
-            uint ch
-        ) {
-            constexpr uint STATE_LEN = 9u;
-            const size_t c_sz = size_t(ch);
-            const float x0 = float((t + 0u < STATE_LEN) ? st_b[size_t(t + 0u) * c_sz + c] : nm_b[size_t(t + 0u - STATE_LEN) * c_sz + c]);
-            const float x1 = float((t + 3u < STATE_LEN) ? st_b[size_t(t + 3u) * c_sz + c] : nm_b[size_t(t + 3u - STATE_LEN) * c_sz + c]);
-            const float x2 = float((t + 6u < STATE_LEN) ? st_b[size_t(t + 6u) * c_sz + c] : nm_b[size_t(t + 6u - STATE_LEN) * c_sz + c]);
-            const float x3 = float((t + 9u < STATE_LEN) ? st_b[size_t(t + 9u) * c_sz + c] : nm_b[size_t(t + 9u - STATE_LEN) * c_sz + c]);
-            float acc = metal::fma(x0, float(w_c[0]), 0.0f);
-            acc = metal::fma(x1, float(w_c[1]), acc);
-            acc = metal::fma(x2, float(w_c[2]), acc);
-            acc = metal::fma(x3, float(w_c[3]), acc);
-            const bfloat16_t cv = bfloat16_t(acc);
-            const bfloat16_t y = bfloat16_t(1.0f) / (bfloat16_t(1.0f) + metal::precise::exp(metal::abs(cv)));
-            const bfloat16_t sig = (cv < bfloat16_t(0.0f)) ? y : (bfloat16_t(1.0f) - y);
-            return cv * sig;
-        }
-        """
+inline bfloat16_t qwen4_ple_conv_silu_elem(
+    const device bfloat16_t* st_b,
+    const device bfloat16_t* nm_b,
+    const device bfloat16_t* w_c,
+    uint c,
+    uint t,
+    uint ch
+) {
+    constexpr uint STATE_LEN = 9u;
+    const size_t c_sz = size_t(ch);
+    const float x0 = float((t + 0u < STATE_LEN) ? st_b[size_t(t + 0u) * c_sz + c] : nm_b[size_t(t + 0u - STATE_LEN) * c_sz + c]);
+    const float x1 = float((t + 3u < STATE_LEN) ? st_b[size_t(t + 3u) * c_sz + c] : nm_b[size_t(t + 3u - STATE_LEN) * c_sz + c]);
+    const float x2 = float((t + 6u < STATE_LEN) ? st_b[size_t(t + 6u) * c_sz + c] : nm_b[size_t(t + 6u - STATE_LEN) * c_sz + c]);
+    const float x3 = float((t + 9u < STATE_LEN) ? st_b[size_t(t + 9u) * c_sz + c] : nm_b[size_t(t + 9u - STATE_LEN) * c_sz + c]);
+    float acc = metal::fma(x0, float(w_c[0]), 0.0f);
+    acc = metal::fma(x1, float(w_c[1]), acc);
+    acc = metal::fma(x2, float(w_c[2]), acc);
+    acc = metal::fma(x3, float(w_c[3]), acc);
+    const bfloat16_t cv = bfloat16_t(acc);
+    const bfloat16_t y = bfloat16_t(1.0f) / (bfloat16_t(1.0f) + metal::precise::exp(metal::abs(cv)));
+    const bfloat16_t sig = (cv < bfloat16_t(0.0f)) ? y : (bfloat16_t(1.0f) - y);
+    return cv * sig;
+}
+"""
 
     private static let forwardKernel = MLXFast.metalKernel(
         name: "qwen4_ple_conv_forward",
         inputNames: ["state", "normed", "weight", "gated", "hidden", "t_in"],
         outputNames: ["out", "new_conv"],
         source: """
-            constexpr uint CH = uint(C);
-            constexpr uint STATE_LEN = 9u;
-            const uint c = thread_position_in_grid.x;
-            const uint t = thread_position_in_grid.y;
-            const uint b = thread_position_in_grid.z;
-            const uint T_LEN = uint(t_in[0]);
-            const device bfloat16_t* st_b = state + size_t(b) * size_t(STATE_LEN) * size_t(CH);
-            const device bfloat16_t* nm_b = normed + size_t(b) * size_t(T_LEN) * size_t(CH);
-            const bfloat16_t sv = qwen4_ple_conv_silu_elem(st_b, nm_b, weight + size_t(c) * 4u, c, t, CH);
-            const size_t idx = (size_t(b) * size_t(T_LEN) + size_t(t)) * size_t(CH) + size_t(c);
-            const bfloat16_t ple = gated[idx] + sv;
-            out[idx] = ADD_RES ? (hidden[idx] + ple) : ple;
-            if (t + 1u == T_LEN) {
-                device bfloat16_t* nc_b = new_conv + size_t(b) * size_t(STATE_LEN) * size_t(CH);
-                for (uint s = 0u; s < STATE_LEN; ++s) {
-                    const uint pos = T_LEN + s;
-                    nc_b[size_t(s) * size_t(CH) + size_t(c)] =
-                        (pos < STATE_LEN)
-                        ? st_b[size_t(pos) * size_t(CH) + size_t(c)]
-                        : nm_b[size_t(pos - STATE_LEN) * size_t(CH) + size_t(c)];
-                }
-            }
-            """,
+constexpr uint CH = uint(C);
+constexpr uint STATE_LEN = 9u;
+const uint c = thread_position_in_grid.x;
+const uint t = thread_position_in_grid.y;
+const uint b = thread_position_in_grid.z;
+const uint T_LEN = uint(t_in[0]);
+const device bfloat16_t* st_b = state + size_t(b) * size_t(STATE_LEN) * size_t(CH);
+const device bfloat16_t* nm_b = normed + size_t(b) * size_t(T_LEN) * size_t(CH);
+const bfloat16_t sv = qwen4_ple_conv_silu_elem(st_b, nm_b, weight + size_t(c) * 4u, c, t, CH);
+const size_t idx = (size_t(b) * size_t(T_LEN) + size_t(t)) * size_t(CH) + size_t(c);
+const bfloat16_t ple = gated[idx] + sv;
+out[idx] = ADD_RES ? (hidden[idx] + ple) : ple;
+if (t + 1u == T_LEN) {
+    device bfloat16_t* nc_b = new_conv + size_t(b) * size_t(STATE_LEN) * size_t(CH);
+    for (uint s = 0u; s < STATE_LEN; ++s) {
+        const uint pos = T_LEN + s;
+        nc_b[size_t(s) * size_t(CH) + size_t(c)] =
+            (pos < STATE_LEN)
+            ? st_b[size_t(pos) * size_t(CH) + size_t(c)]
+            : nm_b[size_t(pos - STATE_LEN) * size_t(CH) + size_t(c)];
+    }
+}
+""",
         header: sharedHeader,
         ensureRowContiguous: true)
 
@@ -310,28 +310,28 @@ enum Qwen4ExpPLEConvKernel {
         inputNames: ["state", "normed", "weight", "gated", "hidden", "t_in"],
         outputNames: ["out", "conv_stacks"],
         source: """
-            constexpr uint CH = uint(C);
-            constexpr uint STATE_LEN = 9u;
-            const uint c = thread_position_in_grid.x;
-            const uint t = thread_position_in_grid.y;
-            const uint b = thread_position_in_grid.z;
-            const uint T_LEN = uint(t_in[0]);
-            const device bfloat16_t* st_b = state + size_t(b) * size_t(STATE_LEN) * size_t(CH);
-            const device bfloat16_t* nm_b = normed + size_t(b) * size_t(T_LEN) * size_t(CH);
-            const bfloat16_t sv = qwen4_ple_conv_silu_elem(st_b, nm_b, weight + size_t(c) * 4u, c, t, CH);
-            const size_t idx = (size_t(b) * size_t(T_LEN) + size_t(t)) * size_t(CH) + size_t(c);
-            const bfloat16_t ple = gated[idx] + sv;
-            out[idx] = ADD_RES ? (hidden[idx] + ple) : ple;
-            device bfloat16_t* cs_bt =
-                conv_stacks + ((size_t(b) * size_t(T_LEN) + size_t(t)) * size_t(STATE_LEN)) * size_t(CH);
-            for (uint s = 0u; s < STATE_LEN; ++s) {
-                const uint pos = t + 1u + s;
-                cs_bt[size_t(s) * size_t(CH) + size_t(c)] =
-                    (pos < STATE_LEN)
-                    ? st_b[size_t(pos) * size_t(CH) + size_t(c)]
-                    : nm_b[size_t(pos - STATE_LEN) * size_t(CH) + size_t(c)];
-            }
-            """,
+constexpr uint CH = uint(C);
+constexpr uint STATE_LEN = 9u;
+const uint c = thread_position_in_grid.x;
+const uint t = thread_position_in_grid.y;
+const uint b = thread_position_in_grid.z;
+const uint T_LEN = uint(t_in[0]);
+const device bfloat16_t* st_b = state + size_t(b) * size_t(STATE_LEN) * size_t(CH);
+const device bfloat16_t* nm_b = normed + size_t(b) * size_t(T_LEN) * size_t(CH);
+const bfloat16_t sv = qwen4_ple_conv_silu_elem(st_b, nm_b, weight + size_t(c) * 4u, c, t, CH);
+const size_t idx = (size_t(b) * size_t(T_LEN) + size_t(t)) * size_t(CH) + size_t(c);
+const bfloat16_t ple = gated[idx] + sv;
+out[idx] = ADD_RES ? (hidden[idx] + ple) : ple;
+device bfloat16_t* cs_bt =
+    conv_stacks + ((size_t(b) * size_t(T_LEN) + size_t(t)) * size_t(STATE_LEN)) * size_t(CH);
+for (uint s = 0u; s < STATE_LEN; ++s) {
+    const uint pos = t + 1u + s;
+    cs_bt[size_t(s) * size_t(CH) + size_t(c)] =
+        (pos < STATE_LEN)
+        ? st_b[size_t(pos) * size_t(CH) + size_t(c)]
+        : nm_b[size_t(pos - STATE_LEN) * size_t(CH) + size_t(c)];
+}
+""",
         header: sharedHeader,
         ensureRowContiguous: true)
 }

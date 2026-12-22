@@ -179,53 +179,53 @@ enum Qwen4ExpNGramIDKernel {
         inputNames: ["history", "mult", "sizes", "offsets", "dims"],
         outputNames: ["ids"],
         source: """
-            constexpr int H = (NG - 1) * HPN;
-            const int h = int(thread_position_in_grid.x);
-            const int t = int(thread_position_in_grid.y);
-            const int b = int(thread_position_in_grid.z);
-            if (h >= H) {
-              return;
-            }
-            const int L = dims[0];
-            const int W = dims[1];
-            // `auto`: a decode step's history (fewer than eight values) is
-            // bound in the constant address space.
-            auto row = history + size_t(b) * size_t(L);
-            const int p = L - W + t;
-            const int64_t eos = int64_t(EOS);
-            const int n = 2 + h / HPN;
-            // O(1) backward EOS check: only EOS within the last (n - 1) <= 7
-            // positions can invalidate a shift k in 1 ..< n.
-            const int q_min = metal::max(0, p - (n - 1));
-            int64_t previous_eos = int64_t(q_min) - 1;
-            for (int q = p - 1; q >= q_min; --q) {
-              if (row[q] == eos) {
-                previous_eos = int64_t(q);
-                break;
-              }
-            }
-            const int64_t position_in_segment = int64_t(p) - (previous_eos + 1);
-            int64_t mixed = 0;
-            for (int k = 0; k < n; ++k) {
-              int64_t token;
-              if (k == 0) {
-                token = row[p];
-              } else {
-                const int64_t source = int64_t(p) - int64_t(k);
-                const bool valid = position_in_segment >= int64_t(k) && source >= 0;
-                token = valid ? row[source] : eos;
-              }
-              // MLX's Multiply on int64: two's-complement wrapping.
-              const int64_t term = int64_t(uint64_t(token) * uint64_t(mult[k]));
-              mixed = k == 0 ? term : (mixed ^ term);
-            }
-            // MLX's signed Remainder: the result takes the divisor's sign.
-            const int64_t size = sizes[h];
-            int64_t r = mixed % size;
-            if (r != 0 && (r < 0 != size < 0)) {
-              r += size;
-            }
-            ids[(size_t(b) * size_t(W) + size_t(t)) * size_t(H) + size_t(h)] = r + offsets[h];
-            """,
+constexpr int H = (NG - 1) * HPN;
+const int h = int(thread_position_in_grid.x);
+const int t = int(thread_position_in_grid.y);
+const int b = int(thread_position_in_grid.z);
+if (h >= H) {
+  return;
+}
+const int L = dims[0];
+const int W = dims[1];
+// `auto`: a decode step's history (fewer than eight values) is
+// bound in the constant address space.
+auto row = history + size_t(b) * size_t(L);
+const int p = L - W + t;
+const int64_t eos = int64_t(EOS);
+const int n = 2 + h / HPN;
+// O(1) backward EOS check: only EOS within the last (n - 1) <= 7
+// positions can invalidate a shift k in 1 ..< n.
+const int q_min = metal::max(0, p - (n - 1));
+int64_t previous_eos = int64_t(q_min) - 1;
+for (int q = p - 1; q >= q_min; --q) {
+  if (row[q] == eos) {
+    previous_eos = int64_t(q);
+    break;
+  }
+}
+const int64_t position_in_segment = int64_t(p) - (previous_eos + 1);
+int64_t mixed = 0;
+for (int k = 0; k < n; ++k) {
+  int64_t token;
+  if (k == 0) {
+    token = row[p];
+  } else {
+    const int64_t source = int64_t(p) - int64_t(k);
+    const bool valid = position_in_segment >= int64_t(k) && source >= 0;
+    token = valid ? row[source] : eos;
+  }
+  // MLX's Multiply on int64: two's-complement wrapping.
+  const int64_t term = int64_t(uint64_t(token) * uint64_t(mult[k]));
+  mixed = k == 0 ? term : (mixed ^ term);
+}
+// MLX's signed Remainder: the result takes the divisor's sign.
+const int64_t size = sizes[h];
+int64_t r = mixed % size;
+if (r != 0 && (r < 0 != size < 0)) {
+  r += size;
+}
+ids[(size_t(b) * size_t(W) + size_t(t)) * size_t(H) + size_t(h)] = r + offsets[h];
+""",
         ensureRowContiguous: true)
 }

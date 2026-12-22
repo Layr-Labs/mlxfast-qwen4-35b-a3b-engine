@@ -378,74 +378,74 @@ D.store_safe(y + col, N, short2(32, 1));
         inputNames: ["x", "w", "scales", "biases"],
         outputNames: ["y"],
         source: #"""
-            typedef typename BaseNAXFrag::template dtype_frag_t<T> frag_t;
-            const int col =
-                (int(threadgroup_position_in_grid.z) * 4 + int(simdgroup_index_in_threadgroup)) * 32;
-            if (col >= N) { return; }
-            const short2 sc = BaseNAXFrag::get_coord();
-            const int k_words = (K * 3) / 16;
-            const int k_groups = K / 64;
-            const device uint* wp[2][2];
-            STEEL_PRAGMA_UNROLL
-            for (short b = 0; b < 2; b++) {
-              STEEL_PRAGMA_UNROLL
-              for (short h = 0; h < 2; h++) {
-                const int wr = col + int(b) * 16 + int(sc.y) + int(h) * 8;
-                wp[b][h] = w + size_t(wr) * size_t(k_words);
-              }
-            }
-            NAXTile<float, 1, 2> D;
-            D.clear();
-            for (int g = 0; g < k_groups; g++) {
-              float sv[2][2];
-              float bv[2][2];
-              STEEL_PRAGMA_UNROLL
-              for (short b = 0; b < 2; b++) {
-                STEEL_PRAGMA_UNROLL
-                for (short h = 0; h < 2; h++) {
-                  const int wr = col + int(b) * 16 + int(sc.y) + int(h) * 8;
-                  const size_t go = size_t(wr) * size_t(k_groups) + size_t(g);
-                  sv[b][h] = float(scales[go]);
-                  bv[b][h] = float(biases[go]);
-                }
-              }
-              STEEL_PRAGMA_UNROLL
-              for (short s_kk = 0; s_kk < 4; s_kk++) {
-                const vec<T, 4> ax = *(const device vec<T, 4>*)(x + g * 64 + int(s_kk) * 16 + sc.x);
-                frag_t A;
-                STEEL_PRAGMA_UNROLL
-                for (short c = 0; c < 4; c++) {
-                  A[c] = ax[c];
-                  A[4 + c] = ax[c];
-                }
-                const uint q4_idx = uint(s_kk) * 4u + uint(int(sc.x) >> 2);
-                const uint bit_off = (uint(g) * 48u + q4_idx * 3u) * 8u;
-                const uint widx = bit_off >> 5;
-                const uint bshift = bit_off & 31u;
-                frag_t B[2];
-                STEEL_PRAGMA_UNROLL
-                for (short b = 0; b < 2; b++) {
-                  STEEL_PRAGMA_UNROLL
-                  for (short h = 0; h < 2; h++) {
-                    const device uint* p = wp[b][h];
-                    const uint p24 = bshift <= 8u
-                        ? (p[widx] >> bshift)
-                        : ((p[widx] >> bshift) | (p[widx + 1u] << (32u - bshift)));
-                    const float scf = sv[b][h];
-                    const float bif = bv[b][h];
-                    B[b][h * 4 + 0] = static_cast<T>(scf * float(p24 & 0x3fu) + bif);
-                    B[b][h * 4 + 1] = static_cast<T>(scf * float((p24 >> 6) & 0x3fu) + bif);
-                    B[b][h * 4 + 2] = static_cast<T>(scf * float((p24 >> 12) & 0x3fu) + bif);
-                    B[b][h * 4 + 3] = static_cast<T>(scf * float((p24 >> 18) & 0x3fu) + bif);
-                  }
-                }
-                BaseNAXFrag::mma(
-                    D.frag_at(0, 0), D.frag_at(0, 1), A, metal::bool_constant<false>{},
-                    B[0], B[1], metal::bool_constant<true>{});
-              }
-            }
-            D.store_safe(y + col, N, short2(32, 1));
-            """#,
+typedef typename BaseNAXFrag::template dtype_frag_t<T> frag_t;
+const int col =
+    (int(threadgroup_position_in_grid.z) * 4 + int(simdgroup_index_in_threadgroup)) * 32;
+if (col >= N) { return; }
+const short2 sc = BaseNAXFrag::get_coord();
+const int k_words = (K * 3) / 16;
+const int k_groups = K / 64;
+const device uint* wp[2][2];
+STEEL_PRAGMA_UNROLL
+for (short b = 0; b < 2; b++) {
+  STEEL_PRAGMA_UNROLL
+  for (short h = 0; h < 2; h++) {
+    const int wr = col + int(b) * 16 + int(sc.y) + int(h) * 8;
+    wp[b][h] = w + size_t(wr) * size_t(k_words);
+  }
+}
+NAXTile<float, 1, 2> D;
+D.clear();
+for (int g = 0; g < k_groups; g++) {
+  float sv[2][2];
+  float bv[2][2];
+  STEEL_PRAGMA_UNROLL
+  for (short b = 0; b < 2; b++) {
+    STEEL_PRAGMA_UNROLL
+    for (short h = 0; h < 2; h++) {
+      const int wr = col + int(b) * 16 + int(sc.y) + int(h) * 8;
+      const size_t go = size_t(wr) * size_t(k_groups) + size_t(g);
+      sv[b][h] = float(scales[go]);
+      bv[b][h] = float(biases[go]);
+    }
+  }
+  STEEL_PRAGMA_UNROLL
+  for (short s_kk = 0; s_kk < 4; s_kk++) {
+    const vec<T, 4> ax = *(const device vec<T, 4>*)(x + g * 64 + int(s_kk) * 16 + sc.x);
+    frag_t A;
+    STEEL_PRAGMA_UNROLL
+    for (short c = 0; c < 4; c++) {
+      A[c] = ax[c];
+      A[4 + c] = ax[c];
+    }
+    const uint q4_idx = uint(s_kk) * 4u + uint(int(sc.x) >> 2);
+    const uint bit_off = (uint(g) * 48u + q4_idx * 3u) * 8u;
+    const uint widx = bit_off >> 5;
+    const uint bshift = bit_off & 31u;
+    frag_t B[2];
+    STEEL_PRAGMA_UNROLL
+    for (short b = 0; b < 2; b++) {
+      STEEL_PRAGMA_UNROLL
+      for (short h = 0; h < 2; h++) {
+        const device uint* p = wp[b][h];
+        const uint p24 = bshift <= 8u
+            ? (p[widx] >> bshift)
+            : ((p[widx] >> bshift) | (p[widx + 1u] << (32u - bshift)));
+        const float scf = sv[b][h];
+        const float bif = bv[b][h];
+        B[b][h * 4 + 0] = static_cast<T>(scf * float(p24 & 0x3fu) + bif);
+        B[b][h * 4 + 1] = static_cast<T>(scf * float((p24 >> 6) & 0x3fu) + bif);
+        B[b][h * 4 + 2] = static_cast<T>(scf * float((p24 >> 12) & 0x3fu) + bif);
+        B[b][h * 4 + 3] = static_cast<T>(scf * float((p24 >> 18) & 0x3fu) + bif);
+      }
+    }
+    BaseNAXFrag::mma(
+        D.frag_at(0, 0), D.frag_at(0, 1), A, metal::bool_constant<false>{},
+        B[0], B[1], metal::bool_constant<true>{});
+  }
+}
+D.store_safe(y + col, N, short2(32, 1));
+"""#,
         header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n",
         ensureRowContiguous: true)
 }

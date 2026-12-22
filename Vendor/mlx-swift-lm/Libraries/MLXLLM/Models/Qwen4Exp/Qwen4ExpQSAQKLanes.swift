@@ -61,74 +61,74 @@ enum Qwen4ExpQSAQKLanes {
         inputNames: ["xq", "xk", "wq", "wk", "eps", "offs", "log_base"],
         outputNames: ["yq", "yk"],
         source: """
-        constexpr int HALF = ROT / 2, KG = QG >= HK ? HK : QG;
-        static_assert(sizeof(T) == 2 && D == 256 && ROT == 64 && HALF == 32 && HQ % QG == 0 && HK % KG == 0, "qkl");
-        const uint lane = thread_index_in_simdgroup, L = uint(xq_shape[1]);
-        uint row = threadgroup_position_in_grid.z;
-        const uint tq = uint(xq_shape[0]) * uint(HQ / QG) * L;
-        const bool is_q = row < tq;
-        if (!is_q) row -= tq;
-        const uint heads = is_q ? uint(HQ) : uint(HK), grp = is_q ? uint(QG) : uint(KG), ng = heads / grp;
-        const uint l = row % L, g = (row / L) % ng, b = row / (L * ng), h0 = g * grp;
-        const int64_t hs = is_q ? xq_strides[2] : xk_strides[2], step = is_q ? xq_strides[3] : xk_strides[3];
-        const int64_t b0 = is_q ? b*xq_strides[0]+l*xq_strides[1]+h0*hs : b*xk_strides[0]+l*xk_strides[1]+h0*hs;
-        const device T* wr = is_q ? wq : wk;
-        const int64_t ws = is_q ? wq_strides[0] : wk_strides[0];
-        vec<T, 4> w0, w1;
-        if (ws == 1 && (reinterpret_cast<ulong>(wr) & 7ul) == 0ul) {
-         w0 = *(const device vec<T, 4>*)(wr + int(lane)*4); w1 = *(const device vec<T, 4>*)(wr + 128 + int(lane)*4);
-        } else {
-         for (int i = 0; i < 4; ++i) { w0[i] = wr[(int(lane)*4+i)*ws]; w1[i] = wr[(128+int(lane)*4+i)*ws]; }
-        }
-        const int off = int(offs[(offs_shape[0] == 1 ? 0 : b) * offs_strides[0]]);
-        const float th = (1.0f * float(int(l) + off)) * metal::precise::exp2(-(float(int(lane)) / float(HALF)) * log_base[0]);
-        const float cs = metal::fast::cos(th), sn = metal::fast::sin(th), ev = eps[0];
-        const uint el = lane & 3u;
-        const device T* xb = (is_q ? xq : xk) + b0;
-        device T* yb = is_q ? yq : yk;
-        const bool xf = (step == 1) && ((reinterpret_cast<ulong>(xb) & 7ul) == 0ul) && ((hs & 3) == 0);
-        for (uint sub = 0u; sub < uint(QG); ++sub) {
-         if (!is_q && sub >= uint(KG)) break;
-         const uint h = h0 + sub;
-         const device T* xr = xb + int64_t(sub) * hs;
-         vec<T, 4> x0, x1;
-         if (xf) { x0 = *(const device vec<T, 4>*)(xr + int(lane)*4); x1 = *(const device vec<T, 4>*)(xr + 128 + int(lane)*4); }
-         else { for (int i = 0; i < 4; ++i) { x0[i] = xr[(int(lane)*4+i)*step]; x1[i] = xr[(128+int(lane)*4+i)*step]; } }
-         float tot = 0.0f;
-         {
-          #pragma clang fp reassociate(off)
-          #pragma clang fp contract(off)
-          for (int i = 0; i < 4; ++i) { const float v = float(x0[i]); tot = (v * v) + tot; }
-          for (int i = 0; i < 4; ++i) { const float v = float(x1[i]); tot = (v * v) + tot; }
-          tot = 0.0f + tot;
-         }
-         tot = simd_sum(tot);
-         device T* out = yb + size_t(PAIR_OUT ? ((l >> 2)*heads*4u + h*4u + (l & 3u)) : (b*heads*L + h*L + l)) * D;
-         vec<T, 4> nv0, nv1;
-         {
-          #pragma clang fp reassociate(off)
-          #pragma clang fp contract(off)
-          const float inv = metal::precise::rsqrt(tot * (1.0f / float(D)) + ev);
-          for (int i = 0; i < 4; ++i) {
-           nv0[i] = T((float(x0[i])*inv)*(1.0f+float(w0[i])));
-           nv1[i] = T((float(x1[i])*inv)*(1.0f+float(w1[i])));
-          }
-         }
-         *(device vec<T, 4>*)(out + 128 + int(lane)*4) = nv1;
-         if (lane >= 16u) *(device vec<T, 4>*)(out + int(lane)*4) = nv0;
-         const uint2 pk = as_type<uint2>(nv0);
-         const float r1 = float(as_type<vec<T, 4>>(simd_shuffle(pk, ushort(lane >> 2)))[el]);
-         const float r2 = float(as_type<vec<T, 4>>(simd_shuffle(pk, ushort(8u + (lane >> 2))))[el]);
-         float rx1, rx2;
-         if (CONTRACT == 1) { rx1 = metal::fma(r1, cs, -(r2*sn)); rx2 = metal::fma(r1, sn, r2*cs); }
-         else if (CONTRACT == 0) {
-          #pragma clang fp contract(off)
-          rx1 = r1*cs - r2*sn; rx2 = r1*sn + r2*cs;
-         }
-         else { rx1 = r1*cs - r2*sn; rx2 = r1*sn + r2*cs; }
-         out[lane] = T(rx1); out[lane + 32u] = T(rx2);
-        }
-        """,
+constexpr int HALF = ROT / 2, KG = QG >= HK ? HK : QG;
+static_assert(sizeof(T) == 2 && D == 256 && ROT == 64 && HALF == 32 && HQ % QG == 0 && HK % KG == 0, "qkl");
+const uint lane = thread_index_in_simdgroup, L = uint(xq_shape[1]);
+uint row = threadgroup_position_in_grid.z;
+const uint tq = uint(xq_shape[0]) * uint(HQ / QG) * L;
+const bool is_q = row < tq;
+if (!is_q) row -= tq;
+const uint heads = is_q ? uint(HQ) : uint(HK), grp = is_q ? uint(QG) : uint(KG), ng = heads / grp;
+const uint l = row % L, g = (row / L) % ng, b = row / (L * ng), h0 = g * grp;
+const int64_t hs = is_q ? xq_strides[2] : xk_strides[2], step = is_q ? xq_strides[3] : xk_strides[3];
+const int64_t b0 = is_q ? b*xq_strides[0]+l*xq_strides[1]+h0*hs : b*xk_strides[0]+l*xk_strides[1]+h0*hs;
+const device T* wr = is_q ? wq : wk;
+const int64_t ws = is_q ? wq_strides[0] : wk_strides[0];
+vec<T, 4> w0, w1;
+if (ws == 1 && (reinterpret_cast<ulong>(wr) & 7ul) == 0ul) {
+ w0 = *(const device vec<T, 4>*)(wr + int(lane)*4); w1 = *(const device vec<T, 4>*)(wr + 128 + int(lane)*4);
+} else {
+ for (int i = 0; i < 4; ++i) { w0[i] = wr[(int(lane)*4+i)*ws]; w1[i] = wr[(128+int(lane)*4+i)*ws]; }
+}
+const int off = int(offs[(offs_shape[0] == 1 ? 0 : b) * offs_strides[0]]);
+const float th = (1.0f * float(int(l) + off)) * metal::precise::exp2(-(float(int(lane)) / float(HALF)) * log_base[0]);
+const float cs = metal::fast::cos(th), sn = metal::fast::sin(th), ev = eps[0];
+const uint el = lane & 3u;
+const device T* xb = (is_q ? xq : xk) + b0;
+device T* yb = is_q ? yq : yk;
+const bool xf = (step == 1) && ((reinterpret_cast<ulong>(xb) & 7ul) == 0ul) && ((hs & 3) == 0);
+for (uint sub = 0u; sub < uint(QG); ++sub) {
+ if (!is_q && sub >= uint(KG)) break;
+ const uint h = h0 + sub;
+ const device T* xr = xb + int64_t(sub) * hs;
+ vec<T, 4> x0, x1;
+ if (xf) { x0 = *(const device vec<T, 4>*)(xr + int(lane)*4); x1 = *(const device vec<T, 4>*)(xr + 128 + int(lane)*4); }
+ else { for (int i = 0; i < 4; ++i) { x0[i] = xr[(int(lane)*4+i)*step]; x1[i] = xr[(128+int(lane)*4+i)*step]; } }
+ float tot = 0.0f;
+ {
+  #pragma clang fp reassociate(off)
+  #pragma clang fp contract(off)
+  for (int i = 0; i < 4; ++i) { const float v = float(x0[i]); tot = (v * v) + tot; }
+  for (int i = 0; i < 4; ++i) { const float v = float(x1[i]); tot = (v * v) + tot; }
+  tot = 0.0f + tot;
+ }
+ tot = simd_sum(tot);
+ device T* out = yb + size_t(PAIR_OUT ? ((l >> 2)*heads*4u + h*4u + (l & 3u)) : (b*heads*L + h*L + l)) * D;
+ vec<T, 4> nv0, nv1;
+ {
+  #pragma clang fp reassociate(off)
+  #pragma clang fp contract(off)
+  const float inv = metal::precise::rsqrt(tot * (1.0f / float(D)) + ev);
+  for (int i = 0; i < 4; ++i) {
+   nv0[i] = T((float(x0[i])*inv)*(1.0f+float(w0[i])));
+   nv1[i] = T((float(x1[i])*inv)*(1.0f+float(w1[i])));
+  }
+ }
+ *(device vec<T, 4>*)(out + 128 + int(lane)*4) = nv1;
+ if (lane >= 16u) *(device vec<T, 4>*)(out + int(lane)*4) = nv0;
+ const uint2 pk = as_type<uint2>(nv0);
+ const float r1 = float(as_type<vec<T, 4>>(simd_shuffle(pk, ushort(lane >> 2)))[el]);
+ const float r2 = float(as_type<vec<T, 4>>(simd_shuffle(pk, ushort(8u + (lane >> 2))))[el]);
+ float rx1, rx2;
+ if (CONTRACT == 1) { rx1 = metal::fma(r1, cs, -(r2*sn)); rx2 = metal::fma(r1, sn, r2*cs); }
+ else if (CONTRACT == 0) {
+  #pragma clang fp contract(off)
+  rx1 = r1*cs - r2*sn; rx2 = r1*sn + r2*cs;
+ }
+ else { rx1 = r1*cs - r2*sn; rx2 = r1*sn + r2*cs; }
+ out[lane] = T(rx1); out[lane + 32u] = T(rx2);
+}
+""",
         ensureRowContiguous: false)
 
     static let kernel = MLXFast.metalKernel(
@@ -136,135 +136,135 @@ enum Qwen4ExpQSAQKLanes {
         inputNames: ["xq", "xk", "wq", "wk", "eps", "offs", "log_base"],
         outputNames: ["yq", "yk"],
         source: """
-            constexpr int N_READS = 4;
-            constexpr int BLOCKS = D / (32 * N_READS);
-            constexpr int HALF = ROT / 2;
-            constexpr int PAIRS = (HALF + 31) / 32;
-            const uint lane = thread_index_in_simdgroup;
-            const uint L = uint(xq_shape[1]);
-            uint row = threadgroup_position_in_grid.z;
-            const uint total_q = uint(xq_shape[0]) * uint(HQ) * uint(L);
-            const bool is_q = row < total_q;
-            if (!is_q) { row -= total_q; }
-            const uint heads = is_q ? uint(HQ) : uint(HK);
-            const uint l = row % uint(L);
-            const uint h = (row / uint(L)) % heads;
-            const uint b = row / (uint(L) * heads);
-            const int64_t base = is_q
-                ? b * xq_strides[0] + l * xq_strides[1] + h * xq_strides[2]
-                : b * xk_strides[0] + l * xk_strides[1] + h * xk_strides[2];
-            const int64_t step = is_q ? xq_strides[3] : xk_strides[3];
-            // The angles need only the offset: computed while the row loads.
-            const int offset = int(offs[(offs_shape[0] == 1 ? 0 : b) * offs_strides[0]]);
-            const float pos_l = static_cast<float>(int(l) + offset);
-            float cs[PAIRS];
-            float sn[PAIRS];
-            for (int p = 0; p < PAIRS; ++p) {
-              const int d = p * 32 + int(lane);
-              // rope_single_impl / rope_impl, verbatim.
-              float dd = static_cast<float>(d) / static_cast<float>(HALF);
-              float inv_freq = metal::precise::exp2(-dd * log_base[0]);
-              float L_ = 1.0f * pos_l;
-              float theta = L_ * inv_freq;
-              cs[p] = metal::fast::cos(theta);
-              sn[p] = metal::fast::sin(theta);
-            }
-            const device T* xr = (is_q ? xq : xk) + base;
-            const device T* wr = is_q ? wq : wk;
-            const int64_t wstep = is_q ? wq_strides[0] : wk_strides[0];
-            threadgroup T normed[ROT];
-            float values[BLOCKS * N_READS];
-            float wpre[BLOCKS * N_READS];
-            if (step == 1 && (reinterpret_cast<ulong>(xr) & 7ul) == 0) {
-              for (int blk = 0; blk < BLOCKS; ++blk) {
-                const vec<T, 4> v4 =
-                    *(const device vec<T, 4>*)(xr + blk * 32 * N_READS + int(lane) * N_READS);
-                for (int i = 0; i < N_READS; ++i) values[blk * N_READS + i] = static_cast<float>(v4[i]);
-              }
-            } else {
-              for (int blk = 0; blk < BLOCKS; ++blk) {
-                for (int i = 0; i < N_READS; ++i) {
-                  const int idx = blk * 32 * N_READS + int(lane) * N_READS + i;
-                  values[blk * N_READS + i] = static_cast<float>(xr[idx * step]);
-                }
-              }
-            }
-            if (wstep == 1 && (reinterpret_cast<ulong>(wr) & 7ul) == 0) {
-              for (int blk = 0; blk < BLOCKS; ++blk) {
-                const vec<T, 4> w4 =
-                    *(const device vec<T, 4>*)(wr + blk * 32 * N_READS + int(lane) * N_READS);
-                for (int i = 0; i < N_READS; ++i) wpre[blk * N_READS + i] = static_cast<float>(w4[i]);
-              }
-            } else {
-              for (int blk = 0; blk < BLOCKS; ++blk) {
-                for (int i = 0; i < N_READS; ++i) {
-                  const int idx = blk * 32 * N_READS + int(lane) * N_READS + i;
-                  wpre[blk * N_READS + i] = static_cast<float>(wr[idx * wstep]);
-                }
-              }
-            }
-            float total = 0.0f;
-            {
-              #pragma clang fp reassociate(off)
-              #pragma clang fp contract(off)
-              for (int blk = 0; blk < BLOCKS; ++blk) {
-                for (int i = 0; i < N_READS; ++i) {
-                  const float v = values[blk * N_READS + i];
-                  const float squared = v * v;
-                  total = squared + total;
-                }
-              }
-              total = 0.0f + total;
-            }
-            total = simd_sum(total);
-            const uint orow = b * heads * uint(L) + h * uint(L) + l;
-            device T* out = (is_q ? yq : yk) + size_t(orow) * D;
-            {
-              #pragma clang fp reassociate(off)
-              #pragma clang fp contract(off)
-              const float mean = total * (1.0f / float(D));
-              const float shifted = mean + eps[0];
-              const float inv = metal::precise::rsqrt(shifted);
-              for (int blk = 0; blk < BLOCKS; ++blk) {
-                for (int i = 0; i < N_READS; ++i) {
-                  const int idx = blk * 32 * N_READS + int(lane) * N_READS + i;
-                  const float n = values[blk * N_READS + i] * inv;
-                  const float scale = 1.0f + wpre[blk * N_READS + i];
-                  const T nv = static_cast<T>(n * scale);
-                  if (idx < ROT) {
-                    normed[idx] = nv;
-                  } else {
-                    out[idx] = nv;
-                  }
-                }
-              }
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            for (int p = 0; p < PAIRS; ++p) {
-              const int d = p * 32 + int(lane);
-              if (d < HALF) {
-                const float costheta = cs[p];
-                const float sintheta = sn[p];
-                float x1 = static_cast<float>(normed[d]);
-                float x2 = static_cast<float>(normed[d + HALF]);
-                float rx1;
-                float rx2;
-                if (CONTRACT == 1) {
-                  rx1 = metal::fma(x1, costheta, -(x2 * sintheta));
-                  rx2 = metal::fma(x1, sintheta, x2 * costheta);
-                } else if (CONTRACT == 0) {
-                  #pragma clang fp contract(off)
-                  rx1 = x1 * costheta - x2 * sintheta;
-                  rx2 = x1 * sintheta + x2 * costheta;
-                } else {
-                  rx1 = x1 * costheta - x2 * sintheta;
-                  rx2 = x1 * sintheta + x2 * costheta;
-                }
-                out[d] = static_cast<T>(rx1);
-                out[d + HALF] = static_cast<T>(rx2);
-              }
-            }
-            """,
+constexpr int N_READS = 4;
+constexpr int BLOCKS = D / (32 * N_READS);
+constexpr int HALF = ROT / 2;
+constexpr int PAIRS = (HALF + 31) / 32;
+const uint lane = thread_index_in_simdgroup;
+const uint L = uint(xq_shape[1]);
+uint row = threadgroup_position_in_grid.z;
+const uint total_q = uint(xq_shape[0]) * uint(HQ) * uint(L);
+const bool is_q = row < total_q;
+if (!is_q) { row -= total_q; }
+const uint heads = is_q ? uint(HQ) : uint(HK);
+const uint l = row % uint(L);
+const uint h = (row / uint(L)) % heads;
+const uint b = row / (uint(L) * heads);
+const int64_t base = is_q
+    ? b * xq_strides[0] + l * xq_strides[1] + h * xq_strides[2]
+    : b * xk_strides[0] + l * xk_strides[1] + h * xk_strides[2];
+const int64_t step = is_q ? xq_strides[3] : xk_strides[3];
+// The angles need only the offset: computed while the row loads.
+const int offset = int(offs[(offs_shape[0] == 1 ? 0 : b) * offs_strides[0]]);
+const float pos_l = static_cast<float>(int(l) + offset);
+float cs[PAIRS];
+float sn[PAIRS];
+for (int p = 0; p < PAIRS; ++p) {
+  const int d = p * 32 + int(lane);
+  // rope_single_impl / rope_impl, verbatim.
+  float dd = static_cast<float>(d) / static_cast<float>(HALF);
+  float inv_freq = metal::precise::exp2(-dd * log_base[0]);
+  float L_ = 1.0f * pos_l;
+  float theta = L_ * inv_freq;
+  cs[p] = metal::fast::cos(theta);
+  sn[p] = metal::fast::sin(theta);
+}
+const device T* xr = (is_q ? xq : xk) + base;
+const device T* wr = is_q ? wq : wk;
+const int64_t wstep = is_q ? wq_strides[0] : wk_strides[0];
+threadgroup T normed[ROT];
+float values[BLOCKS * N_READS];
+float wpre[BLOCKS * N_READS];
+if (step == 1 && (reinterpret_cast<ulong>(xr) & 7ul) == 0) {
+  for (int blk = 0; blk < BLOCKS; ++blk) {
+    const vec<T, 4> v4 =
+        *(const device vec<T, 4>*)(xr + blk * 32 * N_READS + int(lane) * N_READS);
+    for (int i = 0; i < N_READS; ++i) values[blk * N_READS + i] = static_cast<float>(v4[i]);
+  }
+} else {
+  for (int blk = 0; blk < BLOCKS; ++blk) {
+    for (int i = 0; i < N_READS; ++i) {
+      const int idx = blk * 32 * N_READS + int(lane) * N_READS + i;
+      values[blk * N_READS + i] = static_cast<float>(xr[idx * step]);
+    }
+  }
+}
+if (wstep == 1 && (reinterpret_cast<ulong>(wr) & 7ul) == 0) {
+  for (int blk = 0; blk < BLOCKS; ++blk) {
+    const vec<T, 4> w4 =
+        *(const device vec<T, 4>*)(wr + blk * 32 * N_READS + int(lane) * N_READS);
+    for (int i = 0; i < N_READS; ++i) wpre[blk * N_READS + i] = static_cast<float>(w4[i]);
+  }
+} else {
+  for (int blk = 0; blk < BLOCKS; ++blk) {
+    for (int i = 0; i < N_READS; ++i) {
+      const int idx = blk * 32 * N_READS + int(lane) * N_READS + i;
+      wpre[blk * N_READS + i] = static_cast<float>(wr[idx * wstep]);
+    }
+  }
+}
+float total = 0.0f;
+{
+  #pragma clang fp reassociate(off)
+  #pragma clang fp contract(off)
+  for (int blk = 0; blk < BLOCKS; ++blk) {
+    for (int i = 0; i < N_READS; ++i) {
+      const float v = values[blk * N_READS + i];
+      const float squared = v * v;
+      total = squared + total;
+    }
+  }
+  total = 0.0f + total;
+}
+total = simd_sum(total);
+const uint orow = b * heads * uint(L) + h * uint(L) + l;
+device T* out = (is_q ? yq : yk) + size_t(orow) * D;
+{
+  #pragma clang fp reassociate(off)
+  #pragma clang fp contract(off)
+  const float mean = total * (1.0f / float(D));
+  const float shifted = mean + eps[0];
+  const float inv = metal::precise::rsqrt(shifted);
+  for (int blk = 0; blk < BLOCKS; ++blk) {
+    for (int i = 0; i < N_READS; ++i) {
+      const int idx = blk * 32 * N_READS + int(lane) * N_READS + i;
+      const float n = values[blk * N_READS + i] * inv;
+      const float scale = 1.0f + wpre[blk * N_READS + i];
+      const T nv = static_cast<T>(n * scale);
+      if (idx < ROT) {
+        normed[idx] = nv;
+      } else {
+        out[idx] = nv;
+      }
+    }
+  }
+}
+simdgroup_barrier(mem_flags::mem_threadgroup);
+for (int p = 0; p < PAIRS; ++p) {
+  const int d = p * 32 + int(lane);
+  if (d < HALF) {
+    const float costheta = cs[p];
+    const float sintheta = sn[p];
+    float x1 = static_cast<float>(normed[d]);
+    float x2 = static_cast<float>(normed[d + HALF]);
+    float rx1;
+    float rx2;
+    if (CONTRACT == 1) {
+      rx1 = metal::fma(x1, costheta, -(x2 * sintheta));
+      rx2 = metal::fma(x1, sintheta, x2 * costheta);
+    } else if (CONTRACT == 0) {
+      #pragma clang fp contract(off)
+      rx1 = x1 * costheta - x2 * sintheta;
+      rx2 = x1 * sintheta + x2 * costheta;
+    } else {
+      rx1 = x1 * costheta - x2 * sintheta;
+      rx2 = x1 * sintheta + x2 * costheta;
+    }
+    out[d] = static_cast<T>(rx1);
+    out[d + HALF] = static_cast<T>(rx2);
+  }
+}
+""",
         ensureRowContiguous: false)
 
     /// Dedicated paired 8-row Q/K norm + RoPE kernel writing `[2, H, 4, D]`
@@ -274,133 +274,133 @@ enum Qwen4ExpQSAQKLanes {
         inputNames: ["xq", "xk", "wq", "wk", "eps", "offs", "log_base"],
         outputNames: ["yq", "yk"],
         source: """
-            constexpr int N_READS = 4;
-            constexpr int BLOCKS = D / (32 * N_READS);
-            constexpr int HALF = ROT / 2;
-            constexpr int PAIRS = (HALF + 31) / 32;
-            const uint lane = thread_index_in_simdgroup;
-            const uint L = uint(xq_shape[1]);
-            uint row = threadgroup_position_in_grid.z;
-            const uint total_q = uint(xq_shape[0]) * uint(HQ) * uint(L);
-            const bool is_q = row < total_q;
-            if (!is_q) { row -= total_q; }
-            const uint heads = is_q ? uint(HQ) : uint(HK);
-            const uint l = row % uint(L);
-            const uint h = (row / uint(L)) % heads;
-            const uint b = row / (uint(L) * heads);
-            const int64_t base = is_q
-                ? b * xq_strides[0] + l * xq_strides[1] + h * xq_strides[2]
-                : b * xk_strides[0] + l * xk_strides[1] + h * xk_strides[2];
-            const int64_t step = is_q ? xq_strides[3] : xk_strides[3];
-            const int offset = int(offs[(offs_shape[0] == 1 ? 0 : b) * offs_strides[0]]);
-            const float pos_l = static_cast<float>(int(l) + offset);
-            float cs[PAIRS];
-            float sn[PAIRS];
-            for (int p = 0; p < PAIRS; ++p) {
-              const int d = p * 32 + int(lane);
-              float dd = static_cast<float>(d) / static_cast<float>(HALF);
-              float inv_freq = metal::precise::exp2(-dd * log_base[0]);
-              float L_ = 1.0f * pos_l;
-              float theta = L_ * inv_freq;
-              cs[p] = metal::fast::cos(theta);
-              sn[p] = metal::fast::sin(theta);
-            }
-            const device T* xr = (is_q ? xq : xk) + base;
-            const device T* wr = is_q ? wq : wk;
-            const int64_t wstep = is_q ? wq_strides[0] : wk_strides[0];
-            threadgroup T normed[ROT];
-            float values[BLOCKS * N_READS];
-            float wpre[BLOCKS * N_READS];
-            if (step == 1 && (reinterpret_cast<ulong>(xr) & 7ul) == 0) {
-              for (int blk = 0; blk < BLOCKS; ++blk) {
-                const vec<T, 4> v4 =
-                    *(const device vec<T, 4>*)(xr + blk * 32 * N_READS + int(lane) * N_READS);
-                for (int i = 0; i < N_READS; ++i) values[blk * N_READS + i] = static_cast<float>(v4[i]);
-              }
-            } else {
-              for (int blk = 0; blk < BLOCKS; ++blk) {
-                for (int i = 0; i < N_READS; ++i) {
-                  const int idx = blk * 32 * N_READS + int(lane) * N_READS + i;
-                  values[blk * N_READS + i] = static_cast<float>(xr[idx * step]);
-                }
-              }
-            }
-            if (wstep == 1 && (reinterpret_cast<ulong>(wr) & 7ul) == 0) {
-              for (int blk = 0; blk < BLOCKS; ++blk) {
-                const vec<T, 4> w4 =
-                    *(const device vec<T, 4>*)(wr + blk * 32 * N_READS + int(lane) * N_READS);
-                for (int i = 0; i < N_READS; ++i) wpre[blk * N_READS + i] = static_cast<float>(w4[i]);
-              }
-            } else {
-              for (int blk = 0; blk < BLOCKS; ++blk) {
-                for (int i = 0; i < N_READS; ++i) {
-                  const int idx = blk * 32 * N_READS + int(lane) * N_READS + i;
-                  wpre[blk * N_READS + i] = static_cast<float>(wr[idx * wstep]);
-                }
-              }
-            }
-            float total = 0.0f;
-            {
-              #pragma clang fp reassociate(off)
-              #pragma clang fp contract(off)
-              for (int blk = 0; blk < BLOCKS; ++blk) {
-                for (int i = 0; i < N_READS; ++i) {
-                  const float v = values[blk * N_READS + i];
-                  const float squared = v * v;
-                  total = squared + total;
-                }
-              }
-              total = 0.0f + total;
-            }
-            total = simd_sum(total);
-            const uint orow = (l >> 2) * heads * 4u + h * 4u + (l & 3u);
-            device T* out = (is_q ? yq : yk) + size_t(orow) * D;
-            {
-              #pragma clang fp reassociate(off)
-              #pragma clang fp contract(off)
-              const float mean = total * (1.0f / float(D));
-              const float shifted = mean + eps[0];
-              const float inv = metal::precise::rsqrt(shifted);
-              for (int blk = 0; blk < BLOCKS; ++blk) {
-                for (int i = 0; i < N_READS; ++i) {
-                  const int idx = blk * 32 * N_READS + int(lane) * N_READS + i;
-                  const float n = values[blk * N_READS + i] * inv;
-                  const float scale = 1.0f + wpre[blk * N_READS + i];
-                  const T nv = static_cast<T>(n * scale);
-                  if (idx < ROT) {
-                    normed[idx] = nv;
-                  } else {
-                    out[idx] = nv;
-                  }
-                }
-              }
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            for (int p = 0; p < PAIRS; ++p) {
-              const int d = p * 32 + int(lane);
-              if (d < HALF) {
-                const float costheta = cs[p];
-                const float sintheta = sn[p];
-                float x1 = static_cast<float>(normed[d]);
-                float x2 = static_cast<float>(normed[d + HALF]);
-                float rx1;
-                float rx2;
-                if (CONTRACT == 1) {
-                  rx1 = metal::fma(x1, costheta, -(x2 * sintheta));
-                  rx2 = metal::fma(x1, sintheta, x2 * costheta);
-                } else if (CONTRACT == 0) {
-                  #pragma clang fp contract(off)
-                  rx1 = x1 * costheta - x2 * sintheta;
-                  rx2 = x1 * sintheta + x2 * costheta;
-                } else {
-                  rx1 = x1 * costheta - x2 * sintheta;
-                  rx2 = x1 * sintheta + x2 * costheta;
-                }
-                out[d] = static_cast<T>(rx1);
-                out[d + HALF] = static_cast<T>(rx2);
-              }
-            }
-            """,
+constexpr int N_READS = 4;
+constexpr int BLOCKS = D / (32 * N_READS);
+constexpr int HALF = ROT / 2;
+constexpr int PAIRS = (HALF + 31) / 32;
+const uint lane = thread_index_in_simdgroup;
+const uint L = uint(xq_shape[1]);
+uint row = threadgroup_position_in_grid.z;
+const uint total_q = uint(xq_shape[0]) * uint(HQ) * uint(L);
+const bool is_q = row < total_q;
+if (!is_q) { row -= total_q; }
+const uint heads = is_q ? uint(HQ) : uint(HK);
+const uint l = row % uint(L);
+const uint h = (row / uint(L)) % heads;
+const uint b = row / (uint(L) * heads);
+const int64_t base = is_q
+    ? b * xq_strides[0] + l * xq_strides[1] + h * xq_strides[2]
+    : b * xk_strides[0] + l * xk_strides[1] + h * xk_strides[2];
+const int64_t step = is_q ? xq_strides[3] : xk_strides[3];
+const int offset = int(offs[(offs_shape[0] == 1 ? 0 : b) * offs_strides[0]]);
+const float pos_l = static_cast<float>(int(l) + offset);
+float cs[PAIRS];
+float sn[PAIRS];
+for (int p = 0; p < PAIRS; ++p) {
+  const int d = p * 32 + int(lane);
+  float dd = static_cast<float>(d) / static_cast<float>(HALF);
+  float inv_freq = metal::precise::exp2(-dd * log_base[0]);
+  float L_ = 1.0f * pos_l;
+  float theta = L_ * inv_freq;
+  cs[p] = metal::fast::cos(theta);
+  sn[p] = metal::fast::sin(theta);
+}
+const device T* xr = (is_q ? xq : xk) + base;
+const device T* wr = is_q ? wq : wk;
+const int64_t wstep = is_q ? wq_strides[0] : wk_strides[0];
+threadgroup T normed[ROT];
+float values[BLOCKS * N_READS];
+float wpre[BLOCKS * N_READS];
+if (step == 1 && (reinterpret_cast<ulong>(xr) & 7ul) == 0) {
+  for (int blk = 0; blk < BLOCKS; ++blk) {
+    const vec<T, 4> v4 =
+        *(const device vec<T, 4>*)(xr + blk * 32 * N_READS + int(lane) * N_READS);
+    for (int i = 0; i < N_READS; ++i) values[blk * N_READS + i] = static_cast<float>(v4[i]);
+  }
+} else {
+  for (int blk = 0; blk < BLOCKS; ++blk) {
+    for (int i = 0; i < N_READS; ++i) {
+      const int idx = blk * 32 * N_READS + int(lane) * N_READS + i;
+      values[blk * N_READS + i] = static_cast<float>(xr[idx * step]);
+    }
+  }
+}
+if (wstep == 1 && (reinterpret_cast<ulong>(wr) & 7ul) == 0) {
+  for (int blk = 0; blk < BLOCKS; ++blk) {
+    const vec<T, 4> w4 =
+        *(const device vec<T, 4>*)(wr + blk * 32 * N_READS + int(lane) * N_READS);
+    for (int i = 0; i < N_READS; ++i) wpre[blk * N_READS + i] = static_cast<float>(w4[i]);
+  }
+} else {
+  for (int blk = 0; blk < BLOCKS; ++blk) {
+    for (int i = 0; i < N_READS; ++i) {
+      const int idx = blk * 32 * N_READS + int(lane) * N_READS + i;
+      wpre[blk * N_READS + i] = static_cast<float>(wr[idx * wstep]);
+    }
+  }
+}
+float total = 0.0f;
+{
+  #pragma clang fp reassociate(off)
+  #pragma clang fp contract(off)
+  for (int blk = 0; blk < BLOCKS; ++blk) {
+    for (int i = 0; i < N_READS; ++i) {
+      const float v = values[blk * N_READS + i];
+      const float squared = v * v;
+      total = squared + total;
+    }
+  }
+  total = 0.0f + total;
+}
+total = simd_sum(total);
+const uint orow = (l >> 2) * heads * 4u + h * 4u + (l & 3u);
+device T* out = (is_q ? yq : yk) + size_t(orow) * D;
+{
+  #pragma clang fp reassociate(off)
+  #pragma clang fp contract(off)
+  const float mean = total * (1.0f / float(D));
+  const float shifted = mean + eps[0];
+  const float inv = metal::precise::rsqrt(shifted);
+  for (int blk = 0; blk < BLOCKS; ++blk) {
+    for (int i = 0; i < N_READS; ++i) {
+      const int idx = blk * 32 * N_READS + int(lane) * N_READS + i;
+      const float n = values[blk * N_READS + i] * inv;
+      const float scale = 1.0f + wpre[blk * N_READS + i];
+      const T nv = static_cast<T>(n * scale);
+      if (idx < ROT) {
+        normed[idx] = nv;
+      } else {
+        out[idx] = nv;
+      }
+    }
+  }
+}
+simdgroup_barrier(mem_flags::mem_threadgroup);
+for (int p = 0; p < PAIRS; ++p) {
+  const int d = p * 32 + int(lane);
+  if (d < HALF) {
+    const float costheta = cs[p];
+    const float sintheta = sn[p];
+    float x1 = static_cast<float>(normed[d]);
+    float x2 = static_cast<float>(normed[d + HALF]);
+    float rx1;
+    float rx2;
+    if (CONTRACT == 1) {
+      rx1 = metal::fma(x1, costheta, -(x2 * sintheta));
+      rx2 = metal::fma(x1, sintheta, x2 * costheta);
+    } else if (CONTRACT == 0) {
+      #pragma clang fp contract(off)
+      rx1 = x1 * costheta - x2 * sintheta;
+      rx2 = x1 * sintheta + x2 * costheta;
+    } else {
+      rx1 = x1 * costheta - x2 * sintheta;
+      rx2 = x1 * sintheta + x2 * costheta;
+    }
+    out[d] = static_cast<T>(rx1);
+    out[d + HALF] = static_cast<T>(rx2);
+  }
+}
+""",
         ensureRowContiguous: false)
 
     /// Load-time comparison with the stock launch on one attention layer's

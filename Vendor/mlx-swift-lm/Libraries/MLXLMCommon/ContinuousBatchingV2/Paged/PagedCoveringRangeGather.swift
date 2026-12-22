@@ -26,34 +26,34 @@ enum PagedCoveringRangeGather {
         let copies = (0 ..< bindings).map { index in
             let branch = index == 0 ? "if" : "else if"
             return """
-                    \(branch) (page > bounds[\(2 * index)] && page < bounds[\(2 * index + 1)]) {
-                        const int local = page - bounds[\(2 * index)];
-                        const size_t source = (((size_t)local * H + h) * S + token % S) * D + d;
-                        k = segment\(index)[source];
-                        v = segment\(index)[size_t(value_offsets[\(index)]) + source];
-                        owned = true;
-                    }
-                """
+    \(branch) (page > bounds[\(2 * index)] && page < bounds[\(2 * index + 1)]) {
+        const int local = page - bounds[\(2 * index)];
+        const size_t source = (((size_t)local * H + h) * S + token % S) * D + d;
+        k = segment\(index)[source];
+        v = segment\(index)[size_t(value_offsets[\(index)]) + source];
+        owned = true;
+    }
+"""
         }.joined(separator: "\n")
         return """
-            const int d = int(thread_position_in_grid.x);
-            const int h = int(thread_position_in_grid.y);
-            const int r = int(thread_position_in_grid.z);
-            const int R = range[1];
-            const int token = range[0] + r;
-            const size_t target = ((size_t)h * R + r) * D + d;
-            T k = T(0), v = T(0);
-            bool owned = false;
-            if (token >= 0 && token < range[2]) {
-                const int page = table[token / S];
-            \(copies)
-            }
-            if (\(zeroElse ? "true" : "owned")) {
-                output[target] = k;
-                output[(size_t)H * R * D + target] = v;
-            }
-            if (h == 0 && d == 0 && r == 0) fence[0] = previous[0] + 1;
-            """
+const int d = int(thread_position_in_grid.x);
+const int h = int(thread_position_in_grid.y);
+const int r = int(thread_position_in_grid.z);
+const int R = range[1];
+const int token = range[0] + r;
+const size_t target = ((size_t)h * R + r) * D + d;
+T k = T(0), v = T(0);
+bool owned = false;
+if (token >= 0 && token < range[2]) {
+    const int page = table[token / S];
+\(copies)
+}
+if (\(zeroElse ? "true" : "owned")) {
+    output[target] = k;
+    output[(size_t)H * R * D + target] = v;
+}
+if (h == 0 && d == 0 && r == 0) fence[0] = previous[0] + 1;
+"""
     }
 
     private static let kernelLock = NSLock()

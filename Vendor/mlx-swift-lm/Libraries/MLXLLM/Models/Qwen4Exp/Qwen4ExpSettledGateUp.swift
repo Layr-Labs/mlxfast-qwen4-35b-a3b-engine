@@ -54,7 +54,7 @@ enum Qwen4ExpSettledGateUp {
             w: w,
             rows: MLXFast.metalKernel(
                 name: "qwen4_settled_gate_up_rows", inputNames: ["x"], outputNames: ["xp", "gx", "lim", "sp", "wild"], source: rowsSource,
-                header: "using namespace metal;\n" + Qwen4ExpSettledQ8.stepsHeader, ensureRowContiguous: true
+                header: "using namespace metal;\n", ensureRowContiguous: true
             ).prepare(
                 template: [("K", k), ("W", w), ("R", 16)], grid: (k / 8, padded, 1), threadGroup: (k / 8, 1, 1),
                 outputShapes: [[padded * k], [padded * 32], [padded * 128], [padded * 256], [padded * 8]],
@@ -224,17 +224,9 @@ float pre = LOSES(max(p2, n2), u2) + LOSES(max(p3, n3), u3) + LOSES(max(p4, n4),
   + LOSES(max(p6, n6), u6) + LOSES(max(p7, n7), u7) + LOSES(max(p8, n8), u8);
 float walk = LOSET(max(p2, n2), u2) + LOSET(max(p3, n3), u3) + LOSET(max(p4, n4), u4) + LOSET(max(p5, n5), u5)
   + LOSET(max(p6, n6), u6) + LOSET(max(p7, n7), u7) + LOSET(max(p8, n8), u8);
-// The octet's steps together, by the units' argument below. Its sums are at most 255 times the larger side.
-// et: as eh, the exponent of half their largest spacing in units of 2^-24.
-const uint et = as_type<uint>(max(p8, n8) * (255.0f + 0x1p-2f)) >> 23u;
-const uint4 steps = uint4(cu + 16u < et) + uint4(cu + 17u < et) + uint4(cw + 16u < et) + uint4(cw + 17u < et);
-const uint lost = steps.x + steps.y + steps.z + steps.w;
-if (EXACT_STEPS) pre = min(255.0f * pre, lost == 0u ? 0.0f : float(lost) * as_type<float>(et << 23u));
 #define SUM8(v) v += simd_shuffle_xor(v, 1); v += simd_shuffle_xor(v, 2); v += simd_shuffle_xor(v, 4);
 #define LOW8(v) v = min(v, simd_shuffle_xor(v, 1)); v = min(v, simd_shuffle_xor(v, 2)); v = min(v, simd_shuffle_xor(v, 4));
 float mass = p8 + n8, along = fabs(s), total = s, square = dot(a, a) + dot(b, b);
-// The engine's product of s and the bf16 bias is exact if s has 16 significant bits.
-float times = EXACT_STEPS && (as_type<uint>(s) & 255u) == 0u ? 0.0f : along;
 uint fine = u8;
 // An octet's product is in every lane sum from its step on, but for the first (added to 0), in its own rounding and in two levels
 // of the tree. The levels above are counted in the product.
@@ -248,7 +240,7 @@ half_square += simd_shuffle_xor(half_square, 1);
 half_square += simd_shuffle_xor(half_square, 2);
 half_sum += simd_shuffle_xor(half_sum, 1);
 half_sum += simd_shuffle_xor(half_sum, 2);
-SUM8(mass) SUM8(along) SUM8(total) SUM8(square) SUM8(ao) SUM8(pre) SUM8(walk) SUM8(times) LOW8(fine)
+SUM8(mass) SUM8(along) SUM8(total) SUM8(square) SUM8(ao) SUM8(pre) SUM8(walk) LOW8(fine)
 // The matrix units, in any order: a rounding at spacing v uses up a value that is no multiple of v and loses v / 2 at most.
 // 2^eh: half the largest spacing that sums up to 128 half_mass can have, in units of 2^-24; all smaller ones count once more.
 const uint eh = (as_type<uint>(half_mass * (128.0f + 0x1p-3f)) >> 23u);
@@ -263,8 +255,8 @@ if (o == 0u) {
   const float bias = 2.0f * fabs(total) + fabs(half_sum) + 0x1p-18f * half_mass + (whole ? 0.0f : 3.0f * along + walk);
   device bfloat* to = lim + block * uint(4 * R) * G + (g & 3u) * uint(R) * LS + t * LS + (g >> 2u);
   to[0] = UP16(sqrt(ao) + (sqrt(half_square) + 0x1p-60f));
-  to[G / 4u] = UP16((EXACT_STEPS ? 1.0f : 255.0f) * pre + cost);
-  to[G / 2u] = UP16(times + walk);
+  to[G / 4u] = UP16(255.0f * pre + cost);
+  to[G / 2u] = UP16(along + walk);
   to[3u * G / 4u] = UP16(bias);
   gx[(block * G + g) * uint(R) + t] = total;
 }

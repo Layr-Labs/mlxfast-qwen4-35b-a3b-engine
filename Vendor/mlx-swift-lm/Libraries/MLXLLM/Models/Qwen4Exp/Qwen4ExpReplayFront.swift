@@ -256,11 +256,10 @@ enum Qwen4ExpReplayFront {
             float4 acc[2][2 * LIVE];
             EACH(s, 2) EACH(v, 2 * LIVE) acc[s][v] = 0.0f;
             const device uint* src = panel + ((e * 32u + cb) * 32u + h) * 288u + 32u + pr * 128u + 4u * lane;
-            uint4 next = *(const device uint4*)src;
+
             _Pragma("clang loop unroll(disable)")
             for (uint k = 0; k < 4u; ++k) {
-              const uint4 w4 = next;
-              if (k < 3u) next = *(const device uint4*)(src + (k + 1u) * 8u * 288u);
+              const uint4 w4 = *(const device uint4*)(src + k * 8u * 288u);
               const device bfloat* c = (const device bfloat*)coef + ic + (8u * k + h) * 64u;
               const float4 sg = float4(*(const device bfloat4*)c), bg = float4(*(const device bfloat4*)(c + 32));
               const float4 su = float4(*(const device bfloat4*)(c + 16u * 2048u)), bu = float4(*(const device bfloat4*)(c + 16u * 2048u + 32u));

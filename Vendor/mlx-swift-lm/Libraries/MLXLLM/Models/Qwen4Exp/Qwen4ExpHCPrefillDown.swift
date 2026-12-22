@@ -515,38 +515,38 @@ enum Qwen4ExpHCPrefillDown {
     // MLX quantized_nax.h, QuantizedBlockLoaderStaged for 8-bit 64 x 64 tiles
     // and 128 threads (Apple, MIT): 32 bytes of one weight row per thread.
     private static let loaderHeader = """
-        #include <metal_simdgroup_matrix>
+#include <metal_simdgroup_matrix>
 
-        template <typename T>
-        struct HcdLoad8 {
-          uint32_t raw[8];
-          T scale;
-          T bias;
-          void fetch(const device uint8_t* src, const device T* sc, const device T* bs, int k) thread {
-            auto p = (const device uint32_t*)(src + k);
-            _Pragma("clang loop unroll(full)")
-            for (short i = 0; i < 8; i++) raw[i] = p[i];
-            const int g = k / 64;
-            scale = sc[g];
-            bias = bs[g];
-          }
-          void store(threadgroup T* dst) const thread {
-            T v[32];
-            uint8_t b[32];
-            _Pragma("clang loop unroll(full)")
-            for (short i = 0; i < 32; i++) b[i] = uint8_t(raw[i / 4] >> (8 * (i % 4)));
-            const float s = float(scale);
-            const float bb = float(bias);
-            _Pragma("clang loop unroll(full)")
-            for (short i = 0; i < 32; i++) v[i] = static_cast<T>(s * b[i] + bb);
-            _Pragma("clang loop unroll(full)")
-            for (short i = 0; i < 32; i += 8) {
-              *(threadgroup vec<T, 8>*)(dst + i) = *(thread vec<T, 8>*)(v + i);
-            }
-          }
-        };
+template <typename T>
+struct HcdLoad8 {
+  uint32_t raw[8];
+  T scale;
+  T bias;
+  void fetch(const device uint8_t* src, const device T* sc, const device T* bs, int k) thread {
+    auto p = (const device uint32_t*)(src + k);
+    _Pragma("clang loop unroll(full)")
+    for (short i = 0; i < 8; i++) raw[i] = p[i];
+    const int g = k / 64;
+    scale = sc[g];
+    bias = bs[g];
+  }
+  void store(threadgroup T* dst) const thread {
+    T v[32];
+    uint8_t b[32];
+    _Pragma("clang loop unroll(full)")
+    for (short i = 0; i < 32; i++) b[i] = uint8_t(raw[i / 4] >> (8 * (i % 4)));
+    const float s = float(scale);
+    const float bb = float(bias);
+    _Pragma("clang loop unroll(full)")
+    for (short i = 0; i < 32; i++) v[i] = static_cast<T>(s * b[i] + bb);
+    _Pragma("clang loop unroll(full)")
+    for (short i = 0; i < 32; i += 8) {
+      *(threadgroup vec<T, 8>*)(dst + i) = *(thread vec<T, 8>*)(v + i);
+    }
+  }
+};
 
-        """
+"""
 
     // Resident BF16 down + fused in-TG 4-partition sum+SiLU + BF16 inject tail.
     // Down branch: ~60 live 32-bit GPRs, 6 KiB TGP, 0 K-loop barriers, eliminates sum_silu.
@@ -809,19 +809,19 @@ if (tg < tiles) {
         inputNames: ["part"],
         outputNames: ["act"],
         source: """
-            const uint i = thread_position_in_grid.x;
-            const int MN = int(part_shape[1]) * int(part_shape[2]);
-            if (int(i) < MN) {
-                float o = 0;
-                for (int p = 0; p < int(part_shape[0]); p++) {
-                    o += part[size_t(p) * MN + i];
-                }
-                T d = static_cast<T>(o);
-                T s = d / T(4.0f);
-                T g = hcn_sigmoid(s);
-                act[i] = s * g;
-            }
-            """,
+const uint i = thread_position_in_grid.x;
+const int MN = int(part_shape[1]) * int(part_shape[2]);
+if (int(i) < MN) {
+    float o = 0;
+    for (int p = 0; p < int(part_shape[0]); p++) {
+        o += part[size_t(p) * MN + i];
+    }
+    T d = static_cast<T>(o);
+    T s = d / T(4.0f);
+    T g = hcn_sigmoid(s);
+    act[i] = s * g;
+}
+""",
         header: Qwen4ExpHCPrefillNax.header,
         ensureRowContiguous: true)
 
@@ -956,184 +956,184 @@ if (tg < tiles) {
     // tile, then 64-row tile, then partition). Threadgroups [tiles, ...): the
     // inject row groups, 8 rows each, four SIMD groups of 8 partitions.
     private static let jointSource = """
-        constexpr int BKP = 64 + 8;
-        constexpr int TS = 64 * BKP;
-        threadgroup T Ws[(SB ? 1 : 2) * TS];
-        const int M = int(x_shape[0]);
-        const int K = int(x_shape[1]);
-        const int N = int(scales_shape[0]);
-        const int mt = (M + 63) / 64;
-        const int tiles = (N / 64) * mt * P;
-        const int tg = int(threadgroup_position_in_grid.x);
-        const uint sg = simdgroup_index_in_threadgroup;
-        if (tg < tiles) {
-            const int KP = K / P;
-            const int pz = tg / ((N / 64) * mt);
-            const int y_row = ((tg / (N / 64)) % mt) * 64;
-            const int y_col = (tg % (N / 64)) * 64;
-            const ushort lane = ushort(thread_index_in_simdgroup);
-            const int k0 = pz * KP;
-            const int tix = int(sg) * 32 + int(lane);
-            const int bi = (32 * tix) / 64;
-            const int bj = (32 * tix) % 64;
-            const device uint8_t* lsrc = (const device uint8_t*)w + size_t(y_col + bi) * K + k0 + bj;
-            const device T* lsc = scales + size_t(y_col + bi) * (K / 64) + k0 / 64;
-            const device T* lbs = biases + size_t(y_col + bi) * (K / 64) + k0 / 64;
-            HcdLoad8<T> ld;
-            threadgroup T* ldst = Ws + bi * BKP + bj;
-            const int tile_rows = min(64, M - y_row);
-            const int sm = 16 * int(sg);
-            const int rows = min(16, tile_rows - sm);
-            const short2 sc = hcn_frag_coord(lane);
-            const int r0 = min(sm + int(sc.y), tile_rows - 1);
-            const int r1 = min(sm + int(sc.y) + 8, tile_rows - 1);
-            const device T* x0 = x + size_t(y_row + r0) * K + k0 + sc.x;
-            const device T* x1 = x + size_t(y_row + r1) * K + k0 + sc.x;
-            hcn_acc D[4] = {hcn_acc(0), hcn_acc(0), hcn_acc(0), hcn_acc(0)};
-            vec<T, 4> a_cur[4][2];
-            vec<T, 4> a_next[4][2];
-            ld.fetch(lsrc, lsc, lbs, 0);
-            ld.store(ldst);
-            if (rows > 0) {
-                for (short s = 0; s < 4; s++) {
-                    a_cur[s][0] = *(const device vec<T, 4>*)(x0 + s * 16);
-                    a_cur[s][1] = *(const device vec<T, 4>*)(x1 + s * 16);
-                }
+constexpr int BKP = 64 + 8;
+constexpr int TS = 64 * BKP;
+threadgroup T Ws[(SB ? 1 : 2) * TS];
+const int M = int(x_shape[0]);
+const int K = int(x_shape[1]);
+const int N = int(scales_shape[0]);
+const int mt = (M + 63) / 64;
+const int tiles = (N / 64) * mt * P;
+const int tg = int(threadgroup_position_in_grid.x);
+const uint sg = simdgroup_index_in_threadgroup;
+if (tg < tiles) {
+    const int KP = K / P;
+    const int pz = tg / ((N / 64) * mt);
+    const int y_row = ((tg / (N / 64)) % mt) * 64;
+    const int y_col = (tg % (N / 64)) * 64;
+    const ushort lane = ushort(thread_index_in_simdgroup);
+    const int k0 = pz * KP;
+    const int tix = int(sg) * 32 + int(lane);
+    const int bi = (32 * tix) / 64;
+    const int bj = (32 * tix) % 64;
+    const device uint8_t* lsrc = (const device uint8_t*)w + size_t(y_col + bi) * K + k0 + bj;
+    const device T* lsc = scales + size_t(y_col + bi) * (K / 64) + k0 / 64;
+    const device T* lbs = biases + size_t(y_col + bi) * (K / 64) + k0 / 64;
+    HcdLoad8<T> ld;
+    threadgroup T* ldst = Ws + bi * BKP + bj;
+    const int tile_rows = min(64, M - y_row);
+    const int sm = 16 * int(sg);
+    const int rows = min(16, tile_rows - sm);
+    const short2 sc = hcn_frag_coord(lane);
+    const int r0 = min(sm + int(sc.y), tile_rows - 1);
+    const int r1 = min(sm + int(sc.y) + 8, tile_rows - 1);
+    const device T* x0 = x + size_t(y_row + r0) * K + k0 + sc.x;
+    const device T* x1 = x + size_t(y_row + r1) * K + k0 + sc.x;
+    hcn_acc D[4] = {hcn_acc(0), hcn_acc(0), hcn_acc(0), hcn_acc(0)};
+    vec<T, 4> a_cur[4][2];
+    vec<T, 4> a_next[4][2];
+    ld.fetch(lsrc, lsc, lbs, 0);
+    ld.store(ldst);
+    if (rows > 0) {
+        for (short s = 0; s < 4; s++) {
+            a_cur[s][0] = *(const device vec<T, 4>*)(x0 + s * 16);
+            a_cur[s][1] = *(const device vec<T, 4>*)(x1 + s * 16);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int k = 0, it = 0; k < KP; k += 64, it++) {
+        const bool more = k + 64 < KP;
+        if (more) ld.fetch(lsrc, lsc, lbs, k + 64);
+        if (rows > 0) {
+            const int kn = more ? k + 64 : k;
+            _Pragma("clang loop unroll(full)")
+            for (short s = 0; s < 4; s++) {
+                a_next[s][0] = *(const device vec<T, 4>*)(x0 + kn + s * 16);
+                a_next[s][1] = *(const device vec<T, 4>*)(x1 + kn + s * 16);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (int k = 0, it = 0; k < KP; k += 64, it++) {
-                const bool more = k + 64 < KP;
-                if (more) ld.fetch(lsrc, lsc, lbs, k + 64);
-                if (rows > 0) {
-                    const int kn = more ? k + 64 : k;
+            const threadgroup T* ws = Ws + (SB ? 0 : (it & 1) * TS) + sc.y * BKP + sc.x;
+            _Pragma("clang loop unroll(full)")
+            for (short s = 0; s < 4; s++) {
+                _Pragma("clang loop unroll(full)")
+                for (short j = 0; j < 4; j += 2) {
+                    const threadgroup T* p0 = ws + (j * 16) * BKP + s * 16;
+                    const threadgroup T* p1 = p0 + 16 * BKP;
+                    vec<T, 8> b0, b1, a;
                     _Pragma("clang loop unroll(full)")
-                    for (short s = 0; s < 4; s++) {
-                        a_next[s][0] = *(const device vec<T, 4>*)(x0 + kn + s * 16);
-                        a_next[s][1] = *(const device vec<T, 4>*)(x1 + kn + s * 16);
-                    }
-                    const threadgroup T* ws = Ws + (SB ? 0 : (it & 1) * TS) + sc.y * BKP + sc.x;
-                    _Pragma("clang loop unroll(full)")
-                    for (short s = 0; s < 4; s++) {
-                        _Pragma("clang loop unroll(full)")
-                        for (short j = 0; j < 4; j += 2) {
-                            const threadgroup T* p0 = ws + (j * 16) * BKP + s * 16;
-                            const threadgroup T* p1 = p0 + 16 * BKP;
-                            vec<T, 8> b0, b1, a;
-                            _Pragma("clang loop unroll(full)")
-                            for (short h = 0; h < 2; h++) {
-                                const vec<T, 4> u0 = *(const threadgroup vec<T, 4>*)(p0 + h * 8 * BKP);
-                                const vec<T, 4> u1 = *(const threadgroup vec<T, 4>*)(p1 + h * 8 * BKP);
-                                for (short c = 0; c < 4; c++) {
-                                    b0[h * 4 + c] = u0[c];
-                                    b1[h * 4 + c] = u1[c];
-                                }
-                            }
-                            for (short c = 0; c < 4; c++) {
-                                a[c] = a_cur[s][0][c];
-                                a[4 + c] = a_cur[s][1][c];
-                            }
-                            hcn_mma<T>(D[j], D[j + 1], a, b0, b1);
+                    for (short h = 0; h < 2; h++) {
+                        const vec<T, 4> u0 = *(const threadgroup vec<T, 4>*)(p0 + h * 8 * BKP);
+                        const vec<T, 4> u1 = *(const threadgroup vec<T, 4>*)(p1 + h * 8 * BKP);
+                        for (short c = 0; c < 4; c++) {
+                            b0[h * 4 + c] = u0[c];
+                            b1[h * 4 + c] = u1[c];
                         }
                     }
-                    for (short s = 0; s < 4; s++) {
-                        a_cur[s][0] = a_next[s][0];
-                        a_cur[s][1] = a_next[s][1];
+                    for (short c = 0; c < 4; c++) {
+                        a[c] = a_cur[s][0][c];
+                        a[4 + c] = a_cur[s][1][c];
                     }
-                }
-                if (SB) {
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    if (more) ld.store(ldst);
-                } else if (more) {
-                    ld.store(ldst + ((it + 1) & 1) * TS);
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-            }
-            if (rows > 0) {
-                device float* yp = part + size_t(pz) * M * N + size_t(y_row + sm) * N + y_col;
-                for (short j = 0; j < 4; j++) {
-                    for (short i = 0; i < 8; i++) {
-                        const int r = sc.y + (i / 4) * 8;
-                        const int c = j * 16 + sc.x + (i % 4);
-                        if (r < rows) yp[r * N + c] = D[j][i];
-                    }
+                    hcn_mma<T>(D[j], D[j + 1], a, b0, b1);
                 }
             }
-        } else {
-            typedef metal::simdgroup_matrix<float, 8, 8> mat_t;
-            const int row0 = (tg - tiles) * 8;
-            const short lane = short(thread_index_in_simdgroup);
-            const short qid = lane / 4;
-            const short fm = (qid & 4) + ((lane / 2) % 4);
-            const short fn = (qid & 2) * 2 + (lane % 2) * 2;
-            constexpr int KP = KI / IP;
-            constexpr int EACH = IP / S;
-            constexpr int NB = KP / 8;
-            threadgroup float (*park)[32] = (threadgroup float (*)[32])(Ws);
-            const int row = row0 + fm;
-            const bool live = row < M;
-            const device T* xr = x + size_t(live ? row : 0) * size_t(KI) + fn;
-            const device uint8_t* wb = (const device uint8_t*)iw;
-            for (int e = 0; e < EACH; e++) {
-                const int ip = int(sg) * EACH + e;
-                const int k0 = ip * KP;
-                uint xa[NB];
-                uchar wq[2][NB];
-                float sv[2][KP / 64];
-                float bv[2][KP / 64];
-                _Pragma("clang loop unroll(full)")
-                for (int i = 0; i < NB; i++) {
-                    xa[i] = live ? *(const device uint*)(xr + k0 + 8 * i) : 0u;
-                }
-                _Pragma("clang loop unroll(full)")
-                for (short j = 0; j < 2; j++) {
-                    const bool on = fn + j < 4;
-                    const int wr = on ? fn + j : 0;
-                    _Pragma("clang loop unroll(full)")
-                    for (int i = 0; i < NB; i++) {
-                        wq[j][i] = on ? wb[wr * KI + k0 + 8 * i + fm] : uchar(0);
-                    }
-                    _Pragma("clang loop unroll(full)")
-                    for (int g = 0; g < KP / 64; g++) {
-                        sv[j][g] = on ? float(iscales[wr * (KI / 64) + k0 / 64 + g]) : 0.0f;
-                        bv[j][g] = on ? float(ibiases[wr * (KI / 64) + k0 / 64 + g]) : 0.0f;
-                    }
-                }
-                float2 C = float2(0.0f);
-                _Pragma("clang loop unroll(full)")
-                for (int i = 0; i < NB; i++) {
-                    const int g = i / 8;
-                    const uint pr = xa[i];
-                    float2 A = float2(
-                        float(as_type<T>(ushort(pr & 0xffffu))), float(as_type<T>(ushort(pr >> 16))));
-                    float2 B = float2(0.0f);
-                    if (fn < 4) {
-                        for (short j = 0; j < 2; j++) {
-                            B[j] = float(static_cast<T>(sv[j][g] * float(wq[j][i]) + bv[j][g]));
-                        }
-                    }
-                    mat_t Am, Bm, Cm, Dm;
-                    reinterpret_cast<thread float2&>(Am.thread_elements()) = A;
-                    reinterpret_cast<thread float2&>(Bm.thread_elements()) = B;
-                    reinterpret_cast<thread float2&>(Cm.thread_elements()) = C;
-                    simdgroup_multiply_accumulate(Dm, Am, Bm, Cm);
-                    C = reinterpret_cast<thread float2&>(Dm.thread_elements());
-                }
-                if (fn < 4) {
-                    park[ip][fm * 4 + fn] = C[0];
-                    park[ip][fm * 4 + fn + 1] = C[1];
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (sg == 0) {
-                const int r = row0 + lane / 4;
-                if (r < M) {
-                    float total = 0;
-                    for (int p = 0; p < IP; p++) {
-                        total += park[p][lane];
-                    }
-                    raw[r * 4 + lane % 4] = static_cast<T>(total);
-                }
+            for (short s = 0; s < 4; s++) {
+                a_cur[s][0] = a_next[s][0];
+                a_cur[s][1] = a_next[s][1];
             }
         }
-        """
+        if (SB) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (more) ld.store(ldst);
+        } else if (more) {
+            ld.store(ldst + ((it + 1) & 1) * TS);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (rows > 0) {
+        device float* yp = part + size_t(pz) * M * N + size_t(y_row + sm) * N + y_col;
+        for (short j = 0; j < 4; j++) {
+            for (short i = 0; i < 8; i++) {
+                const int r = sc.y + (i / 4) * 8;
+                const int c = j * 16 + sc.x + (i % 4);
+                if (r < rows) yp[r * N + c] = D[j][i];
+            }
+        }
+    }
+} else {
+    typedef metal::simdgroup_matrix<float, 8, 8> mat_t;
+    const int row0 = (tg - tiles) * 8;
+    const short lane = short(thread_index_in_simdgroup);
+    const short qid = lane / 4;
+    const short fm = (qid & 4) + ((lane / 2) % 4);
+    const short fn = (qid & 2) * 2 + (lane % 2) * 2;
+    constexpr int KP = KI / IP;
+    constexpr int EACH = IP / S;
+    constexpr int NB = KP / 8;
+    threadgroup float (*park)[32] = (threadgroup float (*)[32])(Ws);
+    const int row = row0 + fm;
+    const bool live = row < M;
+    const device T* xr = x + size_t(live ? row : 0) * size_t(KI) + fn;
+    const device uint8_t* wb = (const device uint8_t*)iw;
+    for (int e = 0; e < EACH; e++) {
+        const int ip = int(sg) * EACH + e;
+        const int k0 = ip * KP;
+        uint xa[NB];
+        uchar wq[2][NB];
+        float sv[2][KP / 64];
+        float bv[2][KP / 64];
+        _Pragma("clang loop unroll(full)")
+        for (int i = 0; i < NB; i++) {
+            xa[i] = live ? *(const device uint*)(xr + k0 + 8 * i) : 0u;
+        }
+        _Pragma("clang loop unroll(full)")
+        for (short j = 0; j < 2; j++) {
+            const bool on = fn + j < 4;
+            const int wr = on ? fn + j : 0;
+            _Pragma("clang loop unroll(full)")
+            for (int i = 0; i < NB; i++) {
+                wq[j][i] = on ? wb[wr * KI + k0 + 8 * i + fm] : uchar(0);
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int g = 0; g < KP / 64; g++) {
+                sv[j][g] = on ? float(iscales[wr * (KI / 64) + k0 / 64 + g]) : 0.0f;
+                bv[j][g] = on ? float(ibiases[wr * (KI / 64) + k0 / 64 + g]) : 0.0f;
+            }
+        }
+        float2 C = float2(0.0f);
+        _Pragma("clang loop unroll(full)")
+        for (int i = 0; i < NB; i++) {
+            const int g = i / 8;
+            const uint pr = xa[i];
+            float2 A = float2(
+                float(as_type<T>(ushort(pr & 0xffffu))), float(as_type<T>(ushort(pr >> 16))));
+            float2 B = float2(0.0f);
+            if (fn < 4) {
+                for (short j = 0; j < 2; j++) {
+                    B[j] = float(static_cast<T>(sv[j][g] * float(wq[j][i]) + bv[j][g]));
+                }
+            }
+            mat_t Am, Bm, Cm, Dm;
+            reinterpret_cast<thread float2&>(Am.thread_elements()) = A;
+            reinterpret_cast<thread float2&>(Bm.thread_elements()) = B;
+            reinterpret_cast<thread float2&>(Cm.thread_elements()) = C;
+            simdgroup_multiply_accumulate(Dm, Am, Bm, Cm);
+            C = reinterpret_cast<thread float2&>(Dm.thread_elements());
+        }
+        if (fn < 4) {
+            park[ip][fm * 4 + fn] = C[0];
+            park[ip][fm * 4 + fn + 1] = C[1];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        const int r = row0 + lane / 4;
+        if (r < M) {
+            float total = 0;
+            for (int p = 0; p < IP; p++) {
+                total += park[p][lane];
+            }
+            raw[r * 4 + lane % 4] = static_cast<T>(total);
+        }
+    }
+}
+"""
 }

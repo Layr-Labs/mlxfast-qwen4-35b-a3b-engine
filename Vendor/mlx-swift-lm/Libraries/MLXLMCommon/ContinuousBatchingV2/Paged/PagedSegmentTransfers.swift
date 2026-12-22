@@ -12,58 +12,58 @@ enum PagedSegmentTransfers {
     }()
 
     private static let writeBody = """
-        const int h = int(thread_position_in_grid.y);
-        const int d = int(thread_position_in_grid.x);
-        const int r = int(thread_position_in_grid.z);
-        const int token = records[r * 3];
-        const int page = records[r * 3 + 1];
-        const int slot = records[r * 3 + 2];
-        const int n = keys_shape[1];
-        if (page > 0) {
-            const size_t source = ((size_t)h * n + token) * D + d;
-            const size_t target = (((size_t)page * H + h) * S + slot) * D + d;
-            device T* destination = storage;
-            destination[target] = keys[source];
-            destination[VBASE + target] = values[source];
-        }
-        if (h == 0 && d == 0 && r == 0) fence[0] = previous[0] + 1;
-        """
+const int h = int(thread_position_in_grid.y);
+const int d = int(thread_position_in_grid.x);
+const int r = int(thread_position_in_grid.z);
+const int token = records[r * 3];
+const int page = records[r * 3 + 1];
+const int slot = records[r * 3 + 2];
+const int n = keys_shape[1];
+if (page > 0) {
+    const size_t source = ((size_t)h * n + token) * D + d;
+    const size_t target = (((size_t)page * H + h) * S + slot) * D + d;
+    device T* destination = storage;
+    destination[target] = keys[source];
+    destination[VBASE + target] = values[source];
+}
+if (h == 0 && d == 0 && r == 0) fence[0] = previous[0] + 1;
+"""
 
     private static let stridedWriteBody = """
-        const int h = int(thread_position_in_grid.y);
-        const int d = int(thread_position_in_grid.x);
-        const int r = int(thread_position_in_grid.z);
-        const int token = records[r * 3];
-        const int page = records[r * 3 + 1];
-        const int slot = records[r * 3 + 2];
-        if (page > 0) {
-            const int64_t k_src = (int64_t)h * keys_strides[0]
-                + (int64_t)token * keys_strides[1] + (int64_t)d * keys_strides[2];
-            const int64_t v_src = (int64_t)h * values_strides[0]
-                + (int64_t)token * values_strides[1] + (int64_t)d * values_strides[2];
-            const size_t target = (((size_t)page * H + h) * S + slot) * D + d;
-            device T* destination = storage;
-            destination[target] = keys[k_src];
-            destination[VBASE + target] = values[v_src];
-        }
-        if (h == 0 && d == 0 && r == 0) fence[0] = previous[0] + 1;
-        """
+const int h = int(thread_position_in_grid.y);
+const int d = int(thread_position_in_grid.x);
+const int r = int(thread_position_in_grid.z);
+const int token = records[r * 3];
+const int page = records[r * 3 + 1];
+const int slot = records[r * 3 + 2];
+if (page > 0) {
+    const int64_t k_src = (int64_t)h * keys_strides[0]
+        + (int64_t)token * keys_strides[1] + (int64_t)d * keys_strides[2];
+    const int64_t v_src = (int64_t)h * values_strides[0]
+        + (int64_t)token * values_strides[1] + (int64_t)d * values_strides[2];
+    const size_t target = (((size_t)page * H + h) * S + slot) * D + d;
+    device T* destination = storage;
+    destination[target] = keys[k_src];
+    destination[VBASE + target] = values[v_src];
+}
+if (h == 0 && d == 0 && r == 0) fence[0] = previous[0] + 1;
+"""
 
     private static let readBody = """
-        const int h = int(thread_position_in_grid.y);
-        const int d = int(thread_position_in_grid.x);
-        const int r = int(thread_position_in_grid.z);
-        const int token = records[r * 3];
-        const int page = records[r * 3 + 1];
-        const int slot = records[r * 3 + 2];
-        const int count = output_shape[3];
-        const size_t source = (((size_t)page * H + h) * S + slot) * D + d;
-        const size_t target = ((size_t)h * count + token) * D + d;
-        device T* destination = output;
-        destination[target] = storage[source];
-        destination[(size_t)H * count * D + target] = storage[VBASE + source];
-        if (h == 0 && d == 0 && r == 0) fence[0] = previous[0] + 1;
-        """
+const int h = int(thread_position_in_grid.y);
+const int d = int(thread_position_in_grid.x);
+const int r = int(thread_position_in_grid.z);
+const int token = records[r * 3];
+const int page = records[r * 3 + 1];
+const int slot = records[r * 3 + 2];
+const int count = output_shape[3];
+const size_t source = (((size_t)page * H + h) * S + slot) * D + d;
+const size_t target = ((size_t)h * count + token) * D + d;
+device T* destination = output;
+destination[target] = storage[source];
+destination[(size_t)H * count * D + target] = storage[VBASE + source];
+if (h == 0 && d == 0 && r == 0) fence[0] = previous[0] + 1;
+"""
 
     /// Depends is a buffer alias, not an encoded Metal dependency. A later
     /// Slice may copy that alias, so force one real GPU consumer of the final
