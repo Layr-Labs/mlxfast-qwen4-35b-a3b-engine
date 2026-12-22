@@ -160,6 +160,23 @@ enum Qwen4ExpKernelChoice {
         "expert front deduplicated vs folded rows=3": false,
         "expert front words vs folded rows=3": false,
         "expert front shuffled vs folded rows=3": false,
+        // For the two- and three-row folded lane kernel without a separate activation pass,
+        // the packed coefficients were about 13% slower at the median on the M5 Max.
+        "expert front sb20i vs dense rows=2 prep=none": false,
+        "expert front sb20i vs dense rows=3 prep=none": false,
+        // Keys as fragments beside the attention query: about 2% faster at the median of some seventy loads, and only that form
+        // lets the query and its gate serve apart, or from one settled product. A stray win of the other would turn both off.
+        "wide QSA accel 104 keys": false,
+        "wide QSA accel 128 keys": false,
+        // The settled projections won by 7 to 46% in all but two of some forty readings. One of those two read 1.26
+        // and left the slower output projection to a whole load. The bit check still comes first.
+        "settled out 104": true,
+        "settled out 128": true,
+        "settled GDN in 24": true,
+        "settled GDN in 104": true,
+        "settled GDN in 128": true,
+        "settled query 104": true,
+        "settled query 128": true,
         "expert front separate vs folded rows=4": true,
         "expert front deduplicated vs separate rows=4": false,
         "expert front words vs separate rows=4": false,
