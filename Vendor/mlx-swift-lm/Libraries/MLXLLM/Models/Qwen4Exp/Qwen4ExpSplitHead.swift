@@ -213,6 +213,8 @@ private static let chunk = 15_520
 /// scan. That block is fp4: what `refine` takes back (`rs`) belongs to the two-bit blocks and never touches it.
 private static let laneCharge: Float = 32
 private static let laneDefine = "\n#define LANE_CHARGE float(\(laneCharge))\n"
+/// The gram matrix behind the last basis: `Qwen4ExpPlaneHead`'s turned screen adds the head's own to it.
+nonisolated(unsafe) static var lastGram: MLXArray? = nil
 /// `[2048, 2048]` float16, strongest direction first. Read from weights only:
 /// `D (sum_e E_e E_e^T) D`, `E_e` the experts' output projections and `D`
 /// the RMS gain of the final hyper-connection norm.
@@ -234,6 +236,7 @@ let gain = 1 + norm.asType(.float32).reshaped([4, 2048])
 let d = sqrt((gain * gain).mean(axis: 0))
 gram = gram * d.expandedDimensions(axis: 0) * d.expandedDimensions(axis: 1)
 gram = gram / gram.max()
+lastGram = gram
 let vectors = eigh(gram, stream: .cpu).1
 let order = MLXArray((0 ..< 2048).map { Int32(2047 - $0) })
 let rotation = contiguous(take(vectors, order, axis: 1).transposed().asType(.float16))
