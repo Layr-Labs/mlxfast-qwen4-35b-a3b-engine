@@ -120,7 +120,7 @@ enum Qwen4ExpSettledQ8 {
         let shape: Shape, w: Int
         /// For a `Sink` alone: the residual is exact, the branch is not.
         let absorbing: Bool
-        fileprivate let rows: Launch, product: Launch, again: [Launch]
+        let rows: Launch, product: Launch, again: [Launch]
         var inParts: Bool { again.count == 2 }
 
         /// What the passes read: v and the open outputs, rows out of range, octet sums. `beside`: as in `Qwen4ExpAccelQ8.Plan.together`.
@@ -189,11 +189,14 @@ enum Qwen4ExpSettledQ8 {
     }
 
     /// `absorb`: the outputs that share a list, for a plan that serves a `Sink`. At 24 rows there are no lists.
-    static func makePlan(_ shape: Shape, w: Int, absorb: Int? = nil) -> Plan {
+    /// `ends`: the product returns both ends of every open output, for a caller that forms again what it needs (`Qwen4ExpSettledDown`).
+    static func makePlan(_ shape: Shape, w: Int, absorb: Int? = nil, ends: Bool = false) -> Plan {
         let (k, n, groups) = (shape.k, shape.n, shape.groups), bound = [("JOIN", shape.join)], tiles = shape.tiles[w] ?? 2
         let one = w == small, block = one ? w : 16, blocks = (w + block - 1) / block, rows = blocks * block
         let plain = "using namespace metal;\n", columns = "#define COLUMN(o) \(shape.column)\n"
         let template = [("K", k), ("N", n), ("W", w)]
+        let form = absorb != nil ? "_absorb" : (ends ? "_ends" : "")
+        let tests = "#define ABSORB \(absorb == nil ? 0 : 1)\n#define ENDS \(ends ? 1 : 0)\n"
         return Plan(
             shape: shape, w: w, absorbing: absorb != nil,
             rows: MLXFast.metalKernel(
@@ -204,19 +207,19 @@ enum Qwen4ExpSettledQ8 {
                 outputShapes: [[rows * k], [rows * groups], [rows * shape.factors], [w, k / 8], [rows, k / 256]],
                 outputDTypes: [.bfloat16, .float32, .bfloat16, .float32, .uint8]),
             product: one ? MLXFast.metalKernel(
-                name: "qwen4_settled_whole" + (absorb == nil ? "" : "_absorb"),
+                name: "qwen4_settled_whole" + form,
                 inputNames: ["xp", "gx", "lim", "cs", "co", "caps", "sp", "wild"] + (absorb == nil ? [] : ["hyper", "inject"]), outputNames: ["y"],
-                source: wholeSource, header: matrixHeader + (absorb == nil ? "" : absorbedSource) + columns + "#define ABSORB \(absorb == nil ? 0 : 1)\n", ensureRowContiguous: true
+                source: wholeSource, header: matrixHeader + (absorb == nil ? "" : absorbedSource) + columns + tests, ensureRowContiguous: true
             ).prepare(
                 template: template + bound, grid: (128, n / 16, 1), threadGroup: (128, 1, 1),
                 outputShapes: [[1, w, n]], outputDTypes: [.bfloat16]) : MLXFast.metalKernel(
-                name: "qwen4_settled_product" + (absorb == nil ? "" : "_absorb"),
-                inputNames: ["xp", "gx", "lim", "cs", "co", "caps"] + (absorb == nil ? [] : ["hyper", "inject"]), outputNames: ["y", "opened"],
-                source: productSource, header: matrixHeader + (absorb == nil ? "" : absorbedSource) + "#define ABSORB \(absorb == nil ? 0 : 1)\n",
+                name: "qwen4_settled_product" + form,
+                inputNames: ["xp", "gx", "lim", "cs", "co", "caps"] + (absorb == nil ? [] : ["hyper", "inject"]), outputNames: ["y", "opened"] + (ends ? ["high"] : []),
+                source: productSource, header: matrixHeader + (absorb == nil ? "" : absorbedSource) + tests,
                 ensureRowContiguous: true
             ).prepare(
                 template: template + bound + [("TILES", tiles)], grid: (32 * blocks, n / 32, 1), threadGroup: (32 * tiles, 1, 1),
-                outputShapes: [[1, w, n], [w, n / 32]], outputDTypes: [.bfloat16, .uint32]),
+                outputShapes: [[1, w, n], [w, n / 32]] + (ends ? [[w, n]] : []), outputDTypes: [.bfloat16, .uint32] + (ends ? [.bfloat16] : [])),
             again: (one ? [] : Array(zip(shape.passes, absorb.map { [$0] } ?? shape.lists))).map { words, span in
                 let scan: Bool = turns && scanLists
                 var listLines: String = "#define TURNS \(turns ? 1 : 0)\n"
@@ -526,7 +529,7 @@ enum Qwen4ExpSettledQ8 {
 
     /// A residual for `branch`: `size` times as large, row by row. `one`: a single stream of a row takes the branch, as in the model, where
     /// the other three get next to nothing. Else all four do.
-    private static func sink(for branch: MLXArray, size: MLXArray, one: Bool, _ seed: Int) -> Sink {
+    static func sink(for branch: MLXArray, size: MLXArray, one: Bool, _ seed: Int) -> Sink {
         func normal(_ width: Int, _ i: Int) -> MLXArray {
             MLXRandom.normal([1, branch.dim(1), width], key: MLXRandom.key(UInt64(0x5351_A000 + seed * 2 + i)))
         }
@@ -614,7 +617,7 @@ enum Qwen4ExpSettledQ8 {
     }
 
     /// Equal bits; any NaN equals any other.
-    private static func alike(_ a: MLXArray, _ b: MLXArray) -> MLXArray {
+    static func alike(_ a: MLXArray, _ b: MLXArray) -> MLXArray {
         guard a.shape == b.shape, a.dtype == .bfloat16, b.dtype == .bfloat16 else { return MLXArray(false) }
         return ((a.view(dtype: .uint16) .== b.view(dtype: .uint16)) .|| (isNaN(a) .&& isNaN(b))).all()
     }
@@ -629,7 +632,7 @@ enum Qwen4ExpSettledQ8 {
 
     /// Plain values, sizes spread over 2^24, sums that cancel, zeros of both signs with empty groups, one value for a whole row, and
     /// values from the ends of the range, infinities and NaN in some rows.
-    private static func probes(w: Int, _ shape: Shape) -> [(name: String, x: MLXArray)] {
+    static func probes(w: Int, _ shape: Shape) -> [(name: String, x: MLXArray)] {
         let k = shape.k, groups = shape.groups
         func normal(_ i: Int) -> MLXArray { MLXRandom.normal([1, w, k], key: MLXRandom.key(UInt64(0x5351_8000 + w * 16 + i))) }
         func pick(_ i: Int, _ shape: [Int]) -> MLXArray { MLXRandom.uniform(0.0 ..< 1.0, shape, key: MLXRandom.key(UInt64(0x5351_C000 + w * 16 + i))) }
@@ -776,7 +779,7 @@ enum Qwen4ExpSettledQ8 {
 
     /// Which of four outputs with the bounds `lo` and `hi` leave the residual alone: both ends give the same bits in all four streams. Every step
     /// of the injection is monotone, so the exact value gives those bits too. `h`, `g`: the row's residual at these outputs, its gates.
-    private static let absorbedSource = """
+    static let absorbedSource = """
         inline bool4 absorbed(bfloat4 lo, bfloat4 hi, const device bfloat* h, const device bfloat* g) {
           bool4 same = isfinite(lo) && isfinite(hi);
           _Pragma("clang loop unroll(full)")
@@ -903,6 +906,13 @@ enum Qwen4ExpSettledQ8 {
           const uint in = min(row, uint(W) - 1u);
           if (!all(same)) same = same || (bounded && absorbed(lo, hi, hyper + in * uint(4 * N) + n0, inject + in * 4u));
           if (row < uint(W)) *(device bfloat4*)(y + row * uint(N) + n0) = lo;
+          #elif ENDS
+          // Ends without a bound may be finite all the same. As NaN no reader takes them for ends.
+          const bfloat4 low = select(bfloat4(bfloat(NAN)), lo, bounded), top = select(bfloat4(bfloat(NAN)), hi, bounded);
+          if (row < uint(W)) {
+            *(device bfloat4*)(y + row * uint(N) + n0) = low;
+            if (!all(same)) *(device bfloat4*)(high + row * uint(N) + n0) = top;
+          }
           #else
           if (row < uint(W)) *(device bfloat4*)(y + row * uint(N) + n0) = bfloat4(v);
           #endif
@@ -911,6 +921,11 @@ enum Qwen4ExpSettledQ8 {
         }
         bits |= simd_shuffle_xor(bits, ushort(1));
         if (!simd_all(alike)) {
+          #if ENDS
+          // No end is known.
+          simdgroup_barrier(mem_flags::mem_device);
+          for (uint t = mt * 16u; t < min(mt * 16u + 16u, uint(W)); ++t) y[t * uint(N) + nt * 32u + lane] = bfloat(NAN);
+          #endif
           if (lane < 16u && mt * 16u + lane < uint(W)) opened[(mt * 16u + lane) * uint(N / 32) + nt] = ~0u;
         } else if ((ni[0] & 4u) == 0u) {
           EACH {

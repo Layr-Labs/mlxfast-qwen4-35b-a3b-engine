@@ -3584,7 +3584,11 @@ final class Qwen4ExpDecoderLayer: Module {
                 return mlpInput
             }
             if Qwen4ExpWideWindow.rows > 8, P.dumpDirectory == nil, Qwen4ExpStageRepeat.spec == nil,
-                let wide = Qwen4ExpWideWindow.experts(self, mlpInput)
+                // The next injection reads this branch and nothing else does: its bits may differ where that injection's do not.
+                let wide = Qwen4ExpWideWindow.experts(
+                    self, mlpInput,
+                    sink: captureRecurrentWindow && selectOutputRow == nil && !promptTail && !P.evaluatingHooksArmed
+                        && Qwen4ExpWideGroupTail.absorbs(mlpInput.dim(1)) ? .init(hyper: mlpHyper, injection: mlpInject) : nil)
             {
                 return wide
             }

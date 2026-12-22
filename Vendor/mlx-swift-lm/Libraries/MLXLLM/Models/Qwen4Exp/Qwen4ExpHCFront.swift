@@ -57,6 +57,9 @@ enum Qwen4ExpHCFront {
     static let enabled = !["0", "false", "off", "no"].contains(mode) && Qwen4ExpAccelUp.singleEnabled
     static let forced = mode == "force"
     static let widths: Set<Int> = [104, 128]
+    /// The norm of form `runs` with one owner for every octet of the bound: 256 threads do two of the old norm's groups each.
+    /// Raced at load beside the 512 threads, where both lanes of a pair build the same octet. `DARKBLOOM_QWEN4_HC_RUNS_PAIRED_NORM=0` leaves it out.
+    static let pairedNorm = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_RUNS_PAIRED_NORM")
 
     /// How the product is cut and its allowance made (above). `DARKBLOOM_QWEN4_HC_FRONT_RUNS=0` leaves the first alone, as in #932.
     enum Form: CaseIterable {
@@ -92,10 +95,7 @@ enum Qwen4ExpHCFront {
     /// 1.3 us a mixer faster. At 104 rows both forms take six with `halfLists`, else eight.
     private static let pairSteps = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_PAIR_STEPS")
     private static let closeFour = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_CLOSE_FOUR")
-    /// From `aae7e4d9` (spariev): the norm of form `runs` with one owner for every octet of the bound. 256 threads do two of the old norm's groups
-    /// each; with 512, both lanes of a pair build the same octet. It races with every tile group of the form.
-    /// `DARKBLOOM_QWEN4_HC_RUNS_PAIRED_NORM=0` leaves it out.
-    static let pairedNorm = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_RUNS_PAIRED_NORM")
+    private static let injectColumns = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_INJECT_COLUMNS")
     /// Form `runs`: runs of a node's steps, factors a group.
     private static let runs = 2, sets = 3
 

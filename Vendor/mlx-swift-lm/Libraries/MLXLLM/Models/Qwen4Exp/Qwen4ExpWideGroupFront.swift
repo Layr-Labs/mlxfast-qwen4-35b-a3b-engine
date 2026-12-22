@@ -54,7 +54,7 @@ enum Qwen4ExpWideGroupFront {
     private static let sharedFirstRows: Set<Int> = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FRONT_SHARED_FIRST") ? [104, 128] : []
     static func sharedPlace(rows: Int) -> SharedPlace { sharedPlaceSet ?? (sharedFirstRows.contains(rows) ? .first : .tiles) }
     /// `DARKBLOOM_QWEN4_WIDE_SHARED_PLACE_ALL=1`: the same in the fronts without tiles.
-    static let sharedPlaceAll = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_SHARED_PLACE_ALL"] == "1"
+    static let sharedPlaceAll = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_SHARED_PLACE_ALL"] != "0"
 
     /// `DARKBLOOM_QWEN4_WIDE_SHARED_SUM8=0`: disable piggybacked `sums8` + multi-SG shared front.
     static let sharedSum8Enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_SHARED_SUM8")
@@ -431,6 +431,10 @@ enum Qwen4ExpWideGroupFront {
             sums8[s8i] = s8_0;
             sums8[s8i + 1u] = s8_1;
             """, header: "using namespace metal;\n", ensureRowContiguous: true)
+
+    /// From `133958f7` (akki-rock05): the packets' activations and weights in aligned loads of eight values, at 104 rows both words ahead, and at
+    /// 128 rows neighbouring packets of an expert in one threadgroup. `DARKBLOOM_QWEN4_WIDE_FRONT_WORDS=0`: no.
+    private static let wordLoads = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_FRONT_WORDS")
 
     static func launches(
         rows: Int, shared: Launch, packetBand: Int = 0, coefficients: Coefficients? = nil,
@@ -1651,6 +1655,7 @@ enum Qwen4ExpWideGroupFront {
               pw[a] = *(const device uint2*)(w_r + uint(row) * 256u + (k >> 3) + lane * 2u);
               #else
               pw[a] = uint2(*(const device packed_uint2*)(
+              #endif
                   w_r + uint(row) * 256u + (k >> 3) + lane * 2u));
               #endif
             }
@@ -1711,8 +1716,8 @@ enum Qwen4ExpWideGroupFront {
                 }
                 _Pragma("clang loop unroll(full)")
                 for (uint j = 0; j < uint(C); ++j) {
-                  q[4u * j + a] += (xv0[j].x * wd0.x + xv0[j].y * wd0.y + xv0[j].z * wd0.z + xv0[j].w * wd0.w);
-                  q[4u * j + a] += (xv1[j].x * wd1.x + xv1[j].y * wd1.y + xv1[j].z * wd1.z + xv1[j].w * wd1.w);
+                  q[4u * j + a] += (x0[j].x * wd0.x + x0[j].y * wd0.y + x0[j].z * wd0.z + x0[j].w * wd0.w);
+                  q[4u * j + a] += (x1[j].x * wd1.x + x1[j].y * wd1.y + x1[j].z * wd1.z + x1[j].w * wd1.w);
                 }
               }
             }
