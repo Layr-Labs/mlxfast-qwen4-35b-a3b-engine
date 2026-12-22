@@ -1598,18 +1598,20 @@ enum PagedDirectVectorSDPA {
     // over ones. Written out, the numerator is a sum of w(key) v(key), each w a product of the factors behind its key.
     //
     // Here one launch forms the same factors, the same S and each w; the matrix units add up w v in their own order; and an output
-    // counts only if everything the two orders can lose leaves its bf16 the same. The last launch repeats the original chain for the rest.
+    // counts only if everything the two orders can lose leaves its bf16, times the gate, the same. The last launch repeats the original chain
+    // for the rest.
     //
-    // What the two can lose, in units of 2^-24 of w |v| (at most 174 of them to first order; the factors 1.01 cover the rest):
+    // What the two can lose, in units of 2^-24 of w |v| (at most 177 of them to first order; the factors 1.01 cover the rest):
     //   the chain      2 for a key that enters as f v, 1 as v; 2 for each later new maximum, 1 for each later other key; 1 for the class's
     //                  scale, 5 for the tree
     //   the units      32 within a block of 32 keys, in any order; 1 for each block from the key's own on
-    //   the weights    1 for each multiplication; 4 for the split into two halves, w = 2^-15 hi + 2^-27 lo
+    //   the weights    1 for each multiplication; 3 for 1 / S, its product and one to spare; 4 for the split, w / S = 2^-15 hi + 2^-27 lo
     //   the test       1 for joining hi and lo, 1 for t - e and t + e, 1 for what the sums of lo lose, 1 to spare
     // Where hi would be subnormal it is 0. lo then loses up to 2^-40, and 2^-41 where it is subnormal itself: 2^-15 of a unit for each key.
     // The bound takes the charges of eight keys together, times the largest |v| among them. A half times a bf16 is exact in FP32; the
-    // units add in FP32 and round to nearest, which `unitsRoundToNearest` measures at load: without it none of this serves. Division by
-    // S >= 1 and the rounding to bf16 are monotone. A value of 2^64 or more leaves what it reaches open, so neither chain can overflow unseen.
+    // units add in FP32 and round to nearest, which `unitsRoundToNearest` measures at load: without it none of this serves. t - e and
+    // t + e are FP32 numbers around the original sum over S >= 1, so its rounded quotient lies between them, and rounding to bf16 is
+    // monotone. A value of 2^64 or more leaves what it reaches open, so neither chain can overflow unseen.
     private struct SettledValues {
         struct Size { let steps: Int, turn, weights, product, finish: MLXFast.MLXFastKernel.Launch }
         let store: MLXFast.MLXFastKernel.Launch
@@ -1624,10 +1626,10 @@ enum PagedDirectVectorSDPA {
             let stored = store([a[1], a[2], a[4], a[5], a[7], a[8], a[9]])
             guard turned.count == 2, stored.count == 1 else { return [] }
             let w = z.weights([depends(input: scores, dependencies: [a[3]] + turned + stored), a[7]])
-            guard w.count == 4 else { return [] }
-            let first = z.product(w + turned + [a[7], a[3]])
+            guard w.count == 3 else { return [] }
+            let first = z.product([w[0], w[1]] + turned + [a[7], a[3]])
             guard first.count == 2 else { return [] }
-            return z.finish(first + [scores, w[3], turned[0], a[7], a[3], stored[0], a[6]])
+            return z.finish(first + [scores, w[2], turned[0], a[7], a[3], stored[0], a[6]])
         }
     }
 
@@ -1733,13 +1735,13 @@ enum PagedDirectVectorSDPA {
                 steps: steps,
                 turn: settledTurn.prepare(
                     template: [("T", DType.bfloat16)] + common, grid: (keys, 8, 2), threadGroup: (32, 1, 1),
-                    outputShapes: [[512, keys], [512, 4 * steps]], outputDTypes: [.bfloat16, .bfloat16]),
+                    outputShapes: [[16, steps, 32, 32], [512, 4 * steps]], outputDTypes: [.bfloat16, .bfloat16]),
                 weights: settledWeights.prepare(
                     template: common, grid: (32 * width, 16, 1), threadGroup: (128, 1, 1),
-                    outputShapes: [[rows, keys], [rows, keys], [rows, 4 * steps], [rows]],
-                    outputDTypes: [.float16, .float16, .bfloat16, .float32]),
+                    outputShapes: [[rows / 16, steps, 2, 16, 32], [rows, 4 * steps], [rows]],
+                    outputDTypes: [.float16, .bfloat16, .float32]),
                 product: settledProduct.prepare(
-                    template: common + [("ALL_OPEN", allOpen)], grid: (32 * (width / 2), 8, 2), threadGroup: (32, 1, 1),
+                    template: common + [("ALL_OPEN", allOpen)], grid: (64 * (width / 2), 4, 2), threadGroup: (64, 1, 1),
                     outputShapes: [[1, width, 16 * headDim], [rows, headDim / 4]], outputDTypes: [.bfloat16, .uint8]),
                 finish: settledFinish.prepare(
                     template: [("T", DType.bfloat16)] + common, grid: (128 * width, 16, 1), threadGroup: (128, 1, 1),
@@ -1763,7 +1765,8 @@ enum PagedDirectVectorSDPA {
             if (thread_position_in_grid.x == 0) stored[0] = previous[0] + 1;
             """, header: kernelHeader)
 
-    /// The values of all keys, one component after the other, and the largest size among eight neighbouring keys.
+    /// The values of all keys as the product reads them: for each 32 components the blocks of 32 keys, one behind the other, in a block
+    /// component after component. And the largest size among eight neighbouring keys.
     private static let settledTurn = MLXFast.metalKernel(
         name: "cbv2_sdpa_settled_turn", inputNames: ["v", "segment", "table", "meta", "vbase", "previous"],
         outputNames: ["vt", "vmax"],
@@ -1793,7 +1796,7 @@ enum PagedDirectVectorSDPA {
               for (uint c = 0; c < 8u; ++c) {
                 const T y = x[c / 4u][c & 3u];
                 const uint to = kvh * 256u + d0 + 8u * i + c;
-                vt[to * uint(ST * 32) + key] = y;
+                vt[((to >> 5u) * uint(ST) + key / 32u) * 1024u + (to & 31u) * 32u + g] = y;
                 // From 2^64 on, and for NaN, the outputs it reaches stay open: neither chain can overflow below that.
                 float m = fabs(float(y));
                 m = m < 0x1p64f ? m : INFINITY;
@@ -1806,7 +1809,7 @@ enum PagedDirectVectorSDPA {
 
     /// A SIMD group for each token and head, a lane for each class: `finish`'s factors and S, then each key's weight from the last key back.
     private static let settledWeights = MLXFast.metalKernel(
-        name: "cbv2_sdpa_settled_weights", inputNames: ["scores", "meta"], outputNames: ["hi", "lo", "charge", "sums"],
+        name: "cbv2_sdpa_settled_weights", inputNames: ["scores", "meta"], outputNames: ["parts", "charge", "sums"],
         source: """
             const uint g = thread_index_in_simdgroup, head = threadgroup_position_in_grid.y;
             const uint tok = threadgroup_position_in_grid.x * 4u + simdgroup_index_in_threadgroup;
@@ -1829,7 +1832,8 @@ enum PagedDirectVectorSDPA {
             const float fac = metal::fast::exp(ms - simd_max(ms));
             const float all = simd_sum(ses * fac);
             if (g == 0u) sums[row] = all;
-            float p = fac, chain = 6.0f, own = 41.0f;      // what stands behind the key, and the charges: 6 = 1 + 5, 41 = 32 + 1 + 4 + 4
+            // What stands behind the key, over S, and the charges: 6 = 1 + 5, 44 = 32 + 1 + 4 + 4 + 3.
+            float p = fac * metal::precise::divide(1.0f, all), chain = 6.0f, own = 44.0f;
             _Pragma("clang loop unroll(full)")
             for (int j = ST - 1; j >= 0; --j) {
               const bool live = uint(j) < n, higher = signbit(f[j]);
@@ -1842,37 +1846,35 @@ enum PagedDirectVectorSDPA {
               const float big = w * 0x1p15f;
               half h = half(big);
               h = select(h, 0.0h, h < 0x1p-14h);
-              const uint at = row * uint(ST * 32) + uint(j) * 32u + g;
-              hi[at] = h;
-              lo[at] = half((big - float(h)) * 0x1p12f);
+              const uint at = ((row >> 4u) * uint(ST) + uint(j)) * 1024u + (row & 15u) * 32u + g;
+              parts[at] = h;
+              parts[at + 512u] = half((big - float(h)) * 0x1p12f);
               _Pragma("clang loop unroll(full)")
               for (ushort bit = 1; bit < 8; bit *= 2) c += simd_shuffle_xor(c, bit);
-              if ((g & 7u) == 0u) charge[at / 8u] = bfloat(c * 1.01f);
+              if ((g & 7u) == 0u) charge[row * uint(ST * 4) + uint(j) * 4u + g / 8u] = bfloat(c * 1.01f);
             }
             """, header: "using namespace metal;\n")
 
     /// 2 tokens x 8 heads by 32 components for each SIMD group: the sums, the bound, and a bit for each output that stays open.
     private static let settledProduct = MLXFast.metalKernel(
-        name: "cbv2_sdpa_settled_product", inputNames: ["hi", "lo", "charge", "sums", "vt", "vmax", "meta", "gate"],
+        name: "cbv2_sdpa_settled_product", inputNames: ["parts", "charge", "vt", "vmax", "meta", "gate"],
         outputNames: ["first", "open"],
         source: """
-            constexpr int KEYS = ST * 32, PARTS = ST * 4;
-            const uint m0 = threadgroup_position_in_grid.x * 16u, d0 = threadgroup_position_in_grid.y * 32u;
+            constexpr int PARTS = ST * 4;
+            const uint m0 = threadgroup_position_in_grid.x * 16u, d0 = (threadgroup_position_in_grid.y * 2u + simdgroup_index_in_threadgroup) * 32u;
             const uint kvh = threadgroup_position_in_grid.z, r0 = kvh * uint(W * 8) + m0, c0 = kvh * 256u + d0;
             using E = dextents<int32_t, 2>;
-            tensor<device half, E, tensor_inline> H(const_cast<device half*>(hi) + r0 * uint(KEYS), E(KEYS, 16));
-            tensor<device half, E, tensor_inline> L(const_cast<device half*>(lo) + r0 * uint(KEYS), E(KEYS, 16));
-            tensor<device bfloat, E, tensor_inline> V(const_cast<device bfloat*>(vt) + c0 * uint(KEYS), E(KEYS, 32));
+            using Rows = tensor<device half, extents<int32_t, 32, 16>, tensor_inline>;
+            using Values = tensor<device bfloat, extents<int32_t, 32, 32>, tensor_inline>;
+            device half* rows = const_cast<device half*>(parts) + (r0 >> 4u) * uint(ST) * 1024u;
+            device bfloat* cols = const_cast<device bfloat*>(vt) + (c0 >> 5u) * uint(ST) * 1024u;
             tensor<device bfloat, E, tensor_inline> C(const_cast<device bfloat*>(charge) + r0 * uint(PARTS), E(PARTS, 16));
             tensor<device bfloat, E, tensor_inline> M(const_cast<device bfloat*>(vmax) + c0 * uint(PARTS), E(PARTS, 32));
             constexpr auto values = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
             constexpr auto bounds = matmul2d_descriptor(16, 32, PARTS, false, true, false, matmul2d_descriptor::mode::multiply);
             matmul2d<values, execution_simdgroup> op;
             matmul2d<bounds, execution_simdgroup> bop;
-            auto h0 = H.template slice<32, 16>(0, 0);
-            auto v0 = V.template slice<32, 32>(0, 0);
-            auto ph = op.template get_destination_cooperative_tensor<decltype(h0), decltype(v0), float>();
-            auto pl = op.template get_destination_cooperative_tensor<decltype(h0), decltype(v0), float>();
+            auto p = op.template get_destination_cooperative_tensor<Rows, Values, float>();
             float a[16], b[16];
             #define EACH _Pragma("clang loop unroll(full)") for (uint16_t i = 0; i < 16; ++i)
             EACH { a[i] = 0.0f; b[i] = 0.0f; }
@@ -1880,35 +1882,35 @@ enum PagedDirectVectorSDPA {
             const uint blocks = min((uint(meta[1]) + m0 / 8u + 33u) / 32u, uint(ST));
             _Pragma("clang loop unroll(disable)")
             for (uint k = 0; k < blocks; ++k) {
-              auto hs = H.template slice<32, 16>(int(k) * 32, 0);
-              auto ls = L.template slice<32, 16>(int(k) * 32, 0);
-              auto vs = V.template slice<32, 32>(int(k) * 32, 0);
-              op.run(hs, vs, ph);
-              op.run(ls, vs, pl);
-              EACH { a[i] += ph[i]; b[i] += pl[i]; }
+              Rows high(rows + k * 1024u, extents<int32_t, 32, 16>()), low(rows + k * 1024u + 512u, extents<int32_t, 32, 16>());
+              Values v(cols + k * 1024u, extents<int32_t, 32, 32>());
+              op.run(high, v, p);
+              EACH a[i] += p[i];
+              op.run(low, v, p);
+              EACH b[i] += p[i];
             }
             auto q0 = C.template slice<PARTS, 16>(0, 0);
             auto x0 = M.template slice<PARTS, 32>(0, 0);
             auto pb = bop.template get_destination_cooperative_tensor<decltype(q0), decltype(x0), float>();
             bop.run(q0, x0, pb);
-            const bool fits = ph.get_capacity() == 16 && pl.get_capacity() == 16 && pb.get_capacity() == 16;
+            const bool fits = p.get_capacity() == 16 && pb.get_capacity() == 16;
             _Pragma("clang loop unroll(full)")
             for (uint16_t c = 0; c < 4; ++c) {
-              const auto at = ph.get_multidimensional_index(uint16_t(4 * c));
+              const auto at = p.get_multidimensional_index(uint16_t(4 * c));
               const uint d = d0 + uint(at[0]), row = m0 + uint(at[1]), tok = row / 8u, head = kvh * 8u + (row & 7u);
-              const float all = sums[kvh * uint(W * 8) + row];
               uint marks = 0u;
               _Pragma("clang loop unroll(full)")
               for (uint16_t j = 0, i = 4 * c; j < 4; ++j, ++i) {
-                const auto x = ph.get_multidimensional_index(i), y = pl.get_multidimensional_index(i), z = pb.get_multidimensional_index(i);
-                // The three products must place their results alike; if not, everything is open.
-                const bool alike = fits && x[0] == at[0] + j && x[1] == at[1] && y[0] == x[0] && y[1] == x[1] && z[0] == x[0] && z[1] == x[1];
+                const auto x = p.get_multidimensional_index(i), z = pb.get_multidimensional_index(i);
+                // The two products must place their results alike; if not, everything is open.
+                const bool alike = fits && x[0] == at[0] + j && x[1] == at[1] && z[0] == x[0] && z[1] == x[1];
                 const float t = a[i] * 0x1p-15f + b[i] * 0x1p-27f, e = pb[i] * (0x1p-24f * 1.01f) + 0x1p-100f;
-                const bfloat from = bfloat(metal::precise::divide(t - e, all)), to = bfloat(metal::precise::divide(t + e, all));
-                if (ALL_OPEN || !alike || as_type<ushort>(from) != as_type<ushort>(to) || !(e < INFINITY)) marks |= 1u << j;
+                // Rounding to bf16 and the gate's factor, which is not negative, are monotone: what is the same at both ends is so between them.
                 PagedDirectSigmoid sig;
-                first[(tok * 16u + head) * 256u + d + j] = from
-                    * sig(gate[int64_t(tok) * gate_strides[1] + int64_t(head) * gate_strides[2] + int64_t(d + j) * gate_strides[3]]);
+                const bfloat g = sig(gate[int64_t(tok) * gate_strides[1] + int64_t(head) * gate_strides[2] + int64_t(d + j) * gate_strides[3]]);
+                const bfloat from = bfloat(t - e) * g, to = bfloat(t + e) * g;
+                if (ALL_OPEN || !alike || as_type<ushort>(from) != as_type<ushort>(to) || !(e < INFINITY)) marks |= 1u << j;
+                first[(tok * 16u + head) * 256u + d + j] = from;
               }
               open[(tok * 16u + head) * 64u + d / 4u] = uchar(marks);
             }
@@ -1957,10 +1959,10 @@ enum PagedDirectVectorSDPA {
               while (m != 0u) {
                 const uint t = ctz(m), d = (w0 + i) * 16u + (t >> 3u) * 4u + (t & 7u);
                 m &= m - 1u;
-                const device T* vp = vt + (kvh * 256u + d) * uint(ST * 32) + g;
+                const device T* vp = vt + (kvh * 8u + (d >> 5u)) * uint(ST) * 1024u + (d & 31u) * 32u + g;
                 T v[ST];
                 _Pragma("clang loop unroll(full)")
-                for (uint j = 0; j < uint(ST); ++j) v[j] = vp[32u * j];
+                for (uint j = 0; j < uint(ST); ++j) v[j] = vp[1024u * j];
                 float o = 0.0f;
                 _Pragma("clang loop unroll(full)")
                 for (uint j = 0; j < uint(ST); ++j) {

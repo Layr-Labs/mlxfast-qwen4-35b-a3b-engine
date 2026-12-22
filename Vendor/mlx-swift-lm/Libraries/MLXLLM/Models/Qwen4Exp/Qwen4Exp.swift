@@ -3441,14 +3441,12 @@ final class Qwen4ExpDecoderLayer: Module {
             guard let attentionCache else {
                 preconditionFailure("Qwen4 QSA layer is missing its CBv2 cache")
             }
-            // `cbv2Forward` reads the gate half of its query through the output
-            // gate's sigmoid alone, so any gate with the same sigmoid will do.
-            attnBranch = Qwen4ExpSettledQ8.$gateOnly.withValue(true) { Qwen4ExpSettledQ8.$sink.withValue(sink) { P.stage("qsa") {
+            attnBranch = Qwen4ExpSettledQ8.$sink.withValue(sink) { P.stage("qsa") {
                 selfAttn!.cbv2Forward(
                     attnInput, cache: attentionCache, positionIds: positionIds,
                     promptTail: promptTail && moeTailRows == Qwen4ExpAttentionRows.queryRows,
                     assistantRow: selectOutputRow, deferCopyQuery: deferCopyQuery)
-            } } }
+            } }
         }
         P.dumpStage("attn_branch", layer: modelLayerIndex, attnBranch)
         submitFirstMixer?(attnBranch)
@@ -3586,11 +3584,7 @@ final class Qwen4ExpDecoderLayer: Module {
                 return mlpInput
             }
             if Qwen4ExpWideWindow.rows > 8, P.dumpDirectory == nil, Qwen4ExpStageRepeat.spec == nil,
-                // The next injection reads this branch and nothing else does: its bits may differ where that injection's do not.
-                let wide = Qwen4ExpWideWindow.experts(
-                    self, mlpInput,
-                    sink: captureRecurrentWindow && selectOutputRow == nil && !promptTail && !P.evaluatingHooksArmed
-                        && Qwen4ExpWideGroupTail.absorbs(mlpInput.dim(1)) ? .init(hyper: mlpHyper, injection: mlpInject) : nil)
+                let wide = Qwen4ExpWideWindow.experts(self, mlpInput)
             {
                 return wide
             }
@@ -3833,7 +3827,6 @@ final class Qwen4ExpTextModelInner: Module {
             if staged.wideRows > 0 {
                 Qwen4ExpCopyPrefix.recordWideLead(
                     adopted: true, layers: staged.layerCount, position: staged.expectedPosition)
-                if staged.settled { Qwen4ExpCopyPrefix.recordOpeningLead(.taken) }
             }
             if let lead = staged.lead {
                 Qwen4ExpCopyPrefix.recordPairLead(staged.requestID, held: true)
@@ -5469,7 +5462,7 @@ final class Qwen4ExpTextModelInner: Module {
         case 1: ahead
         case 2: stages.first ?? []
         // Everything the round behind takes over, so that nothing is left to start once the bonus is read.
-        case 3, 4: (stages.first ?? []) + (layerIndices.count == 1 ? residualRoots : [])
+        case 3: (stages.first ?? []) + (layerIndices.count == 1 ? residualRoots : [])
         default: []
         }
         // The GPU has the first mixer while the host encodes the rest of the layer.
@@ -5922,6 +5915,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         Qwen4ExpWideWindow.prepareWideQ8(model.layers)
         Qwen4ExpGDNWideSplit.prepareParts(model.layers.compactMap(\.linearAttn))
         Qwen4ExpSettledQ8.prepare(model.layers)
+        Qwen4ExpGDNWideSplit.prepareOutRows(model.layers.compactMap(\.linearAttn))
         Qwen4ExpHCPrefillNax.preCheckStaged(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCPrefillNax.preCheckLate(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCPrefillNax.prepareResident(model.layers)
@@ -5941,6 +5935,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         prepareRouterGEMVSelfChecks()
         Qwen4ExpRouterGEMV.prepareFoldedRouter(
             model.layers.map { $0.mlp.gate }, widths: Array(CBv2CopiedWide.widths))
+        Qwen4ExpSettledRouter.prepare(model.layers.map { $0.mlp.gate })
         if configuration.modelType.hasPrefix("qwen4_moe") {
             CBv2ParallelArgMax.prepareGreedyWindows()
         }
@@ -7150,29 +7145,47 @@ enum Qwen4ExpCopyPrefix {
         ids + root.reshaped([-1])[0 ..< 1].asType(.int32) * Int32(0)
     }
 
-    /// Of the rows of `windows` (Int32, no two with the same first token), the one whose first token is the last one of `tokens`, as
-    /// one row; zeros if none is. Ready only once `tokens` is. Three small kernels, however many rows there are.
-    static func ids(_ windows: MLXArray, startingWithLastOf tokens: MLXArray) -> MLXArray {
-        let last = tokens.reshaped([-1])[(tokens.size - 1) ..< tokens.size].asType(.int32)
-        return which(windows[0..., 0 ..< 1] .== last, windows, MLXArray(Int32(0))).sum(axis: 0, keepDims: true)
+    /// Of `windows` (one length), the one whose first token is the last one of `tokens`, `[1, length]`; the first window if none is.
+    /// Ready only once `tokens` is.
+    static func ids(_ windows: [[Int]], startingWithLastOf tokens: MLXArray) -> MLXArray {
+        let width = windows[0].count
+        return pickWindow(
+            [
+                MLXArray(windows.flatMap { $0.map(Int32.init) }).reshaped([windows.count, width]),
+                tokens.reshaped([-1])[(tokens.size - 1) ..< tokens.size].view(dtype: .int32),
+            ],
+            grid: (width, 1, 1), threadGroup: (width, 1, 1), outputShapes: [[1, width]], outputDTypes: [.int32])[0]
     }
+    private static let pickWindow = MLXFast.metalKernel(
+        name: "qwen4_window_of_bonus", inputNames: ["windows", "bonus"], outputNames: ["ids"],
+        source: """
+            const int rows = windows_shape[0], width = windows_shape[1];
+            int row = 0;
+            while (row < rows && windows[row * width] != bonus[0]) row++;
+            const int at = thread_position_in_grid.x;
+            ids[at] = windows[(row < rows ? row : 0) * width + at];
+            """)
 
     /// Run `ids(_:behind:)` once at load: with the default twenty early layers
     /// nothing else builds its small integer kernels before the first use.
     static func warmPairFill() {
         _ = pairLeadShare
         _ = pairLast
-        if enabledByEnvironment, openingLeadAhead >= 3 {
-            // The choice of a window by the bonus: its small kernels.
+        if enabledByEnvironment, openingLeadAhead == 3 {
+            // The choice of a window by the bonus: its kernel, at the round's own shapes, and that it names every window.
+            var picks = false
             try? withError { fault in
-                let windows = MLXArray((0 ..< Int32(openingLeadChoices * 104)).map { $0 }).reshaped([openingLeadChoices, 104])
-                for type in [DType.int32, .uint32] {
-                    let tokens = MLXArray([Int32(7), 104]).asType(type)
-                    eval(tokens)
-                    eval(ids(windows, startingWithLastOf: tokens))
+                let windows = (0 ... Qwen4ExpMTPContextCopy.realignWindow).map { row in (0 ..< 104).map { 7 * row + $0 } }
+                picks = [DType.int32, .uint32].allSatisfy { type in
+                    windows.allSatisfy { window in
+                        let tokens = MLXArray([Int32](repeating: 3, count: 23) + [Int32(window[0])]).asType(type)
+                        eval(tokens)
+                        return ids(windows, startingWithLastOf: tokens).asArray(Int32.self).elementsEqual(window.map(Int32.init))
+                    }
                 }
                 try fault.check()
             }
+            picksWindows = picks
         }
         guard enabledByEnvironment, adjacentLayers > 0,
             pairTail || pairLeadLayers > 0
@@ -7215,18 +7228,18 @@ enum Qwen4ExpCopyPrefix {
         else { return openingLeadLayersByDefault }
         return count
     }()
-    private static let openingLeadLayersByDefault = 1
+    private static let openingLeadLayersByDefault = 2
 
     /// How much of the first of those layers runs right behind the opening, before the bonus is known. The GPU waits about 0.6 ms
     /// for the host there. 1: up to its DeltaNet output, which is shorter than that wait, so a wrong guess costs nothing but the
     /// work; 2: all of it, 1.1 ms; 3: all of it, and also where the copy's sources name different windows behind the opening: the GPU
-    /// then takes the window that starts with the bonus it found itself; 4: as 3, and also for a copy that leaves out some of its source's
-    /// tokens right there or goes back a few (`openingWindowsNearby`); 0: nothing (`DARKBLOOM_QWEN4_MTP_OPENING_LEAD_AHEAD`, default 4).
-    /// 3 and 4 pay only where the bonus is among the windows' first tokens: with 3 a decode then took 0.3 ms less, and one where the
-    /// lead was dropped 0.6 ms more.
-    static let openingLeadAhead = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_OPENING_LEAD_AHEAD"].flatMap { Int($0) } ?? 4
-    /// The most windows such a lead is built for.
-    static let openingLeadChoices = openingLeadAhead == 4 ? 12 : 4
+    /// then takes the window that starts with the bonus it found itself; 0: nothing
+    /// (`DARKBLOOM_QWEN4_MTP_OPENING_LEAD_AHEAD`, default 3).
+    static let openingLeadAhead = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_OPENING_LEAD_AHEAD"].flatMap { Int($0) } ?? 3
+    /// The most windows such a lead is built for where the sources part. Behind one source: also the windows after an omission.
+    static let openingLeadChoices = 4
+    /// Checked at load (`warmPairFill`): the GPU's choice of a window by the bonus.
+    nonisolated(unsafe) static var picksWindows = false
 
     /// The first mixer of that lead in a command buffer of its own. Alternating inside one load, the first decode of a copy with an
     /// edit is 0.24 ms shorter (38 pairs, standard error 0.026). `DARKBLOOM_QWEN4_MTP_OPENING_LEAD_SPLIT=0`: the layer in one piece.
@@ -7637,26 +7650,8 @@ enum Qwen4ExpCopyPrefix {
         }
     }
 
-    /// What became of a lead behind an opening: no window laid out for it; its bonus among the windows' first tokens, or not; taken
-    /// by the round behind (a held one the planner had no use for is not).
-    enum OpeningLeadEvent: Int { case notLaid, held, dropped, taken }
-    nonisolated(unsafe) private static var openingLeads = [0, 0, 0, 0]
-
-    /// One line under `..._COPY_PREFIX_LOG=1`.
-    static func recordOpeningLead(_ event: OpeningLeadEvent) {
-        let n = statsLock.withLock { () -> [Int] in
-            openingLeads[event.rawValue] += 1
-            return openingLeads
-        }
-        if logEnabled {
-            FileHandle.standardError.write(
-                Data("[qwen4-wide-lead] opening: taken=\(n[3]) dropped=\(n[2]) not laid=\(n[0]) held=\(n[1])\n".utf8))
-        }
-    }
-
     static func resetCounters() {
         statsLock.withLock {
-            openingLeads = [0, 0, 0, 0]
             builtCount = 0
             adoptedCount = 0
             missedCount = 0
@@ -7799,14 +7794,13 @@ final class Qwen4ExpSpeculativeVerifyPrefix: CBv2MTPSpeculativeVerifyPrefix {
     var awaitsLateLayers: Bool { lead?.late != nil }
     var pairLead: (any CBv2MTPSpeculativeVerifyPrefix)?
     var layerCount: Int { layerIndices.count }
-    /// A lead behind an opening whose bonus it begins with.
-    private(set) var settled = false
     func settle(bonus: Int) -> Bool {
-        if let window = windows.first(where: { $0.first == bonus }) { expectedTokens = window }
-        windows = []
-        settled = expectedTokens.first == bonus
-        Qwen4ExpCopyPrefix.recordOpeningLead(settled ? .held : .dropped)
-        return settled
+        if windows.count > 1 {
+            guard let window = windows.first(where: { $0.first == bonus }) else { return false }
+            expectedTokens = window
+            windows = []
+        }
+        return expectedTokens.first == bonus
     }
     static let fillerMissHolds = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_FILL_HOLDS"] == "1"
     var isFiller: Bool {
@@ -8144,7 +8138,7 @@ extension Qwen4ExpTextModel: CBv2MTPCopyPrefixTargetProviding {
     }
 
     package var cbv2MTPOpeningLeadChoices: Int {
-        (3 ... 4).contains(Qwen4ExpCopyPrefix.openingLeadAhead) ? Qwen4ExpCopyPrefix.openingLeadChoices : 0
+        Qwen4ExpCopyPrefix.openingLeadAhead == 3 && Qwen4ExpCopyPrefix.picksWindows ? Qwen4ExpCopyPrefix.openingLeadChoices : 0
     }
 
     package func cbv2BuildMTPOpeningLead(
@@ -8172,18 +8166,18 @@ extension Qwen4ExpTextModel: CBv2MTPCopyPrefixTargetProviding {
         after: MLXArray
     ) -> (any CBv2MTPSpeculativeVerifyPrefix)? {
         let layers = model.wideLeadLayerIndices()
-        guard !layers.isEmpty, !mmapPLE, let tokens = windows.first, Set(windows.map(\.first)).count == windows.count,
+        guard !layers.isEmpty, !mmapPLE, let tokens = windows.first,
             windows.allSatisfy({ window in
                 window.count == tokens.count
                     && window.allSatisfy { (0 ..< configuration.vocabularySize).contains($0) }
             })
         else { return nil }
-        let plain = MLXArray(windows.joined().map { Int32($0) }).reshaped([windows.count, tokens.count])
+        let plain = MLXArray(tokens.map { Int32($0) }).reshaped([1, tokens.count])
+        let wide = Qwen4ExpWideWindow.width(of: plain)
+        guard wide == tokens.count else { return nil }
         let inputIds = windows.count == 1
             ? Qwen4ExpCopyPrefix.ids(plain, behind: after)
-            : Qwen4ExpCopyPrefix.ids(plain, startingWithLastOf: after)
-        let wide = Qwen4ExpWideWindow.width(of: inputIds)
-        guard wide == tokens.count else { return nil }
+            : Qwen4ExpCopyPrefix.ids(windows, startingWithLastOf: after)
         return withWideWindowScopes(inputIds, width: wide) {
             let prefix = model.buildSpeculativeCopyVerifyPrefix(
                 requestID: requestID, tokens: tokens, inputIds: inputIds,
