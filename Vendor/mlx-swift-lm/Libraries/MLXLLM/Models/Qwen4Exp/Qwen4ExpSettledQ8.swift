@@ -64,6 +64,9 @@ enum Qwen4ExpSettledQ8 {
     private static let shared = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_LISTS")
     /// From `fe3935ed` (akki-rock05): the SIMD groups of a list take its entries in turn instead of by a shared counter, and fewer outputs share
     /// a list. `DARKBLOOM_QWEN4_SETTLED_LIST_TURNS=0`: the counter.
+    /// From `133958f7` (akki-rock05): the list is made by one SIMD group from the mask words, or by each group for itself, without shared counts.
+    /// `DARKBLOOM_QWEN4_SETTLED_SCAN_LISTS=0`: no.
+    private static let scanLists = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_SCAN_LISTS")
     private static let turns = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_LIST_TURNS")
     /// From `d7ebf452` (obra): other groups of tiles for the product, rows x columns of 16x32 tiles, one SIMD group each. They race at load against
     /// a shape's own `tiles`. `DARKBLOOM_QWEN4_SETTLED_EXTRA_TILES=0`: no.
@@ -72,7 +75,7 @@ enum Qwen4ExpSettledQ8 {
     /// (there: the outputs at 104 rows, the query at 128). `DARKBLOOM_QWEN4_SETTLED_REGISTERS=0`: no.
     private static let registers = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_REGISTERS")
     static let output = Shape(
-        name: "out", k: 4096, n: 2048, sets: 3, join: 2, tiles: [104: 2, 128: 2], column: "(o)", passes: [0 ..< 64], together: 8,
+        name: "out", k: 4096, n: 2048, sets: 3, join: 2, tiles: [104: registers ? 1 : 2, 128: 2], column: "(o)", passes: [0 ..< 64], together: 8,
         lists: [shared ? (turns ? 256 : 512) : 0], enabled: Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_GDN_OUT"))
     /// `DARKBLOOM_QWEN4_SETTLED_QSA_OUT=0` leaves the attention output to the present kernel, as the older name does.
     private static let attention =
@@ -84,7 +87,7 @@ enum Qwen4ExpSettledQ8 {
         enabled: Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_GDN_IN"))
     /// Outputs in the order query (4096), gate (4096); in the checkpoint each head's 512 are 256 of the one, then 256 of the other.
     static let query = Shape(
-        name: "query", k: 2048, n: 8192, label: "_query", sets: 4, join: 4, tiles: [104: 7, 128: 2],
+        name: "query", k: 2048, n: 8192, label: "_query", sets: 4, join: 4, tiles: [104: 7, 128: registers ? 4 : 2],
         column: "(((o) & 4095u) * 2u - ((o) & 255u) + ((o) >> 12u) * 256u)", passes: [0 ..< 256], together: 1, lists: [shared ? (turns ? 256 : 1024) : 0],
         enabled: Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_QUERY"))
 
@@ -189,11 +192,15 @@ enum Qwen4ExpSettledQ8 {
                 grid: (side == 1 ? 32 * blocks : 32 * tiles * side * ((blocks + tiles - 1) / tiles), n / 32 / side, 1), threadGroup: (32 * tiles * side, 1, 1),
                 outputShapes: [[1, w, n], [w, n / 32]], outputDTypes: [.bfloat16, .uint32]),
             again: (one ? [] : Array(zip(shape.passes, shape.lists))).map { words, span in
+                let scan: Bool = turns && scanLists
+                var listLines: String = "#define TURNS \(turns ? 1 : 0)\n"
+                if scan { listLines += "#define SCAN_LISTS 1\n" }
+                if scan && k == 4096 && w == 104 { listLines += "#define LOCAL_LIST 1\n" }
                 let part = template + [("FIRST", words.lowerBound), ("WORDS", words.count)], listed = span > 0
                 return MLXFast.metalKernel(
                     name: "qwen4_settled_again" + (listed ? "_list" : "") + shape.label,
                     inputNames: ["y1", "open", "wild", "sp", "x", "sc", "bi", "codes"], outputNames: ["y"],
-                    source: listed ? againListSource : againSource, header: plain + columns + "#define TURNS \(turns ? 1 : 0)\n", ensureRowContiguous: true
+                    source: listed ? againListSource : againSource, header: plain + columns + listLines, ensureRowContiguous: true
                 ).prepare(
                     template: listed ? part + [("SPAN", span)] : part,
                     grid: listed ? (128 * w * ((words.count * 32 + span - 1) / span), 1, 1) : (16 * words.count, w, 1),
@@ -1011,6 +1018,40 @@ enum Qwen4ExpSettledQ8 {
           xt[i] = ((const device uint4*)(x + m * uint(K)))[i];
           st[i] = sp[m * uint(K / 8) + i];
         }
+        #if defined(LOCAL_LIST)
+        // The list without a shared counter (akki-rock05, 133958f7): each SIMD group scans all the mask words and places its own columns.
+        const uint word = first / 32u + lane;
+        const uint raw = lane < uint(SPAN / 32) && word < uint(WORDS) ? open[m * uint(N / 32) + uint(FIRST) + word] : 0u;
+        const uint n = popcount(raw), offset = simd_prefix_exclusive_sum(n), total = simd_sum(n);
+        const uint c0 = first + me * Own, bit = c0 & 31u;
+        const ushort w = ushort((me * Own) >> 5u);
+        const uint data = simd_shuffle(raw, w);
+        uint mine = (data >> bit) & ((1u << Own) - 1u);
+        const uint start = simd_shuffle(offset, w) + popcount(data & ((1u << bit) - 1u));
+        if (c0 < Wide) {
+          ALL for (uint j = 0; j < Own; ++j) if (((mine >> j) & 1u) == 0u) y[m * Wide + c0 + j] = y1[m * uint(N) + From + c0 + j];
+        }
+        for (uint at = start; mine != 0u; mine &= mine - 1u) list[at++] = ushort(c0 + ctz(mine));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #elif defined(SCAN_LISTS)
+        // One group gathers the indices while all four copy the row (akki-rock05, 133958f7).
+        static_assert(SPAN <= 1024, "a lane holds a word");
+        threadgroup uint nopen;
+        if (sid == 0u) {
+          const uint word = first / 32u + lane;
+          const uint raw = lane < uint(SPAN / 32) && word < uint(WORDS) ? open[m * uint(N / 32) + uint(FIRST) + word] : 0u;
+          const uint n = popcount(raw), offset = simd_prefix_exclusive_sum(n), total = simd_sum(n);
+          if (lane == 0u) nopen = total;
+          uint z = raw;
+          for (uint at = offset; z != 0u; z &= z - 1u) list[at++] = ushort(32u * word + ctz(z));
+        }
+        const uint c0 = first + me * Own;
+        if (c0 < Wide) {
+          ALL for (uint j = 0; j < Own; ++j) y[m * Wide + c0 + j] = y1[m * uint(N) + From + c0 + j];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+        const uint total = nopen;
+        #else
         const uint c0 = first + me * Own;
         uint mine = 0u;
         if (c0 < Wide) {
@@ -1030,6 +1071,7 @@ enum Qwen4ExpSettledQ8 {
         }
         for (uint at = base + before; mine != 0u; mine &= mine - 1u) list[at++] = ushort(c0 + ctz(mine));
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        #endif
         if (total == 0u) return;
         // a value outside 2^-93 ... 2^60: codes are then read as they are
         const bool odd = simd_any(lane < P && wild[m * P + (lane < P ? lane : 0u)] != 0);

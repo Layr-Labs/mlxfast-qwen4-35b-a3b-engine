@@ -162,6 +162,10 @@ enum Qwen4ExpKernelChoice {
         "expert front shuffled vs folded rows=3": false,
         // Counted over 73 loads on two M5 Max: the settled forms won 365 of 366 of these races, by
         // 7 to 34 % in the newest 34 loads; the stock keys lost 146 of 146. The bits are compared before, as without a pin.
+        // Only the key fragments let the query and its gate serve apart. The fastest quarter of the samples read 0.64 to 0.67 at 104 rows
+        // in six loads; two of them lost the race on the median, and decoded a 24 + 104 prompt 2.5 % slower.
+        "wide QSA accel 104 key fragments": true,
+        "wide QSA accel 128 key fragments": true,
         "settled GDN in 24": true,
         "settled GDN in 104": true,
         "settled GDN in 128": true,
