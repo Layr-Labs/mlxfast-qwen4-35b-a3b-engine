@@ -24,6 +24,7 @@ enum Qwen4ExpAccelUp {
     typealias Bank = Qwen4ExpWideWindow.MatrixBank
 
     static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_ACCEL") && Qwen4ExpAccelQ8.enabled && !Qwen4ExpAccelQ8.three
+    static let singleEnabled = enabled && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_SINGLE") && Qwen4ExpAccelQ8.checkDirect && Qwen4ExpAccelQ8.checkedSixteen
     static let widths: Set<Int> = [32, 104, 128]
     private static let k = 256, n = 8192, tile = (rows: 16, columns: 32)
 
@@ -108,6 +109,7 @@ enum Qwen4ExpAccelUp {
 
     struct Plan {
         let width: Int
+        let single: Bool
         fileprivate let rows, main, probe, all: Launch
         fileprivate let tables: Tables
 
@@ -119,10 +121,10 @@ enum Qwen4ExpAccelUp {
                 a[5].shape == [1, width, k], a[5].dtype == .bfloat16, let t = tables.lookup(a[1], a[2], a[3])
             else { return nil }
             let r = rows([a[5]])
-            guard r.count == 4 else { return nil }
-            let y = launch(r + [t.codes, t.pairs, t.caps, tables.gate, a[0], a[4], a[5]])
+            guard r.count == (single ? 3 : 4) else { return nil }
+            let y = launch(r + [t.codes, t.pairs, single ? t.singleCaps : t.caps, tables.gate, a[0], a[4], a[5]])
             guard y.count == 2 else { return nil }
-            Qwen4ExpServedLog.note(.hcUp, "matrix units", (k, n, width))
+            Qwen4ExpServedLog.note(.hcUp, single ? "matrix units, single" : "matrix units", (k, n, width))
             return y
         }
 
@@ -176,17 +178,21 @@ enum Qwen4ExpAccelUp {
         }
     }
 
-    static func makePlan(rows w: Int, tables: Tables) -> Plan? {
-        guard enabled, widths.contains(w) else { return nil }
+    static func makePlan(rows w: Int, tables: Tables, single: Bool = false) -> Plan? {
+        guard (single ? singleEnabled : enabled), widths.contains(w) else { return nil }
         guard w >= tile.rows else { return nil }
+        let kernel = single ? mainSingleKernel : mainKernel
         func main(probe: Int = 0, all: Int = 0) -> Launch {
-            mainKernel.prepare(
+            kernel.prepare(
                 template: [("K", k), ("W", w), ("MT", tile.rows), ("NT", tile.columns), ("PROBE", probe), ("ALL", all)],
                 grid: (32 * ((w + tile.rows - 1) / tile.rows), n / tile.columns, 1), threadGroup: (32, 1, 1),
                 outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16])
         }
+        let rowsLaunch = single
+            ? Qwen4ExpAccelQ8.singleRowsLaunch(w: w, padded: w, k: k)
+            : Qwen4ExpAccelQ8.rowsLaunch(w: w, padded: w, k: k)
         return Plan(
-            width: w, rows: Qwen4ExpAccelQ8.rowsLaunch(w: w, padded: w, k: k), main: main(), probe: main(probe: 1), all: main(all: 1), tables: tables)
+            width: w, single: single, rows: rowsLaunch, main: main(), probe: main(probe: 1), all: main(all: 1), tables: tables)
     }
 
     // MARK: Kernels
@@ -200,7 +206,13 @@ enum Qwen4ExpAccelUp {
         name: "qwen4_accel_up",
         inputNames: ["top", "rest", "grp", "lim", "codes", "pairs", "caps", "gate", "combined", "normed", "act"],
         outputNames: ["mixed", "injection"], source: mainSource,
-        header: "using namespace metal;\n" + Qwen4ExpLaneSums.header + own, ensureRowContiguous: true)
+        header: "using namespace metal;\n#define SINGLE 0\n" + Qwen4ExpLaneSums.header + own, ensureRowContiguous: true)
+
+    private static let mainSingleKernel = MLXFast.metalKernel(
+        name: "qwen4_accel_up_single",
+        inputNames: ["rest", "grp", "lim", "codes", "pairs", "caps", "gate", "combined", "normed", "act"],
+        outputNames: ["mixed", "injection"], source: mainSource,
+        header: "using namespace metal;\n#define SINGLE 1\n" + Qwen4ExpLaneSums.header + own, ensureRowContiguous: true)
 
     private static let own = """
         #include <metal_tensor>
@@ -217,13 +229,18 @@ enum Qwen4ExpAccelUp {
         threadgroup ushort open[MT * NT];
         uint count = 0u; bool every = false;
         {
+        #if !SINGLE
           tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> H(const_cast<device int8_t*>(top) + m0 * uint(K), dextents<int32_t, 2>(K, MT));
+        #endif
           tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> L(const_cast<device bfloat*>(rest) + m0 * uint(K), dextents<int32_t, 2>(K, MT));
           tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> Y(const_cast<device int8_t*>(codes) + n0 * uint(K), dextents<int32_t, 2>(K, NT));
           constexpr auto desc = matmul2d_descriptor(MT, NT, 64, false, true, false, matmul2d_descriptor::mode::multiply);
           matmul2d<desc, metal::execution_simdgroup> op;
-          auto h0 = H.template slice<64, MT>(0, 0); auto l0 = L.template slice<64, MT>(0, 0); auto y0 = Y.template slice<64, NT>(0, 0);
+          auto l0 = L.template slice<64, MT>(0, 0); auto y0 = Y.template slice<64, NT>(0, 0);
+        #if !SINGLE
+          auto h0 = H.template slice<64, MT>(0, 0);
           auto ih = op.template get_destination_cooperative_tensor<decltype(h0), decltype(y0), int32_t>();
+        #endif
           auto il = op.template get_destination_cooperative_tensor<decltype(l0), decltype(y0), float>();
           // The allowance: 16 row factors times 16 column factors, all non-negative, bf16 and rounded up; the closing factor below carries 2^-6.
           tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> P(const_cast<device bfloat*>(lim) + m0 * 16u, dextents<int32_t, 2>(16, MT));
@@ -235,19 +252,28 @@ enum Qwen4ExpAccelUp {
           // Where each result sits is the library's choice: MT * NT / 32 a thread, four neighbouring outputs of one row together, alike in the three products.
           constexpr uint C = uint(MT * NT / 32);
           float4 tot[C / 4], run[C / 4]; ushort mi[C / 4], ni[C / 4];
+        #if SINGLE
+          bool placed = simd_all(uint(il.get_capacity()) == C && uint(ib.get_capacity()) == C);
+        #else
           bool placed = simd_all(uint(ih.get_capacity()) == C && uint(il.get_capacity()) == C && uint(ib.get_capacity()) == C);
+        #endif
           if (placed) _Pragma("clang loop unroll(full)")
           for (uint16_t c = 0; c < C / 4; ++c) {
-            const auto at = ih.get_multidimensional_index(uint16_t(4 * c));
+            const auto at = il.get_multidimensional_index(uint16_t(4 * c));
             tot[c] = 0.0f; run[c] = 0.0f; ni[c] = ushort(at[0]); mi[c] = ushort(at[1]);
             placed = placed && (ni[c] & 3u) == 0u && ni[c] < uint(NT) && mi[c] < uint(MT);
             _Pragma("clang loop unroll(full)")
             for (uint16_t j = 0; j < 4; ++j) {
               const uint16_t i = 4 * c + j;
-              placed = placed && ih.is_valid_element(i) && il.is_valid_element(i) && ib.is_valid_element(i);
-              const auto a = ih.get_multidimensional_index(i), b = il.get_multidimensional_index(i), d = ib.get_multidimensional_index(i);
-              placed = placed && uint(a[0]) == uint(ni[c]) + j && uint(a[1]) == uint(mi[c]) && uint(b[0]) == uint(a[0]) && uint(b[1]) == uint(a[1])
-                && uint(d[0]) == uint(a[0]) && uint(d[1]) == uint(a[1]);
+              placed = placed && il.is_valid_element(i) && ib.is_valid_element(i);
+              const auto b = il.get_multidimensional_index(i), d = ib.get_multidimensional_index(i);
+              placed = placed && uint(b[0]) == uint(ni[c]) + j && uint(b[1]) == uint(mi[c])
+                && uint(d[0]) == uint(b[0]) && uint(d[1]) == uint(b[1]);
+            #if !SINGLE
+              placed = placed && ih.is_valid_element(i);
+              const auto a = ih.get_multidimensional_index(i);
+              placed = placed && uint(a[0]) == uint(b[0]) && uint(a[1]) == uint(b[1]);
+            #endif
             }
           }
           // Results in other places: nothing below reads or stores them, and every value goes through the reference's order.
@@ -257,8 +283,11 @@ enum Qwen4ExpAccelUp {
           if (!every) {
           _Pragma("clang loop unroll(disable)")
           for (int g = 0; g < K / 64; ++g) {
-            auto hs = H.template slice<64, MT>(g * 64, 0); auto ls = L.template slice<64, MT>(g * 64, 0); auto ys = Y.template slice<64, NT>(g * 64, 0);
+            auto ls = L.template slice<64, MT>(g * 64, 0); auto ys = Y.template slice<64, NT>(g * 64, 0);
+          #if !SINGLE
+            auto hs = H.template slice<64, MT>(g * 64, 0);
             op.run(hs, ys, ih);
+          #endif
             op.run(ls, ys, il);
             _Pragma("clang loop unroll(full)")
             for (uint16_t c = 0; c < C / 4; ++c) {
@@ -267,7 +296,12 @@ enum Qwen4ExpAccelUp {
               const float2 gx = ((const device float2*)grp)[(m0 + mi[c]) * uint(K / 64) + uint(g)];
               // sum x (s q + b) = s sum x (q - 128) + (b + 128 s) sum x
               const float4 bp = fma(sv, 128.0f, bv);
+            #if SINGLE
+              const float4 dg = float4(il[4 * c], il[4 * c + 1], il[4 * c + 2], il[4 * c + 3]);
+              run[c] += gx.y * abs(sv);
+            #else
               const float4 dg = fma(float4(int4(ih[4 * c], ih[4 * c + 1], ih[4 * c + 2], ih[4 * c + 3])), gx.y, float4(il[4 * c], il[4 * c + 1], il[4 * c + 2], il[4 * c + 3]));
+            #endif
               const float4 t = fma(dg, sv, gx.x * bp);
               tot[c] += t;
               run[c] += fma(abs(t), 5.0f, abs(tot[c]));

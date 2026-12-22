@@ -4694,6 +4694,7 @@ extension Qwen4ExpHCFused {
         let up: MLXFast.MLXFastKernel.Launch
         let sums: Bool
         var down: WideDown? = nil
+        var downTiles: Qwen4ExpAccelDown.Plan? = nil  // before `down`
         var lift: WideUp? = nil
         var tiles: Qwen4ExpAccelUp.Plan? = nil  // before `lift`
     }
@@ -4882,6 +4883,7 @@ else hc_wide_project<T, 8, 2, 8>(xc, down_w, down_s, down_b, cc, ac, partial, 2u
     /// its own columns, so there is no threadgroup memory and no barrier. The block sums, their
     /// order and the closing lane sum are those of `hc_wide_project`.
     private static let wideLanesEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_WIDE_LANES")
+    static var wideLaneHeaderForAccel: String { wideLaneHeader }
     private static let wideLaneHeader = qwen4HCActHeader + """
 template <int M, int STRIDE>
 struct HCLaneHalve {
@@ -5103,7 +5105,7 @@ else {
         guard n.count == expected else { return nil }
         var down = [n[1], downW.weight, downW.scales, db, injW.weight, injW.scales, ib]
         if set.sums { down.append(n[2]) }
-        let p = set.down?(down) ?? set.proj(down)
+        let p = set.downTiles?(down) ?? set.down?(down) ?? set.proj(down)
         guard p.count == expected else { return nil }
         var up = [p[0], plan.up.weight, plan.up.scales, ub, n[1], p[1]]
         if set.sums { up.append(p[2]) }
@@ -5191,6 +5193,7 @@ else {
             }
         }
         let upTables = Qwen4ExpAccelUp.widths.isDisjoint(with: CBv2CopiedWide.widths) ? nil : Qwen4ExpAccelUp.Tables.make(banked)
+        let downTables = Qwen4ExpAccelDown.widths.isDisjoint(with: CBv2CopiedWide.widths) ? nil : Qwen4ExpAccelDown.Tables.make(banked)
         let cold = mixers.count >= 24 ? (0 ..< 24).map { mixers[$0 * (mixers.count - 1) / 23] } : mixers
         func mk(_ w: Int, _ n: Int, _ seed: UInt64) -> [(MLXArray, MLXArray, MLXArray)] {
             let xs = (0 ..< n).map { i in
@@ -5491,6 +5494,73 @@ else {
                 let fault = tiles.differs(banked, inputs: samples.map { $0.0 }, reference: plain) ?? (exact(set) == nil ? "the whole mixer differs" : nil)
                 Qwen4ExpAccelUp.say("\(w) rows: \(fault.map { "not used, \($0)" } ?? "bit-exact on \(banked.count) mixers, serves")")
                 if fault == nil { chosen = (name: base.name + "+up_tiles", set: set) }
+            }
+            func chainedAccelSweep(_ s: WideSet, _ xs: [(MLXArray, MLXArray, MLXArray)]) -> Double {
+                var keep = [MLXArray](), prev: MLXArray? = nil
+                for (idx, m) in cold.enumerated() {
+                    let x = xs[idx & 1]
+                    let hyper = prev.map { x.0 + $0 * MLXArray(Float(0)).asType(.bfloat16) } ?? x.0
+                    guard let g = applyWide(m, hyper: hyper, pending: (x.1, x.2), using: s) else { return .infinity }
+                    keep += [g.0, g.1, g.2]
+                    prev = g.1[0..., 0..., 0 ..< 1]
+                }
+                let t0 = DispatchTime.now().uptimeNanoseconds
+                eval(keep)
+                return Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6
+            }
+            if let cur = chosen, let upTables,
+                let singleTiles = Qwen4ExpAccelUp.makePlan(rows: w, tables: upTables, single: true),
+                let plain = passed.first(where: { !$0.set.sums })?.set.up
+            {
+                var set = cur.set
+                set.tiles = singleTiles
+                let fault = singleTiles.differs(banked, inputs: samples.map { $0.0 }, reference: plain)
+                    ?? (exact(set) == nil ? "the whole mixer differs" : nil)
+                if let fault {
+                    Qwen4ExpAccelUp.say("\(w) rows (single): not used, \(fault)")
+                } else {
+                    let xs = mk(w, 2, 0x5748_5000)
+                    _ = chainedAccelSweep(cur.set, xs); _ = chainedAccelSweep(set, xs)
+                    var bt = 0.0, ft = 0.0
+                    for it in 0 ..< 8 {
+                        if it % 2 == 0 { bt += chainedAccelSweep(cur.set, xs); ft += chainedAccelSweep(set, xs) }
+                        else { ft += chainedAccelSweep(set, xs); bt += chainedAccelSweep(cur.set, xs) }
+                    }
+                    let ratio = bt > 0 ? ft / bt : 9.9
+                    let won = ratio < 0.99
+                    Qwen4ExpAccelUp.say(String(format: "%d rows (single): bit-exact on %d mixers, ratio=%.4f (%@)",
+                                               w, banked.count, ratio, won ? "serves" : "slower"))
+                    if won { chosen = (name: cur.name + "+up_single", set: set) }
+                }
+            }
+            if let base = chosen, base.set.sums, let downTables {
+                let refDown: ([MLXArray]) -> [MLXArray]? = { a in base.set.down?(a) ?? base.set.proj(a) }
+                let xs = mk(w, 2, 0x5748_6000)
+                for useSingle in [false, true] {
+                    guard let cur = chosen,
+                        let downTiles = Qwen4ExpAccelDown.makePlan(rows: w, tables: downTables, single: useSingle)
+                    else { continue }
+                    var set = cur.set
+                    set.downTiles = downTiles
+                    let label = useSingle ? "single" : "mixed"
+                    let fault = downTiles.differs(banked, inputs: samples.map { $0.0 }, reference: refDown)
+                        ?? (exact(set) == nil ? "the whole mixer differs" : nil)
+                    if let fault {
+                        Qwen4ExpAccelDown.say("\(w) rows (\(label)): not used, \(fault)")
+                        continue
+                    }
+                    _ = chainedAccelSweep(cur.set, xs); _ = chainedAccelSweep(set, xs)
+                    var bt = 0.0, ft = 0.0
+                    for it in 0 ..< 8 {
+                        if it % 2 == 0 { bt += chainedAccelSweep(cur.set, xs); ft += chainedAccelSweep(set, xs) }
+                        else { ft += chainedAccelSweep(set, xs); bt += chainedAccelSweep(cur.set, xs) }
+                    }
+                    let ratio = bt > 0 ? ft / bt : 9.9
+                    let won = ratio < 0.99
+                    Qwen4ExpAccelDown.say(String(format: "%d rows (%@): bit-exact on %d mixers, ratio=%.4f (%@)",
+                                                 w, label, banked.count, ratio, won ? "serves" : "slower"))
+                    if won { chosen = (name: cur.name + "+down_\(label)", set: set) }
+                }
             }
             launchCacheLock.withLock { wideHCSets[w] = chosen?.set }
             FileHandle.standardError.write(Data("[qwen4-wide-hc] W=\(w): \(report.joined(separator: ", ")) -> \(chosen.map { "\($0.name) ENABLED" } ?? "off")\n".utf8))
