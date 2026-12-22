@@ -62,11 +62,45 @@ enum Qwen4ExpSettledDown {
         var note = "a launch failed"
         let plan: Plan? = try? withError { fault -> Plan? in
             guard let bank = try tables(banks) else { note = "a layer has another shape or range, or no room"; return nil }
-            let plan = Plan(rows: rows, bank: bank, made: Qwen4ExpSettledQ8.makePlan(shape, w: rows, ends: true))
-            let wrong = try difference(plan, banks, present)
+            var best = Plan(rows: rows, bank: bank, made: Qwen4ExpSettledQ8.makePlan(shape, w: rows, ends: true))
+            let wrong = try difference(best, banks, present)
             try fault.check()
-            note = wrong ?? "the engine's values lie within their ends on \(banks.count) layers"
-            return wrong == nil ? plan : nil
+            guard wrong == nil else { note = wrong!; return nil }
+            if Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_DOWN_TILES") {
+                let xs = (0 ..< 2).map { i -> MLXArray in
+                    contiguous((MLXRandom.normal([rows, 512], key: MLXRandom.key(UInt64(0x5344_0000 + rows * 4 + i))) * Float(0.25)).asType(.bfloat16))
+                }
+                let zero = MLXArray(Float(0)).asType(.bfloat16)
+                let tables = banks.compactMap { best.table($0.0, $0.1, $0.2) }
+                if tables.count == banks.count {
+                    try checkedEval(xs + [zero])
+                    let tileCands: [(Int, Int)] = rows == 128 ? [(2, 1), (4, 1), (8, 1), (4, 2)] : [(2, 1), (4, 1), (7, 1)]
+                    for (r, s) in tileCands where shape.n / 32 % s == 0 {
+                        let cand = Plan(rows: rows, bank: bank, made: Qwen4ExpSettledQ8.makePlan(shape, w: rows, local: r, side: s, ends: true))
+                        guard (try difference(cand, Array(banks.prefix(2)), present)) == nil else { continue }
+                        let inc = best
+                        let won = try Qwen4ExpKernelChoice.preferAlternative(
+                            "settled shared down \(rows) \(cand.made.tiles) vs \(inc.made.tiles)",
+                            outputs: 5, trials: 12, cutoff: 0.985
+                        ) { alt, t in
+                            var out = [MLXArray](), last: MLXArray?
+                            let pick = alt ? cand : inc
+                            for j in 0 ..< 5 {
+                                let idx = (5 * t + j) % tables.count
+                                let x = last.map { xs[j % 2] + $0[0, 0, 0] * zero } ?? xs[j % 2]
+                                guard let p = pick.pack(x), let y = pick(p, tables[idx]), let first = y.first else { return [] }
+                                last = depends(input: first, dependencies: Array(y.dropFirst()))
+                                out.append(last!)
+                            }
+                            return out
+                        }
+                        if won, (try difference(cand, banks, present)) == nil { best = cand }
+                    }
+                }
+            }
+            try fault.check()
+            note = "the engine's values lie within their ends on \(banks.count) layers (\(best.made.tiles))"
+            return best
         }
         say(note)
         return plan

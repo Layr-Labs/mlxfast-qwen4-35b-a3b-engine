@@ -2757,7 +2757,6 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         _ state: RequestState, _ copy: Qwen4ExpMTPContextCopy, width: Int, prospective: Bool = false
     ) -> [Int]? {
         guard width == 128, repeatEdit, longOpening, wideSeam,
-            state.copyWindowsHeld == 0, state.copiedTokensHeld == 0,
             state.copyWindowsBroken == 0, state.copySpansBroken == 0, state.nonCopyRounds == 0,
             state.copyPrefixMissCooldown == 0, copy.count == state.committedHostEnd,
             copy.seamSource(depth: max(width - 1, wideSeamReach), margin: wideSeamMargin) != nil

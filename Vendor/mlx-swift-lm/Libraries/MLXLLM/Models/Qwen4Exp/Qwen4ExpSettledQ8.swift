@@ -115,7 +115,7 @@ enum Qwen4ExpSettledQ8 {
 
     // From `5cb72574` (akki-rock05), there with a race; here it serves once every layer's residuals have the engine's bits.
     private static let absorbEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_OUT_ABSORB")
-    private static let smallAbsorbEnabled = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_OUT_ABSORB_24"] == "1"
+    private static let smallAbsorbEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_OUT_ABSORB_24")
     /// How many outputs share a list when most of the open ones are absorbed (`DARKBLOOM_QWEN4_OUT_ABSORB_SPAN=256`: twice as many lists).
     private static let absorbSpan = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_OUT_ABSORB_SPAN"] == "256" ? 256 : 512
 
@@ -135,6 +135,12 @@ enum Qwen4ExpSettledQ8 {
     // MARK: What the output gate absorbs
 
     private static let gateEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GATE_ABSORB")
+    /// Extended 0-TGP register tile search + `input` z-pass (`passes[1]`) paired list compaction + `LISTS=1/2` racing.
+    /// Kill switches: `DARKBLOOM_QWEN4_SETTLED_EXTRA_TILES=0`, `DARKBLOOM_QWEN4_SETTLED_Z_LIST=0`, `DARKBLOOM_QWEN4_SETTLED_LIST_MODE_RACE=0`.
+    private static let extraTilesEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_EXTRA_TILES")
+    private static let zListEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_Z_LIST")
+    private static let zListSpans = [256, 512]
+    private static let listModeRaceEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_LIST_MODE_RACE")
     /// Set by a decoder layer around its attention: the gate half of the query is read through a sigmoid and in no other way.
     @TaskLocal static var gateOnly = false
 
@@ -143,6 +149,8 @@ enum Qwen4ExpSettledQ8 {
     /// Rows, product with its bound, open outputs again. `again` empty: the product's launch does that too.
     struct Plan {
         let shape: Shape, w: Int
+        let tiles: String
+        let lists: [Int]
         /// For a `Sink` alone: the residual is exact, the branch is not.
         let absorbing: Bool
         /// For a caller under `gateOnly` alone: the query and the gate's sigmoid are exact, the gate is not.
@@ -170,7 +178,7 @@ enum Qwen4ExpSettledQ8 {
             return ([p[0], p[1], r[4], r[3]], second)
         }
         private func pass(_ i: Int, _ p: [MLXArray], _ x: MLXArray, _ bank: [MLXArray], _ tables: [MLXArray]) -> MLXArray? {
-            let paired = shape.paired && shape.lists[i] > 0
+            let paired = shape.paired && i < lists.count && lists[i] > 0
             let y = again[i](p + (paired ? [x, tables[1], bank[0]] : [x, bank[1], bank[2], bank[0]]))
             return y.count == 1 ? y[0] : nil
         }
@@ -219,15 +227,34 @@ enum Qwen4ExpSettledQ8 {
 
     /// `absorb`: the outputs that share a list, for a plan that serves a `Sink`. At 24 rows there are no lists. `gates`: as in `Plan`.
     /// `ends`: the product returns both ends of every open output, for a caller that forms again what it needs (`Qwen4ExpSettledDown`).
-    static func makePlan(_ shape: Shape, w: Int, counts: Bool = false, local: Int? = nil, absorb: Int? = nil, gates: Bool = false, ends: Bool = false) -> Plan {
-        let (k, n, groups) = (shape.k, shape.n, shape.groups), bound = [("JOIN", shape.join)], tiles = local ?? shape.tiles[w] ?? 2
+    static func makePlan(
+        _ shape: Shape, w: Int,
+        counts: Bool = false,
+        local: Int? = nil,
+        side: Int = 1,
+        tilesOverride: Int? = nil,
+        absorb: Int? = nil,
+        gates: Bool = false,
+        ends: Bool = false,
+        listsOverride: [Int]? = nil,
+        listModeOverride: Int? = nil
+    ) -> Plan {
+        let (k, n, groups) = (shape.k, shape.n, shape.groups), bound = [("JOIN", shape.join)]
+        let tiles = tilesOverride ?? local ?? shape.tiles[w] ?? 2
+        let useReg = local != nil
         let one = w == small, block = one ? w : 16, blocks = (w + block - 1) / block, rows = blocks * block
         let plain = "using namespace metal;\n", columns = "#define COLUMN(o) \(shape.column)\n"
-        let template = [("K", k), ("N", n), ("W", w)], how = k == 4096 && w == 104 ? 1 : 2  // `LISTS` in `againListSource`
+        let template = [("K", k), ("N", n), ("W", w)]
+        let how = listModeOverride ?? (k == 4096 && w == 104 ? 1 : 2)  // `LISTS` in `againListSource`
+        let resolvedLists = listsOverride ?? absorb.map { [$0] } ?? shape.lists
         let form = absorb != nil ? "_absorb" : (gates ? "_gates" : (ends ? "_ends" : "")), test = absorb != nil ? absorbedSource : (gates ? gateSource : "")
         let tests = "#define ABSORB \(absorb == nil ? 0 : 1)\n#define GATES \(absorb == nil && gates ? 1 : 0)\n#define ENDS \(ends ? 1 : 0)\n"
+        let gridX = (side == 1 && blocks % tiles == 0)
+            ? (32 * blocks)
+            : (32 * tiles * side * ((blocks + tiles - 1) / tiles))
+        let desc = "\(16 * tiles)x\(32 * side)" + (useReg ? " reg" : "") + (counts ? " L\(how)" : "")
         return Plan(
-            shape: shape, w: w, absorbing: absorb != nil, gates: gates,
+            shape: shape, w: w, tiles: desc, lists: resolvedLists, absorbing: absorb != nil, gates: gates,
             rows: MLXFast.metalKernel(
                 name: "qwen4_settled_rows", inputNames: ["x"], outputNames: ["xp", "gx", "lim", "sp", "wild"], source: rowsSource,
                 header: plain, ensureRowContiguous: true
@@ -242,13 +269,14 @@ enum Qwen4ExpSettledQ8 {
             ).prepare(
                 template: template + bound, grid: (128, n / 16, 1), threadGroup: (128, 1, 1),
                 outputShapes: [[1, w, n]], outputDTypes: [.bfloat16]) : MLXFast.metalKernel(
-                name: "qwen4_settled_product" + form + (local == nil ? "" : "_registers"),
+                name: "qwen4_settled_product" + form + (useReg ? "_registers" : ""),
                 inputNames: ["xp", "gx", "lim", "cs", "co", "caps"] + (absorb == nil ? [] : ["hyper", "inject"]), outputNames: ["y", "opened"] + (ends ? ["high"] : []),
-                source: productSource(local != nil), header: matrixHeader + test + tests, ensureRowContiguous: true
+                source: productSource(useReg), header: matrixHeader + test + tests, ensureRowContiguous: true
             ).prepare(
-                template: template + bound + [("TILES", tiles)], grid: (32 * blocks, n / 32, 1), threadGroup: (32 * tiles, 1, 1),
+                template: template + bound + [("TILES", tiles), ("SIDE", side), ("BLOCKS", blocks)],
+                grid: (gridX, n / 32 / side, 1), threadGroup: (32 * tiles * side, 1, 1),
                 outputShapes: [[1, w, n], [w, n / 32]] + (ends ? [[w, n]] : []), outputDTypes: [.bfloat16, .uint32] + (ends ? [.bfloat16] : [])),
-            again: (one ? [] : Array(zip(shape.passes, absorb.map { [$0] } ?? shape.lists))).map { words, span in
+            again: (one ? [] : Array(zip(shape.passes, resolvedLists))).map { words, span in
                 let part = template + [("FIRST", words.lowerBound), ("WORDS", words.count)], listed = span > 0, paired = listed && shape.paired
                 let lines = plain + columns + "#define TURNS \(turns ? 1 : 0)\n" + (listed && counts ? "#define LISTS \(how)\n" : "") + (paired ? "#define PAIRS 1\n" : "")
                 return MLXFast.metalKernel(
@@ -466,32 +494,88 @@ enum Qwen4ExpSettledQ8 {
             if faster == true { plans[w] = plan }
             // Each form of a launch by itself, on top of those that held.
             let listed = turns && shape.lists.contains { $0 > 0 && $0 <= 1024 }
+            let regAllowed = !["0", "false", "off", "no"].contains(registers)
             let groups: Int? = w == 104 && shape.n == output.n && registers != "query" ? 1 : (w == 128 && shape.n == query.n && registers != "out" ? 4 : nil)
-            var counts = false, local: Int?
-            for (name, wanted) in [("lists from prefix counts", prefixCounts && listed), ("sums in registers", !["0", "false", "off", "no"].contains(registers) && groups != nil)]
+            var counts = false, local: Int?, bestSide = 1, bestTilesOverride: Int?, bestLists: [Int]?, bestListMode: Int?
+            for (name, wanted) in [("lists from prefix counts", prefixCounts && listed), ("sums in registers", regAllowed && groups != nil)]
             where wanted && faster == true && !plan.again.isEmpty {
                 let last = name == "sums in registers", next = makePlan(shape, w: w, counts: last ? counts : true, local: last ? groups : nil)
                 let wrong = attempt { try difference(next, layers) ?? "" }
                 if wrong == "" { (plans[w], counts, local) = (next, last ? counts : true, last ? groups : local) }
                 say("W=\(w), \(name): " + (wrong == "" ? "bit-exact on \(layers.count) layers, serves" : wrong ?? "a launch failed"))
             }
+            if faster == true, var active = plans[w], !active.again.isEmpty {
+                func tryWin(_ cand: Plan, label: String) -> Bool {
+                    var wrong = attempt { try difference(cand, Array(layers.prefix(2))) ?? "" }
+                    guard wrong == "" else { say("W=\(w), \(label): " + (wrong ?? "a launch failed")); return false }
+                    guard attempt({ try race(cand, layers, against: active) }) == true else { return false }
+                    wrong = attempt { try difference(cand, layers) ?? "" }
+                    if wrong == "" { active = cand; plans[w] = cand; return true }
+                    say("W=\(w), \(label): " + (wrong ?? "a launch failed"))
+                    return false
+                }
+                if extraTilesEnabled, regAllowed {
+                    let curRows = local ?? shape.tiles[w] ?? 2
+                    var regCands: [(Int, Int)] = []
+                    if local == nil { regCands.append((curRows, 1)) }
+                    if w == 128 {
+                        regCands += [(4, 1), (8, 1), (4, 2), (2, 2)]
+                    } else if w == 104 {
+                        regCands += [(4, 1), (7, 1), (2, 2)]
+                    }
+                    var seen = Set<Int>([(local ?? -1) * 16 + bestSide])
+                    for (r, s) in regCands where shape.n / 32 % s == 0 {
+                        let key = r * 16 + s
+                        guard !seen.contains(key) else { continue }
+                        seen.insert(key)
+                        let cand = makePlan(shape, w: w, counts: counts, local: r, side: s, listsOverride: bestLists, listModeOverride: bestListMode)
+                        if tryWin(cand, label: cand.tiles) { local = r; bestSide = s; bestTilesOverride = nil }
+                    }
+                }
+                if shape.name == input.name, zListEnabled, shared, shape.lists.count == 2, shape.lists[1] == 0 {
+                    for zSpan in zListSpans {
+                        let ov = [shape.lists[0], zSpan]
+                        let cand = makePlan(shape, w: w, counts: counts, local: local, side: bestSide, tilesOverride: bestTilesOverride, listsOverride: ov, listModeOverride: bestListMode)
+                        if tryWin(cand, label: "zList=\(zSpan)") { bestLists = ov }
+                    }
+                }
+                if listModeRaceEnabled, counts {
+                    let curHow = (shape.k == 4096 && w == 104) ? 1 : 2
+                    let altHow = curHow == 1 ? 2 : 1
+                    let cand = makePlan(shape, w: w, counts: counts, local: local, side: bestSide, tilesOverride: bestTilesOverride, listsOverride: bestLists, listModeOverride: altHow)
+                    if tryWin(cand, label: "LISTS=\(altHow)") { bestListMode = altHow }
+                }
+            }
+            let served = plans[w] ?? plan
             say("W=\(w): " + (differs == "" ? "bit-exact on \(layers.count) layers" : differs ?? "a launch failed")
-                + (faster == true ? ", serves" : ", present kernel stays"))
+                + (faster == true ? ", serves in \(served.tiles)" : ", present kernel stays"))
             // The same product, and less of it formed again.
             if faster == true, shape.name == query.name, gateEnabled {
-                let next = makePlan(shape, w: w, counts: counts, local: local, gates: true), wrong = attempt { try gatesDiffer(next, plan, layers) ?? "" }
+                let next = makePlan(shape, w: w, counts: counts, local: local, side: bestSide, tilesOverride: bestTilesOverride, gates: true, listModeOverride: bestListMode)
+                let wrong = attempt { try gatesDiffer(next, served, layers) ?? "" }
                 if wrong == "" { gates[w] = next }
-                say("W=\(w), absorbing gates: " + (wrong == "" ? "query and sigmoid of the gate bit-exact on \(layers.count) layers, serves" : wrong ?? "a launch failed"))
+                say("W=\(w), absorbing gates: " + (wrong == "" ? "query and sigmoid of the gate bit-exact on \(layers.count) layers, serves in \(next.tiles)" : wrong ?? "a launch failed"))
             }
             guard faster == true, shape.name == output.name, absorbEnabled, shape.lists[0] > 0 else { continue }
-            let next = makePlan(shape, w: w, counts: counts, local: local, absorb: absorbSpan), wrong = attempt { try residualDiffers(next, plan, layers) ?? "" }
-            if wrong == "" { absorbing[w] = next }
+            let next = makePlan(shape, w: w, counts: counts, local: local, side: bestSide, tilesOverride: bestTilesOverride, absorb: absorbSpan, listModeOverride: bestListMode)
+            let wrong = attempt { try residualDiffers(next, served, layers) ?? "" }
+            if wrong == "" {
+                absorbing[w] = next
+                let altSpan = absorbSpan == 512 ? 256 : 512
+                let altAbs = makePlan(shape, w: w, counts: counts, local: local, side: bestSide, tilesOverride: bestTilesOverride, absorb: altSpan, listModeOverride: bestListMode)
+                if attempt({ try residualDiffers(altAbs, served, Array(layers.prefix(2))) ?? "" }) == "",
+                    attempt({ try absorbRace(altAbs, served, layers, against: next) }) == true,
+                    attempt({ try residualDiffers(altAbs, served, layers) ?? "" }) == ""
+                {
+                    absorbing[w] = altAbs
+                }
+            }
             say("W=\(w), absorbing in lists of \(absorbSpan): " + (wrong == "" ? "residuals bit-exact on \(layers.count) layers, serves" : wrong ?? "a launch failed"))
         }
         if shape.name == output.name, absorbEnabled, smallAbsorbEnabled, CBv2CopiedWide.widths.contains(small) {
             // Here the present kernel is the exact one.
             let next = makePlan(shape, w: small, absorb: shape.n), wrong = attempt { try residualDiffers(next, nil, layers) ?? "" }
-            if wrong == "" { absorbing[small] = next }
+            if wrong == "", attempt({ try absorbRace(next, nil, layers, against: nil) }) == true { absorbing[small] = next }
             say("W=\(small), absorbing: " + (wrong == "" ? "residuals bit-exact on \(layers.count) layers, serves" : wrong ?? "a launch failed"))
         }
         guard !plans.isEmpty || !absorbing.isEmpty else { return }
@@ -523,6 +607,45 @@ enum Qwen4ExpSettledQ8 {
         return Qwen4ExpAccelQ8.apart(layer.linear, layer.bank[2], x, k: shape.k, n: shape.n, checking: true)?.parts ?? []
     }
 
+    /// Head-to-head cold race for absorbing output plans (e.g. span 256 vs 512, or W=24 absorbing vs present).
+    private static func absorbRace(_ plan: Plan, _ exact: Plan?, _ layers: [Layer], against other: Plan?) throws -> Bool {
+        let shape = plan.shape, zero = MLXArray(Float(0)).asType(.bfloat16)
+        let xs = (0 ..< 2).map { i -> MLXArray in
+            let v: MLXArray = MLXRandom.normal([1, plan.w, shape.k], key: MLXRandom.key(UInt64(0x5351_0000 + plan.w * 4 + i))) * Float(0.25)
+            return contiguous(v.asType(.bfloat16))
+        }
+        let sums = xs.map(octetSums)
+        try checkedEval(xs + sums + [zero])
+        var sinks = [Sink]()
+        for (i, layer) in layers.enumerated() {
+            guard let y = branch(exact, plan, layer, xs[i % 2], sums[i % 2]) else { return false }
+            sinks.append(sink(for: y, size: MLXArray(Float(1)), one: true, 0x400 + i))
+            try checkedEval([sinks[i].hyper, sinks[i].injection])
+        }
+        return try Qwen4ExpKernelChoice.preferAlternative(
+            "settled \(shape.name) \(plan.w) absorbing" + (other == nil ? "" : ", next list"),
+            outputs: 5, trials: 12, cutoff: other == nil ? 0.97 : 0.985
+        ) { alt, t in
+            var out = [MLXArray](), last: MLXArray?
+            for j in 0 ..< 5 {
+                let idx = (5 * t + j) % layers.count, layer = layers[idx]
+                let x = last.map { xs[j % 2] + $0[0, 0, 0] * zero } ?? xs[j % 2]
+                let y: [MLXArray]
+                if alt {
+                    y = plan(x, layer.bank, layer.tables, sinks[idx]).map { [$0] } ?? []
+                } else if let other {
+                    y = other(x, layer.bank, layer.tables, sinks[idx]).map { [$0] } ?? []
+                } else {
+                    y = present(plan, layer, x, sums[j % 2])
+                }
+                guard let end = y.first else { return [] }
+                last = end
+                out.append(end)
+            }
+            return out
+        }
+    }
+
     /// What differs, on every layer and every kind of `probes`; nil: nothing.
     private static func difference(_ plan: Plan, _ layers: [Layer]) throws -> String? {
         let shape = plan.shape, kinds = probes(w: plan.w, shape), sums = kinds.map { octetSums($0.x) }
@@ -543,7 +666,7 @@ enum Qwen4ExpSettledQ8 {
 
     /// Whether `plan` is faster than what serves now. Each projection reads the output of the one before, as in a
     /// round, where it is alone between barriers. Plain normal values leave 8 % of an output's values open, real inputs somewhat more (above).
-    private static func race(_ plan: Plan, _ layers: [Layer]) throws -> Bool {
+    private static func race(_ plan: Plan, _ layers: [Layer], against other: Plan? = nil) throws -> Bool {
         let shape = plan.shape, apart = plan.inParts || layers[0].beside[plan.w] != nil
         let xs = (0 ..< 2).map { i -> MLXArray in
             let v: MLXArray = MLXRandom.normal([1, plan.w, shape.k], key: MLXRandom.key(UInt64(0x5351_0000 + plan.w * 4 + i))) * Float(0.25)
@@ -552,12 +675,13 @@ enum Qwen4ExpSettledQ8 {
         let sums = xs.map(octetSums), zero = MLXArray(Float(0)).asType(.bfloat16)
         try checkedEval(xs + sums + [zero])
         return try Qwen4ExpKernelChoice.preferAlternative(
-            "settled \(shape.name) \(plan.w)", outputs: 5 * (apart ? 2 : 1), trials: 12, cutoff: 0.97
+            "settled \(shape.name) \(plan.w)" + (other.map { " \(plan.tiles) vs \($0.tiles)" } ?? ""),
+            outputs: 5 * (apart ? 2 : 1), trials: 12, cutoff: other == nil ? 0.97 : 0.985
         ) { settled, t in
             var out = [MLXArray](), last: MLXArray?
             for j in 0 ..< 5 {
                 let layer = layers[(5 * t + j) % layers.count], x = last.map { xs[j % 2] + $0[0, 0, 0] * zero } ?? xs[j % 2]
-                let y = settled ? outputs(plan, x, layer) : present(plan, layer, x, sums[j % 2])
+                let y = settled ? outputs(plan, x, layer) : (other.map { outputs($0, x, layer) } ?? present(plan, layer, x, sums[j % 2]))
                 guard let end = y.last else { return [] }
                 last = y.count == 1 ? end : depends(input: end, dependencies: Array(y.dropLast()))
                 // [q, k, gates] and v are one array here and two in the present form: one of each part's kind, so that both arms count alike.
@@ -893,7 +1017,8 @@ enum Qwen4ExpSettledQ8 {
     /// The last factor of D covers the FP32 roundings of the bound itself and the terms of second order, together below 2^-15 of it.
     private static func productSource(_ local: Bool) -> String { """
         const uint lane = thread_index_in_simdgroup, own = simdgroup_index_in_threadgroup;
-        const uint mt = threadgroup_position_in_grid.x * uint(TILES) + own, nt = threadgroup_position_in_grid.y;
+        const uint mt = threadgroup_position_in_grid.x * uint(TILES) + own % uint(TILES), nt = threadgroup_position_in_grid.y * uint(SIDE) + own / uint(TILES);
+        if (mt >= uint(BLOCKS)) return;
         constexpr uint C = 4u, G = uint(K / 64);      // a lane holds C vectors of four outputs
         constexpr int Factors = K / 16 / JOIN;
         constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
@@ -907,7 +1032,7 @@ enum Qwen4ExpSettledQ8 {
         ushort ni[C], mi[C];
         float size[C];      // sizes of the running sums, added up: the largest of a vector's four each time
         // Finished nodes wait in threadgroup memory, or in registers (`local`).
-        \(local ? "float4 ev[C], first[C];" : "threadgroup float4 hold_[2 * C * 32 * TILES]; threadgroup float4* hold = hold_ + own * (2u * C * 32u) + lane;")
+        \(local ? "float4 ev[C], first[C];" : "threadgroup float4 hold_[2 * C * 32 * TILES * SIDE]; threadgroup float4* hold = hold_ + own * (2u * C * 32u) + lane;")
         EACH {
           const auto at = d.get_multidimensional_index(uint16_t(4 * c));
           ni[c] = ushort(at[0]);

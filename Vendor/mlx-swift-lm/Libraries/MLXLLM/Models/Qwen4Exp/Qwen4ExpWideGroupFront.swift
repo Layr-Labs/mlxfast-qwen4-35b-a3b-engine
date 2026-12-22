@@ -1314,8 +1314,53 @@ enum Qwen4ExpWideGroupFront {
                 return out
             }
             try fault.check()
-            note = "bit-exact on \(all.count) layers, \(won ? "selected" : "slower")"
-            return won ? candidate : nil
+            var bestCand = won ? candidate : prior
+            var bestLabel = won ? plan.label : "present"
+            if Qwen4ExpSettledGateUp.tileRaceEnabled {
+                var variants: [(tileW: Int, even: Bool)] = [(16, true)]
+                if Qwen4ExpSettledGateUp.nearest32 { variants.append((32, true)) }
+                for v in variants {
+                    guard let altPlan = try Qwen4ExpSettledGateUp.plan(
+                        w: rows, fronts: all.map { Array($0[0 ..< 9]) }, tables: table,
+                        present: { a in matrix.apply(matrix.prep([a[0]]), a[0], a) },
+                        tileW: v.tileW, even: v.even)
+                    else { continue }
+                    var altCand = prior
+                    altCand.matrix?.settled = altPlan
+                    var okAlt = true
+                    for a in cases where okAlt {
+                        guard let want = run(prior, a), let got = run(altCand, a), try Qwen4ExpExpertFront.matches(want, got) else { okAlt = false; break }
+                    }
+                    guard okAlt else { continue }
+                    let inc = bestCand
+                    var lastA: MLXArray?, callsA = 0
+                    let altWon = try Qwen4ExpKernelChoice.preferAlternative(
+                        "settled shared gate and up \(rows) \(altPlan.label) vs \(bestLabel)",
+                        outputs: 5, timeGraphConstruction: false, trials: 24, cutoff: 0.99
+                    ) { alt, i in
+                        var a = cases[(callsA / 6 * 3 + i) % cases.count]
+                        callsA += 1
+                        if i > 0, let lastA {
+                            a[0] = a[0] + lastA
+                            a[13] = a[13] + lastA
+                        }
+                        guard let out = run(alt ? altCand : inc, a) else { return [] }
+                        lastA = out[2][0, 0] * zero
+                        return out
+                    }
+                    try fault.check()
+                    if altWon {
+                        bestCand = altCand
+                        bestLabel = altPlan.label
+                    }
+                }
+            }
+            if bestCand.matrix?.settled != nil {
+                note = "bit-exact on \(all.count) layers, selected (\(bestLabel))"
+                return bestCand
+            }
+            note = "bit-exact on \(all.count) layers, slower"
+            return nil
         }
         if let made = made ?? nil { lock.withLock { selected[rows] = made } }
         Qwen4ExpSettledGateUp.say("W=\(rows): \(note)")
