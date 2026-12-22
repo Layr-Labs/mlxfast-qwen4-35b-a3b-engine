@@ -62,7 +62,7 @@ enum Qwen4ExpSettledDown {
         var note = "a launch failed"
         let plan: Plan? = try? withError { fault -> Plan? in
             guard let bank = try tables(banks) else { note = "a layer has another shape or range, or no room"; return nil }
-            let plan = Plan(rows: rows, bank: bank, made: Qwen4ExpSettledQ8.makePlan(shape, w: rows, ends: true))
+            let plan = Plan(rows: rows, bank: bank, made: Qwen4ExpSettledQ8.makePlan(shape, w: rows, form: .init(steps: Qwen4ExpSettledQ8.roundingSteps(both: true)), ends: true))
             let wrong = try difference(plan, banks, present)
             try fault.check()
             note = wrong ?? "the engine's values lie within their ends on \(banks.count) layers"

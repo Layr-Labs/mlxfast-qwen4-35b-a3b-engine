@@ -279,6 +279,11 @@ enum Qwen4ExpKernelChoice {
         "draft Q4 rescore fused t8 tail=false confidence=true k=16": true,
         "draft Q4 rescore fused t8 tail=true confidence=false k=16": true,
         "draft Q4 rescore fused t8 tail=true confidence=true k=16": true,
+        // One tile a group hands the rescore a finer candidate set than eight, so the two draft
+        // differently: about one narrow prompt in four then takes a round more or less. The race
+        // kept eight tiles in 12 % of loads, in 32 % of loads without a pipeline cache.
+        "draft Q4 rescore fused t1 vs t8 tail=true confidence=false k=16": true,
+        "draft Q4 rescore fused t1 vs t8 tail=true confidence=true k=16": true,
         "draft Q4 rescore fused panel_t1 vs t8 tail=false confidence=false k=16": false,
         "draft Q4 rescore fused panel_t1 vs t8 tail=false confidence=true k=16": false,
         "draft Q4 rescore fused panel_t1 vs t8 tail=true confidence=false k=16": false,
@@ -425,6 +430,8 @@ enum Qwen4ExpKernelChoice {
         // rows, 199 -> 193 at 104, against the packets with fractional codes.
         "routed down on the matrix units 104": true,
         "routed down on the matrix units 128": true,
+        // Gate, up and activation of all routed experts in one launch: every check still runs, only the race is skipped.
+        "routed front replay 104": true, "routed front replay 128": true,
         // Dense Q8 and KVI fragments: the default tile.
         "wide KVI fragments 104 p1q4": true,
         "wide KVI fragments 128 p2q2": true,
@@ -476,6 +483,8 @@ enum Qwen4ExpKernelChoice {
         "gdn rolling rows=24 chunk=8 final=true": false,
         "gdn rotated pair rows=104": true,
         "gdn rotated pair rows=128": false,
+        // The pair on eight SIMD groups doesn't serve at 128 rows, the form before it stays; at 24 and 104 rows they race.
+        "gdn rotated sg8 pair rows=128": false,
         "plane head wide 104 direct vs chunks": false,
         "plane head wide 104 scan n32_s4_four vs sg8": true,
         "plane head wide 104 scan n64_s4_four vs n32_s4_four": false,

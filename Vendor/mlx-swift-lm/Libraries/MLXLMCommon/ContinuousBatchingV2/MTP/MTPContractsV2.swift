@@ -1339,7 +1339,7 @@ package protocol CBv2MTPCopyPrefixTargetProviding: AnyObject {
     /// How many windows a lead behind an opening may be built for before the opening's bonus is known (0: no such lead).
     var cbv2MTPOpeningLeadChoices: Int { get }
     /// `cbv2BuildMTPWideLead` for one of `windows`, each with another first token: the GPU takes the one that starts with
-    /// `after`'s last token. If none does, it runs one of them and `settle` refuses.
+    /// `after`'s last token. If none does, `settle` refuses what it ran.
     func cbv2BuildMTPOpeningLead(
         requestID: CBv2RequestID,
         windows: [[Int]],

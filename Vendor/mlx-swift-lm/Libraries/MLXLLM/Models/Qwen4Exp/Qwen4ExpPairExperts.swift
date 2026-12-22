@@ -1013,6 +1013,10 @@ extension Qwen4ExpPairExperts {
                 let routed = banks.routed.gateUp
                 plan.accel?.bound = accel.table(routed.weight, routed.scales, routed.biases)
             }
+            if let replay = plan.replay {
+                let routed = banks.routed.gateUp
+                plan.replay?.bound = replay.bank(routed.weight, routed.scales, routed.biases)
+            }
             if var matrix = plan.matrix {
                 let g = banks.gate, u = banks.up
                 matrix.bound = matrix.lookup([g.weight, g.scales, g.biases, u.weight, u.scales, u.biases])
@@ -1252,6 +1256,19 @@ extension Qwen4ExpPairExperts {
                         if Qwen4ExpWideGroupTail.served(rows: rows)?.accel != nil { Qwen4ExpWideGroupFront.setTailRoute(own, rows: rows) }
                         Qwen4ExpWideGroupTail.settle(experts, rows: rows, cut: own ?? route)
                         Qwen4ExpWideGroupFront.settleShared(experts, rows: rows, tables: &settledGateUpTables)
+                        Qwen4ExpWideGroupFront.closeOnTiles(experts, rows: rows)
+                    }
+                    // Last, on top of the front as it is: the routed experts in one launch. It goes again if a whole block differs, before what follows.
+                    let replays = Qwen4ExpWideGroupFront.serveReplay(
+                        experts, rows: rows, panels: model.layers.map { $0.promptPanels.up },
+                        stock: { i, x, logits in
+                            ExpertBanks(experts[i]).flatMap {
+                                runWideFront(sel.front, route: sel.route, sums: sel.sums, sharedFour: sel.sharedFour, banks: $0, x: x, logits: logits)
+                            }
+                        })
+                    if replays {
+                        for l in model.layers { l.wideExperts.reset(windows: n) }
+                        if attempt({ try wideMatches(layers, windows: n) ? true : nil }) != true { Qwen4ExpWideGroupFront.dropReplay(rows: rows) }
                     }
                     if Qwen4ExpWideGroupFront.served(rows: rows) != nil {
                         for l in model.layers { l.wideExperts.reset(windows: n) }
