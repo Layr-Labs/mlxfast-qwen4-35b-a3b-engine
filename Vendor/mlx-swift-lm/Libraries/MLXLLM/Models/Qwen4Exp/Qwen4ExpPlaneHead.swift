@@ -3685,8 +3685,8 @@ inline uint v4_key_up(float v) { const uint u = as_type<uint>(v); return plane_k
 inline float v4_value(uint key) { return float(as_type<bfloat>(ushort((key & 0x8000u) ? key ^ 0x8000u : ~key))); }
 
 """
-/// From `15b2940f` (akki-rock05): four SIMD groups form a part at 104 and 128 rows too, the loop over the blocks unrolled. Races against the
-/// eight. `DARKBLOOM_QWEN4_HEAD_INT8_SCREEN_FOUR=0`: no.
+/// From `15b2940f` (akki-rock05): four SIMD groups form a part at 128 rows too, the loop over the blocks unrolled. Races against the eight.
+/// Not at 104 rows, where it takes 1.39 of their time. `DARKBLOOM_QWEN4_HEAD_INT8_SCREEN_FOUR=0`: no.
 private static let i8FourEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HEAD_INT8_SCREEN_FOUR")
 private static let i8ScanKernel = i8Scan(unrolled: false), i8ScanUnrolledKernel = i8Scan(unrolled: true)
 private static func i8Scan(unrolled: Bool) -> MLXFast.MLXFastKernel {
@@ -3898,7 +3898,7 @@ concatenated(probes8[(g * planes) ..< ((g + 1) * planes)], axis: 1)
 if probes8.count % planes != 0, probes8.count >= planes {
 inputs.append(concatenated(probes8[(probes8.count - planes)...], axis: 1))
 }
-let candidateSGs = rows <= 32 ? [4, 8] : (i8FourEnabled ? [8, 4] : [8])
+let candidateSGs = rows <= 32 ? [4, 8] : (i8FourEnabled && rows == 128 ? [8, 4] : [8])
 var exactScreens = [(sg: Int, screen: WideI8)]()
 if !inputs.isEmpty {
     for sg in candidateSGs {

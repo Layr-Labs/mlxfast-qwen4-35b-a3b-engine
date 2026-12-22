@@ -332,7 +332,7 @@ extension EngineLoopV2 {
                 let state = row.assistantState,
                 let predictor = mtp.drafter as? any CBv2MTPCopyPrefixPredicting,
                 let kv = kvStates[row.id], Self.positionOffset(kv) == lead.expectedPosition,
-                host.count >= 2 * k + 1, lead.expectedTokens.first == Int(host[2 * k]),
+                host.count >= 2 * k + 1, lead.settle(bonus: Int(host[2 * k])),
                 host.prefix(k).elementsEqual(host[k ..< 2 * k]),
                 !host[k ... 2 * k].contains(where: {
                     $0 < 0 || record.request.stopTokens.contains(Int($0))

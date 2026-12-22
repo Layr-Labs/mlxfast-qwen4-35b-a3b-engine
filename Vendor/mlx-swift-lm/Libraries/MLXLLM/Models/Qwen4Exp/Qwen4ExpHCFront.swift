@@ -79,18 +79,17 @@ enum Qwen4ExpHCFront {
             ? [TileGroup(tm: 1, tn: 1), TileGroup(tm: 2, tn: 1), TileGroup(tm: 4, tn: 1), TileGroup(tm: 2, tn: 2), TileGroup(tm: 4, tn: 2)]
             : [TileGroup(tm: 1, tn: 1)]
     }
-    /// The groups of form `runs`: four tiles below each other, and from `82ec2509` (Mahmoud) two of 2 x 2 and 4 x 2 tiles
+    /// The groups of form `runs`: four tiles below each other, and from `82ec2509` (Mahmoud) 2 x 2 tiles
     /// (`DARKBLOOM_QWEN4_HC_FRONT_2D=0`: the first alone).
     private static let runsGroup = TileGroup(tm: 4, tn: 1)
     static let runsGroups: [TileGroup] =
-        [runsGroup] + (Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_2D") ? [TileGroup(tm: 2, tn: 2), TileGroup(tm: 4, tn: 2)] : [])
+        [runsGroup] + (Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_2D") ? [TileGroup(tm: 2, tn: 2)] : [])
     /// Four factors a group: the norm of w, a zero (the product takes whole sixteens), |b| and |b + 128 s|.
     private static let factors = 4 * groups
     /// From `fe3935ed` (akki-rock05): form `pieces` loads two groups at a time at 104 rows (`DARKBLOOM_QWEN4_HC_FRONT_PAIR_STEPS=0`: one), and
     /// four SIMD groups close a row at 128 (`DARKBLOOM_QWEN4_HC_FRONT_CLOSE_FOUR=0`: eight).
     private static let pairSteps = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_PAIR_STEPS")
     private static let closeFour = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_CLOSE_FOUR")
-    private static let injectColumns = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_INJECT_COLUMNS")
     /// From `aae7e4d9` (spariev): the norm of form `runs` with one owner for every octet of the bound. 256 threads do two of the old norm's groups
     /// each; with 512, both lanes of a pair build the same octet. It races with every tile group of the form.
     /// `DARKBLOOM_QWEN4_HC_RUNS_PAIRED_NORM=0` leaves it out.
@@ -152,30 +151,13 @@ enum Qwen4ExpHCFront {
         let width: Int
         let group: TileGroup
         fileprivate let norm: Launch, plain: Launch  // with and without a pending branch
-        fileprivate let product: Launch, probe: Launch?, close: Launch
-        fileprivate var inject: Launch
+        fileprivate let product: Launch, probe: Launch?, inject: Launch, close: Launch
         fileprivate let tables: Tables
         fileprivate let pairedNorm: Bool
         var form: Form { tables.form }
         var label: String {
             form == .pieces ? "\(group.label) in \(form.name)"
                 : form.name + (group == runsGroup ? "" : " in \(group.label)") + (pairedNorm ? ", paired norm" : "")
-        }
-
-        /// From `15b2940f` (akki-rock05): a SIMD group for each of the injection's four columns, its loop unrolled by eight.
-        /// `DARKBLOOM_QWEN4_HC_FRONT_INJECT_COLUMNS=0`: no.
-        func injectingByColumn() -> Plan? {
-            guard injectColumns else { return nil }
-            var plan = self
-            plan.inject = MLXFast.metalKernel(
-                name: "qwen4_hc_front_inject_columns", inputNames: ["x", "inject_w", "inject_s", "inject_b"], outputNames: ["combined"],
-                source: "const uint job = thread_position_in_grid.y; hc_lane_project<T, 4, 256, 1, 1>(x, inject_w, inject_s, inject_b, combined, combined, job & 3u, job >> 2u, thread_index_in_simdgroup);",
-                header: "#include <metal_simdgroup_matrix>\n" + Qwen4ExpHCFused.frontLaneHeader.replacingOccurrences(of: "unroll_count(4)", with: "unroll_count(8)"),
-                ensureRowContiguous: true
-            ).prepare(
-                template: [("T", DType.bfloat16)], grid: (32, 4 * width, 1), threadGroup: (32, width == 128 ? 4 : 2, 1), outputShapes: [[1, width, 260]],
-                outputDTypes: [.bfloat16])
-            return plan
         }
 
         /// `a`: hyper, branch, inject, gains, eps, inv, as the mixers' norm launch takes them. `down`, `injection`: weight, scales, biases.
@@ -312,7 +294,7 @@ enum Qwen4ExpHCFront {
             outputShapes: [[1, w, n], [w, 4, 2], [w, 16], [w, 36]], outputDTypes: [.bfloat16, .float32, .bfloat16, .float32])
         return Plan(
             width: w, group: group, norm: norm(true), plain: norm(false), product: product(probe: false), probe: split ? product(probe: true) : nil,
-            close: close, inject: inject, tables: tables, pairedNorm: one)
+            inject: inject, close: close, tables: tables, pairedNorm: one)
     }
 
     // MARK: Inputs for the checks and the race, at load
