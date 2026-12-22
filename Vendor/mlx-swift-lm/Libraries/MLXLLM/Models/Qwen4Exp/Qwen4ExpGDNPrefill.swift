@@ -427,12 +427,15 @@ enum Qwen4ExpGDNPrefill {
             {
                 selectSchedule(gdn)
             }
+            if splitRows {
+                let run = splitTrial(gdn)
+                PromptDelta.checkHalves { run(schedule, $0) }
+            }
         }
     }
 
-    // Compare the connected path, including the selected recurrent kernel
-    // and both output projections. Check nonzero state as well as cold.
-    private static func selectSchedule(_ gdn: Qwen35GatedDeltaNet) {
+    /// A split window of one of three inputs, the second with a warm state: output and both states.
+    private static func splitTrial(_ gdn: Qwen35GatedDeltaNet) -> (Schedule, Int) -> [MLXArray] {
         let xs = (0 ..< 3).map { i in
             (MLXRandom.normal([1, 512, 2048], key: MLXRandom.key(UInt64(9650 + i)))
                 * (i == 1 ? 1.5 : 0.25)).asType(.bfloat16)
@@ -441,15 +444,21 @@ enum Qwen4ExpGDNPrefill {
             * 0.5).asType(.bfloat16)
         let ssm = MLXRandom.normal([1, 32, 128, 128], key: MLXRandom.key(9655)) * 0.1
         let warm = CBv2RecurrentLayerState(conv: conv, ssm: ssm)
-        func run(_ s: Schedule, _ i: Int) -> [MLXArray] {
+        return { s, i in
             guard let r = splitRecurrent(gdn, xs[i], states: [i == 1 ? warm : nil], tieStates: false, trial: s),
                 let c = r.states.first?.conv, let h = r.states.first?.ssm else { return [] }
             return [r.output, c, h]
         }
+    }
+
+    // Compare the connected path, including the selected recurrent kernel
+    // and both output projections. Check nonzero state as well as cold.
+    private static func selectSchedule(_ gdn: Qwen35GatedDeltaNet) {
+        let run = splitTrial(gdn)
         for candidate in [Schedule.separate, .combined] {
             let prior = schedule
             let won = (try? withError { fault -> Bool in
-                for i in xs.indices {
+                for i in 0 ..< 3 {
                     let ref = run(.standard, i), got = run(candidate, i)
                     guard try sameBits(got, ref) else { return false }
                     try fault.check()
@@ -1144,8 +1153,57 @@ private struct PromptDelta {
     /// it at 0.99 against the current winner instead. Unset: not built.
     private static let tg32Mode: String = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_PROMPT_TG32"]?
         .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+    /// From `15b2940f` (akki-rock05): 256 steps, two rows a lane, two SIMD groups a threadgroup instead of four, and neighbouring threadgroups on
+    /// different heads. Serves after its bit check in the split window (`checkHalves`), without a race: that one ended at 0.9999 and does not see
+    /// what the whole prompt gains. `DARKBLOOM_QWEN4_GDN_HALF_ALTERNATE=0`: no; `race`: only if it wins there.
+    private static let alternateMode =
+        (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_HALF_ALTERNATE"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     private static let lock = NSLock()
     nonisolated(unsafe) private static var prepared: (Device, [Int: Launch])?
+    nonisolated(unsafe) private static var trialHalf: Launch?  // at load, during `checkHalves`: serves 256 steps
+
+    /// Whole split windows against each other, as the prompt runs them: the first half's recurrence beside the second half's projection, the
+    /// second's beside the first half's output. `run` gives the outputs of window `i` of three, by the launch that is set here.
+    static func checkHalves(_ run: (Int) -> [MLXArray]) {
+        guard enabled, mrEnabled, !["0", "false", "off", "no"].contains(alternateMode),
+            let (device, winners) = lock.withLock({ prepared }), device == Device.defaultDevice(), winners[256] != nil
+        else { return }
+        func say(_ text: String) {
+            FileHandle.standardError.write(Data("[qwen4-gdn-prompt-xor] T=256 halves, two SIMD groups, alternating heads: \(text)\n".utf8))
+        }
+        let other = mrKernel.prepare(
+            template: [("T", DType.bfloat16), ("STEPS", 256), ("KEEP_ZERO", false), ("R", 2), ("ALTERNATE", true)],
+            grid: (32, 16, 32), threadGroup: (32, 2, 1),
+            outputShapes: [[1, 256, 32, 128], [1, 32, 128, 128]], outputDTypes: [.bfloat16, .float32])
+        func trial(_ alternate: Bool, _ i: Int) -> [MLXArray] {
+            lock.withLock { trialHalf = alternate ? other : nil }
+            defer { lock.withLock { trialHalf = nil } }
+            return run(i)
+        }
+        do {
+            let serves = try withError { fault -> Bool in
+                for i in 0 ..< 3 {
+                    let now = trial(false, i), next = trial(true, i)
+                    guard !now.isEmpty, now.count == next.count, try Qwen4ExpGDNPrefill.sameBits(next, now) else {
+                        say("window \(i) differs, off")
+                        return false
+                    }
+                    try fault.check()
+                }
+                let faster = try alternateMode != "race" || Qwen4ExpKernelChoice.preferAlternative(
+                    "GDN halves in two groups, alternating heads", outputs: 3, trials: 24, cutoff: 1.0
+                ) { alternate, i in trial(alternate, i) }
+                try fault.check()
+                return faster
+            }
+            if serves {
+                var now = winners
+                now[256] = other
+                lock.withLock { prepared = (device, now) }
+            }
+            say(serves ? "bit-exact, serves" : "stays out")
+        } catch { say("load check failed, off") }
+    }
 
     static func reset() {
         lock.withLock { prepared = nil }
@@ -1178,8 +1236,8 @@ private struct PromptDelta {
     func update(_ layer: Qwen35GatedDeltaNet) -> (MLXArray, MLXArray) {
         let t = q.dim(1)
         if Self.enabled, t == 256 || t == 512,
-            let (device, winners) = Self.lock.withLock({ Self.prepared }),
-            let launch = winners[t], device == Device.defaultDevice(), matches(t)
+            let (device, winners, trial) = Self.lock.withLock({ Self.prepared.map { ($0.0, $0.1, Self.trialHalf) } }),
+            let launch = (t == 256 ? trial : nil) ?? winners[t], device == Device.defaultDevice(), matches(t)
         {
             let out = run(layer, launch)
             if out.count == 2 { return (out[0], out[1]) }
@@ -1254,7 +1312,7 @@ private struct PromptDelta {
                         mrKernel.prepare(
                             template: [
                                 ("T", DType.bfloat16), ("STEPS", t), ("KEEP_ZERO", keepZero),
-                                ("R", 2),
+                                ("R", 2), ("ALTERNATE", false),
                             ],
                             grid: (32, 16, 32), threadGroup: (32, tgY, 1),
                             outputShapes: [[1, t, 32, 128], [1, 32, 128, 128]],
@@ -1396,11 +1454,13 @@ private struct PromptDelta {
         header: ilpHeader,
         ensureRowContiguous: true, mathMode: .safe)
 
+    /// From `133958f7` (akki-rock05): see COLUMNS in `mrSource`. `DARKBLOOM_QWEN4_GDN_PROMPT_COLUMNS=0`: no.
+    private static let columnsOn = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_PROMPT_COLUMNS")
     private static let mrKernel = MLXFast.metalKernel(
         name: "qwen4_gdn_prompt_xor_mr",
         inputNames: ["q", "k", "v", "g", "beta", "state_in"],
         outputNames: ["y", "state_out"], source: mrSource,
-        header: ilpHeader,
+        header: "#define COLUMNS \(columnsOn ? 1 : 0)\n" + ilpHeader,
         ensureRowContiguous: true, mathMode: .safe)
 
     // `ilpSource` with R value rows per lane: lane (lr, rg) of SIMD group y
@@ -1411,10 +1471,15 @@ private struct PromptDelta {
         static_assert(STEPS == 256 || STEPS == 512, "prompt geometry");
         static_assert(R == 2 || R == 4, "rows per lane");
         const uint lane = thread_index_in_simdgroup;
-        const uint hv = thread_position_in_grid.z;
-        const uint lr = lane & 7u;
+        // ALTERNATE: the threadgroups of two SIMD groups at one z take different heads; for a fixed y this is a permutation of the 32 heads.
+        const uint hv = thread_position_in_grid.z ^ (ALTERNATE ? thread_position_in_grid.y >> 1u : 0u);
+        // COLUMNS (akki-rock05, 133958f7): the four independent row groups of a SIMD group take every fourth lane. The three XOR
+        // distances scale by four, so each pair of the reduction is the same.
+        constexpr bool columns = COLUMNS && STEPS == 256 && R == 2;
+        constexpr ushort step = columns ? 4 : 1;
+        const uint lr = columns ? (lane >> 2u) : (lane & 7u);
         const uint d = lr * 16u;
-        const uint row0 = hv * 128u + (thread_position_in_grid.y * 4u + (lane >> 3)) * R;
+        const uint row0 = hv * 128u + (thread_position_in_grid.y * 4u + (columns ? (lane & 3u) : (lane >> 3u))) * R;
         const uint qk = (hv >> 1) * 128u + d;
         float4 s[R][4];
         float pending[R];
@@ -1431,8 +1496,13 @@ private struct PromptDelta {
             const float gt = g[t * 32u + hv];
             const float bt = beta[t * 32u + hv];
             float vt[R];
-            #pragma clang loop unroll(full)
-            for (int r = 0; r < R; ++r) vt[r] = float(v[t * 4096u + row0 + r]);
+            if constexpr (columns) {
+                const float2 val = float2(*(const device vec<T,2>*)(v + t * 4096u + row0));
+                vt[0] = val.x; vt[1] = val.y;
+            } else {
+                #pragma clang loop unroll(full)
+                for (int r = 0; r < R; ++r) vt[r] = float(v[t * 4096u + row0 + r]);
+            }
             const uint4 kr0 = *(const device uint4*)(k + off);
             const uint4 kr1 = *(const device uint4*)(k + off + 8);
             const uint4 qr0 = *(const device uint4*)(q + off);
@@ -1455,14 +1525,18 @@ private struct PromptDelta {
             for (ushort m = 1; m < 8; m *= 2) {
                 #pragma clang loop unroll(full)
                 for (int r = 0; r < R; ++r) {
-                    mem[r] += simd_shuffle_xor(mem[r], m);
-                    pending[r] += simd_shuffle_xor(pending[r], m);
+                    mem[r] += simd_shuffle_xor(mem[r], ushort(m * step));
+                    pending[r] += simd_shuffle_xor(pending[r], ushort(m * step));
                 }
+            }
+            if constexpr (columns) {
+                if (t != 0 && lr == 0)
+                    *(device vec<T,2>*)(y + (t-1)*4096u + row0) = vec<T,2>(T(pending[0]),T(pending[1]));
             }
             #pragma clang loop unroll(full)
             for (int r = 0; r < R; ++r) {
                 const float delta = (vt[r] - mem[r]) * bt;
-                if (t != 0 && lr == 0) y[(t - 1) * 4096u + row0 + r] = T(pending[r]);
+                if (!columns && t != 0 && lr == 0) y[(t - 1) * 4096u + row0 + r] = T(pending[r]);
                 pending[r] = qwen4_update_dot4x4_ilp(
                     s[r][0], s[r][1], s[r][2], s[r][3], kf0, kf1, kf2, kf3,
                     qf0, qf1, qf2, qf3, delta);
@@ -1471,9 +1545,9 @@ private struct PromptDelta {
         #pragma clang loop unroll(full)
         for (int r = 0; r < R; ++r) {
             float p = pending[r];
-            p += simd_shuffle_xor(p, 1);
-            p += simd_shuffle_xor(p, 2);
-            p += simd_shuffle_xor(p, 4);
+            p += simd_shuffle_xor(p, ushort(1 * step));
+            p += simd_shuffle_xor(p, ushort(2 * step));
+            p += simd_shuffle_xor(p, ushort(4 * step));
             if (lr == 0) y[(STEPS - 1) * 4096u + row0 + r] = T(p);
             const uint base = (row0 + r) * 128u + d;
             #pragma clang loop unroll(full)
