@@ -438,12 +438,16 @@ enum Qwen4ExpWideGroupFront {
     static func launches(
         rows: Int, shared: Launch, packetBand: Int = 0, coefficients: Coefficients? = nil,
         vectorPairs: Bool = false, tiledRows: Bool = false, fraction: Bool = false,
-        bandRun: (band: Int, run: Int)? = nil, vectorShape: (sg: Int, jobs: Int, band: Int)? = nil
+        bandRun: (band: Int, run: Int)? = nil, vectorShape: (sg: Int, jobs: Int, band: Int)? = nil, words: Int = 0
     ) -> Launches? {
         guard enabled, rows % 4 == 0, (16 ... 128).contains(rows),
             let routerKernel, let base = Qwen4ExpExpertFront.wideGroupedHeader()
         else { return nil }
-        let header = base + "\n" + Qwen4ExpLaneSums.header + "\n" + packetHeader
+        // `words`, from 133958f7 (akki). Bit 0: eight activations of a slot in one aligned read; at 104 rows a lane keeps both of its reads
+        // in registers. Bit 1: at 128 rows two neighbouring packets, often of the same expert, share a threadgroup.
+        guard words == 0 || (vectorPairs && !tiledRows && !fraction && (rows == 104 || rows == 128)) else { return nil }
+        let header = (words & 1 != 0 ? "#define GF_WORDS 1\n" + (rows == 104 ? "#define GF_BOTH_WORDS 1\n" : "") : "")
+            + base + "\n" + Qwen4ExpLaneSums.header + "\n" + packetHeader
         let tall = rows > 32
         // Assign adjacent gate/up row pairs to independent SIMD groups.
         // Keep the job loop for long windows: there are no empty tail packets
@@ -542,11 +546,20 @@ enum Qwen4ExpWideGroupFront {
             } else {
                 packedHeader = header.replacingOccurrences(of: scalar, with: pair)
             }
+            var packedText = projText
+            if words & 2 != 0 {
+                let place = "p * 256u + v * uint(SG) + simdgroup_index_in_threadgroup"
+                guard rows == 128, let shape = vectorShape, shape.sg == 32, shape.jobs == 128,
+                    packedText.components(separatedBy: place).count == 2 else { return nil }
+                packedText = packedText.replacingOccurrences(
+                    of: place,
+                    with: "((p & ~1u) + simdgroup_index_in_threadgroup / 16u) * 256u + v * 32u + (p & 1u) * 16u + simdgroup_index_in_threadgroup % 16u")
+            }
             let grouped = MLXFast.metalKernel(
-                name: "qwen4_wide_group_front_pair_coeff_" + (fraction ? "fraction_" : "") + (tiledRows ? "four_rows" : (vectorPairs ? "vector" : (compact ? "compact" : "tiled"))),
+                name: "qwen4_wide_group_front_pair_coeff_" + (words == 0 ? "" : "words\(words)_\(rows)_") + (fraction ? "fraction_" : "") + (tiledRows ? "four_rows" : (vectorPairs ? "vector" : (compact ? "compact" : "tiled"))),
                 inputNames: ["xs", "sums", "w_r", "s_r", "b_r", "jobs", "slots", "job_count"]
                     + (fraction ? ["raw", "outside"] : []),
-                outputNames: ["yr"], source: projText,
+                outputNames: ["yr"], source: packedText,
                 header: (fraction ? "#define GF_FRAC 1\n" : "")
                     + (tiledRows ? "#define GF_FOUR_ROWS 1\n" : "") + packedHeader,
                 ensureRowContiguous: true)
@@ -1070,6 +1083,7 @@ enum Qwen4ExpWideGroupFront {
                 }) ?? false
                 if take { l = trial }
                 report(rows, "vector E \(form) \(take ? "selected" : "kept incumbent")\(held ? " (held)" : "")")
+                if take, !rowsForm { readByWords(&l, blocks, rows: rows, shared: shared, bank: pair.bank, shape: shape) }
             }
         }
         if wins { accelerate(&l, blocks, rows: rows, banks: banks, tables: &accelTables, stock: stock) }
@@ -1077,53 +1091,32 @@ enum Qwen4ExpWideGroupFront {
         report(rows, "bit-exact \(wins ? "selected" : "slower")")
     }
 
-    /// 48 factors for the tiles' allowance against 96, in the form that is likely to serve: four layers, bit for bit against `prior`, then raced.
-    /// Their tables are dropped again; `accelerate` makes and checks those of every layer.
-    private static func shortBound(_ all: [[MLXArray]], rows: Int, prior: Launches, tall: MLXArray, kinds: [(Route, Float)]) -> Bool {
-        guard Qwen4ExpAccelFront.shortBoundEnabled, all.count >= 4 else { return false }
-        let some = [0, all.count / 3, 2 * all.count / 3, all.count - 1].map { all[$0] }
-        var note = "error"
-        let won = (try? withError { fault -> Bool in
-            func plan(_ factors: Int) throws -> Qwen4ExpAccelFront.Plan? {
-                guard let tables = try Qwen4ExpAccelFront.Tables.make(some, factors: factors) else { return nil }
-                return Qwen4ExpAccelFront.makePlan(rows: rows, tables: tables, unified64: true) ?? Qwen4ExpAccelFront.makePlan(rows: rows, tables: tables)
-            }
-            var long = prior, short = prior
-            long.accel = try plan(96)
-            short.accel = try plan(48)
-            try fault.check()
-            guard let a = long.accel, let b = short.accel, a.unified == b.unified else { note = "no table"; return false }
-            for (i, bank) in some.enumerated() {
-                for (j, (route, scale)) in kinds.enumerated() {
-                    var x = frontInputs(bank, rows: rows, route: route, seed: 0x4746_6200 + 8 * i + j, scale: scale)
-                    if j == 1 { x[0] = contiguous((x[0].asType(.float32) * tall).asType(.bfloat16)) }
-                    guard let want = run(prior, x), let got = run(short, x), try Qwen4ExpExpertFront.matches(want, got) else { note = "differs"; return false }
+    /// `words` of `launches` for the packets' launch: it serves once every layer gives the bits of the launch before it, with all slots in
+    /// packets. `DARKBLOOM_QWEN4_GF_WORDS`: the bits of `words` (default 3, at 104 rows 1); 0: none.
+    private static let wordsMode = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GF_WORDS"].flatMap { Int($0) } ?? 3
+    private static func readByWords(
+        _ l: inout Launches, _ blocks: [Qwen35SparseMoeBlock], rows: Int, shared: Launch, bank: Coefficients, shape: (sg: Int, jobs: Int, band: Int)
+    ) {
+        let words = rows == 128 ? wordsMode & 3 : (rows == 104 ? wordsMode & 1 : 0), all = blocks.compactMap { bankInputs($0) }
+        guard words != 0, all.count == blocks.count, l.accel == nil,
+            let next = launches(
+                rows: rows, shared: shared, packetBand: l.packetBand, coefficients: bank, vectorPairs: true, vectorShape: shape, words: words)?.paired
+        else { return }
+        let now = l
+        l.paired = next
+        let trial = l
+        let same = (try? withError { fault -> Bool in
+            for (i, own) in all.enumerated() {
+                for (j, route) in [Route.uneven, .mixed, .random, .same].enumerated() {
+                    let a = frontInputs(own, rows: rows, route: route, seed: 0x4746_7000 + 8 * i + j, scale: j == 3 ? 4 : 0.25)
+                    guard let old = run(now, a), let new = run(trial, a), try Qwen4ExpExpertFront.matches(old, new) else { return false }
                 }
                 try fault.check()
             }
-            if Qwen4ExpAccelFront.shortBoundForced { note = "bit-exact on 4 layers, taken without a race"; return true }
-            let cases = some.enumerated().map { frontInputs($1, rows: rows, route: .uneven, seed: 0x4746_6900 + $0, scale: 0.25) }
-            let zero = MLXArray(Float(0)).asType(.bfloat16)
-            var last: MLXArray?, calls = 0
-            let won = try Qwen4ExpKernelChoice.preferAlternative(
-                "routed front bound 48 vs 96 \(rows)", outputs: 5, timeGraphConstruction: false, trials: 16, cutoff: 0.99
-            ) { alt, i in
-                var x = cases[(calls / 6 * 3 + i) % cases.count]
-                calls += 1
-                if i > 0, let last {
-                    x[0] = x[0] + last
-                    x[13] = x[13] + last
-                }
-                guard let out = run(alt ? short : long, x) else { return [] }
-                last = out[2][0, 0] * zero
-                return out
-            }
-            try fault.check()
-            note = "bit-exact on 4 layers, \(won ? "selected" : "slower")\(a.unified ? "" : ", separate tiles")"
-            return won
+            return true
         }) ?? false
-        report(rows, "bound of 48 factors: \(note)")
-        return won
+        if !same { l = now }
+        report(rows, "packets, words \(words): " + (same ? "bit-exact on \(all.count) layers, serves" : "differs, not used"))
     }
 
     /// The matrix units for the busy experts. Every layer is compared with the front chosen so far, all outputs, bit for
@@ -1137,13 +1130,7 @@ enum Qwen4ExpWideGroupFront {
         guard all.count == blocks.count else { return report(rows, "matrix units: banks unavailable") }
         var note = "error"
         let made = try? withError { fault -> Launches? in
-            // A few large columns, as real activations have.
-            let tall: MLXArray = which(
-                MLXRandom.uniform(0.0 ..< 1.0, [1, 1, 2048], key: MLXRandom.key(0x4746_6000)) .< Float(0.004), Float(64), Float(1))
-            let kinds: [(Route, Float)] = [(.uneven, 0.25), (.uneven, 1), (.same, 4), (.mixed, 0.05)]
-            if tables == nil {
-                tables = try Qwen4ExpAccelFront.Tables.make(all, factors: shortBound(all, rows: rows, prior: prior, tall: tall, kinds: kinds) ? 48 : 96)
-            }
+            if tables == nil { tables = try Qwen4ExpAccelFront.Tables.make(all) }
             try fault.check()
             guard let tables, let plan = Qwen4ExpAccelFront.makePlan(rows: rows, tables: tables) else {
                 note = "no table"; return nil
@@ -1151,6 +1138,10 @@ enum Qwen4ExpWideGroupFront {
             var candidate = prior
             candidate.accel = plan
             guard try matches(candidate, stock, banks, rows: rows) else { note = "differs"; return nil }
+            // A few large columns, as real activations have.
+            let tall: MLXArray = which(
+                MLXRandom.uniform(0.0 ..< 1.0, [1, 1, 2048], key: MLXRandom.key(0x4746_6000)) .< Float(0.004), Float(64), Float(1))
+            let kinds: [(Route, Float)] = [(.uneven, 0.25), (.uneven, 1), (.same, 4), (.mixed, 0.05)]
             for (i, bank) in all.enumerated() {
                 for (j, (route, scale)) in kinds.enumerated() {
                     var a = frontInputs(bank, rows: rows, route: route, seed: 0x4746_6100 + 8 * i + j, scale: scale)
@@ -1269,7 +1260,7 @@ enum Qwen4ExpWideGroupFront {
                     }
                 }
             }
-            note = "\(tags.joined(separator: "+")), \(tables.factors) factors, bit-exact on \(all.count) layers, selected"
+            note = "\(tags.joined(separator: "+")), bit-exact on \(all.count) layers, selected"
             return best
         }
         if let made { l = made }
@@ -1728,24 +1719,53 @@ enum Qwen4ExpWideGroupFront {
             _Pragma("clang loop unroll(full)")
             for (uint a = 0; a < 4u; ++a) {
               const uint row = base + (a & 1u) + (a >> 1) * N;
+              #if defined(GF_WORDS)
+              pw[a] = *(const device uint2*)(w_r + uint(row) * 256u + (k >> 3) + lane * 2u);
+              #else
               pw[a] = uint2(*(const device packed_uint2*)(
                   w_r + uint(row) * 256u + (k >> 3) + lane * 2u));
+              #endif
             }
             #endif
             _Pragma("clang loop unroll(full)")
             for (uint j = 0; j < uint(C); ++j)
               sum[j] = sums[(sl[j] >> 3u) * 128u + (k >> 4) + lane];
+            #if defined(GF_BOTH_WORDS)
+            float4 xa[2][C], xb[2][C];
+            _Pragma("clang loop unroll(full)")
+            for (uint widx = 0u; widx < 2u; ++widx) {
+              _Pragma("clang loop unroll(full)")
+              for (uint j = 0; j < uint(C); ++j) {
+                const uint4 eight = *(const device uint4*)(xs + uint(sl[j] >> 3u) * K + k + lane * 16u + widx * 8u);
+                xa[widx][j] = float4(as_type<vec<T, 4>>(eight.xy));
+                xb[widx][j] = float4(as_type<vec<T, 4>>(eight.zw));
+              }
+            }
+            _Pragma("clang loop unroll(full)")
+            for (uint a = 0; a < 4u; ++a) {
+              _Pragma("clang loop unroll(full)")
+              for (uint widx = 0u; widx < 2u; ++widx) {
+                thread const float4* xv0 = xa[widx];
+                thread const float4* xv1 = xb[widx];
+            #else
             _Pragma("clang loop unroll(full)")
             for (uint widx = 0u; widx < 2u; ++widx) {
               float4 xv0[C], xv1[C];
               _Pragma("clang loop unroll(full)")
               for (uint j = 0; j < uint(C); ++j) {
                 const uint bx = uint(sl[j] >> 3u) * K + k + lane * 16u + widx * 8u;
+                #if defined(GF_WORDS)
+                const uint4 eight = *(const device uint4*)(xs + bx);
+                xv0[j] = float4(as_type<vec<T, 4>>(eight.xy));
+                xv1[j] = float4(as_type<vec<T, 4>>(eight.zw));
+                #else
                 xv0[j] = float4(as_type<vec<T, 4>>(ushort4(*(const device packed_ushort4*)(xs + bx))));
                 xv1[j] = float4(as_type<vec<T, 4>>(ushort4(*(const device packed_ushort4*)(xs + bx + 4u))));
+                #endif
               }
               _Pragma("clang loop unroll(full)")
               for (uint a = 0; a < 4u; ++a) {
+            #endif
                 const uint w = pw[a][widx];
                 float4 wd0, wd1;
                 if constexpr (FRACTION) {

@@ -19,8 +19,7 @@
 // each shared by several SIMD groups, read the codes and the rows less often: `DARKBLOOM_QWEN4_HC_UP_TILES`.
 //
 // From `b9fef709` (iwantaname21): several small tiles below each other in a threadgroup, a SIMD group each, which wait for nobody and read the
-// same codes at about the same time. They race with the larger tiles: `DARKBLOOM_QWEN4_HC_UP_TOGETHER`. From `82ec2509` (Mahmoud): such tiles
-// also beside each other: `DARKBLOOM_QWEN4_HC_UP_2D`.
+// same codes at about the same time. They race with the larger tiles: `DARKBLOOM_QWEN4_HC_UP_TOGETHER`.
 //
 // `DARKBLOOM_QWEN4_HC_UP_ACCEL=0` turns it off.
 //
@@ -38,18 +37,15 @@ enum Qwen4ExpAccelUp {
 
     static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_ACCEL") && Qwen4ExpAccelQ8.enabled && !Qwen4ExpAccelQ8.three
     static let singleEnabled = enabled && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SINGLE_DOT_UP")
-    /// 24 rows from `d7ebf452` (obra), here behind a race (`prepareWideHC`). `DARKBLOOM_QWEN4_HC_UP_24=0`: not at 24.
-    static let opening = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_24")
-    static let widths: Set<Int> = opening ? [24, 32, 104, 128] : [32, 104, 128]
+    static let widths: Set<Int> = [32, 104, 128]
     private static let k = 256, n = 8192
     private static let oneSize = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_ONE_SIZE")
 
     /// What one threadgroup forms, and the SIMD groups that share it.
     struct Tile: Hashable {
         let rows, columns, groups: Int
-        var together = 1, beside = 1  // such tiles in a threadgroup, below and beside each other, each on its own
-        var several: Bool { together * beside > 1 }
-        var name: String { "\(rows)x\(columns)s\(groups)" + (several ? " x\(together)" : "") + (beside > 1 ? "x\(beside)" : "") }
+        var together = 1  // such tiles in a threadgroup, each on its own
+        var name: String { "\(rows)x\(columns)s\(groups)" + (together > 1 ? " x\(together)" : "") }
         static let small = Tile(rows: 16, columns: 32, groups: 1)
     }
     /// `DARKBLOOM_QWEN4_HC_UP_TILES`: tiles `rows x columns x SIMD groups` of the single product, apart by commas, that race against the small
@@ -74,11 +70,6 @@ enum Qwen4ExpAccelUp {
     static func togetherTiles(_ w: Int) -> [Tile] {
         guard !["0", "false", "off", "no"].contains(togetherMode) else { return [] }
         return ([104: [7, 2], 128: [4, 2]][w] ?? []).map { Tile(rows: 16, columns: 32, groups: 1, together: $0) }
-    }
-    /// `DARKBLOOM_QWEN4_HC_UP_2D=0`: none. Four below each other at 104 rows, and three groups of two or four columns of tiles.
-    static func besideTiles(_ w: Int) -> [Tile] {
-        guard Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_2D"), !togetherForced, w == 104 || w == 128 else { return [] }
-        return ((w == 104 ? [(4, 1)] : []) + [(2, 2), (4, 2), (2, 4)]).map { Tile(rows: 16, columns: 32, groups: 1, together: $0.0, beside: $0.1) }
     }
 
     static func say(_ text: String) {
@@ -248,8 +239,8 @@ enum Qwen4ExpAccelUp {
         guard w >= tile.rows else { return nil }
         // The allowance of a tile's product rests on the checks of that very shape (`checkedSixteen` and `nearest64` for the small one, which is
         // also what several tiles a threadgroup form, each on its own).
-        let several = tile.several
-        guard tile == .small || (several && single && tile.rows == 16 && tile.columns == 32 && tile.groups == 1 && (n / tile.columns) % tile.beside == 0)
+        let several = tile.together > 1
+        guard tile == .small || (several && single && tile.rows == 16 && tile.columns == 32 && tile.groups == 1)
             || (!several && single && Qwen4ExpAccelQ8.checkSingle(tile.rows, tile.columns, tile.groups)
                 && (!Qwen4ExpAccelQ8.halfUpLoss || Qwen4ExpAccelQ8.checkNearest(tile.rows, tile.columns, 64, tile.groups)))
         else { return nil }
@@ -257,13 +248,9 @@ enum Qwen4ExpAccelUp {
         guard let own else { return nil }
         func main(probe: Int = 0, all: Int = 0) -> Launch {
             if several {
-                // With tiles beside each other every threadgroup is whole, and the SIMD groups below the last tile return at once.
-                let blocks = (w + tile.rows - 1) / tile.rows, sgs = tile.together * tile.beside
                 return togetherKernel.prepare(
-                    template: [("K", k), ("W", w), ("MT", tile.rows), ("NT", tile.columns), ("TOGETHER", tile.together), ("BESIDE", tile.beside),
-                        ("BLOCKS", blocks), ("PROBE", probe), ("ALL", all)],
-                    grid: (32 * (tile.beside == 1 ? blocks : sgs * ((blocks + tile.together - 1) / tile.together)), n / tile.columns / tile.beside, 1),
-                    threadGroup: (32 * sgs, 1, 1),
+                    template: [("K", k), ("W", w), ("MT", tile.rows), ("NT", tile.columns), ("TOGETHER", tile.together), ("PROBE", probe), ("ALL", all)],
+                    grid: (32 * ((w + tile.rows - 1) / tile.rows), n / tile.columns, 1), threadGroup: (32 * tile.together, 1, 1),
                     outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16])
             }
             return (single ? singleKernel : mainKernel).prepare(
@@ -312,11 +299,9 @@ enum Qwen4ExpAccelUp {
     private static let togetherSource = """
         const uint lane = thread_index_in_simdgroup, own_tile = simdgroup_index_in_threadgroup;
         // 104 rows are no whole number of tiles: the last one starts eight rows early and leaves the rows before `from` to its neighbour.
-        const uint below = threadgroup_position_in_grid.x * uint(TOGETHER) + own_tile % uint(TOGETHER);
-        if (below >= uint(BLOCKS)) return;
-        const uint from = below * uint(MT), m0 = min(from, uint(W - MT)), n0 = (threadgroup_position_in_grid.y * uint(BESIDE) + own_tile / uint(TOGETHER)) * uint(NT);
-        threadgroup bfloat gates_[MT * NT * TOGETHER * BESIDE];
-        threadgroup ushort open_[MT * NT * TOGETHER * BESIDE];
+        const uint from = (threadgroup_position_in_grid.x * uint(TOGETHER) + own_tile) * uint(MT), m0 = min(from, uint(W - MT)), n0 = threadgroup_position_in_grid.y * uint(NT);
+        threadgroup bfloat gates_[MT * NT * TOGETHER];
+        threadgroup ushort open_[MT * NT * TOGETHER];
         threadgroup bfloat* gates = gates_ + own_tile * uint(MT * NT);
         threadgroup ushort* open = open_ + own_tile * uint(MT * NT);
         uint count = 0u; bool every = false;
