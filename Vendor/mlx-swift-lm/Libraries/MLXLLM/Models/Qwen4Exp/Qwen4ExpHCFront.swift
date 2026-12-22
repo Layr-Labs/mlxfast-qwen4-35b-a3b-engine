@@ -79,14 +79,24 @@ enum Qwen4ExpHCFront {
             ? [TileGroup(tm: 1, tn: 1), TileGroup(tm: 2, tn: 1), TileGroup(tm: 4, tn: 1), TileGroup(tm: 2, tn: 2), TileGroup(tm: 4, tn: 2)]
             : [TileGroup(tm: 1, tn: 1)]
     }
+    /// The groups of form `runs`: four tiles below each other, and from `82ec2509` (Mahmoud) two of 2 x 2 and 4 x 2 tiles
+    /// (`DARKBLOOM_QWEN4_HC_FRONT_2D=0`: the first alone).
+    private static let runsGroup = TileGroup(tm: 4, tn: 1)
+    static let runsGroups: [TileGroup] =
+        [runsGroup] + (Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_2D") ? [TileGroup(tm: 2, tn: 2), TileGroup(tm: 4, tn: 2)] : [])
     /// Four factors a group: the norm of w, a zero (the product takes whole sixteens), |b| and |b + 128 s|.
     private static let factors = 4 * groups
     /// From `fe3935ed` (akki-rock05): form `pieces` loads two groups at a time at 104 rows (`DARKBLOOM_QWEN4_HC_FRONT_PAIR_STEPS=0`: one), and
     /// four SIMD groups close a row at 128 (`DARKBLOOM_QWEN4_HC_FRONT_CLOSE_FOUR=0`: eight).
     private static let pairSteps = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_PAIR_STEPS")
     private static let closeFour = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_CLOSE_FOUR")
-    /// Form `runs`: runs of a node's steps, tiles a threadgroup, factors a group.
-    private static let runs = 2, together = 4, sets = 3
+    private static let injectColumns = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_INJECT_COLUMNS")
+    /// From `aae7e4d9` (spariev): the norm of form `runs` with one owner for every octet of the bound. 256 threads do two of the old norm's groups
+    /// each; with 512, both lanes of a pair build the same octet. It races with every tile group of the form.
+    /// `DARKBLOOM_QWEN4_HC_RUNS_PAIRED_NORM=0` leaves it out.
+    static let pairedNorm = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_RUNS_PAIRED_NORM")
+    /// Form `runs`: runs of a node's steps, factors a group.
+    private static let runs = 2, sets = 3
 
     static func say(_ text: String) {
         FileHandle.standardError.write(Data("[qwen4-hc-front] \(k)x\(n) \(text)\n".utf8))
@@ -142,10 +152,31 @@ enum Qwen4ExpHCFront {
         let width: Int
         let group: TileGroup
         fileprivate let norm: Launch, plain: Launch  // with and without a pending branch
-        fileprivate let product: Launch, probe: Launch?, inject: Launch, close: Launch
+        fileprivate let product: Launch, probe: Launch?, close: Launch
+        fileprivate var inject: Launch
         fileprivate let tables: Tables
+        fileprivate let pairedNorm: Bool
         var form: Form { tables.form }
-        var label: String { form == .pieces ? "\(group.label) in \(form.name)" : form.name }
+        var label: String {
+            form == .pieces ? "\(group.label) in \(form.name)"
+                : form.name + (group == runsGroup ? "" : " in \(group.label)") + (pairedNorm ? ", paired norm" : "")
+        }
+
+        /// From `15b2940f` (akki-rock05): a SIMD group for each of the injection's four columns, its loop unrolled by eight.
+        /// `DARKBLOOM_QWEN4_HC_FRONT_INJECT_COLUMNS=0`: no.
+        func injectingByColumn() -> Plan? {
+            guard injectColumns else { return nil }
+            var plan = self
+            plan.inject = MLXFast.metalKernel(
+                name: "qwen4_hc_front_inject_columns", inputNames: ["x", "inject_w", "inject_s", "inject_b"], outputNames: ["combined"],
+                source: "const uint job = thread_position_in_grid.y; hc_lane_project<T, 4, 256, 1, 1>(x, inject_w, inject_s, inject_b, combined, combined, job & 3u, job >> 2u, thread_index_in_simdgroup);",
+                header: "#include <metal_simdgroup_matrix>\n" + Qwen4ExpHCFused.frontLaneHeader.replacingOccurrences(of: "unroll_count(4)", with: "unroll_count(8)"),
+                ensureRowContiguous: true
+            ).prepare(
+                template: [("T", DType.bfloat16)], grid: (32, 4 * width, 1), threadGroup: (32, width == 128 ? 4 : 2, 1), outputShapes: [[1, width, 260]],
+                outputDTypes: [.bfloat16])
+            return plan
+        }
 
         /// `a`: hyper, branch, inject, gains, eps, inv, as the mixers' norm launch takes them. `down`, `injection`: weight, scales, biases.
         /// Of `combined` [1, W, 260] the injection's four columns alone are written. `rows`: as `Qwen4ExpAccelQ8.lateRowsLaunch` gives them.
@@ -225,21 +256,22 @@ enum Qwen4ExpHCFront {
         }
     }
 
-    /// `group`: the tiles a threadgroup of form `pieces`; form `runs` has its own four below each other.
-    static func makePlan(rows w: Int, tables: Tables, group: TileGroup = TileGroup(tm: 1, tn: 1)) -> Plan? {
+    /// `group`: the tiles a threadgroup, of `candidateGroups` for form `pieces` and of `runsGroups` for form `runs`.
+    static func makePlan(rows w: Int, tables: Tables, group: TileGroup = TileGroup(tm: 1, tn: 1), pairedNorm: Bool = false) -> Plan? {
         guard enabled, widths.contains(w), group.tm >= 1, group.tn >= 1, (n / tile.columns) % group.tn == 0,
             let text = Qwen4ExpHCFused.frontNormSource else { return nil }
         let split = tables.form == .pieces, blocks = (w + tile.rows - 1) / tile.rows, suffix = split ? "" : "_runs", sgs = group.sgs
         let paired = pairSteps && w == 104, strips = closeFour && w == 128 ? 4 : 8
+        let one = pairedNorm && !split, threads = one ? 256 : 512
         let normKernel = MLXFast.metalKernel(
-            name: "qwen4_hc_front_norm" + suffix, inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv"],
-            outputNames: ["hidden", "normed", "grp", "lim", "octets"], source: text + (split ? rowsSource : runsRowsSource),
-            header: "using namespace metal;\n#define HC_WIDE_SUMS 1\n" + layout, ensureRowContiguous: true)
+            name: "qwen4_hc_front_norm" + suffix + (one ? "_pair" : ""), inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv"],
+            outputNames: ["hidden", "normed", "grp", "lim", "octets"], source: (one ? pairedNormSource : text) + (split ? rowsSource : runsRowsSource),
+            header: "using namespace metal;\n#define HC_WIDE_SUMS 1\n" + (one ? "#define HC_PAIR_RUNS 1\n" : "") + layout, ensureRowContiguous: true)
         func norm(_ residual: Bool) -> Launch {
             normKernel.prepare(
                 template: [("T", DType.bfloat16), ("WT", tables.gains), ("H", 2048), ("RESIDUAL", residual), ("K", k)]
                     + (split ? [("LIM", factors)] : [("W", w)]),
-                grid: (512, 4, w), threadGroup: (512, 1, 1),
+                grid: (threads, 4, w), threadGroup: (threads, 1, 1),
                 outputShapes: [[1, w, k], [1, w, k]] + (split ? [[w, groups, 4], [w, factors]] : [[blocks * tile.rows, groups], [blocks * tile.rows, sets * groups]])
                     + [[w, k / 8 + groups]],
                 outputDTypes: [.bfloat16, .bfloat16, .float32, .bfloat16, .float32])
@@ -250,8 +282,10 @@ enum Qwen4ExpHCFront {
                     name: "qwen4_hc_front_product_runs", inputNames: ["x", "grp", "lim", "codes", "co", "cl"], outputNames: ["sums", "sizes", "bounds"],
                     source: runsProductSource, header: matrixHeader, ensureRowContiguous: true
                 ).prepare(
-                    template: [("K", k), ("N", n), ("W", w), ("RUNS", runs), ("TOGETHER", together)],
-                    grid: (32 * blocks, n / tile.columns, 4 * runs + 1), threadGroup: (32 * together, 1, 1),
+                    template: [("K", k), ("N", n), ("W", w), ("RUNS", runs), ("TOGETHER", group.tm), ("BESIDE", group.tn), ("BLOCKS", blocks)],
+                    // With tiles beside each other every threadgroup is whole, and the SIMD groups below the last tile return at once.
+                    grid: (32 * (group.tn == 1 ? blocks : sgs * ((blocks + group.tm - 1) / group.tm)), n / tile.columns / group.tn, 4 * runs + 1),
+                    threadGroup: (32 * sgs, 1, 1),
                     outputShapes: [[w * 4 * runs, n], [w * 4 * runs, n / 4], [w, n]], outputDTypes: [.float32, .float32, .float32])
             }
             return MLXFast.metalKernel(
@@ -278,8 +312,7 @@ enum Qwen4ExpHCFront {
             outputShapes: [[1, w, n], [w, 4, 2], [w, 16], [w, 36]], outputDTypes: [.bfloat16, .float32, .bfloat16, .float32])
         return Plan(
             width: w, group: group, norm: norm(true), plain: norm(false), product: product(probe: false), probe: split ? product(probe: true) : nil,
-            inject: inject, close: close,
-            tables: tables)
+            close: close, inject: inject, tables: tables, pairedNorm: one)
     }
 
     // MARK: Inputs for the checks and the race, at load
@@ -499,13 +532,84 @@ enum Qwen4ExpHCFront {
             to[0] = UP16(sqrt(square) * grow); to[G / 4u] = UP16(abs(s) * grow); to[G / 2u] = UP16(max(abs(b), abs(fma(s, 128.0f, b))) * grow);
             """, header: "using namespace metal;\n" + layout, ensureRowContiguous: true)
 
+    /// One physical SIMD group computes two of frontNormSource's groups.
+    /// Each reduction has the same 32 inputs, lane order and final 16 partials.
+    /// The two quartets per lane are live together only through the norm.
+    private static let pairedNormSource = """
+        static_assert(H == 2048, "eight pairs of 128 channels");
+        const uint stream = threadgroup_position_in_grid.y, tok = threadgroup_position_in_grid.z;
+        const uint sg0 = 2u * simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        threadgroup float shared[32];
+        WT gamma[2][4];
+        float xs[2][4];
+        _Pragma("clang loop unroll(full)")
+        for (uint q = 0u; q < 2u; ++q) {
+          const uint lid = (sg0 + q) * 32u + lane;
+          const size_t base = (size_t(tok) * 4 + stream) * H + lid * 4;
+          const size_t branch_base = size_t(tok) * H + lid * 4;
+          for (int i = 0; i < 4; ++i) gamma[q][i] = weight[stream * H + lid * 4 + i];
+          float total = 0.0f;
+          for (int i = 0; i < 4; ++i) {
+            T h;
+            if (RESIDUAL) {
+              T b = branch[branch_base + i];
+              T g = inject[tok * 4 + stream];
+              T weighted = b * g;
+              h = hyper[base + i] + weighted;
+              hidden[base + i] = h;
+            } else {
+              h = hyper[base + i];
+            }
+            float y = static_cast<float>(h);
+            xs[q][i] = y;
+            float sq = y * y;
+            total = sq + total;
+          }
+          float partial = simd_sum(total);
+          if (lane == 0u) shared[sg0 + q] = partial;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float value = (lane < 16u) ? shared[lane] : 0.0f;
+        float sum = simd_sum(value);
+        float mean = sum * inv[0];
+        float shifted = mean + eps[0];
+        float r = metal::precise::rsqrt(shifted);
+        vec<T, 4> rounded[2];
+        _Pragma("clang loop unroll(full)")
+        for (uint q = 0u; q < 2u; ++q) {
+          const uint lid = (sg0 + q) * 32u + lane;
+          const size_t base = (size_t(tok) * 4 + stream) * H + lid * 4;
+          for (int i = 0; i < 4; ++i) {
+            float scaled = xs[q][i] * r;
+            float factor = 1.0f + static_cast<float>(gamma[q][i]);
+            float out = scaled * factor;
+            normed[base + i] = static_cast<T>(out);
+            rounded[q][i] = T(out);
+          }
+        }
+
+        """
+
     /// Behind `frontNormSource`: grp f32 [tiles, G, 16], sums of x; lim bf16 [tiles, 4, 16, LS]; octets as in `rowsSource`.
     private static let runsRowsSource = """
         {
+          #ifdef HC_PAIR_RUNS
+          // Even lanes assemble the first group's octets, odd lanes the second's.
+          // XOR distances 2, 4 and 8 below stay inside the corresponding parity.
+          const bool second = (lane & 1u) != 0u;
+          const uint2 first4 = as_type<uint2>(rounded[0]), last4 = as_type<uint2>(rounded[1]);
+          const uint2 peer = simd_shuffle_xor(second ? first4 : last4, ushort(1));
+          const uint4 raw = second ? uint4(peer, last4) : uint4(first4, peer);
+          const uint m = tok, j = stream * uint(H / 8) + (sg0 + (lane & 1u)) * 16u + (lane >> 1u);
+          const uint step = j >> 5u, g = j >> 3u, o = j & 7u;
+          const bool writer = true;
+          #else
           // Eight columns, on both lanes of a pair: x0 x1 | x2 x3 | x4 x5 | x6 x7. The even lanes count.
           const uint2 mine = as_type<uint2>(rounded), next = simd_shuffle_xor(mine, ushort(1));
           const uint4 raw = (lane & 1u) == 0u ? uint4(mine, next) : uint4(next, mine);
           const uint m = tok, j = (stream * uint(H) + lid * 4u) >> 3u, step = j >> 5u, g = j >> 3u, o = j & 7u;
+          const bool writer = (lane & 1u) == 0u;
+          #endif
           constexpr uint G = uint(K / 64), LS = 3u * G / 4u, SHORT = (16u - uint(W) % 16u) % 16u;
           // The last tile of 104 rows starts eight rows early.
           const uint tile = m / 16u, t = m % 16u + (tile == (uint(W) - 1u) / 16u ? SHORT : 0u);
@@ -551,7 +655,7 @@ enum Qwen4ExpHCFront {
           const float off = float(du.x + du.y + du.z + du.w + dv.x + dv.y + dv.z + dv.w);
           float cost = off == 0.0f ? 0.0f : off * as_type<float>(eh << 23u);
           SUM8(cost)
-          if (o == 0u && (lane & 1u) == 0u) {
+          if (o == 0u && writer) {
             constexpr float grow = 1.0f + 0x1p-10f;
             const bool whole = mass <= 16777216.0f * UNIT(fine);
             const float bias = 2.0f * abs(total) + abs(half_sum) + 0x1p-18f * half_mass + (whole ? 0.0f : 3.0f * along + walk);
@@ -562,8 +666,14 @@ enum Qwen4ExpHCFront {
             to[G / 2u] = UP16((along + walk + bias) * grow);   // against max(|b|, |b + 128 s|)
             grp[(tile * G + g) * 16u + t] = total;
           }
+          #ifdef HC_PAIR_RUNS
+          // Two votes preserve the old 128-channel domain even on outliers.
+          const bool bad0 = simd_any(!inside && !second), bad1 = simd_any(!inside && second);
+          const bool odd = second ? bad1 : bad0;
+          #else
           const bool odd = simd_any(!inside);
-          if ((lane & 1u) == 0u) {
+          #endif
+          if (writer) {
             octets[m * (uint(K / 8) + G) + j] = s;
             if (o == 0u) octets[m * (uint(K / 8) + G) + uint(K / 8) + g] = odd ? 0.0f : 1.0f;   // read as the smallest size is
           }
@@ -575,7 +685,10 @@ enum Qwen4ExpHCFront {
     private static let runsProductSource = """
         constexpr uint C = 4u, G = uint(K / 64), LS = 3u * G / 4u, TASKS = 4u * uint(RUNS), STEPS = G / TASKS;   // a lane holds C vectors of four outputs
         // A SIMD group forms a tile, a threadgroup neighbouring ones. The last tile of 104 rows starts early and leaves the rows before `first` to its neighbour.
-        const uint tile = threadgroup_position_in_grid.x * uint(TOGETHER) + simdgroup_index_in_threadgroup, nt = threadgroup_position_in_grid.y, task = threadgroup_position_in_grid.z;
+        const uint sid = simdgroup_index_in_threadgroup;
+        const uint tile = threadgroup_position_in_grid.x * uint(TOGETHER) + sid % uint(TOGETHER), task = threadgroup_position_in_grid.z;
+        const uint nt = threadgroup_position_in_grid.y * uint(BESIDE) + sid / uint(TOGETHER);
+        if (tile >= uint(BLOCKS)) return;
         const uint first = tile * 16u, m0 = min(first, uint(W) - 16u);
         #define FOUR(from) float4(from[uint16_t(4 * c)], from[uint16_t(4 * c + 1)], from[uint16_t(4 * c + 2)], from[uint16_t(4 * c + 3)])
         #define EACH _Pragma("clang loop unroll(full)") for (uint c = 0; c < C; ++c)
