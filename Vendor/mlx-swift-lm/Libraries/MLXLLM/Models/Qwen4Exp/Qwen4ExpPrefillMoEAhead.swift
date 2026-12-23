@@ -2516,8 +2516,8 @@ qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES>(
 	}
 
 	/// The down projection's rows held two steps ahead, on top of the pairs in 20 bits: 3.4 of 203 us a launch on 40 cores, 39 launches a prompt.
-	/// Off: no faster in a whole prompt, as measured. `DARKBLOOM_QWEN4_PFMOE_DOWN_HELD=1`: on.
-	private static let pairsHeld = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PFMOE_DOWN_HELD"] == "1"
+	/// `DARKBLOOM_QWEN4_PFMOE_DOWN_HELD=0`: disable.
+	private static let pairsHeld = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PFMOE_DOWN_HELD"] != "0"
 
 	/// Against the serving launch, including 32 columns ahead when active.
 	private static func servePairsHeld(_ layers: [Qwen4ExpDecoderLayer], _ probes: [RaceProbe]) {

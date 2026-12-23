@@ -619,6 +619,8 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
 		Qwen4ExpMTPFuseInputs.preCheck(assistant.mtp, embedTokens: assistant.target.model.embedTokens)
 		Qwen4ExpMTPFullSeqSDPA.preCheck(assistant.mtp.layers.first?.selfAttn)
 		Qwen4ExpPrimeQueryFree.preCheck(assistant.mtp.layers.first?.selfAttn)
+		let draftMixers: [Qwen4ExpGatedResidual] = assistant.mtp.layers.flatMap { [$0.attnHyperConnection, $0.mlpHyperConnection] }
+		Qwen4ExpDrafterProducts.preCheck(draftMixers + [assistant.mtp.hyperConnectionMixer], assistant.mtp.layers.first?.selfAttn?.oProj)
 		Qwen4ExpExpertFront.prepareAssistant(assistant.mtp.layers)
 		assistant.prepareDraftHeadRows()
 		if Self.isMoETarget(modelType: target.configuration.modelType),
@@ -5295,7 +5297,8 @@ private enum Qwen4ExpMTPFullSeqSDPA {
 	let r = launch(qs[0], proj[1].reshaped(1, L, 2, 256), proj[2].reshaped(1, L, 2, 256), qs[1],
 				   d.keys, d.values, fr: d.frontier, qL: L, cap: d.capacity, sel: selectOutputRow, prev: d.prev, a: a)
 	row.commitDirectWrite(count: L, fence: r.fence)
-	return (.init(mixer: (xh, xm, xi), projection: nil), Qwen4ExpAffineQMM.apply(a.oProj, r.out, tile: a.tileOutProjection ? true : nil))
+	let projected: MLXArray = Qwen4ExpDrafterProducts.output(a.oProj, r.out) ?? Qwen4ExpAffineQMM.apply(a.oProj, r.out, tile: a.tileOutProjection ? true : nil)
+	return (.init(mixer: (xh, xm, xi), projection: nil), projected)
   }
 
   @discardableResult

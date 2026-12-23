@@ -27,7 +27,6 @@ enum Qwen4ExpSettledDown {
 	struct Plan {
 		let rows: Int
 		fileprivate let bank: Bank, made: Qwen4ExpSettledQ8.Plan
-		fileprivate var packedRows: Qwen4ExpSettledQ8.Launch?
 
 		/// The codes less 128 in blocks, scales and biases by block, the column factors.
 		func table(_ w: MLXArray, _ s: MLXArray, _ b: MLXArray) -> [MLXArray]? {
@@ -36,12 +35,17 @@ enum Qwen4ExpSettledDown {
 		/// `x`: rows * 512 plain values. The blocks, the group sums and the row factors.
 		func pack(_ x: MLXArray) -> [MLXArray]? {
 			guard bank.stream == .default, x.dtype == .bfloat16, x.size == rows * 512 else { return nil }
-			if let packedRows {
-				let r = packedRows([x])
-				return r.count == 3 ? r : nil
-			}
 			let r = made.rows([x])
 			return r.count == 5 ? Array(r[0 ..< 3]) : nil
+		}
+		/// All that the rows launch makes.
+		func packAll(_ x: MLXArray) -> [MLXArray]? {
+			let r = x.dtype == .bfloat16 && x.size == rows * 512 ? made.rows([x]) : []
+			return r.count == 5 ? r : nil
+		}
+		/// `Qwen4ExpSettledQ8.closingRows` for these rows.
+		func closing(_ opening: String, header: String, inputs: [String], scales: Int) -> MLXFast.MLXFastKernel.Launch? {
+			Qwen4ExpSettledQ8.closingRows(shape, w: rows, steps: Qwen4ExpSettledQ8.roundingSteps(both: true), opening: opening, header: header, inputs: inputs, scales: scales)
 		}
 		/// The lower end [1, rows, 2048], a bit for each open output [rows, 64], the upper end [rows, 2048], which is written only near an open
 		/// output. Where the bit is not set the lower end is the engine's value. Ends may be infinite or NaN; their bit is set.
@@ -125,49 +129,30 @@ enum Qwen4ExpSettledDown {
 			note = wrong ?? "the engine's values lie within their ends on \(banks.count) layers"
 			return wrong == nil ? plan : nil
 		}
-		guard let plan else { say(note); return nil }
-		let fixed = fixedReads(plan, banks), served = fixed ?? plan
-		if fixed != nil { note += ", fixed reads bit-exact" }
-		say(note)
-		guard rows == 128, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_DOWN_ROWS_128") else { return served }
-		let less = packed(served, banks)
-		say("three row arrays " + (less == nil ? "not used" : "bit-exact on \(banks.count) layers, serves"))
-		return less ?? served
-	}
-
-	/// Only the blocks, group sums and row factors feed this product. Check those arrays
-	/// bit for bit, excluding the unused factors after the last real row.
-	private static func packed(_ plan: Plan, _ banks: [Source]) -> Plan? {
-		let rows = plan.rows, count = rows * shape.factors
-		return try? withError { fault -> Plan? in
-			guard let launch = Qwen4ExpSettledQ8.packedRows(shape, w: rows, steps: Qwen4ExpSettledQ8.roundingSteps(both: true)) else { return nil }
-			var next = plan
-			next.packedRows = launch
-			let inputs = probes(rows: rows)
-			try checkedEval(inputs)
-			for b in banks {
-				guard plan.table(b.0, b.1, b.2) != nil else { return nil }
-				for x in inputs {
-					guard let a = plan.pack(x), let b = next.pack(x),
-						try Qwen4ExpWideWindows.bitEqual([a[0], a[1], a[2][0 ..< count]], [b[0], b[1], b[2][0 ..< count]]) else { return nil }
-					try fault.check()
-				}
-			}
-			return next
+		// Two tiles a threadgroup first; at 104 rows one where two do not hold.
+		let two = plan.flatMap { fixedReads($0, banks, local: 2) }
+		if let plan, let fixed = two ?? (rows == 104 ? fixedReads(plan, banks, local: 1) : nil) {
+			say(note + ", fixed reads bit-exact, \(two == nil ? "one tile" : "two tiles") a threadgroup")
+			return fixed
 		}
+		say(note)
+		return plan
 	}
 
+	/// From `261d9e02` (iwantaname21).
 	/// Read rows and weights at fixed offsets, keeping the sums in registers. A threadgroup takes two tiles, as with the ordinary reads.
 	/// `DARKBLOOM_QWEN4_SETTLED_TEXT_DOWN`, the widths that take them: `104,128` by default; `0` keeps the ordinary reads, and a width not named here is not compared at load either.
-	private static let textDown = Set((Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SETTLED_TEXT_DOWN"] ?? "104,128").split(separator: ",")
-		.compactMap { Int($0.trimmingCharacters(in: .whitespaces)) })
+	private static let textDown: Set<Int> = {
+		let given = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SETTLED_TEXT_DOWN"]?.trimmingCharacters(in: .whitespaces) ?? "104,128"
+		return ["1", "true", "on", "yes"].contains(given) ? [104, 128] : Set(given.split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) })
+	}()
 
 	/// Same lower ends, marks and upper ends as the checked product. A closed output has no upper end to compare.
-	private static func fixedReads(_ plan: Plan, _ banks: [Source]) -> Plan? {
+	private static func fixedReads(_ plan: Plan, _ banks: [Source], local: Int) -> Plan? {
 		let rows = plan.rows
 		guard textDown.contains(rows), Qwen4ExpSettledQ8.supportsRegisterReads(shape) else { return nil }
 		return try? withError { fault -> Plan? in
-			let form = Qwen4ExpSettledQ8.Form(local: 2, steps: Qwen4ExpSettledQ8.roundingSteps(both: true), near: true)
+			let form = Qwen4ExpSettledQ8.Form(local: local, steps: Qwen4ExpSettledQ8.roundingSteps(both: true), near: true)
 			let made = Qwen4ExpSettledQ8.makePlan(shape, w: rows, form: form, ends: true)
 			let direct = Plan(rows: rows, bank: plan.bank, made: made)
 			let bits = MLXArray((0 ..< 32).map { UInt32(1) << UInt32($0) })

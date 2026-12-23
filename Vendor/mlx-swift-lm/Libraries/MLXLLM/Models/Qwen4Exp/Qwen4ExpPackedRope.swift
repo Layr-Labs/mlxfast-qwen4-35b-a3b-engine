@@ -9,6 +9,7 @@
 //
 // The query as an array of its own stays in the graph, unevaluated, for a plan that does not read the words.
 // `DARKBLOOM_QWEN4_QSA_QK_PACKED=0`: two launches. Load log: `[qwen4-qsa-qk-packed]`.
+// By iwantaname21, as their submission 9fea0fb0 carries it.
 import Foundation
 import MLX
 import MLXLMCommon

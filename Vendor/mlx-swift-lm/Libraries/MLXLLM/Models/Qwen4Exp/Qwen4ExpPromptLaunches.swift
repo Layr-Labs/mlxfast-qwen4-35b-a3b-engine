@@ -132,7 +132,8 @@ enum Qwen4ExpPrefillShared {
     /// Resident BF16 shared-expert prefill weights (fused gate/up+SwiGLU+sgate
     /// and direct BF16 down). Kill: `DARKBLOOM_QWEN4_SHARED_PREFILL_RESIDENT=0`.
     static let residentEnabled = on("DARKBLOOM_QWEN4_SHARED_PREFILL_RESIDENT")
-    /// The gate's launch beside the route sort (`Qwen4ExpSparseMoePrefill`). `DARKBLOOM_QWEN4_SHARED_GATE_BESIDE_SORT=0`: beside the routed gate/up.
+    /// The gate's launch beside the route sort (`Qwen4ExpSparseMoePrefill`), from `70c6dd6c` (benbuschmann) by way of `9fea0fb0` (iwantaname21).
+    /// `DARKBLOOM_QWEN4_SHARED_GATE_BESIDE_SORT=0`: beside the routed gate/up.
     static let gateBesideSort = on("DARKBLOOM_QWEN4_SHARED_GATE_BESIDE_SORT")
     private static let check = Qwen4ExpPromptLaunchCheck()
 

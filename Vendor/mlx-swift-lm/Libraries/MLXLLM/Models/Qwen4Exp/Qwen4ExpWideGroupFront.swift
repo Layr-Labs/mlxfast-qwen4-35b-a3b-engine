@@ -158,6 +158,8 @@ enum Qwen4ExpWideGroupFront {
 		var tailRoute: Launch?
 		/// All routed experts in one launch, in place of tiles, packets and repair.
 		var replay: Qwen4ExpReplayFront.Plan?
+		/// The shared expert's open outputs closed by the tail's rows launch; for a caller that hands `open` on to it.
+		var closing: Qwen4ExpSettledGateUp.Closing?
 	}
 
 	// A lane consumes two Q4 words in each of two gate rows and their
@@ -596,19 +598,26 @@ const float sc = coeff.x, bi = coeff.y;
 	static func run(_ l: Launches, _ a: [MLXArray]) -> [MLXArray]? {
 		runWithPackets(l, a)?.outputs
 	}
+	/// Every output formed, whatever `l.closing` could leave open.
+	static func runWithPackets(_ l: Launches, _ a: [MLXArray]) -> (outputs: [MLXArray], packets: [MLXArray], routed: Qwen4ExpAccelFront.Routed?)? {
+		var whole = l, open: Qwen4ExpSettledGateUp.Open?
+		whole.closing = nil
+		return runWithPackets(whole, a, open: &open)
+	}
 
 	/// `run` plus its expert packets, which the grouped tail of the same width
 	/// accepts: both cut them from the same ids with the same source. `routed`:
 	/// the cut into tiles for the tail, when the front made one.
 	static func runWithPackets(
-		_ l: Launches, _ a: [MLXArray]
+		_ l: Launches, _ a: [MLXArray], open: inout Qwen4ExpSettledGateUp.Open?
 	) -> (outputs: [MLXArray], packets: [MLXArray], routed: Qwen4ExpAccelFront.Routed?)? {
 		guard a.count == 14 else { return nil }
 		let x = a[0], w_r = a[10], s_r = a[11], b_r = a[12], logits = a[13]
 		guard x.shape == [1, l.rows, 2048], x.dtype == .bfloat16,
 			logits.size == l.rows * 256, logits.dtype == .bfloat16
 		else { return nil }
-		if let replay = l.replay, let bank = replay.bank(w_r, s_r, b_r), let out = runReplay(l, replay, bank, a) { return out }
+		if let replay = l.replay, let bank = replay.bank(w_r, s_r, b_r), let out = runReplay(l, replay, bank, a, open: &open) { return out }
+		open = nil
 		/// `x`, read only once `ready` is there. `depends` runs on the stream of the operation that made its input. The input of a
 		/// compiled trace was made by none, so it would go to the C++ thread's own default stream, and every layer would wait for
 		/// one stream after the other (0.45 ms). A reshape puts it on this stream.
@@ -791,7 +800,7 @@ const float sc = coeff.x, bi = coeff.y;
 	/// experts. Of the present front only what others read stays: the router's ids and scores, the shared expert's two outputs, and the tail's cut with its
 	/// packets. nil: something is missing, and the present front runs.
 	private static func runReplay(
-		_ l: Launches, _ replay: Qwen4ExpReplayFront.Plan, _ bank: Qwen4ExpReplayFront.Bank, _ a: [MLXArray]
+		_ l: Launches, _ replay: Qwen4ExpReplayFront.Plan, _ bank: Qwen4ExpReplayFront.Bank, _ a: [MLXArray], open: inout Qwen4ExpSettledGateUp.Open?
 	) -> (outputs: [MLXArray], packets: [MLXArray], routed: Qwen4ExpAccelFront.Routed?)? {
 		guard let matrix = l.matrix, l.accel != nil, !sharedLate else { return nil }
 		let x = a[0]
@@ -800,6 +809,7 @@ const float sc = coeff.x, bi = coeff.y;
 		}
 		// `Qwen4ExpLaunchOrder.router`: what needs `x` alone, `prep` and the shared expert's rows. 0: beside the route; 1: beside the router's choice, behind it;
 		// 2: beside the router's product, behind it; 3: beside the product, no order given.
+		// 4 and 5: as 2, and the shared expert's gate and up beside the router's choice (4) or beside the route (5), not behind the routed experts.
 		let order = Qwen4ExpLaunchOrder.router
 		let logits = a[13], shape = logits.shape
 		func behindLogits(_ ready: [MLXArray]) -> MLXArray { depends(input: logits.reshaped([-1]).reshaped(shape), dependencies: ready) }
@@ -816,7 +826,7 @@ const float sc = coeff.x, bi = coeff.y;
 			rs = l.router([logits])
 			guard rs.count == 2, makeEarly(rs[0]), let early else { return nil }
 			rs[0] = depends(input: rs[0], dependencies: [early.scaled[0], early.packed[0]])
-		case 2:
+		case 2, 4, 5:
 			guard makeEarly(logits), let early else { return nil }
 			rs = l.router([behindLogits([early.scaled[0], early.packed[0]])])
 		case 3:
@@ -827,13 +837,42 @@ const float sc = coeff.x, bi = coeff.y;
 		}
 		guard rs.count == 2 else { return nil }
 		let late = replaySharedLast && matrix.settled != nil, cutLate = replayCutLate && late && early != nil
-		let cutFirst: Qwen4ExpAccelFront.Routed? = cutLate ? nil : Qwen4ExpAccelFront.routed(l.tailRoute ?? replay.tail, rs[0])
-		guard cutLate || cutFirst != nil else { return nil }
-		let route = replay.route([rs[0]]), scaled = early?.scaled ?? replay.prep([x])
+		var cutFirst: Qwen4ExpAccelFront.Routed?
+		if replay.joint == nil && !cutLate {
+			guard let cut = Qwen4ExpAccelFront.routed(l.tailRoute ?? replay.tail, rs[0]) else { return nil }
+			cutFirst = cut
+		}
+		// The choice keeps a SIMD group a row busy and the route eight in all, so most cores have room for this product. Its rows are packed beside the
+		// router's product: it reads nothing that these two write, and needs no barrier of its own.
+		var aside: [MLXArray]?
+		func besideThem(_ made: MLXArray) -> MLXArray? {
+			guard let settled = matrix.settled, let early,
+				let output = settled.apply(ready: depends(inputs: early.packed, dependencies: [made]), a, bound: matrix.settledBound), output.count == 2 else { return nil }
+			aside = output
+			return depends(input: made, dependencies: [output[0]])
+		}
+		if order == 4, cutLate {
+			guard let ids = besideThem(rs[0]) else { return nil }
+			rs[0] = ids
+		}
+		var route: [MLXArray]
+		if let joint = replay.joint {
+			let both = joint([rs[0]])
+			guard both.count == 13 else { return nil }
+			route = Array(both.prefix(3))
+			cutFirst = Qwen4ExpAccelFront.Routed(
+				all: Array(both[3 ..< 6]), left: Array(both[6 ..< 9]), tiles32: both[9],
+				tiles16: both[10], count: both[11], place: both[12])
+		} else { route = replay.route([rs[0]]) }
+		if order == 5, cutLate, route.count == 3 {
+			guard let places = besideThem(route[0]) else { return nil }
+			route[0] = places
+		}
+		let scaled = early?.scaled ?? replay.prep([x])
 		guard route.count == 3, scaled.count == 3 else { return nil }
 		// One barrier each: route, the tail's cut, prep and the packing of the shared expert's activations side by side; then its product and `tiles`.
 		// MLX places a launch by its longest way to the output, so without the dependency `prep` would come beside the product, and `tiles` behind both.
-		let ids: MLXArray = cutFirst.map { depends(input: route[0], dependencies: [$0.place]) } ?? route[0]
+		let ids: MLXArray = replay.joint == nil ? (cutFirst.map { depends(input: route[0], dependencies: [$0.place]) } ?? route[0]) : route[0]
 		let cut = (ids, route[1], route[2])  // `early`: it stands behind both already
 		var frags = cut.0, ready = [MLXArray](), shared = [MLXArray]()
 		let first = !late && sharedPlace(rows: l.rows) == .first
@@ -856,14 +895,23 @@ const float sc = coeff.x, bi = coeff.y;
 			guard ready.count == 2 else { return nil }
 			frags = depends(input: frags, dependencies: [ready[0]])
 		}
-		guard var yr = replay.rowsOut(scaled, bank, frags, cut.1, cut.2) else { return nil }
+		guard var yr = replay.rowsOut(scaled, x: x, bank, frags, cut.1, cut.2) else { return nil }
 		// `cutLate`: the cut stands behind `tiles` in the order and shares its barrier; the shared expert's product comes behind the cut.
 		guard let tail = cutFirst ?? Qwen4ExpAccelFront.routed(l.tailRoute ?? replay.tail, depends(input: rs[0], dependencies: [yr])) else { return nil }
-		if late, let settled = matrix.settled {
-			let behind: [MLXArray] = cutLate ? [tail.place] : [yr]
-			guard let output = settled.apply(ready: depends(inputs: ready, dependencies: behind), a, bound: matrix.settledBound), output.count == 2 else { return nil }
-			shared = output
-			yr = depends(input: yr, dependencies: [output[0]])
+		if let aside {
+			shared = aside
+			yr = depends(input: yr, dependencies: [tail.place])
+		} else if late, let settled = matrix.settled {
+			let behind: [MLXArray] = cutLate && replay.joint == nil ? [tail.place] : [yr]
+			let before = depends(inputs: ready, dependencies: behind)
+			if let closing = l.closing, let table = matrix.settledBound ?? settled.table(a[1], a[2], a[3]), let y = closing.open(ready: before, a, table: table) {
+				open = y.open
+				shared = [y.open.values, y.logits]
+			} else {
+				guard let output = settled.apply(ready: before, a, bound: matrix.settledBound), output.count == 2 else { return nil }
+				shared = output
+			}
+			yr = depends(input: yr, dependencies: [shared[0]])
 		} else if !first {
 			guard let output = matrix.apply(depends(inputs: ready, dependencies: [yr]), x, a) else { return nil }
 			shared = output
@@ -1564,11 +1612,28 @@ const float sc = coeff.x, bi = coeff.y;
 		}
 	}
 
+	/// `Qwen4ExpSettledGateUp.Closing` on top of front and tail as they serve now. Checked on every layer; true if it is set. The caller then compares blocks.
+	static func closeByRows(_ blocks: [Qwen35SparseMoeBlock], rows: Int) -> Bool {
+		guard Qwen4ExpSettledGateUp.closeRows, let l = served(rows: rows), l.replay != nil, replaySharedLast, let plan = l.matrix?.settled,
+			let tail = Qwen4ExpWideGroupTail.served(rows: rows), tail.closes, let down = tail.matrix?.settled?.product else { return false }
+		let all = blocks.compactMap { bankInputs($0) }
+		let made = all.count == blocks.count ? try? withError { fault -> Qwen4ExpSettledGateUp.Closing? in
+			let made = try Qwen4ExpSettledGateUp.closing(plan, fronts: all.map { Array($0[0 ..< 9]) }, down: down)
+			try fault.check()
+			return made
+		} : nil
+		guard let closing = made ?? nil else { Qwen4ExpSettledGateUp.say("W=\(rows): closed by rows: not used"); return false }
+		lock.withLock { selected[rows]?.closing = closing }
+		return true
+	}
+	static func setClosing(_ closing: Qwen4ExpSettledGateUp.Closing?, rows: Int) { lock.withLock { selected[rows]?.closing = closing } }
+
 	/// Back to the present pair. True if that changed anything.
 	static func dropSettledShared(rows: Int) -> Bool {
 		lock.withLock {
 			guard selected[rows]?.matrix?.settled != nil else { return false }
 			selected[rows]?.matrix?.settled = nil
+			selected[rows]?.closing = nil
 			Qwen4ExpSettledGateUp.say("W=\(rows): dropped, a whole block differs")
 			return true
 		}
@@ -1613,10 +1678,12 @@ const float sc = coeff.x, bi = coeff.y;
 			}
 			var candidate = prior
 			candidate.replay = plan
+			candidate.closing = nil
 			candidate.replay?.without = Set(Qwen4ExpReplayFront.skips.filter(blocks.indices.contains).map { ObjectIdentifier(blocks[$0]) })
 			/// The replay's own launches. nil when they do not run: no present front in their place, as in a round.
 			func replayed(_ a: [MLXArray], bank: Qwen4ExpReplayFront.Bank? = nil) -> [MLXArray]? {
-				(bank ?? filled.bank(a[10], a[11], a[12])).flatMap { runReplay(candidate, filled, $0, a)?.outputs }
+				var open: Qwen4ExpSettledGateUp.Open?  // stays nil: `closing` is chosen after the replay
+				return (bank ?? filled.bank(a[10], a[11], a[12])).flatMap { runReplay(candidate, filled, $0, a, open: &open)?.outputs }
 			}
 			let built = Qwen4ExpReplayFront.Built(), beside = Array(all[0][0 ..< 9]) + built.bank
 			var plainly = packets
@@ -1681,13 +1748,449 @@ const float sc = coeff.x, bi = coeff.y;
 			try fault.check()
 			let table = small ? "20-bit pairs (\(all.count * 256 * Qwen4ExpReplayFront.Small.bytesPerExpert >> 20) MB, \(kept) experts keep the full ones)\(banks.held ? " from the prompt's panels" : ""), " : ""
 			let marks = small && banks.streamed && Qwen4ExpReplayFront.localMarks ? (Qwen4ExpReplayFront.holdPairs ? "local marks, pairs in registers, " : "local marks, ") : ""
-			note = "\(table)\(marks)\(checked), \(won ? "selected" : "slower")"
+			let order = small && Qwen4ExpReplayFront.scalesFirst ? "scales first, " : ""
+			note = "\(table)\(marks)\(order)\(checked), \(won ? "selected" : "slower")"
 			return won ? candidate : nil
 		}
 		if let made { lock.withLock { selected[rows] = made } }
 		report(rows, "replay front: \(note)")
 		if made == nil, small { return serveReplay(blocks, rows: rows, panels: panels, small: false, stock: stock) }
 		return made != nil
+	}
+
+	// MARK: The replay's codes in the order of the matrix units (`Qwen4ExpReplayFront.UnitForm`)
+
+	/// Behind both widths' choices: the copy of the codes that the replay front reads gets the order of the matrix units, for 104 and 128 rows or for neither.
+	/// Checked: first the machine's part at both widths (`machineFault`: places of the registers, exact sums, every code at every place), which costs a refusal
+	/// next to nothing; then every layer's new copy against its bank, and with it whole fronts at both widths against the front as it serves now and the
+	/// packets alone, where two planted faults have to be noticed. Then the race (`unitsWin`). Up to there the present copy serves untouched and at most four
+	/// layers have both. Then the copies are exchanged a layer at a
+	/// time. `reset` drops the traces, which hold copies; `whole` compares whole blocks at a width. True if the new order serves.
+	static func serveUnitCodes(_ blocks: [Qwen35SparseMoeBlock], reset: () -> Void, whole: (_ rows: Int) -> Bool) -> Bool {
+		typealias Replay = Qwen4ExpReplayFront
+		guard Replay.unitCodesEnabled else { return false }
+		let start = Date(), all: [[MLXArray]] = blocks.compactMap { bankInputs($0) }
+		func say(_ text: String) { FileHandle.standardError.write(Data("[qwen4-wide-grouped-front] codes in the units' order: \(text)\n".utf8)) }
+		let offered: Bool = Replay.widths.allSatisfy { w in served(rows: w)?.replay.map { $0.small && $0.banks.streamed && !$0.units } == true }
+		guard offered, all.count == blocks.count, all.count >= 8 else { say("off, no copy of the codes serves at both widths"); return false }
+		if let two = notOneCopy(all) { say("off, \(two)"); return false }
+		let cap: Int = min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory))
+		guard Memory.activeMemory + (6 << 28) + min(25 << 30, cap / 3) < cap else { say("off, no room for the race"); return false }
+		var note = "a launch failed"
+		let better: Bool? = try? withError { fault -> Bool in
+			if let wrong = try unitsDiffer(all) { note = wrong; return false }
+			try fault.check()
+			note = String(format: "bit-exact on %d layers in %.1f s, then a launch failed", all.count, Date().timeIntervalSince(start))
+			var texts = [String]()
+			for w in Replay.widths {
+				let race: (won: Bool, text: String) = try unitsWin(all, rows: w)
+				try fault.check()
+				texts.append(race.text)
+				note = texts.joined(separator: "; ")
+				guard race.won else { note += ": not faster beyond noise, the order before stays"; return false }
+			}
+			return true
+		}
+		Memory.clearCache()
+		guard better == true else { say(note); return false }
+		say(note)
+		let failed: String? = changeOrder(all, reset: reset, whole: whole)
+		say(failed.map { "not served, \($0)" } ?? String(format: "serve, bit-exact on %d layers in %.1f s", all.count, Date().timeIntervalSince(start)))
+		return failed == nil
+	}
+
+	/// nil if the widths' banks are the same arrays on every layer: one exchange changes what both read. Else what differs.
+	private static func notOneCopy(_ all: [[MLXArray]]) -> String? {
+		typealias Key = Qwen4ExpWideWindow.MatrixBank
+		let banks: [Qwen4ExpReplayFront.Banks] = Qwen4ExpReplayFront.widths.compactMap { served(rows: $0)?.replay?.banks }
+		guard banks.count == Qwen4ExpReplayFront.widths.count, let first = banks.first else { return "no copy serves" }
+		func same(_ a: MLXArray, _ b: MLXArray) -> Bool {
+			if a === b { return true }
+			guard let one = Key.key(a, a, a), let two = Key.key(b, b, b) else { return false }
+			return one == two
+		}
+		for (i, b) in all.enumerated() {
+			guard let own = first.lookup(b[9], b[10], b[11]), let codes = own.stream else { return "layer \(i) has no copy" }
+			for other in banks.dropFirst() {
+				guard let bank = other.lookup(b[9], b[10], b[11]), let copy = bank.stream, copy.units == codes.units, same(copy.codes, codes.codes) else {
+					return "layer \(i): the widths have copies of their own"
+				}
+				guard same(bank.panel, own.panel), same(bank.coef, own.coef), bank.small?.full == own.small?.full else { return "layer \(i): the widths have other banks" }
+				if let one = own.small, let two = bank.small, !same(one.pairs, two.pairs) || !same(one.keys, two.keys) { return "layer \(i): the widths have other pairs" }
+			}
+		}
+		return nil
+	}
+
+	/// The copies of all layers into the new order, and whole blocks compared; if anything fails, back again. While it runs no replay front serves. nil: the new
+	/// order serves at both widths. Else why not, and the order before serves again; where even that does not come back, the front beside the replay does.
+	/// It does not start, and nothing changes, unless `room` bytes of the working set the device recommends are free: a launch that fails for lack of memory
+	/// would fail those behind it too.
+	static func changeOrder(_ all: [[MLXArray]], room: Int = 2 << 30, reset: () -> Void, whole: (_ rows: Int) -> Bool) -> String? {
+		typealias Replay = Qwen4ExpReplayFront
+		let widths: [Int] = Replay.widths
+		let without: [Set<ObjectIdentifier>] = widths.compactMap { served(rows: $0)?.replay?.without }
+		guard without.count == widths.count, var banks = served(rows: widths[0])?.replay?.banks else { return "no copy serves" }
+		if let two = notOneCopy(all) { return two }
+		Memory.clearCache()
+		let advised: Int = GPU.maxRecommendedWorkingSetBytes() ?? 0, free: Int = advised - Memory.activeMemory
+		guard free >= room else { return "\(free >> 20) MiB of the working set are free, \(room >> 20) are asked for" }
+		func say(_ text: String) { FileHandle.standardError.write(Data("[qwen4-wide-grouped-front] codes exchanged: \(text)\n".utf8)) }
+		func takeDown() {
+			lock.withLock { for w in widths { selected[w]?.replay = nil } }
+			reset()
+			Memory.clearCache()
+		}
+		func serve(units: Bool) -> Bool {
+			var plans = [Replay.Plan]()
+			for (w, blocks) in zip(widths, without) {
+				guard var plan = Replay.makePlan(rows: w, banks: banks, small: true, units: units ? .served : nil) else { return false }
+				plan.without = blocks
+				plans.append(plan)
+			}
+			lock.withLock { for (w, plan) in zip(widths, plans) { selected[w]?.replay = plan } }
+			reset()
+			return true
+		}
+		defer { Memory.clearCache() }
+		takeDown()
+		let start = Date(), before: Int = Memory.activeMemory
+		var moved = 0, most = before
+		var failed: String? = move(all, &banks, &moved, &most, units: true)
+		if failed == nil {
+			let mib: [Int] = [before, most, Memory.activeMemory].map { $0 >> 20 }
+			say(String(format: "%d layers in %.2f s, active memory %d MiB before, %d at most, %d after", moved, Date().timeIntervalSince(start), mib[0], mib[1], mib[2]))
+			if !serve(units: true) { failed = "a launch is not there" } else if widths.allSatisfy({ whole($0) }) { return nil } else { failed = "a whole block differs" }
+			takeDown()
+		}
+		// Only the layers that have changed go back; a failure there has one more try, from the layer where it stopped.
+		var lost: String? = move(all, &banks, &moved, &most, units: false)
+		if lost != nil { lost = move(all, &banks, &moved, &most, units: false) }
+		if lost == nil, serve(units: false) {
+			for w in widths where !whole(w) { dropReplay(rows: w) }
+			say("the order before serves again")
+		} else {
+			say("the order before did not come back, \(lost ?? "a launch is not there"): the front beside the replay serves")
+		}
+		reset()
+		return failed
+	}
+
+	/// Layers `moved` ..< all, first to last, into the new order, or the first `moved` back, last to first. Each new copy is compared with its bank before it
+	/// takes the place of the old one, which goes then. If somebody else holds the old ones, active memory grows with every layer, and the way there stops at
+	/// three of them; the way back does not look at that. nil, or why it stopped, with `moved` right.
+	private static func move(
+		_ all: [[MLXArray]], _ banks: inout Qwen4ExpReplayFront.Banks, _ moved: inout Int, _ most: inout Int, units: Bool
+	) -> String? {
+		let before: Int = Memory.activeMemory
+		var note = "a launch failed"
+		let done: Bool? = try? withError { fault -> Bool in
+			while units ? moved < all.count : moved > 0 {
+				let i: Int = units ? moved : moved - 1
+				let made: Qwen4ExpReplayFront.Stream? = try banks.codes(all[i][9 ..< 12], units: units)
+				try fault.check()
+				most = max(most, Memory.activeMemory)
+				guard let made, banks.exchange(all[i][9 ..< 12], made) else { note = "layer \(i)'s copy differs"; return false }
+				moved = units ? i + 1 : i
+				guard !units || Memory.activeMemory < before + 3 * made.codes.nbytes else { note = "somebody holds the copies of before"; return false }
+			}
+			return true
+		}
+		return done == true ? nil : note
+	}
+
+	/// One width's replay front with another tile, beside the front as it serves now and the packets alone. `faults`: the same tile with a planted fault each.
+	private struct Beside {
+		let rows: Int
+		let now, packets: Launches
+		let replay: Qwen4ExpReplayFront.Plan
+		let plan: Qwen4ExpReplayFront.Plan
+		let faults: [Qwen4ExpReplayFront.Plan]
+
+		init?(rows: Int, plan: (Qwen4ExpReplayFront.Banks) -> Qwen4ExpReplayFront.Plan?, faults: [(Qwen4ExpReplayFront.Banks) -> Qwen4ExpReplayFront.Plan?]) {
+			guard let now = served(rows: rows), let replay = now.replay, let made = plan(replay.banks) else { return nil }
+			let wrong: [Qwen4ExpReplayFront.Plan] = faults.compactMap { $0(replay.banks) }
+			guard wrong.count == faults.count else { return nil }
+			var packets = now
+			packets.replay = nil
+			packets.accel = nil
+			packets.tailRoute = nil
+			(self.rows, self.now, self.packets, self.replay, self.plan, self.faults) = (rows, now, packets, replay, made, wrong)
+		}
+
+		func input(_ x: [UInt16]) -> MLXArray { MLXArray(x, [1, rows, 2048]).view(dtype: .bfloat16) }
+		func logits(_ ids: [UInt32]) -> MLXArray {
+			var values = [Float](repeating: 0, count: rows * 256)
+			for (i, e) in ids.enumerated() { values[i / 8 * 256 + Int(e)] = 2 + 0.1 * Float(i % 8) }
+			return MLXArray(values, [rows, 256]).asType(.bfloat16)
+		}
+		func fronts(_ p: Qwen4ExpReplayFront.Plan, _ bank: Qwen4ExpReplayFront.Bank, _ a: [MLXArray]) -> [MLXArray]? {
+			var whole = now, open: Qwen4ExpSettledGateUp.Open?
+			whole.closing = nil  // as `run`: every output formed
+			return runReplay(whole, p, bank, a, open: &open)?.outputs
+		}
+
+		/// What depends on no layer. `built`: with its copy in the plan's order.
+		func machine(_ first: [MLXArray], _ built: Qwen4ExpReplayFront.Built) throws -> String? {
+			var plainly = packets
+			plainly.paired = nil
+			plainly.packedRows = nil
+			plainly.rangeCheck = nil
+			let bank: Qwen4ExpReplayFront.Bank = built.replay, beside: [MLXArray] = Array(first[0 ..< 9]) + built.bank
+			return try Qwen4ExpReplayFront.machineFault(
+				rows: rows, plan: plan, built: built, packets: { run(plainly, [$0] + beside + [logits($1)]) },
+				whole: { fronts(plan, bank, [$0] + beside + [logits($1)]) })
+		}
+
+		/// Whole fronts of layer `i`, whose bank `other` has the copy in the plan's order.
+		func layer(_ i: Int, _ bank: [MLXArray], _ other: Qwen4ExpReplayFront.Bank) throws -> String? {
+			let routes: [Route] = [.uneven, .mixed, .same, .copy, .random, .singles], scales: [Float] = [0.25, 1, 4, 0.05, 1e-36]
+			let telling = Qwen4ExpReplayFront.tellingInputs(rows: rows, layer: i), x: MLXArray = input(telling.x)
+			var cases: [[MLXArray]] = [[x] + bank + [logits(telling.ids)]]
+			cases.append(frontInputs(bank, rows: rows, route: routes[i % 6], seed: 0x5543_7400 + i, scale: scales[(i + i / 5) % 5]))
+			if let full = other.small?.full, !full.isEmpty {  // the experts that keep the full pairs
+				let ids: [UInt32] = (0 ..< 8 * rows).map { at in UInt32((full[at / 8 % full.count] + 31 * ((at % 8 + at / 8) % 8)) % 256) }
+				cases.append([x] + bank + [logits(ids)])
+			}
+			for (k, a) in cases.enumerated() {
+				guard let want = run(now, a), let order = run(packets, a), let got = fronts(plan, other, a) else { return "a launch failed" }
+				guard try Qwen4ExpExpertFront.matches(want + order, got + got) else { return "layer \(i) differs" }
+				guard k == 0 else { continue }
+				for fault in faults {
+					guard let one = fronts(fault, other, a) else { return "a launch failed" }
+					guard try !Qwen4ExpExpertFront.matches([want[2]], [one[2]]) else { return "layer \(i): a planted fault was not noticed" }
+				}
+			}
+			return nil
+		}
+	}
+
+	/// nil where the machine's part holds at both widths, and then both widths' whole fronts have the present bits on every layer and both planted faults are
+	/// noticed; else what is wrong. Both widths read one new copy of a layer.
+	private static func unitsDiffer(_ all: [[MLXArray]]) throws -> String? {
+		typealias Replay = Qwen4ExpReplayFront
+		func form(_ w: Int, _ f: Replay.UnitForm) -> (Replay.Banks) -> Replay.Plan? { { Replay.makePlan(rows: w, banks: $0, filled: true, small: true, units: f) } }
+		let sides: [Beside] = Replay.widths.compactMap { w in Beside(rows: w, plan: form(w, .served), faults: [form(w, .swapped), form(w, .plain)]) }
+		guard sides.count == Replay.widths.count, let banks = sides.first?.replay.banks else { return "a text is not there" }
+		var built = Replay.Built()
+		guard let made = Replay.packUnits(built.replay.panel) else { return "the made bank has no copy" }
+		built.replay.stream = Replay.Stream(codes: made, units: true)
+		for side in sides {
+			if let wrong = try side.machine(all[0], built) { return "\(side.rows) rows: \(wrong)" }
+		}
+		for (i, bank) in all.enumerated() {
+			guard var other = banks.lookup(bank[9], bank[10], bank[11]) else { return "layer \(i) has no bank" }
+			guard let copy = try banks.codes(bank[9 ..< 12], units: true) else { return "layer \(i)'s copy differs from its bank" }
+			other.stream = copy
+			for side in sides {
+				if let wrong = try side.layer(i, bank, other) { return "\(side.rows) rows: \(wrong)" }
+			}
+		}
+		return nil
+	}
+
+	/// The race of the two orders at one width: whole fronts of four layers, each waiting for the one before, on routes as uneven as a recorded round's (about
+	/// 126 experts and 156 fragments a layer at 128 rows, 118 and 140 at 104; four sets in turn). Each order reads a copy of its own, some 600 MB a sample, so
+	/// neither finds its codes in a cache. 96 pairs, the first side in turn. The new order wins if the mean of the pairs' differences is above two standard
+	/// errors and it is faster in two thirds of the pairs.
+	private static func unitsWin(_ all: [[MLXArray]], rows: Int) throws -> (won: Bool, text: String) {
+		typealias Replay = Qwen4ExpReplayFront
+		let lost: (Bool, String) = (false, "\(rows) rows: not timed")
+		guard let now = served(rows: rows), let replay = now.replay, let plan = Replay.makePlan(rows: rows, banks: replay.banks, small: true, units: .served) else { return lost }
+		let picks: [Int] = (0 ..< 4).map { (2 * $0 + 1) * all.count / 8 }
+		var old = [Launches](), new = [Launches]()
+		for i in picks {
+			let b: [MLXArray] = all[i]
+			guard let bank = replay.banks.lookup(b[9], b[10], b[11]), let copy = try replay.banks.codes(b[9 ..< 12], units: true) else { return lost }
+			var one = now, two = now
+			one.replay?.bound = bank
+			two.replay = plan
+			two.replay?.without = replay.without
+			two.replay?.bound = bank
+			two.replay?.bound?.stream = copy
+			old.append(one)
+			new.append(two)
+		}
+		return try replayRace(all, rows: rows, picks: picks, old: old, new: new)
+	}
+
+	/// Verify every operand and destination coordinate used by a short fragment.
+	private static func pairedLayout(units: Bool) -> Bool {
+		(try? withError { fault -> Bool in
+			let source = """
+const uint lane = thread_index_in_simdgroup;
+const uint x = 4u * ((lane & 1u) + ((lane >> 2u) & 2u));
+const uint y = ((lane >> 1u) & 3u) + ((lane >> 2u) & 4u);
+constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
+matmul2d<desc, execution_simdgroup> op;
+auto a = op.template get_left_input_cooperative_tensor<bfloat, TYPE, float>();
+auto w = op.template get_right_input_cooperative_tensor<bfloat, TYPE, float>();
+auto v = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(a)>, remove_addrspace_t<decltype(w)>, float>();
+valid[lane] = 0u;
+if (a.get_capacity() != 16 || w.get_capacity() != 32 || v.get_capacity() != 16) return;
+for (ushort j = 0; j < 32; ++j) {
+  if (!w.is_valid_element(j)) return;
+  const auto t = w.get_multidimensional_index(j);
+  if (t[0] != x + (j & 3u) + (j & 16u) || t[1] != y + 2u * (j & 12u)) return;
+  if (j >= 16) continue;
+  if (!a.is_valid_element(j) || !v.is_valid_element(j)) return;
+  const auto b = a.get_multidimensional_index(j), c = v.get_multidimensional_index(j);
+  if (b[0] != x + (j & 3u) + 2u * (j & 8u) || b[1] != y + 2u * (j & 4u)) return;
+  if (c[0] != b[0] || c[1] != b[1]) return;
+}
+valid[lane] = marker[lane];
+"""
+			let kind = units ? "int8_t" : "half"
+			let test = MLXFast.metalKernel(name: "qwen4_replay_pair_layout_" + kind, inputNames: ["marker"], outputNames: ["valid"],
+				source: source.replacingOccurrences(of: "TYPE", with: kind), header: Qwen4ExpReplayFront.matrixHeader, ensureRowContiguous: true)
+			let marks = (1 ... 32).map { UInt32($0) }
+			guard let got = test([MLXArray(marks)], grid: (32, 1, 1), threadGroup: (32, 1, 1), outputShapes: [[32]], outputDTypes: [.uint32]).first else { return false }
+			try checkedEval(got)
+			try fault.check()
+			return got.asArray(UInt32.self) == marks
+		}) ?? false
+	}
+
+	/// Compare independent launch choices on exactly the same routed data.
+	/// Keep each improvement only after a positive paired result and a full
+	/// comparison with the normal MoE path. Reuse the winning plan on the
+	/// next comparison, including its sum layout and code order.
+	static func tuneReplay(_ blocks: [Qwen35SparseMoeBlock], rows: Int, checkTraces: () -> Bool) {
+		typealias S = Qwen4ExpReplayFront.Schedule
+		let simd = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_SIMD")
+		var options = [(String, S)]()
+		// Off by default: about 0.22 ms more at 128 rows on an M5 Max (4e3cdad2). `DARKBLOOM_QWEN4_REPLAY_SHARED_SUMS=1`: offered.
+		if Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_REPLAY_SHARED_SUMS"] == "1" {
+			options.append(("shared sums", .sharedSums))
+		}
+		if simd {
+			options += [("packed rows", .packedRows), ("scale shuffle", .registerScales),
+				("two reads ahead", .lookahead),
+				("adjacent fragments", .neighbour)]
+			if served(rows: rows)?.replay?.units == true { options.append(("four integer steps", .unrollUnits)) }
+			if let plan = served(rows: rows)?.replay, plan.small,
+				Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_PAIRED_PRODUCTS"), pairedLayout(units: plan.units)
+			{ options.append(("paired short products", .pairedProducts)) }
+		}
+		var tried = Set<Int>()
+		for (label, feature) in options {
+			guard let launch = served(rows: rows), let base = launch.replay else { return }
+			let next = base.scheduling.union(feature)
+			guard next != base.scheduling, tried.insert(next.rawValue).inserted,
+				let plan = Qwen4ExpReplayFront.scheduled(base, next)
+			else { continue }
+			checkReplay(blocks, rows: rows, now: launch, base: base, plan: plan, label: label, checkTraces: checkTraces)
+		}
+		// Off by default: never timed on an M5, and spariev's form of the same idea was in the set judged slower (b851c1f5). `DARKBLOOM_QWEN4_REPLAY_JOINT_ROUTE=1`: offered.
+		if Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_REPLAY_JOINT_ROUTE"] == "1",
+			let launch = served(rows: rows), let base = launch.replay, base.joint == nil,
+			let combined = Qwen4ExpReplayFront.jointRoute(rows)
+		{
+			var next = base
+			next.joint = combined
+			checkReplay(blocks, rows: rows, now: launch, base: base, plan: next, label: "one route", checkTraces: checkTraces)
+		}
+	}
+
+	private static func checkReplay(
+		_ blocks: [Qwen35SparseMoeBlock], rows: Int, now: Launches,
+		base: Qwen4ExpReplayFront.Plan, plan: Qwen4ExpReplayFront.Plan,
+		label: String, checkTraces: () -> Bool
+	) {
+		typealias Replay = Qwen4ExpReplayFront
+		let all: [[MLXArray]] = blocks.compactMap { bankInputs($0) }
+		guard all.count == blocks.count, all.count >= 8 else { return }
+		var note: String = "launch failed"
+		defer { report(rows, "replay \(label) [\(plan.scheduling.rawValue)]: " + note) }
+		var other: Launches = now
+		other.replay = plan
+		let use: Bool? = try? withError { fault -> Bool in
+			let routes: [Route] = [.uneven, .same, .mixed, .singles, .copy, .random]
+			for (i, b) in all.enumerated() {
+				guard let bank: Replay.Bank = base.bank(b[9], b[10], b[11]) else { return false }
+				let probe: (x: [UInt16], ids: [UInt32]) = Replay.tellingInputs(rows: rows, layer: i)
+				let x: MLXArray = MLXArray(probe.x, [1, rows, 2048]).view(dtype: .bfloat16)
+				let seed: Int = 0x5355_4D00 + i
+				let random: MLXArray = MLXRandom.normal([1, rows, 2048], key: MLXRandom.key(UInt64(seed))).asType(.bfloat16)
+				let ids: [UInt32] = routeIDs(routes[i % routes.count], rows: rows, seed: seed)
+				var cases: [(MLXArray, [UInt32])] = [(x, probe.ids), (random, ids)]
+				// Force the rare correction path, both fragment heights and
+				// very uneven occupancy, including an all-marked input.
+				if i == 1 || i == all.count - 1 {
+					let tiny = (random.asType(.float32) * Float(0x1p-70)).asType(.bfloat16)
+					cases.append((tiny, routeIDs(.uneven, rows: rows, seed: seed + 193)))
+				}
+				for (input, choices) in cases {
+					let idsArray = MLXArray(choices, [rows, 8])
+					let r: [MLXArray] = base.route([idsArray])
+					let route = plan.joint?([idsArray]) ?? r
+					guard route.count == (plan.joint == nil ? 3 : 13) else { return false }
+					let before: [MLXArray] = base.prep([input])
+					let after: [MLXArray] = plan.prep([input])
+					guard r.count == 3, before.count == 3, after.count == 3,
+						let want: MLXArray = base.rowsOut(before, x: input, bank, r[0], r[1], r[2]),
+						let got: MLXArray = plan.rowsOut(after, x: input, bank, route[0], route[1], route[2]),
+						try Qwen4ExpExpertFront.matches([want, before[2]], [got, after[2]])
+					else { note = "layer \(i) failed or differed"; return false }
+					try fault.check()
+				}
+			}
+			let picks: [Int] = (0 ..< 4).map { (2 * $0 + 1) * all.count / 8 }
+			let old: [Launches] = Array(repeating: now, count: picks.count)
+			let new: [Launches] = Array(repeating: other, count: picks.count)
+			let race: (won: Bool, text: String) = try replayRace(all, rows: rows, picks: picks, old: old, new: new)
+			try fault.check()
+			note = "bit-exact on \(all.count) layers, " + race.text
+			return race.won
+		}
+		guard use == true else { note += ", kept original"; return }
+		lock.withLock { selected[rows]?.replay = plan }
+		if checkTraces() { note += ", serving"; return }
+		lock.withLock { selected[rows]?.replay = base }
+		_ = checkTraces()
+		note += ", block check failed, restored original"
+	}
+
+	private static func replayRace(
+		_ all: [[MLXArray]], rows: Int, picks: [Int], old: [Launches], new: [Launches]
+	) throws -> (won: Bool, text: String) {
+		let lost: (Bool, String) = (false, "\(rows) rows: not timed")
+		let sets: [[[MLXArray]]] = (0 ..< 4).map { t in
+			picks.enumerated().map { k, i in frontInputs(all[i], rows: rows, route: .uneven, seed: 0x5543_7600 + 8 * t + k, scale: 0.25) }
+		}
+		try checkedEval(sets.flatMap { $0.flatMap { [$0[0], $0[13]] } })
+		let zero: MLXArray = MLXArray(Float(0)).asType(.bfloat16)
+		func sample(_ side: [Launches], _ set: [[MLXArray]]) throws -> Double? {
+			var keep = [MLXArray](), last: MLXArray?
+			for (l, case0) in zip(side, set) {
+				var a: [MLXArray] = case0
+				if let last {
+					a[0] = a[0] + last
+					a[13] = a[13] + last
+				}
+				guard let out = run(l, a), out.count >= 5 else { return nil }
+				last = out[2][0, 0] * zero
+				keep += out
+			}
+			let start = DispatchTime.now().uptimeNanoseconds
+			try checkedEval(keep)
+			return Double(DispatchTime.now().uptimeNanoseconds - start) / 1e3 / Double(side.count)
+		}
+		let pairs = 96
+		var gains = [Double](), before = 0.0
+		for t in -4 ..< pairs {
+			let set: [[MLXArray]] = sets[(t + 4) / 2 % 4], first: Bool = t % 2 == 0
+			guard let a = try sample(first ? new : old, set), let b = try sample(first ? old : new, set) else { return lost }
+			guard t >= 0 else { continue }
+			gains.append(first ? b - a : a - b)
+			before += (first ? b : a) / Double(pairs)
+		}
+		let n = Double(pairs), mean: Double = gains.reduce(0, +) / n
+		let squares: Double = gains.reduce(0) { $0 + ($1 - mean) * ($1 - mean) }
+		let error: Double = (squares / (n - 1) / n).squareRoot()
+		let faster: Int = gains.filter { $0 > 0 }.count
+		let text: String = String(format: "%d rows: %.2f us a layer less than %.1f, standard error %.2f, %d of %d pairs faster", rows, mean, before, error, faster, pairs)
+		return (mean > 2 * error && 3 * faster >= 2 * pairs, text)
 	}
 
 	/// Back to the front beside it.

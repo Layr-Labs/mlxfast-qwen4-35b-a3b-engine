@@ -76,6 +76,9 @@ enum Qwen4ExpAccelUp {
 		return (32 * ((w + tile.rows - 1) / tile.rows), n / tile.columns, 1)
 	}
 
+	/// Whether the last threadgroup along the rows is a whole one. Where it is not, its size cannot tell a launch of `Plan.brief`.
+	private static func evenGroups(_ w: Int, _ tile: Tile) -> Bool { togetherGrid(w, tile).0 % (32 * tile.together) == 0 }
+
 	/// Its choice for `w` rows first.
 	static func togetherTiles(_ w: Int) -> [Tile] {
 		guard !["0", "false", "off", "no"].contains(togetherMode) else { return [] }
@@ -176,7 +179,7 @@ enum Qwen4ExpAccelUp {
 		let tile: Tile
 		fileprivate let rows, main, probe, all: Launch
 		fileprivate let tables: Tables
-		/// A few threadgroups of one tile of `main`, which store nothing (`Qwen4ExpHCFront.Warm`).
+		/// A few threadgroups of one tile of `main`, which store nothing (`Qwen4ExpWarmCode.mixers`).
 		fileprivate let brief: Launch?
 		fileprivate var near = false  // `shorter`
 
@@ -185,11 +188,6 @@ enum Qwen4ExpAccelUp {
 		func warm(_ still: [MLXArray], _ bank: [MLXArray]) -> [MLXArray] {
 			guard let brief, still.count == 5, bank.count == 3, let t = tables.lookup(bank[0], bank[1], bank[2]) else { return [] }
 			return brief([still[0], still[1], still[2], t.codes, t.pairs, t.singleCaps, tables.gate, still[3], still[4], still[0]])
-		}
-		/// `shorter` at 128 rows with a text that serves `brief` too. Same checks.
-		func warmed() -> Plan? {
-			guard near, width == 128, tile.together == 4, let kernel = togetherWarmKernel else { return nil }
-			return makePlan(rows: width, tables: tables, single: true, tile: tile, together: kernel, warm: true)
 		}
 
 		/// Several small tiles a threadgroup. Close the open values two at a time with the same tree for each sum.
@@ -202,13 +200,13 @@ enum Qwen4ExpAccelUp {
 		}
 
 		/// `openPairs` with other steps around the same ones. A turn's 64 columns went through one product whose own loop reads 32, waits and multiplies,
-		/// twice; here both halves are read together. `DARKBLOOM_QWEN4_HC_UP_TEXT=0`: as before. Same checks.
+		/// twice; here both halves are read together. From `b96c38af` (iwantaname21). `DARKBLOOM_QWEN4_HC_UP_TEXT=0`: as before. Same checks.
 		func shorter() -> Plan? {
 			guard single, pairedTiles, oneSize, !Qwen4ExpAccelQ8.coverHeader.isEmpty,
 				(width == 104 && tile.together == 8) || (width == 128 && tile.together == 4),
 				Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_TEXT"), Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_OPEN2"),
-				let kernel = togetherShortKernel else { return nil }
-			guard shortLayout() else {
+				let kernel = heldText.isEmpty ? togetherShortKernel : togetherHeldKernel else { return nil }
+			guard nearOrder else {
 				say("W=\(width), short turns unavailable, incompatible fragment layout")
 				return nil
 			}
@@ -217,9 +215,12 @@ enum Qwen4ExpAccelUp {
 			return plan
 		}
 
-		/// `shorter` at 104 rows in a whole number of threadgroups a core. `DARKBLOOM_QWEN4_DEAL_UP_104=0`: 256. Same checks.
+		/// `shorter` at 104 rows in a whole number of threadgroups a core, from `9fea0fb0` (iwantaname21). `DARKBLOOM_QWEN4_DEAL_UP_104=0`: 256.
+		/// Same checks.
 		func dealt() -> Plan? {
-			guard near, width == 104, tile.together == 8, let made = Qwen4ExpCoreDeal.groups(.up, rows: width, tiles: (width + tile.rows - 1) / tile.rows * (Qwen4ExpAccelUp.n / tile.columns), today: 256, memory: 4 * tile.rows * tile.columns),
+			guard near, width == 104, tile.together == 8,
+				let made = Qwen4ExpCoreDeal.groups(
+					.up, rows: width, tiles: (width + tile.rows - 1) / tile.rows * (Qwen4ExpAccelUp.n / tile.columns), today: 256, memory: 4 * tile.rows * tile.columns),
 				let kernel = Qwen4ExpAccelUp.dealtKernel(made, blocks: (width + tile.rows - 1) / tile.rows) else { return nil }
 			return makePlan(rows: width, tables: tables, single: true, tile: tile, together: kernel, dealt: made)
 		}
@@ -301,7 +302,7 @@ enum Qwen4ExpAccelUp {
 	}
 
 	static func makePlan(
-		rows w: Int, tables: Tables, single: Bool = false, tile: Tile = .small, together: MLXFast.MLXFastKernel? = nil, warm: Bool = false,
+		rows w: Int, tables: Tables, single: Bool = false, tile: Tile = .small, together: MLXFast.MLXFastKernel? = nil,
 		dealt: Qwen4ExpCoreDeal.Groups? = nil
 	) -> Plan? {
 		guard enabled, widths.contains(w) else { return nil }
@@ -315,24 +316,26 @@ enum Qwen4ExpAccelUp {
 		else { return nil }
 		let own = single ? (singleEnabled ? Qwen4ExpAccelQ8.singleRowsLaunch(w: w, k: k) : nil) : Qwen4ExpAccelQ8.rowsLaunch(w: w, padded: w, k: k)
 		guard let own else { return nil }
-		func main(probe: Int = 0, all: Int = 0) -> Launch {
+		let warmed: Bool = several && Qwen4ExpWarmCode.mixers.contains(w) && evenGroups(w, tile)
+		func main(probe: Int = 0, all: Int = 0, brief: Bool = false) -> Launch {
 			if several {
+				// Side by side along the same axis as the serving ones, so that they read neighbouring columns.
+				let few: Int = Qwen4ExpWarmCode.groups, across: Bool = pairedTiles && w == 128 && tile.together == 4
+				let part: (Int, Int, Int) = across ? (32 * few, 1, 1) : (32, few, 1)
+				let shapes: [[Int]] = brief ? [[0], [0]] : [[1, w, 2048], [1, w, 4]]
 				return (together ?? togetherKernel).prepare(
-					template: [("K", k), ("W", w), ("MT", tile.rows), ("NT", tile.columns), ("TOGETHER", tile.together), ("PROBE", probe), ("ALL", all)],
-					grid: dealt?.threads ?? togetherGrid(w, tile), threadGroup: (32 * (dealt?.slots ?? tile.together), 1, 1),
-					outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16])
+					template: [("K", k), ("W", w), ("MT", tile.rows), ("NT", tile.columns), ("TOGETHER", tile.together), ("PROBE", probe), ("ALL", all), ("WARMED", warmed)],
+					grid: brief ? part : (dealt?.threads ?? togetherGrid(w, tile)), threadGroup: (brief ? 32 : 32 * (dealt?.slots ?? tile.together), 1, 1),
+					outputShapes: shapes, outputDTypes: [.bfloat16, .bfloat16])
 			}
 			return (single ? singleKernel : mainKernel).prepare(
 				template: [("K", k), ("W", w), ("MT", tile.rows), ("NT", tile.columns), ("SG", tile.groups), ("PROBE", probe), ("ALL", all)],
 				grid: (32 * tile.groups * ((w + tile.rows - 1) / tile.rows), n / tile.columns, 1), threadGroup: (32 * tile.groups, 1, 1),
 				outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16])
 		}
-		// Side by side along the columns, as the serving ones lie.
-		let brief: Launch? = !warm || !several ? nil : together?.prepare(
-			template: [("K", k), ("W", w), ("MT", tile.rows), ("NT", tile.columns), ("TOGETHER", tile.together), ("PROBE", 0), ("ALL", 0)],
-			grid: (32 * Qwen4ExpHCFront.Warm.groups, 1, 1), threadGroup: (32, 1, 1), outputShapes: [[1], [1]], outputDTypes: [.bfloat16, .bfloat16])
 		return Plan(
-			width: w, single: single, tile: tile, rows: own, main: main(), probe: main(probe: 1), all: main(all: 1), tables: tables, brief: brief)
+			width: w, single: single, tile: tile, rows: own, main: main(), probe: main(probe: 1), all: main(all: 1), tables: tables,
+			brief: warmed ? main(brief: true) : nil)
 	}
 
 	// MARK: Kernels
@@ -372,10 +375,11 @@ enum Qwen4ExpAccelUp {
 			header: "using namespace metal;\n" + Qwen4ExpLaneSums.header + own, ensureRowContiguous: true)
 	}
 
+	/// `shortLayout`, once: also for the front's product, whose tiles are the same (`Qwen4ExpHCFront.shortTurns`).
+	static let nearOrder: Bool = shortLayout()
 	/// At load check both halves, including the accumulator's fragment order and the slice used for the bound.
 	private static func shortLayout() -> Bool {
-		guard Qwen4ExpAccelQ8.checkNearest(16, 32, 64, fragments: true) else { return false }
-		return (try? withError { fault -> Bool in
+		(try? withError { fault -> Bool in
 			let probe = MLXFast.metalKernel(
 				name: "qwen4_accel_up_near_layout", inputNames: ["marker", "pad"], outputNames: ["checked"], source: #"""
 constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
@@ -431,27 +435,45 @@ checked[lane] = marker[lane];
 		}) ?? false
 	}
 
-	private static let togetherShortKernel = shortKernel("", []), togetherWarmKernel = shortKernel("_warm", warmEdits)
-	/// `Plan.brief` has one tile a threadgroup and stores nothing.
-	private static let warmEdits: [(String, String)] = [
-		("own_tile = simdgroup_index_in_threadgroup;\n", "own_tile = simdgroup_index_in_threadgroup;\nconst bool keep = threads_per_threadgroup.x != 32u;\n"),
-		("if (lane < uint(MT * NT / 16) && m >= from) {", "if (keep && lane < uint(MT * NT / 16) && m >= from) {"),
-		("if (t >= from) injection", "if (keep && t >= from) injection"),
-	]
-	/// The tiles of `groups` in the place of eight a threadgroup, `blocks` for every 32 outputs.
+	/// The up declares more threadgroup memory than its lists take, and no result reads it: 12 KB for 8 at 128 rows, 18 for 16 at 104. A core then
+	/// starts fewer of these threadgroups at a time, and their products wait less for each other's reads. In recorded rounds the gain has one top (128
+	/// rows: 10 KB -0.9 us a launch, 12 KB -1.4, 14 KB -0.7, 16 KB +0.6). That a launch can gain by it is iwantaname21's (`562ab6d4`, the prompt's
+	/// mixers) and `b1f17b9b`'s finding. `DARKBLOOM_QWEN4_HC_UP_HELD=0`: only what the lists take.
+	private static let heldText: String = !Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_HELD") ? "" : """
+constexpr uint Held = W == 128 ? 1024u : 512u;
+threadgroup volatile uint held_[Held];
+if (thread_index_in_simdgroup == 0u && simdgroup_index_in_threadgroup == 0u) {
+  const uint at_ = threadgroup_position_in_grid.x % Held;
+  held_[at_] = threadgroup_position_in_grid.y;
+  (void)held_[at_];
+}
+
+"""
+	private static let togetherHeldKernel: MLXFast.MLXFastKernel? = togetherTwoSource.flatMap { Qwen4ExpWideWindows.edited($0, shortEdits) }.map { source in
+		MLXFast.metalKernel(
+			name: "qwen4_accel_up_together_two_near_held",
+			inputNames: ["rest", "grp", "lim", "codes", "pairs", "caps", "gate", "combined", "normed", "act"],
+			outputNames: ["mixed", "injection"], source: heldText + source,
+			header: "using namespace metal;\n" + Qwen4ExpLaneSums.header + own, ensureRowContiguous: true)
+	}
+	/// `togetherShortKernel` with the tiles of `groups` in the place of eight a threadgroup, `blocks` for every 32 outputs (`Plan.dealt`).
 	private static func dealtKernel(_ groups: Qwen4ExpCoreDeal.Groups, blocks: Int) -> MLXFast.MLXFastKernel? {
-		shortKernel("_dealt\(groups.count)", [
+		guard let source = togetherTwoSource.flatMap({ Qwen4ExpWideWindows.edited($0, shortEdits + [
 			("const uint bx = ", groups.text(own: "own_tile") + "const uint bx = "),
 			("const uint from = (bx * tall + own_tile % tall) * uint(MT)", "const uint from = (at % \(blocks)u) * uint(MT)"),
 			("const uint n0 = (by * (beside ? 2u : 1u) + own_tile / tall) * uint(NT);", "const uint n0 = (at / \(blocks)u) * uint(NT);"),
 			("gates_[MT * NT * TOGETHER];", "gates_[MT * NT * \(groups.most)];"),
 			("open_[MT * NT * TOGETHER];", "open_[MT * NT * \(groups.most)];"),
-		])
-	}
-	private static func shortKernel(_ name: String, _ more: [(String, String)]) -> MLXFast.MLXFastKernel? {
-		guard let source = togetherTwoSource.flatMap({ Qwen4ExpWideWindows.edited($0, shortEdits + more) }) else { return nil }
+		]) }) else { return nil }
 		return MLXFast.metalKernel(
-			name: "qwen4_accel_up_together_two_near" + name,
+			name: "qwen4_accel_up_together_two_near_dealt\(groups.count)",
+			inputNames: ["rest", "grp", "lim", "codes", "pairs", "caps", "gate", "combined", "normed", "act"],
+			outputNames: ["mixed", "injection"], source: source,
+			header: "using namespace metal;\n" + Qwen4ExpLaneSums.header + own, ensureRowContiguous: true)
+	}
+	private static let togetherShortKernel: MLXFast.MLXFastKernel? = togetherTwoSource.flatMap { Qwen4ExpWideWindows.edited($0, shortEdits) }.map { source in
+		MLXFast.metalKernel(
+			name: "qwen4_accel_up_together_two_near",
 			inputNames: ["rest", "grp", "lim", "codes", "pairs", "caps", "gate", "combined", "normed", "act"],
 			outputNames: ["mixed", "injection"], source: source,
 			header: "using namespace metal;\n" + Qwen4ExpLaneSums.header + own, ensureRowContiguous: true)
@@ -553,6 +575,7 @@ inline bfloat4 up_gates(bfloat4 x, const device bfloat* gate) { const ushort4 u 
 	/// The single form as in `b9fef709`: nothing is shared between the SIMD groups of a threadgroup. Sizes and second pass as in `mainSource`.
 	private static let togetherSource = """
 const uint lane = thread_index_in_simdgroup, own_tile = simdgroup_index_in_threadgroup;
+const bool keep = !WARMED || threads_per_threadgroup.x != 32u;   // `Plan.brief` has one tile a threadgroup and stores nothing
 // 104 rows are no whole number of tiles: the last one starts eight rows early and leaves the rows before `from` to its neighbour.
 constexpr bool swap_axes = \(pairedTiles ? "true" : "false") && W == 128 && TOGETHER == 4;
 constexpr bool beside = swap_axes || (\(pairedTiles ? "true" : "false") && W == 104 && TOGETHER == 8);
@@ -675,7 +698,7 @@ simdgroup_barrier(mem_flags::mem_threadgroup);
 // three additions as the reference has them. Four columns of one row a lane.
 static_assert(MT * NT / 16 <= 32, "a lane for every piece");
 const uint r = lane % uint(MT), m = m0 + r, part = lane / uint(MT);
-if (lane < uint(MT * NT / 16) && m >= from) {
+if (keep && lane < uint(MT * NT / 16) && m >= from) {
   const uint col = (n0 >> 2u) + part * 4u, base = r * uint(NT) + (part >> 1u) * 32u + (part & 1u) * 4u;
   bfloat4 g[4];
   _Pragma("clang loop unroll(full)")
@@ -685,7 +708,7 @@ if (lane < uint(MT * NT / 16) && m >= from) {
 }
 if (n0 == 0u) for (uint a = lane; a < uint(MT * 4); a += 32u) {
   const uint t = m0 + a / 4u;
-  if (t >= from) injection[t * 4u + a % 4u] = bfloat(2.0f) * gate[as_type<ushort>(combined[t * 260u + 256u + a % 4u] / bfloat(4.0f))];
+  if (keep && t >= from) injection[t * 4u + a % 4u] = bfloat(2.0f) * gate[as_type<ushort>(combined[t * 260u + 256u + a % 4u] / bfloat(4.0f))];
 }
 """
 

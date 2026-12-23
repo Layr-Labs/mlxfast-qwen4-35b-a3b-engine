@@ -198,6 +198,7 @@ for (uint16_t i = 0; i < 32 / TAIL_PROBE_SG; ++i) {
 	struct Plan {
 		let rows, count: Int
 		let prep, main: Launch
+		let kept: (prep: Launch, main: Launch)?  // the same two, writing into `Qwen4ExpKept`'s arrays
 		let tables: Tables
 		let first: Bool  // tiles before packets
 		/// `main` with the scales and biases in 20 bits, where every layer has them.
@@ -211,37 +212,59 @@ for (uint16_t i = 0; i < 32 / TAIL_PROBE_SG; ++i) {
 			_ xr: MLXArray, _ w: MLXArray, _ sb: MLXArray, scores: MLXArray, _ r: Qwen4ExpAccelFront.Routed, beside: ((MLXArray) -> MLXArray?)? = nil
 		) -> MLXArray? {
 			guard let code = tables.lookup(w, sb) else { return nil }
-			var v = tables.brief ? prep([xr, r.place, code]) : r.prepared.isEmpty ? prep([xr, r.place]) : r.prepared
+			let keeps: Bool = kept != nil && (short == nil || short?.kept != nil)
+			let own: Qwen4ExpKept.Tail? = keeps ? Qwen4ExpKept.open?.tail(rows: rows) : nil
+			func rowsPass(_ a: [MLXArray]) -> [MLXArray] {
+				guard let kept, let own else { return prep(a) }
+				let rest: [MLXArray] = kept.prep(a + [own.rounded])
+				guard let mark = rest.first else { return [] }
+				return Qwen4ExpKept.written([own.rounded], mark) + rest
+			}
+			var v = tables.brief ? rowsPass([xr, r.place, code]) : r.prepared.isEmpty ? rowsPass([xr, r.place]) : r.prepared
 			guard v.count == 3 else { return nil }
 			if let beside {
 				guard let other = beside(v[0]) else { return nil }
 				v[0] = depends(input: v[0], dependencies: [other])
 			}
 			Qwen4ExpServedLog.note(.tail, "matrix units and packets", (512, 2048, rows))
-			let args: [MLXArray] = v + [w, sb] + (tables.brief ? [] : [code]) + [scores, xr, r.all[1]] + r.left + [r.tiles32, r.tiles16, r.count]
-			if let short { return short(args, w) }
-			return main(args).first
+			let bank: [MLXArray] = [w, sb] + (tables.brief ? [] : [code])
+			let args: [MLXArray] = v + bank + [scores, xr, r.all[1]] + r.left + [r.tiles32, r.tiles16, r.count]
+			guard let kept, let own else {
+				if let short { return short(args, w) }
+				return main(args).first
+			}
+			let marks: [MLXArray]? = short != nil ? short?.into(own.products, args, w) : kept.main(args + [own.products])
+			guard let mark = marks?.first else { return nil }
+			return Qwen4ExpKept.written([own.products], mark).first
 		}
 	}
 
 	static func makePlan(rows w: Int, tables: Tables, tilesFirst: Bool = false, count: Int) -> Plan? {
 		guard enabled, Qwen4ExpAccelFront.widths.contains(w), !tables.brief || count > 0, case let form = tables.brief ? briefForms[count] : forms[count],
-			let mainKernel = (w == 104 || retryLists128) && interleave && retryLists ? form.retry : form.main else { return nil }
+			case let lists = (w == 104 || retryLists128) && interleave && retryLists, let mainKernel = lists ? form.retry : form.main else { return nil }
 		let s = 8 * w
 		let threads = interleave ? 128 : 64
 		let run: Int = shortRuns ? (w == 128 ? 4 : 2) : 32
-		return Plan(
-			rows: w, count: count,
-			prep: form.rows.prepare(
+		func prep(_ kernel: MLXFast.MLXFastKernel, own: Bool = false) -> Launch {
+			let large: [[Int]] = own ? [] : [[s + 32, 512]], types: [DType] = own ? [] : [.bfloat16]
+			return kernel.prepare(
 				grid: (32 * s, 1, 1), threadGroup: (128, 1, 1),
-				outputShapes: [[s + 32, 512], [s + 32, 8, 4], [s]], outputDTypes: [.bfloat16, .float32, .uint32]),
+				outputShapes: large + [[s + 32, 8, 4], [s]], outputDTypes: types + [.float32, .uint32])
+		}
 		// One threadgroup for each piece of work: at most (S + 3 * 256) / 4 packets of 16 pieces, and a tile has no more
 		// than the packets of its rows would.
-			main: mainKernel.prepare(
+		func main(_ kernel: MLXFast.MLXFastKernel, own: Bool = false) -> Launch {
+			let output: [Int] = own ? [1] : [s, 2048]
+			return kernel.prepare(
 				template: [("VEC", tables.columnsPerLane), ("TILES_FIRST", tilesFirst ? 1 : 0), ("RUN", run)],
 				grid: (threads * 4 * (s + 768), 1, 1), threadGroup: (threads, 1, 1),
-				outputShapes: [[s, 2048]], outputDTypes: [.bfloat16]),
-			tables: tables, first: tilesFirst)
+				outputShapes: [output], outputDTypes: [own ? .uint32 : .bfloat16])
+		}
+		var kept: (prep: Launch, main: Launch)?
+		if Qwen4ExpKept.enabled, Qwen4ExpKept.Groups.wanted.contains(.tail), let own = makeMain(count, lists: lists, brief: tables.brief, own: true) {
+			kept = (prep: prep(makeRows(count, brief: tables.brief, own: true), own: true), main: main(own, own: true))
+		}
+		return Plan(rows: w, count: count, prep: prep(form.rows), main: main(mainKernel), kept: kept, tables: tables, first: tilesFirst)
 	}
 
 	// MARK: Kernels
@@ -604,10 +627,14 @@ if ((lane & 3u) == 0u) ((device float4*)grp)[q * 8u + (lane >> 2u)] = float4(who
 if ((lane & 3u) == 0u) ((device float4*)grp)[q * 8u + (lane >> 2u)] = float4(err, usable ? x4 : NAN, norm, 2.0f * beta * up);
 #endif
 """
-	private static func makeRows(_ count: Int, brief: Bool = false) -> MLXFast.MLXFastKernel {
-		MLXFast.metalKernel(
-			name: "qwen4_accel_tail_rows" + names[count] + (brief ? "_brief" : ""), inputNames: ["xr", "place"] + (brief ? ["most"] : []), outputNames: ["rounded", "grp", "unsafeSlot"],
-			source: rowsSource, header: "using namespace metal;\n" + slotTest + briefly(brief) + rowsHeader(count) + "\n", ensureRowContiguous: true)
+	/// `own`: the rounded rows go into an array the launch is given.
+	private static func makeRows(_ count: Int, brief: Bool = false, own: Bool = false) -> MLXFast.MLXFastKernel {
+		let inputs: [String] = ["xr", "place"] + (brief ? ["most"] : []) + (own ? ["rounded"] : [])
+		let outputs: [String] = (own ? [] : ["rounded"]) + ["grp", "unsafeSlot"]
+		return MLXFast.metalKernel(
+			name: "qwen4_accel_tail_rows" + names[count] + (brief ? "_brief" : "") + (own ? "_kept" : ""), inputNames: inputs, outputNames: outputs,
+			source: rowsSource, header: "using namespace metal;\n" + slotTest + briefly(brief) + rowsHeader(count) + "\n", ensureRowContiguous: true,
+			mutableInputs: own ? ["rounded"] : [])
 	}
 	/// The front's last launch where its tiles close (`Qwen4ExpAccelFront.Closing.finish`) with the rows pass behind it: a SIMD group has a slot's
 	/// 512 values from the packets or the tiles, writes them, and goes on with them. Outputs: `finish`'s, then the rows pass's three.
@@ -920,15 +947,17 @@ tail_tile<VEC>(rounded, (const device float4*)grp, w_r, sb_r,
 	private static let retryLists = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_TAIL_RETRY_LISTS")
 	/// The same at 128 rows, as in `2ff96666` (iwantaname21). About 0.02 ms of a 128-row round, near the error. `DARKBLOOM_QWEN4_TAIL_RETRY_LISTS_128=0`: off.
 	private static let retryLists128 = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_TAIL_RETRY_LISTS_128")
-	private static func makeMain(_ count: Int, lists: Bool, brief: Bool = false) -> MLXFast.MLXFastKernel? {
+	/// `own`: the products go into an array the launch is given; its output is a mark for those who read them.
+	private static func makeMain(_ count: Int, lists: Bool, brief: Bool = false, own: Bool = false) -> MLXFast.MLXFastKernel? {
 		header.map {
 			MLXFast.metalKernel(
-				name: (lists ? "qwen4_accel_tail_retry_lists" : interleave ? "qwen4_accel_tail_interleave" : "qwen4_accel_tail_main") + names[count] + (brief ? "_brief" : ""),
+				name: (lists ? "qwen4_accel_tail_retry_lists" : interleave ? "qwen4_accel_tail_interleave" : "qwen4_accel_tail_main") + names[count] + (brief ? "_brief" : "") + (own ? "_kept" : ""),
 				inputNames: ["rounded", "grp", "unsafeSlot", "w_r", "sb_r"] + (brief ? [] : ["code"]) + [
 					"scores", "xr", "slots", "jobs2", "slots2", "count2", "tiles32", "tiles16", "tile_count",
-				],
-				outputNames: ["yp"], source: mainSource,
-				header: (lists ? "#define TAIL_RETRY_LISTS 1\n" : "") + briefly(brief) + "#define COUNTED \(count)\n" + $0, ensureRowContiguous: true)
+				] + (own ? ["yp"] : []),
+				outputNames: [own ? "written" : "yp"], source: mainSource,
+				header: (lists ? "#define TAIL_RETRY_LISTS 1\n" : "") + briefly(brief) + "#define COUNTED \(count)\n" + $0, ensureRowContiguous: true,
+				mutableInputs: own ? ["yp"] : [])
 		}
 	}
 }
@@ -949,12 +978,20 @@ extension Qwen4ExpAccelTail {
 			let launch: Launch
 			var tables: [ObjectIdentifier: Table]
 			var lean: Launch? = nil
+			/// `launch` with its products in an array it is given (`Qwen4ExpKept`).
+			var kept: Launch? = nil
 
 			/// `wild`: which rows `lean` may not take as they are; without it `launch` runs.
 			func callAsFunction(_ args: [MLXArray], _ w: MLXArray, wild: MLXArray? = nil) -> MLXArray? {
 				guard let table = tables[ObjectIdentifier(w)], table.w === w else { return nil }
 				if let lean, let marks = table.marks, let wild { return lean(args + [table.pairs, marks, wild]).first }
 				return launch(args + [table.pairs, table.keys]).first
+			}
+
+			/// The products into `own`; the output is a mark for those who read them.
+			func into(_ own: MLXArray, _ args: [MLXArray], _ w: MLXArray) -> [MLXArray]? {
+				guard let kept, let table = tables[ObjectIdentifier(w)], table.w === w else { return nil }
+				return kept(args + [table.pairs, table.keys, own])
 			}
 		}
 		typealias Edits = [(from: String, to: String, times: Int)]
@@ -969,8 +1006,8 @@ extension Qwen4ExpAccelTail {
 			return out
 		}
 
-		/// Packets and tiles as `plan` launches them.
-		static func launch(_ plan: Plan, local: Bool = false, staged: Bool = false, tickets: Bool = false, fixed: Bool = false) -> Launch? {
+		/// Packets and tiles as `plan` launches them. `own`: the products go into an array the launch is given.
+		static func launch(_ plan: Plan, local: Bool = false, staged: Bool = false, tickets: Bool = false, own: Bool = false, hand: Hand? = nil, fixed: Bool = false) -> Launch? {
 			guard plan.tables.brief, plan.count > 0, interleave, let header, var head = edited(header, packetEdits + tileEdits),
 				var body = edited(mainSource, callEdits + bodyEdits) else { return nil }
 			let w = plan.rows, s = 8 * w, lists = (w == 104 || retryLists128) && retryLists
@@ -992,25 +1029,33 @@ extension Qwen4ExpAccelTail {
 				guard local, let changed = edited(head, ticketEdits) else { return nil }
 				head = changed
 			}
+			if let hand {
+				guard local, let changed = hand.header(head) else { return nil }
+				head = changed
+			}
 			if fixed {
-				guard tickets, let changed = edited(head, fixedEdits) else { return nil }
+				guard tickets, hand == nil, let changed = edited(head, fixedEdits) else { return nil }
 				head = changed
 			}
 			let run: Int = shortRuns ? (w == 128 ? 4 : 2) : 32
 			let defines: String = (lists ? "#define TAIL_RETRY_LISTS 1\n" : "") + briefly(true) + "#define COUNTED \(plan.count)\n" + "#define PAIRS_LEAST 1\n#define PAIRS_MOST 4\n"
-			let label = staged ? "_staged" : tickets ? "" : local ? "_local" : lists ? "_lists" : ""
+			let label: String = staged ? "_staged" : tickets ? "" : local ? "_local" : lists ? "_lists" : ""
+			let suffix: String = label + (tickets ? "_tickets" : "") + (hand?.name ?? "") + (fixed ? "_fixed" : "") + names[plan.count] + (own ? "_kept" : "")
+			let given: [String] = own ? ["yp"] : []
+			let output: [Int] = own ? [1] : [s, 2048]
+			let type: DType = own ? .uint32 : .bfloat16
 			return MLXFast.metalKernel(
-				name: "qwen4_accel_tail_pairs_20" + label + (tickets ? "_tickets" : "") + (fixed ? "_fixed" : "") + names[plan.count],
+				name: "qwen4_accel_tail_pairs_20" + suffix,
 				inputNames: [
 					"rounded", "grp", "unsafeSlot", "w_r", "sb_r", "scores", "xr", "slots", "jobs2", "slots2", "count2", "tiles32", "tiles16", "tile_count", "pairs", "keys",
-				],
-				outputNames: ["yp"], source: body, header: defines + head, ensureRowContiguous: true
+				] + given,
+				outputNames: [own ? "written" : "yp"], source: body, header: defines + head, ensureRowContiguous: true, mutableInputs: given
 			).prepare(
 				template: [("VEC", plan.tables.columnsPerLane), ("TILES_FIRST", plan.first ? 1 : 0), ("RUN", run)],
-				grid: (128 * 4 * (s + 768), 1, 1), threadGroup: (128, 1, 1), outputShapes: [[s, 2048]], outputDTypes: [.bfloat16])
+				grid: (128 * 4 * (s + 768), 1, 1), threadGroup: (128, 1, 1), outputShapes: [output], outputDTypes: [type])
 		}
 
-		/// Fixed distances after b96c38af (iwantaname21). The local tile has a 16×64 left operand per
+		/// From submission `8186082a` (patternrecognition9-del). Fixed distances after b96c38af (iwantaname21). The local tile has a 16×64 left operand per
 		/// SIMD group. vectorWidth checks its eight aligned bfloat4s per lane and the two output vectors.
 		/// Each of the eight steps advances by 64 activations, one group record and four coefficient vectors.
 		private static let fixedEdits: Edits = [
@@ -1127,6 +1172,169 @@ auto ls = op.template get_left_input_cooperative_tensor<bfloat, uint4b_format, f
 			return (String(header[..<tile.lowerBound]) + result).replacingOccurrences(of: "\ninline ", with: "\n[[clang::always_inline]] inline ")
 		}
 
+		/// The tile of `localHeader` with its rows and codes read by hand at fixed distances from two addresses that a lane works out once (akki-rock05,
+		/// `b1f17b9b`; after the reads of `Qwen4ExpSettledQ8.nearProduct`, iwantaname21, `b96c38af`). A group's 64 columns are two products of 32 and one addition of their sums: one more
+		/// order of adding the same 64 exact products, and `countedSource` counts for every order, so the allowance stays. It asks that this product rounds to
+		/// nearest too, which `checkNearest(fed:)` measures. The distances between a lane's vectors are the unit's own, read at load; the text has them as constants.
+		struct Hand {
+			let rows: [Int], codes: [Int]  // of vectors 1 to 3 from vector 0: row * 512 + column, and row * 256 + column / 2
+			var wrong = false  // load only: a planted fault, the second half's codes from the first
+			var name: String { wrong ? "_hand_wrong" : "_hand" }
+
+			private func at(_ d: [Int]) -> String { "(c == 0 ? 0 : c == 1 ? \(d[0]) : c == 2 ? \(d[1]) : \(d[2]))" }
+
+			/// The product's types and its operands, for the tile and for the probe.
+			static let operands = #"""
+  constexpr auto desc = matmul2d_descriptor(16, 16, 32, false, true, false, matmul2d_descriptor::mode::multiply);
+  matmul2d<desc, execution_simdgroup> op;
+  auto ca = op.template get_left_input_cooperative_tensor<bfloat, half, float>();
+  auto cb = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
+  auto il = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ca)>, metal::remove_addrspace_t<decltype(cb)>, float>();
+
+"""#
+			/// Reads and one product. Four codes of 4 bits lie in 16: each is the low bits of 1024 + (code) as a half, less 1024.
+			var reads: String { #"""
+  struct TailHalf { ushort4 a[4]; ushort b[4]; };
+  #define TAIL_TAKE(to, x_, c_) { _Pragma("clang loop unroll(full)") for (int c = 0; c < 4; ++c) { \
+    to.a[c] = *(const device ushort4*)((x_) + \#(at(rows))); to.b[c] = *(const device ushort*)((c_) + \#(at(codes))); } }
+  #define TAIL_TIMES(of) { \
+    _Pragma("clang loop unroll(full)") for (int c = 0; c < 4; ++c) { \
+      const bfloat4 v_ = as_type<bfloat4>(of.a[c]); const uint w_ = uint(of.b[c]); \
+      const half2 e_ = as_type<half2>((w_ & 15u) | ((w_ & 0xF0u) << 12u) | 0x64006400u) - half2(1024.0h); \
+      const half2 o_ = as_type<half2>(((w_ >> 8u) & 15u) | ((w_ & 0xF000u) << 4u) | 0x64006400u) - half2(1024.0h); \
+      ca[uint16_t(4 * c)] = v_.x; ca[uint16_t(4 * c + 1)] = v_.y; ca[uint16_t(4 * c + 2)] = v_.z; ca[uint16_t(4 * c + 3)] = v_.w; \
+      cb[uint16_t(4 * c)] = e_.x; cb[uint16_t(4 * c + 1)] = e_.y; cb[uint16_t(4 * c + 2)] = o_.x; cb[uint16_t(4 * c + 3)] = o_.y; } \
+    op.run(ca, cb, il); }
+  const auto a0_ = ca.get_multidimensional_index(uint16_t(0)), b0_ = cb.get_multidimensional_index(uint16_t(0));
+
+"""# }
+
+			/// nil when the text above has moved.
+			func header(_ head: String) -> String? {
+				guard let from = head.range(of: "  tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> L("),
+					let upto = head.range(of: "  // Require contiguous aligned columns within each vector.\n"), from.lowerBound < upto.lowerBound else { return nil }
+				let second: String = wrong ? "c_" : "c_ + 16"
+				let edits: Edits = [
+					(String(head[from.lowerBound ..< upto.lowerBound]), Self.operands + reads + #"""
+  const device bfloat* xl = rounded + (p0 + uint(a0_[1])) * 512u + uint(a0_[0]);
+  const device uchar* cl = (const device uchar*)(w_r + (row0 + uint(b0_[1])) * 64u) + uint(b0_[0]) / 2u;
+
+"""#, 1),
+					(#"""
+    auto ls = L.template slice<64, MT>(g * 64, 0); auto ys = Y.template slice<64, NT>(g * 64, 0);
+      op.run(ls, ys, il);
+
+"""#, #"""
+    const device bfloat* x_ = xl + g * 64; const device uchar* c_ = cl + g * 32;
+    TailHalf h0, h1; TAIL_TAKE(h0, x_, c_) TAIL_TAKE(h1, x_ + 32, \#(second))
+    TAIL_TIMES(h0)
+    float half_[C];
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t c = 0; c < C; ++c) half_[c] = il[c];
+    TAIL_TIMES(h1)
+
+"""#, 1),
+					("      pv[j] = il[VEC * c + j];\n", "      pv[j] = half_[VEC * c + j] + il[VEC * c + j];\n", 1),
+				]
+				return edited(head, edits)
+			}
+
+			/// What the matrix unit's layout gives, or nil: vectors that are not four neighbouring columns, or distances that differ between lanes.
+			/// Then both products of a tile against whole numbers.
+			static func found() throws -> Hand? {
+				let probe = MLXFast.metalKernel(
+					name: "qwen4_accel_tail_hand_layout", inputNames: ["marker"], outputNames: ["places"], source: operands + #"""
+const uint lane = thread_index_in_simdgroup;
+const bool sized = ca.get_capacity() == 16 && cb.get_capacity() == 16 && il.get_capacity() == 8 && lane == thread_position_in_grid.x;
+for (uint16_t c = 0; c < 4; ++c) {
+  const auto a = ca.get_multidimensional_index(uint16_t(4 * c)), b = cb.get_multidimensional_index(uint16_t(4 * c));
+  bool good = sized && (uint(a[0]) & 3u) == 0u && (uint(b[0]) & 3u) == 0u && uint(a[0]) < 32u && uint(b[0]) < 32u && uint(a[1]) < 16u && uint(b[1]) < 16u;
+  for (uint16_t j = 0; j < 4; ++j) {
+    const auto p = ca.get_multidimensional_index(uint16_t(4 * c + j)), q = cb.get_multidimensional_index(uint16_t(4 * c + j));
+    good = good && ca.is_valid_element(uint16_t(4 * c + j)) && cb.is_valid_element(uint16_t(4 * c + j));
+    good = good && p[0] == a[0] + j && p[1] == a[1] && q[0] == b[0] + j && q[1] == b[1];
+  }
+  places[lane * 8u + c] = good ? uint(a[1]) * 32u + uint(a[0]) + marker[0] : 0xffffffffu;
+  places[lane * 8u + 4u + c] = good ? uint(b[1]) * 32u + uint(b[0]) + marker[0] : 0xffffffffu;
+}
+"""#, header: Qwen4ExpAccelFront.header, ensureRowContiguous: true)
+				let made = probe([MLXArray([UInt32(0)])], grid: (32, 1, 1), threadGroup: (32, 1, 1), outputShapes: [[256]], outputDTypes: [.uint32])
+				guard made.count == 1 else { return nil }
+				try checkedEval(made)
+				let places: [Int] = made[0].asArray(UInt32.self).map { Int($0) }
+				guard places.count == 256, places.allSatisfy({ $0 < 512 }) else { return nil }
+				/// Distances of vectors 1 to 3 in values, the same in every lane, and every place of the operand once.
+				func distances(_ first: Int, _ stride: Int, _ per: Int) -> [Int]? {
+					var all: [Int] = [], shared: [Int]?
+					for lane in 0 ..< 32 {
+						let own: [Int] = (0 ..< 4).map { places[lane * 8 + first + $0] }
+						let at: [Int] = own.map { ($0 / 32) * stride + ($0 % 32) / per }
+						let d: [Int] = (1 ..< 4).map { at[$0] - at[0] }
+						if let shared, shared != d { return nil }
+						shared = d
+						all += own
+					}
+					return Set(all).count == 128 ? shared : nil
+				}
+				guard let rows = distances(0, 512, 1), let codes = distances(4, 256, 2) else { return nil }
+				let hand = Hand(rows: rows, codes: codes)
+				return try hand.exact() ? hand : nil
+			}
+
+			/// Two products of a tile, added, against the whole number of each output: every sum here stays below 2^24. It shows that each value read is the right one.
+			private func exact() throws -> Bool {
+				let probe = MLXFast.metalKernel(
+					name: "qwen4_accel_tail_hand_exact", inputNames: ["x", "w"], outputNames: ["places"], source: Self.operands + reads + #"""
+const device bfloat* x_ = x + uint(a0_[1]) * 512u + uint(a0_[0]);
+const device uchar* c_ = (const device uchar*)(w + uint(b0_[1]) * 64u) + uint(b0_[0]) / 2u;
+TailHalf h0, h1; TAIL_TAKE(h0, x_, c_) TAIL_TAKE(h1, x_ + 32, c_ + 16)
+TAIL_TIMES(h0)
+float first[8];
+for (uint16_t i = 0; i < 8; ++i) first[i] = il[i];
+TAIL_TIMES(h1)
+for (uint16_t i = 0; i < 8; ++i) {
+  const auto to = il.get_multidimensional_index(i);
+  const uint n = uint(to[0]), m = uint(to[1]);
+  uint index = 0xffffffffu;
+  if (il.is_valid_element(i) && n < 16u && m < 16u) {
+    int dot = 0;
+    for (uint j = 0; j < 64u; ++j) dot += int(float(x[m * 512u + j])) * int((w[n * 64u + (j >> 3u)] >> (4u * (j & 7u))) & 15u);
+    if (first[i] + il[i] == float(dot)) index = m * 16u + n;
+  }
+  places[thread_index_in_simdgroup * 8u + i] = index;
+}
+"""#, header: Qwen4ExpAccelFront.header, ensureRowContiguous: true)
+				var x = [Float](repeating: 0, count: 16 * 512), w = [UInt32](repeating: 0, count: 16 * 64)
+				for i in 0 ..< 16 {
+					for j in 0 ..< 64 {
+						let sign: Float = (i + j) % 3 == 0 ? -1 : 1
+						x[i * 512 + j] = sign * (j == i * 4 ? 1_040_384 : Float(1 + (7 * j + 19 * i) % 31))
+						let code: Int = i == 0 ? 15 : ((i * 13 + j * 7) & 15)
+						w[i * 64 + j / 8] |= UInt32(code) << (4 * (j % 8))
+					}
+				}
+				let inputs: [MLXArray] = [MLXArray(x, [16, 512]).asType(.bfloat16), MLXArray(w, [16, 64])]
+				let made = probe(inputs, grid: (32, 1, 1), threadGroup: (32, 1, 1), outputShapes: [[256]], outputDTypes: [.uint32])
+				guard made.count == 1 else { return false }
+				try checkedEval(made)
+				let map: [UInt32] = made[0].asArray(UInt32.self)
+				return map.count == 256 && Set(map).count == 256 && map.allSatisfy { $0 < 256 }
+			}
+		}
+
+		/// These packets declare 13.5 KB more threadgroup memory than they use, and no result reads it: a core then starts fewer of their threadgroups at
+		/// a time, as in the up of the wide rounds (`Qwen4ExpAccelUp.heldText`). On an M5 Max 12.5 to 14.5 KB took 2 us off a launch, 12 and 15 KB less than 1.
+		/// `DARKBLOOM_QWEN4_TAIL_HELD_24=0`: only what they use.
+		private static let heldText: String = !Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_TAIL_HELD_24") ? "" : """
+constexpr uint Held = 3456u;
+threadgroup volatile uint held_[Held];
+if (thread_index_in_simdgroup == 0u && simdgroup_index_in_threadgroup == 0u) {
+  const uint at_ = threadgroup_position_in_grid.x % Held;
+  held_[at_] = threadgroup_position_in_grid.y;
+  (void)held_[at_];
+}
+
+"""
 		/// The packets of a round of 24 rows, in the shape that is pinned there: R2 S4 NR8, 96 jobs in bands of 16. `ahead`: `aheadEdits`.
 		static func packets(ahead: Bool = false) -> Launch? {
 			let turn: String = ahead ? "\n#define GT_ROTATE 1\n" : "\n#define GT_ROTATE 0\n", edits: Edits = ahead ? packetEdits + aheadEdits : packetEdits
@@ -1134,9 +1342,10 @@ auto ls = op.template get_left_input_cooperative_tensor<bfloat, uint4b_format, f
 				let head = edited(base + "\n#define GT_FORM 1\n" + Qwen4ExpWideGroupTail.groupHeader + turn + Qwen4ExpWideGroupTail.splitPacketHeader, edits),
 				let body = edited(Qwen4ExpWideGroupTail.splitRoutedSource, narrowEdits) else { return nil }
 			let own: String = ahead ? head.replacingOccurrences(of: "\ninline ", with: "\n[[clang::always_inline]] inline ") : head
+			let held: String = heldText.isEmpty ? "" : "_held"
 			return MLXFast.metalKernel(
-				name: "qwen4_wide_group_tail_routed_pkt_pairs_20" + (ahead ? "_ahead" : ""),
-				inputNames: ["xr", "w_r", "sb_r", "scores", "jobs", "slots", "job_count", "pairs", "keys"], outputNames: ["yp"], source: body,
+				name: "qwen4_wide_group_tail_routed_pkt_pairs_20" + (ahead ? "_ahead" : "") + held,
+				inputNames: ["xr", "w_r", "sb_r", "scores", "jobs", "slots", "job_count", "pairs", "keys"], outputNames: ["yp"], source: heldText + body,
 				header: "#define PAIRS_LEAST 1\n#define PAIRS_MOST 4\n" + own, ensureRowContiguous: true
 			).prepare(
 				template: [("T", DType.bfloat16), ("N", 2048), ("R", 2), ("S", 4), ("NR", 8), ("TALL", 0), ("JG", 96), ("BAND", 16)],
@@ -1144,12 +1353,15 @@ auto ls = op.template get_left_input_cooperative_tensor<bfloat, uint4b_format, f
 		}
 
 		/// Keep the selected packet order and each layer's checked table.
-		static func localPlan(_ base: Plan, staged: Bool, tickets: Bool, fixed: Bool = false) throws -> Plan? {
-			guard let held = base.short, let launch = launch(base, local: true, staged: staged, tickets: tickets, fixed: fixed),
+		static func localPlan(_ base: Plan, staged: Bool, tickets: Bool, hand: Hand? = nil, fixed: Bool = false) throws -> Plan? {
+			guard let held = base.short, let launch = launch(base, local: true, staged: staged, tickets: tickets, hand: hand, fixed: fixed),
 				try vectorWidth(local: true, fixed: fixed) == 4, Qwen4ExpAccelQ8.checkNearest(16, 16, 64, nibbles: true),
-				!fixed || Qwen4ExpAccelQ8.checkNearest(16, 16, 64, nibbles: true, filled: true) else { return nil }
+				!fixed || Qwen4ExpAccelQ8.checkNearest(16, 16, 64, nibbles: true, rowsFed: true),
+				hand == nil || Qwen4ExpAccelQ8.checkNearest(16, 16, 32, nibbles: true, fed: true) else { return nil }
 			var next = base
-			next.short = Served(launch: launch, tables: held.tables)
+			let kept: Launch? = base.kept == nil ? nil : Self.launch(base, local: true, staged: staged, tickets: tickets, own: true, hand: hand, fixed: fixed)
+			guard (hand == nil && !fixed) || base.kept == nil || kept != nil else { return nil }
+			next.short = Served(launch: launch, tables: held.tables, kept: kept)
 			return next
 		}
 
