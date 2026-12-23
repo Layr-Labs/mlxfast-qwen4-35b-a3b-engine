@@ -112,7 +112,7 @@ enum Qwen4ExpHCPrefillDown {
 
 	/// `(act, raw)`: silu(down(normed) / 4) `[1, T, 256]` and the raw inject
 	/// rows `[1, T, 4]`, or nil when the launch does not serve this window.
-	static func project(_ normed: MLXArray, down: Linear, inject: Linear) -> (MLXArray, MLXArray)? {
+	static func project(_ normed: MLXArray, down: Linear, inject: Linear, mlpMixer: Bool = false) -> (MLXArray, MLXArray)? {
 		guard enabled else { return nil }
 		if Qwen4ExpHCPrefillNax.residentEnabled,
 			normed.ndim == 3, normed.dim(0) == 1, normed.dim(1) == 512, normed.dim(2) == 8192,
@@ -133,7 +133,7 @@ enum Qwen4ExpHCPrefillDown {
 		}
 		let state = lock.withLock { (verified, jointMode, useVecSilu) }
 		guard state.0 else { return nil }
-		return launch(normed, down: down, inject: inject, mode: state.1, vecSilu: state.2)
+		return launch(normed, down: down, inject: inject, mode: state.1, vecSilu: state.2, mlpMixer: mlpMixer)
 	}
 
 	// The M dimension moves fastest in the new dispatch. Each group
@@ -165,7 +165,7 @@ enum Qwen4ExpHCPrefillDown {
 	}
 
 	private static func runJoint(
-		_ x2d: MLXArray, down d: Bank, inject i: Bank, rows: Int, mode: Int
+		_ x2d: MLXArray, down d: Bank, inject i: Bank, rows: Int, mode: Int, mlpMixer: Bool = false
 	) -> [MLXArray] {
 		let tiles = (256 / 64) * ((rows + 63) / 64) * 4, groups = (rows + 7) / 8
 		let inputs = [x2d, d.weight, d.scales, d.biases, i.weight, i.scales, i.biases]
@@ -176,9 +176,11 @@ enum Qwen4ExpHCPrefillDown {
 		let tpl = stock
 			? baseTpl + [("SB", mode == 4 || singleBuffer)]
 			: baseTpl + [("DB", mode != 3), ("PREF_A", mode == 2)]
-		return (stock ? joint : jointBCF)(
+		return Qwen4ExpPromptLayout.apply(rows == 512 ? (mlpMixer ? Qwen4ExpPromptLayout.mlpDown : Qwen4ExpPromptLayout.attentionDown) : nil, inputs) {
+			(stock ? joint : jointBCF)(
 			inputs, template: tpl, grid: ((tiles + groups) * 128, 1, 1), threadGroup: (128, 1, 1),
 			outputShapes: [[4, rows, 256], [rows, 4]], outputDTypes: [.float32, .bfloat16])
+	}
 	}
 
 	private static func runSumSilu(_ part: MLXArray, rows: Int, vecSilu: Bool) -> [MLXArray] {
@@ -188,15 +190,17 @@ enum Qwen4ExpHCPrefillDown {
 			outputShapes: [[rows, 256]], outputDTypes: [.bfloat16])
 	}
 
-	/// `project` for 512 rows whose halves are arrays of their own (`Qwen4ExpHCFused.mixerInHalves`): the stock joint launch, each tile reading its half.
+	/// `project` for 512 rows whose halves are arrays of their own (`Qwen4ExpHCFused.mixerInHalves`): the joint launch that serves there, each tile reading its half.
+	/// From submission cb73d714-09bb-44fd-a247-c022137e1db1 (patternrecognition9-del).
 	static func projectHalves(_ x: (MLXArray, MLXArray), down: Linear, inject: Linear) -> (act: MLXArray, raw: MLXArray)? {
 		let state = lock.withLock { (verified, jointMode, useVecSilu) }
 		guard enabled, state.0, state.1 == 0 || state.1 == 4, let jointHalves,
 			x.0.shape == [1, 256, 8192], x.1.shape == x.0.shape, x.0.dtype == .bfloat16, x.1.dtype == .bfloat16,
 			let d = bank(down, outputs: 256), let i = bank(inject, outputs: 4)
 		else { return nil }
-		let made: [MLXArray] = jointHalves(
-			[x.0, x.1, d.weight, d.scales, d.biases, i.weight, i.scales, i.biases],
+		let inputs: [MLXArray] = [x.0, x.1, d.weight, d.scales, d.biases, i.weight, i.scales, i.biases]
+		let made: [MLXArray] = Qwen4ExpPromptLayout.mlpDownHalves(inputs) ?? jointHalves(
+			inputs,
 			template: [("T", DType.bfloat16), ("P", 4), ("IP", 32), ("S", 4), ("KI", 8192), ("SB", state.1 == 4 || singleBuffer)],
 			grid: ((4 * 8 * 4 + 64) * 128, 1, 1), threadGroup: (128, 1, 1),
 			outputShapes: [[4, 512, 256], [512, 4]], outputDTypes: [.float32, .bfloat16])
@@ -218,7 +222,7 @@ enum Qwen4ExpHCPrefillDown {
 	}()
 
 	private static func launch(
-		_ normed: MLXArray, down: Linear, inject: Linear, mode: Int = 0, vecSilu: Bool = false
+		_ normed: MLXArray, down: Linear, inject: Linear, mode: Int = 0, vecSilu: Bool = false, mlpMixer: Bool = false
 	) -> (MLXArray, MLXArray)? {
 		guard normed.ndim == 3, normed.dim(0) == 1, normed.dim(2) == 8192,
 			normed.dtype == .bfloat16, (481 ... 512).contains(normed.dim(1)),
@@ -235,7 +239,7 @@ enum Qwen4ExpHCPrefillDown {
 			return nil
 		}
 		let rows = normed.dim(1)
-		let first = runJoint(normed.reshaped([rows, 8192]), down: d, inject: i, rows: rows, mode: mode)
+		let first = runJoint(normed.reshaped([rows, 8192]), down: d, inject: i, rows: rows, mode: mode, mlpMixer: mlpMixer)
 		guard first.count == 2 else { return nil }
 		let second = runSumSilu(first[0], rows: rows, vecSilu: vecSilu)
 		guard let act = second.first else { return nil }
@@ -543,7 +547,7 @@ enum Qwen4ExpHCPrefillDown {
 
 	// MLX quantized_nax.h, QuantizedBlockLoaderStaged for 8-bit 64 x 64 tiles
 	// and 128 threads (Apple, MIT): 32 bytes of one weight row per thread.
-	private static let loaderHeader = """
+	static let loaderHeader = """
 #include <metal_simdgroup_matrix>
 
 template <typename T>

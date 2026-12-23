@@ -1248,7 +1248,7 @@ const float sc = coeff.x, bi = coeff.y;
 			// independent routing. Retain the common cut for shared routes.
 			let initial = Qwen4ExpAccelFront.frontCut
 			let canLower = lowCut && rows == 128 && initial.least == 14 && initial.split == 16
-				&& initial != Qwen4ExpAccelFront.tailCut
+				&& initial != Qwen4ExpAccelFront.tailCut(rows: rows)
 				&& Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_FRONT_TILE_LEAST"] == nil
 			let cut = canLower ? Qwen4ExpAccelFront.Cut(least: 12, split: 16) : initial
 			guard let tables, let plan = Qwen4ExpAccelFront.makePlan(rows: rows, tables: tables, cut: cut) else {
@@ -1679,8 +1679,10 @@ const float sc = coeff.x, bi = coeff.y;
 				return out
 			}
 			try fault.check()
-			let table = small ? "20-bit pairs (\(all.count * 256 * Qwen4ExpReplayFront.Small.bytesPerExpert >> 20) MB, \(kept) experts keep the full ones), " : ""
-			note = "\(table)\(checked), \(won ? "selected" : "slower")"
+			let table = small ? "20-bit pairs (\(all.count * 256 * Qwen4ExpReplayFront.Small.bytesPerExpert >> 20) MB, \(kept) experts keep the full ones)\(banks.held ? " from the prompt's panels" : ""), " : ""
+			let marks = small && banks.streamed && Qwen4ExpReplayFront.localMarks ? (Qwen4ExpReplayFront.holdPairs ? "local marks, pairs in registers, " : "local marks, ") : ""
+			let order = small && Qwen4ExpReplayFront.scalesFirst ? "scales first, " : ""
+			note = "\(table)\(marks)\(order)\(checked), \(won ? "selected" : "slower")"
 			return won ? candidate : nil
 		}
 		if let made { lock.withLock { selected[rows] = made } }

@@ -132,6 +132,13 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
             preconditionFailure(
                 "CBv2 recurrent forward reached a model without recurrent-state support")
         }
+		// Outside an engine step no one reads a note. The process ends, as with any error that has no handler, before it passes on a wrong row.
+		let noted = CBv2SubmissionFaults.count
+		defer {
+			if CBv2SubmissionFaults.count != noted, !CBv2SubmissionFaults.engineReads, let fault = CBv2SubmissionFaults.last {
+				fatalError("prompt submission: \(fault)")
+			}
+		}
         let kvCaches = asKVCaches(caches)
         guard let pool = standalonePromptSubmissionPool(tokens: tokens, caches: caches) else {
             return recurrent.cbv2Forward(tokens, caches: kvCaches, recurrentState: recurrentState)
@@ -149,6 +156,7 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
                     mayEvaluate: { !pool.writeValidation.isFaulted },
                     ahead: Self.standalonePromptWritesAhead ? { pool.groups.values.map(\.writeFence) } : nil,
                     operations: Self.standalonePromptOperations,
+                    pace: Self.standalonePromptPace,
                     afterFailedSubmission: { Stream.gpu.synchronize() }
                 ) {
                     let logits = recurrent.cbv2Forward(
@@ -196,16 +204,6 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
 
     static let standalonePromptSubmissionMinimumTokens = 16
 
-    /// From `aade0cba` (Meganpark980320): operations a command buffer of such a prompt from its third submission on; the first two keep 50.
-    /// Moves only where a buffer ends inside a layer. The best number depends on the launches of a layer: measure again when they change.
-    /// `DARKBLOOM_QWEN4_PREFILL_CB_OPS`: the number, 26 by default (24 to 28 and 32 gain too), 0: 50 throughout. Read once.
-    static let standalonePromptOperations: Int? = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PREFILL_CB_OPS"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let value: Int = raw.flatMap { Int($0) } ?? 26
-        return value > 0 ? value : nil
-    }()
-
     static let standalonePromptSubmissionEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_STANDALONE_PROMPT_SUBMIT"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -230,6 +228,24 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return !["0", "false", "no", "off"].contains(raw ?? "")
     }()
+
+    /// `DARKBLOOM_QWEN4_PREFILL_CB_OPS`: operations a command buffer of such a prompt from its third submission on, the first two
+    /// keep 50. It decides where inside a layer a buffer ends, so the best number belongs to the launches a layer has: measure
+    /// again when one is added or removed. 25 without the pace below. 24 with it: 22 ... 26 lie
+    /// within 0.15 ms of each other, 27 and 28 cost 0.6 to 0.75 ms (M5 Max, a sister tree, a prompt behind an emptied buffer pool). Evaluation order only. From `d1c74287-5120-4238-9659-1276a1e9d8ea` (Meganpark980320). `0` or anything above 50: 50 throughout. Read once.
+    static let standalonePromptOperations: Int? = {
+        let value = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PREFILL_CB_OPS"]
+            .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? (standalonePromptPace > 0 ? 24 : 25)
+        return (1 ... 50).contains(value) ? value : nil
+    }()
+
+    /// `DARKBLOOM_QWEN4_PREFILL_PACE`: such a prompt submits every layer by itself and stays that many submissions ahead of the GPU
+    /// (`CBv2LayerSubmission.pace`). Evaluation order only. Default 2, `0`: a submission an attention layer, no wait. Read once.
+    static let standalonePromptPace: Int = max(0, CBv2SteppableLanguageModelAdapter.number("DARKBLOOM_QWEN4_PREFILL_PACE") ?? 2)
+
+    private static func number(_ name: String) -> Int? {
+        ProcessInfo.processInfo.environment[name].flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+    }
 
     /// `DARKBLOOM_QWEN4_PREFILL_UNLIMITED_CB_MB`: remove the 50 MB input-byte
     /// command-buffer cut during qualifying standalone Qwen4 prompt forwards
