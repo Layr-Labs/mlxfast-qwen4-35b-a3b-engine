@@ -6236,6 +6236,16 @@ else {
 				Qwen4ExpAccelUp.say("W=\(w): short turns " + (fault.map { "not used, " + $0 } ?? "bit-exact on \(banked.count) mixers, serves"))
 				if fault == nil { chosen?.set.tiles = tiles }
 			}
+			if let base = chosen, base.set.front?.form == .runs, let tiles = base.set.tiles?.dealt(),
+				let plain = passed.first(where: { !$0.set.sums })?.set.up
+			{
+				var set = base.set
+				set.tiles = tiles
+				set.lateOnly = true
+				let fault = tiles.differs(banked, inputs: samples.map { $0.0 }, reference: plain) ?? (exact(set) == nil ? "the whole mixer differs" : nil)
+				Qwen4ExpAccelUp.say("W=\(w): a whole number of threadgroups a core " + (fault.map { "not used, " + $0 } ?? "bit-exact on \(banked.count) mixers, serves"))
+				if fault == nil { chosen?.set.tiles = tiles }
+			}
 			// The opening round has no matrix-unit up. Its sets race once more, all mixers chained, and each set with a fragment down launch also
 			// with the unrolled one in 3x1 tiles.
 			if wideHCChained, wideHCMode == "race", WideDown.unrolledEnabled, w == 24, let matrix, let picked = chosen, picked.set.tiles == nil {

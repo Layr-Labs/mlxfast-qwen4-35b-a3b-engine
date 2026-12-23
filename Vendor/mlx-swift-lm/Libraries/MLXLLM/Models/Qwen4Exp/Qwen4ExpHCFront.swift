@@ -142,6 +142,10 @@ enum Qwen4ExpHCFront {
 		return plans.firstIndex { $0.form == .runs && $0.pairedNorm && $0.group == TileGroup(tm: 2, tn: 2) }
 	}
 	/// The widths of `closeTwelve`. `DARKBLOOM_QWEN4_HC_CLOSE_TWELVE_128=0`: not at 128 rows.
+	/// `Detail.wideBounds` at 104 rows too, with `columnTiles` and `shortTurns`, from `9fea0fb0` (iwantaname21) after an idea of `9205c16e`
+	/// (Meganpark980320); `22a7fb05` (bellum19) has the same switch, off. The last tile there has eight places without a row.
+	/// `DARKBLOOM_QWEN4_HC_FRONT_WIDE_BOUNDS_104=0`: at 128 rows alone.
+	private static let wideBounds104 = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_WIDE_BOUNDS_104")
 	private static let twelveAt: Set<Int> = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_CLOSE_TWELVE_128") ? [104, 128] : [104]
 	/// Four SIMD groups a row for the injection, one a stream, from `305d5c6b` (dadon) by way of `32cabb39`.
 	/// `DARKBLOOM_QWEN4_HC_FRONT_SPLIT_INJECT=0`: one for all four.
@@ -266,8 +270,7 @@ enum Qwen4ExpHCFront {
 		/// The same plan with one more of the forms below, nil where it has no place.
 		func refined(_ detail: Detail) -> Plan? {
 			guard detail.enabled, detail != .closeTwelve || (form == .runs && twelveAt.contains(width)) else { return nil }
-			// At 104 rows, beside a round of 24, the wide factors gave no gain, and `columnTiles` takes the narrow ones.
-			guard detail != .wideBounds || (form == .runs && pairedNorm && width == 128) else { return nil }
+			guard detail != .wideBounds || (form == .runs && pairedNorm && (width == 128 || width == 104 && Qwen4ExpHCFront.wideBounds104)) else { return nil }
 			return makePlan(rows: width, tables: tables, group: group, pairedNorm: pairedNorm, details: details.union([detail]))
 		}
 		/// Load only: this plan with next to no allowance in the closing, which the comparison with the present launches has to notice.
@@ -740,7 +743,7 @@ enum Qwen4ExpHCFront {
 	/// the grid. Alternating requests: 0.044 ms less with 24 and 104 rows. `DARKBLOOM_QWEN4_HC_FRONT_TILES_1X2=0`: the race's winner.
 	static let columnTilesEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_TILES_1X2")
 	static func columnTiles(_ base: Plan) -> Plan? {
-		guard columnTilesEnabled, base.form == .runs, !base.wide,
+		guard columnTilesEnabled, base.form == .runs, !base.wide || base.width == 104,
 			let turned = Qwen4ExpWideWindows.edited(runsProductSource, [
 				("const uint tile = threadgroup_position_in_grid.x * uint(TOGETHER)", "const uint tile = threadgroup_position_in_grid.z * uint(TOGETHER)"),
 				("task = threadgroup_position_in_grid.z;", "task = threadgroup_position_in_grid.x;"),
@@ -750,6 +753,7 @@ enum Qwen4ExpHCFront {
 		else { return nil }
 		let nearName: String = base.near ? "_near" : ""
 		let shortName: String = base.warm == nil ? "" : "_short", few: Int = Qwen4ExpWarmCode.groups
+		let wideName: String = base.wide ? "_wide" : "", wideMark: String = base.wide ? "#define HC_WIDE_FACTORS 1\n" : ""
 		let w = base.width, blocks = (w + tile.rows - 1) / tile.rows, group = TileGroup(tm: 1, tn: 2), threads = 32 * group.sgs
 		var plan = base
 		plan.group = group
@@ -761,9 +765,9 @@ enum Qwen4ExpHCFront {
 			let shapes: [[Int]] = brief ? types.map { _ in [0] } : sums + [[w * 4 * runs, n / 4], [w, n]]
 			let whole: (Int, Int, Int) = (threads * (4 * runs + 1), n / tile.columns / group.tn, blocks)
 			return MLXFast.metalKernel(
-				name: "qwen4_hc_front_product_runs_tasks_first" + shortName + nearName + (own ? "_kept" : ""),
+				name: "qwen4_hc_front_product_runs_tasks_first" + wideName + shortName + nearName + (own ? "_kept" : ""),
 				inputNames: ["x", "grp", "lim", "codes", "co", "cl"] + given, outputNames: large + ["sizes", "bounds"],
-				source: source, header: matrixHeader, ensureRowContiguous: true, mutableInputs: given
+				source: source, header: matrixHeader + wideMark, ensureRowContiguous: true, mutableInputs: given
 			).prepare(
 				template: [("K", k), ("N", n), ("W", w), ("RUNS", runs), ("TOGETHER", group.tm), ("BESIDE", group.tn), ("BLOCKS", blocks)],
 				grid: brief ? (32 * few, 1, 1) : whole, threadGroup: (brief ? 32 : threads, 1, 1),

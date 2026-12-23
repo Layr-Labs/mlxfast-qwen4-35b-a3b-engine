@@ -3362,11 +3362,13 @@ final class Qwen4ExpDecoderLayer: Module {
 			if let ple {
 				// `hiddenStates + ple(...)`; decode and verify windows add it
 				// inside the PLE tail's kernel (`Qwen4ExpPLEFusedChains`).
+				var pending: Qwen4ExpPLEMixKernel.Pending?
+				if case .pending(let branch, let hyper, let injection) = input { pending = (hyper, branch, injection) }
 				hiddenStates = P.stage("ple") {
 					ple.cbv2Forward(
 						hiddenStates, inputIds: inputIds, recurrentState: recurrentState,
 						captureRecurrentWindow: captureRecurrentWindow,
-						tieState: tiesPrefillStates, addResidual: true, decode: decodePLE)
+						tieState: tiesPrefillStates, addResidual: true, decode: decodePLE, pending: pending)
 				}
 			}
 			P.dumpStage("input", layer: modelLayerIndex, hiddenStates)
