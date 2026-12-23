@@ -156,6 +156,8 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
 					mayEvaluate: { !pool.writeValidation.isFaulted },
 					ahead: Self.standalonePromptWritesAhead ? { pool.groups.values.map(\.writeFence) } : nil,
 					operations: Self.standalonePromptOperations,
+					firstOperations: Self.standalonePromptFirstOperations,
+					pace: Self.standalonePromptPace,
 					afterFailedSubmission: { Stream.gpu.synchronize() }
 				) {
 					let logits = recurrent.cbv2Forward(
@@ -202,6 +204,21 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
 	}
 
 	static let standalonePromptSubmissionMinimumTokens = 16
+
+	/// `DARKBLOOM_QWEN4_PREFILL_FIRST_OPS`: operations a command buffer of such a prompt's first two submissions, so that the GPU
+	/// starts while the host still encodes them. Evaluation order only. Default 8, `0`: 50. Read once.
+	static let standalonePromptFirstOperations: Int? = {
+		let value = CBv2SteppableLanguageModelAdapter.number("DARKBLOOM_QWEN4_PREFILL_FIRST_OPS") ?? 8
+		return value > 0 ? value : nil
+	}()
+
+	/// `DARKBLOOM_QWEN4_PREFILL_PACE`: such a prompt submits every layer by itself and stays that many submissions ahead of the GPU
+	/// (`CBv2LayerSubmission.pace`). Evaluation order only. Default 2, `0`: a submission an attention layer, no wait. Read once.
+	static let standalonePromptPace: Int = max(0, CBv2SteppableLanguageModelAdapter.number("DARKBLOOM_QWEN4_PREFILL_PACE") ?? 2)
+
+	private static func number(_ name: String) -> Int? {
+		ProcessInfo.processInfo.environment[name].flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+	}
 
 	static let standalonePromptSubmissionEnabled: Bool = {
 		let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_STANDALONE_PROMPT_SUBMIT"]?

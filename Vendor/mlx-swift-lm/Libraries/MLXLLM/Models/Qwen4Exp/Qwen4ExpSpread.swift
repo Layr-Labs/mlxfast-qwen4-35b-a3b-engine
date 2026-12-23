@@ -36,6 +36,13 @@ enum Qwen4ExpSpread {
 			defer { serving = old }
 			return try body()
 		}
+		/// Load only: `body` with each of `forms` as it will serve (`finish`).
+		static func settled<R>(_ forms: [Form], at w: Int, _ body: () throws -> R) rethrows -> R {
+			let old: [Set<Int>] = forms.map(\.serving)
+			for form in forms { form.serving = form.held.contains(w) && !form.failed.contains(w) ? [w] : [] }
+			defer { for (form, was) in zip(forms, old) { form.serving = was } }
+			return try body()
+		}
 		/// Load only: what a check found. What failed once stays off.
 		func note(_ w: Int, _ fault: String?, _ over: String) {
 			if fault == nil { held.insert(w) } else { failed.insert(w) }

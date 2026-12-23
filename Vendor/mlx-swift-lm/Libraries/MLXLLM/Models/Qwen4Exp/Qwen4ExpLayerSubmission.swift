@@ -88,10 +88,11 @@ enum Qwen4ExpLayerSubmission {
 		// Rounds of 104 and 128 rows: a buffer is free again only once its command buffer is done, and the host runs far ahead of the GPU. So it can
 		// hand over every layer by itself and wait for the one this many before it: the next layers then get the memory of finished ones. The last
 		// layer runs on without a wait, so that the host's work behind it still overlaps with the GPU. The launches and their order stay.
-		// From submission d1c74287-5120-4238-9659-1276a1e9d8ea (Meganpark980320). Two layers; `DARKBLOOM_QWEN4_WIDE_PACE=1...8`: that many, `=0`: no wait.
+		// From submission d1c74287-5120-4238-9659-1276a1e9d8ea (Meganpark980320). There two layers, here one:
+		// the GPU still has a whole layer in hand. `DARKBLOOM_QWEN4_WIDE_PACE=1...8`: that many (2: as before), `=0`: no wait.
 		private static let pace: Int = {
 			let set = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_PACE"] ?? "on"
-			if set == "on" { return 2 }
+			if set == "on" { return 1 }
 			return Int(set).flatMap { (1 ... 8).contains($0) ? $0 : nil } ?? 0
 		}()
 		/// The opening round of 24 rows at the same pace, as in the same submission. `DARKBLOOM_QWEN4_WIDE_PACE_24=0`: no.

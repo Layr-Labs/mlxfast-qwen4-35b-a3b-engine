@@ -172,6 +172,14 @@ enum Qwen4ExpHCPrefillDown {
 		let baseTpl: [(String, any KernelTemplateArg)] = [
 			("T", DType.bfloat16), ("P", 4), ("IP", 32), ("S", 4), ("KI", 8192),
 		]
+        if mode == 5, rows == 512, tiles == 128, let jointEven {
+            // Whole tiles first, then the rest of them in halves: the cores end together.
+            return jointEven(
+                inputs, template: baseTpl + [("SB", false), ("FULL", evenFull)],
+                grid: ((tiles + (tiles - evenFull) + groups) * 128, 1, 1), threadGroup: (128, 1, 1),
+                outputShapes: [[4, rows, 256], [rows, 4]], outputDTypes: [.float32, .bfloat16])
+        }
+        let mode = mode == 5 ? 0 : mode
 		let stock = mode == 0 || mode == 4
 		let tpl = stock
 			? baseTpl + [("SB", mode == 4 || singleBuffer)]
@@ -246,12 +254,91 @@ enum Qwen4ExpHCPrefillDown {
 		return (act.reshaped([1, rows, 256]), first[1].reshaped([1, rows, 4]))
 	}
 
+    // 128 equal tiles on 40 cores take four rounds where 3.2 would do. `evenFull` of them stay whole,
+    // the others run as two halves of 32 columns. Each output keeps its product, K order and part sums.
+    // `DARKBLOOM_QWEN4_HC_DOWN_EVEN=0`: off, `force`: without the race (never without the comparison).
+    private static let evenFull = 104
+    private static let evenSetting =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_DOWN_EVEN"]?
+        .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+
+    /// The launches of a race wait for each other through a value the next one reads, as in the pass:
+    /// side by side, one launch fills the idle end of another and the race sees nothing.
+    private static func evenShares(
+        _ xs: [MLXArray], _ d: Bank, _ i: Bank, mode: Int, _ fault: ErrorBox, note: inout String
+    ) throws -> Bool {
+        guard evenSetting != "0", jointEven != nil, !xs.isEmpty else { return false }
+        for x in xs {
+            let flat = x.reshaped([512, 8192])
+            let want = runJoint(flat, down: d, inject: i, rows: 512, mode: 0)
+            let got = runJoint(flat, down: d, inject: i, rows: 512, mode: 5)
+            try checkedEval(want + got)
+            try fault.check()
+            guard want.count == 2, try Qwen4ExpGDNPrefill.sameBits(got, want) else {
+                note += ", even=DIFFERENT"
+                return false
+            }
+        }
+        if evenSetting == "force" {
+            note += ", even=forced"
+            return true
+        }
+        let flats = xs.map { $0.reshaped([512, 8192]) }
+        let race = try Qwen4ExpPrefillMoEAhead.coldRace(pairs: 30, cutoff: 0.985) { alt in
+            var biases = i.biases
+            var last = [MLXArray]()
+            for step in 0 ..< 12 {
+                last = runJoint(
+                    flats[step % flats.count], down: d, inject: (i.weight, i.scales, biases), rows: 512,
+                    mode: alt ? 5 : mode)
+                biases = i.biases + last[1][0, 0] * MLXArray(Float(0)).asType(.bfloat16)
+            }
+            return last
+        }
+        try fault.check()
+        note += String(format: ", even=%.4f", race.ratio)
+        return race.won
+    }
+
+    private static let jointEven: MLXFast.MLXFastKernel? = {
+        let open = "if (tg < tiles) {\n", shut = "} else {\n    typedef metal::simdgroup_matrix"
+        let parts = jointSource.components(separatedBy: open)
+        guard parts.count == 2 else { return nil }
+        let rest = parts[1].components(separatedBy: shut)
+        guard rest.count == 2 else { return nil }
+        let whole = rest[0]
+        var half = whole
+        for (old, new, count) in [
+            ("tg / ((N / 64) * mt)", "tp / ((N / 64) * mt)", 1),
+            ("((tg / (N / 64)) % mt) * 64", "((tp / (N / 64)) % mt) * 64", 1),
+            ("(tg % (N / 64)) * 64", "(tp % (N / 64)) * 64 + ((tg - FULL) & 1) * 32", 1),
+            ("ld.fetch(", "if (bi < 32) ld.fetch(", 2),
+            ("ld.store(ldst", "if (bi < 32) ld.store(ldst", 3),
+            ("if (more) if (bi < 32)", "if (more && bi < 32)", 2),
+            ("for (short j = 0; j < 4; j", "for (short j = 0; j < 2; j", 2),
+        ] {
+            guard half.components(separatedBy: old).count == count + 1 else { return nil }
+            half = half.replacingOccurrences(of: old, with: new)
+        }
+        let tail = rest[1]
+        guard tail.components(separatedBy: "(tg - tiles) * 8").count == 2 else { return nil }
+        return MLXFast.metalKernel(
+            name: "qwen4_hc_down_inject_even",
+            inputNames: ["x", "w", "scales", "biases", "iw", "iscales", "ibiases"],
+            outputNames: ["part", "raw"],
+            source: parts[0] + "if (tg < FULL) {\n" + whole
+                + "} else if (tg < 2 * tiles - FULL) {\n    const int tp = FULL + (tg - FULL) / 2;\n" + half + shut
+                + tail.replacingOccurrences(of: "(tg - tiles) * 8", with: "(tg - (2 * tiles - FULL)) * 8"),
+            header: Qwen4ExpHCPrefillNax.header + loaderHeader,
+            ensureRowContiguous: true)
+    }()
+
 	/// Load-time comparison vs MLX + cold multi-layer races (`> 200 MB >> SLC`, cutoff `0.985`).
 	static func preCheck(_ mixer: Qwen4ExpGatedResidual?) {
 		guard enabled, let mixer, let inject = mixer.blockInjectWeight, mixer.hcCount == 4 else { return }
 		let down = mixer.inputMixWeightDown
 		var pickMode = 0, pickVecSilu = false, raceInfo = ""
-		let labels = ["stock", "bcf16k", "bcf16k_pref", "bcf8k", "stock9k"]
+        let labels = ["stock", "bcf16k", "bcf16k_pref", "bcf8k", "stock9k", "even"]
 		let ok = (try? withError { fault -> Bool in
 			var xs: [MLXArray] = [], wantActs: [MLXArray] = [], wantRaws: [MLXArray] = []
 			for (seed, rows) in [481, 496, 512, 512].enumerated() {
@@ -340,6 +427,9 @@ enum Qwen4ExpHCPrefillDown {
 					raceInfo = notes.joined(separator: ", ")
 				}
 			}
+            if let dB = bank(down, outputs: 256), let iB = bank(inject, outputs: 4),
+                try evenShares(xs.filter { $0.dim(1) == 512 }, dB, iB, mode: pickMode, fault, note: &raceInfo)
+            { pickMode = 5 }
 			return true
 		}) ?? false
 		lock.withLock { verified = ok; jointMode = ok ? pickMode : 0; useVecSilu = ok && pickVecSilu }

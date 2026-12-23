@@ -5412,11 +5412,16 @@ else {
 		else { return nil }
 		let res = pending != nil
 		let (inv, eps) = decodeConstants(hidden: 2048, eps: mixer.hcNorm.eps, short: false)
+		let arrays: Qwen4ExpRoundArrays? = override == nil ? Qwen4ExpRoundArrays.open : nil
+		let stream: Qwen4ExpRoundArrays.Slot? = arrays?.stream(of: mixer)
 		if let front = set.front, let tiles = set.tiles,
 			let f = front(
 				[hyper, pending?.branch ?? hyper, pending?.inject ?? hyper, mixer.hcNorm.weight, eps, inv], residual: res,
-				down: [downW.weight, downW.scales, db], injection: [injW.weight, injW.scales, ib]),
-			let u = tiles.late([f.combined, plan.up.weight, plan.up.scales, ub, f.normed], rows: f.rows)
+				down: [downW.weight, downW.scales, db], injection: [injW.weight, injW.scales, ib],
+				round: arrays.flatMap { a in stream.map { (arrays: a, stream: $0) } }),
+			let u = tiles.late(
+				[f.combined, plan.up.weight, plan.up.scales, ub, f.normed],
+				rows: front.warmed(f.rows, f.combined) { tiles.warm($0, [plan.up.weight, plan.up.scales, ub]) })
 		{
 			return (res ? f.hidden : hyper, u[0], u[1])
 		}
@@ -6269,6 +6274,28 @@ else {
 							?? (exact(set) == nil ? "the whole mixer differs" : nil)
 					}, "\(banked.count) mixers")
 				}
+			}
+			// The same launches with the code of each brought in beside the one ahead of it, last: once as they stand and once with the forms above that
+			// passed, which is how they serve.
+			if let base = chosen?.set, let front = base.front, let next = Qwen4ExpHCFront.warmed(front), let tiles = base.tiles?.warmed(),
+				let plain = passed.first(where: { !$0.set.sums })?.set.up
+			{
+				var set = base
+				set.front = next
+				set.tiles = tiles
+				set.lateOnly = true
+				let probeInputs = [samples[0].0] + Qwen4ExpHCFront.probes(w)
+				func fault() -> String? {
+					frontFault(next, base, mixers: banked, inputs: probeInputs, branch: samples[0].1, inject: samples[0].2)
+						?? (exact(set) == nil ? "the whole mixer differs" : nil)
+				}
+				let ups: String? = tiles.differs(banked, inputs: samples.map { $0.0 }, reference: plain)
+				let wrong: String? = ups ?? fault() ?? Qwen4ExpSpread.Form.settled(next.spread, at: w) { fault() }
+				if wrong == nil {
+					chosen?.set.front = next
+					chosen?.set.tiles = tiles
+				}
+				Qwen4ExpHCFront.say("W=\(w): warm code " + (wrong.map { "not used, " + $0 } ?? "bit-exact on \(banked.count) mixers, serves"))
 			}
 			launchCacheLock.withLock { wideHCSets[w] = chosen?.set }
 			FileHandle.standardError.write(Data("[qwen4-wide-hc] W=\(w): \(report.joined(separator: ", ")) -> \(chosen.map { "\($0.name) ENABLED" } ?? "off")\n".utf8))
