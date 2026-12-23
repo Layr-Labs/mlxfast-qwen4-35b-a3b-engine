@@ -602,12 +602,34 @@ else replay_tile<2>(xs, sums, marks, panel, coef, list, y, hold, (threadgroup fl
 	/// A pair's first sum stays in its lane until the second is there. `DARKBLOOM_QWEN4_REPLAY_HOLD_PAIRS=0`: it goes through shared memory.
 	static let holdPairs = localMarks && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_HOLD_PAIRS")
 
+	/// `DARKBLOOM_QWEN4_REPLAY_SCALES_FIRST=0`: no. A tile asks for its 20-bit pairs at once: before it knows whether its expert has them, and before the
+	/// rows' places and marks; the marks are joined across the SIMD group last. An expert without pairs then overwrites them from `coef`. The pairs are
+	/// there for every expert and a key has five bits, so all reads stay inside. Only the order of the reads changes, no arithmetic.
+	static let scalesFirst = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_SCALES_FIRST")
+	static func scalesAhead(_ text: String) -> String? {
+		let join = "  evs = simd_or(evs);\n", stored = "  simdgroup_barrier(mem_flags::mem_threadgroup);\n  float4 first"
+		guard let out = changed(text, [
+			(join, ""), (stored, stored.replacingOccurrences(of: "  float4 first", with: join + "  float4 first")),
+			("  if (small_has(keys, e)) small_pairs(", "  small_pairs("), (", mine);\n  else {\n", ", mine);\n  if (!small_has(keys, e)) {\n"),
+		]), let rows = out.range(of: "  uint slot[LIVE], tok[LIVE]"), let from = out.range(of: "  // Lane (kx, ry) has the pairs"),
+			let to = out.range(of: "  EACH(g, 2) share[2u"), rows.lowerBound < from.lowerBound, from.lowerBound < to.lowerBound
+		else { return nil }
+		let before: String = String(out[..<rows.lowerBound]), pairs: String = String(out[from.lowerBound ..< to.lowerBound])
+		let marks: String = String(out[rows.lowerBound ..< from.lowerBound]), rest: String = String(out[to.lowerBound...])
+		return before + pairs + marks + rest
+	}
+
 	/// `text`: `tileHeader`, or for `small` the one with `smallChanges`.
 	private static func makeTiles(_ name: String, _ text: String, small: Bool = false, keepMarks: Bool = false) -> MLXFast.MLXFastKernel? {
 		guard let body = small ? changed(tilesSource, smallSource) : tilesSource else { return nil }
 		var head = matrixHeader + activation + codes + (small ? unpack : "") + text
 		var label = name
 		if small {
+			if scalesFirst {
+				guard let ahead = scalesAhead(head) else { return nil }
+				head = ahead
+				label += "_a"
+			}
 			if sumLate || rowShare || markWord {
 				// The codes stay live across steps. Keep the tile and all of its helpers in the kernel.
 				head = head.replacingOccurrences(of: "inline ", with: "[[clang::always_inline]] inline ")
@@ -724,15 +746,8 @@ else replay_tile<2>(xs, sums, marks, panel, coef, list, y, hold, (threadgroup fl
 	/// four copies per row in the matrix layout. For a marked bit, lane i contributes bit i, still visited in row order.
 	private static let localChanges: [(from: String, to: String)] = [
 		("own_marks[LIVE], ", ""),
-		("""
-    own_marks[r] = simd_shuffle(packed, ushort(at));
-    evs |= own_marks[r];
-  }
-  evs = simd_or(evs);
-""", """
-  }
-  evs = simd_or(packed);
-"""),
+		("    own_marks[r] = simd_shuffle(packed, ushort(at));\n    evs |= own_marks[r];\n", ""),
+		("  evs = simd_or(evs);\n", "  evs = simd_or(packed);\n"),
 		("""
           uint left = 0u;                             // rows of this fragment whose sum is marked
           EACH(r, LIVE) left |= ((own_marks[r] >> (8u * k + bit)) & 1u) << (ry + 8u * r);

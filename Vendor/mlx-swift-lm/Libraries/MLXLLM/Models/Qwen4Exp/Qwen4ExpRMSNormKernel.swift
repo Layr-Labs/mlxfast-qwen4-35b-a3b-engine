@@ -834,6 +834,7 @@ enum Qwen4ExpQSAQKKernel {
 		let contract: Int
 		let lanes: Bool
 		let fastQG: Int
+		var widths: [Int] = []
 	}
 
 	private static let launchCacheLimit = 128
@@ -855,10 +856,10 @@ enum Qwen4ExpQSAQKKernel {
 	}
 
 	/// `q [B, L, HQ, D]`, `k [B, L, HK, D]` (projection views), `offsets
-	/// [B]` or `[1]` integer rope offsets; nil where not covered.
+	/// [B]` or `[1]` integer rope offsets; nil where not covered. `rows`: the arrays `q` and `k` are parts of; `checking`: also before they were compared.
 	static func apply(
 		q: MLXArray, k: MLXArray, qWeight: MLXArray, kWeight: MLXArray, eps: Float,
-		offsets: MLXArray, rotaryDim: Int, base: Float
+		offsets: MLXArray, rotaryDim: Int, base: Float, rows: Qwen4ExpQSAQKLanes.Rows? = nil, checking: Bool = false
 	) -> (queries: MLXArray, keys: MLXArray)? {
 		guard isEnabled, Qwen4ExpRMSNormKernel.isEnabled,
 			Device.defaultDevice().deviceType == .gpu, q.ndim == 4, k.ndim == 4,
@@ -883,6 +884,23 @@ enum Qwen4ExpQSAQKKernel {
 		let contract = contractOverride ?? 2, lanes = Qwen4ExpQSAQKLanes.active
 		let fastQG = Qwen4ExpQSAQKLanes.selectedFastQG(length: length, pair: false, dimensions: dimensions, queryHeads: queryHeads, keyHeads: keyHeads, rotaryDim: rotaryDim, dtype: q.dtype)
 		let epsArray = Qwen4ExpRMSNormKernel.cachedScalar(eps), logBaseArray = Qwen4ExpRMSNormKernel.cachedScalar(log2(base))
+		if let rows, let kernel = Qwen4ExpQSAQKLanes.rowKernel, lanes, fastQG == 0, checking || Qwen4ExpQSAQKLanes.rowsVerified, batch == 1, offsets.dim(0) == 1,
+			dimensions == 256, queryHeads == 16, keyHeads == 2, rows.fits(length: length, dtype: q.dtype)
+		{
+			let qw: Int = rows.q.dim(2), kw: Int = rows.k.dim(2)
+			let key = LaunchKey(
+				dtype: q.dtype, batch: 1, length: length, dimensions: 256, queryHeads: 16, keyHeads: 2, rotaryDim: rotaryDim, contract: contract, lanes: true,
+				fastQG: 0, widths: [qw, kw])
+			let launch = cachedLaunch(for: key) {
+				let numbers: [(String, any KernelTemplateArg)] = [("D", 256), ("HQ", 16), ("HK", 2), ("ROT", rotaryDim), ("CONTRACT", contract)]
+				let own: [(String, any KernelTemplateArg)] = [("T", q.dtype), ("LEN", length), ("QW", qw), ("KW", kw)]
+				return kernel.prepare(
+					template: own + numbers, grid: (32, 1, length * 18), threadGroup: (32, 1, 1),
+					outputShapes: [[1, 16, length, 256], [1, 2, length, 256]], outputDTypes: [q.dtype, q.dtype])
+			}
+			let made = launch([rows.q, rows.k, qWeight, kWeight, epsArray, offsets, logBaseArray])
+			if made.count == 2 { return (made[0], made[1]) }
+		}
 		let launch = cachedLaunch(for: LaunchKey(dtype: q.dtype, batch: batch, length: length, dimensions: dimensions, queryHeads: queryHeads, keyHeads: keyHeads, rotaryDim: rotaryDim, contract: contract, lanes: lanes, fastQG: fastQG)) {
 			let sh = [[batch, queryHeads, length, dimensions], [batch, keyHeads, length, dimensions]]
 			let base: [(String, any KernelTemplateArg)] = [("T", q.dtype), ("D", dimensions), ("HQ", queryHeads), ("HK", keyHeads), ("ROT", rotaryDim), ("CONTRACT", contract)]

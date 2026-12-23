@@ -38,6 +38,15 @@ enum Qwen4ExpSettledDown {
 			let r = made.rows([x])
 			return r.count == 5 ? Array(r[0 ..< 3]) : nil
 		}
+		/// All that the rows launch makes.
+		func packAll(_ x: MLXArray) -> [MLXArray]? {
+			let r = x.dtype == .bfloat16 && x.size == rows * 512 ? made.rows([x]) : []
+			return r.count == 5 ? r : nil
+		}
+		/// `Qwen4ExpSettledQ8.closingRows` for these rows.
+		func closing(_ opening: String, header: String, inputs: [String], scales: Int) -> MLXFast.MLXFastKernel.Launch? {
+			Qwen4ExpSettledQ8.closingRows(shape, w: rows, steps: Qwen4ExpSettledQ8.roundingSteps(both: true), opening: opening, header: header, inputs: inputs, scales: scales)
+		}
 		/// The lower end [1, rows, 2048], a bit for each open output [rows, 64], the upper end [rows, 2048], which is written only near an open
 		/// output. Where the bit is not set the lower end is the engine's value. Ends may be infinite or NaN; their bit is set.
 		func callAsFunction(_ packed: [MLXArray], _ table: [MLXArray]) -> [MLXArray]? {
@@ -128,6 +137,7 @@ enum Qwen4ExpSettledDown {
 		return plan
 	}
 
+	/// From `261d9e02` (iwantaname21).
 	/// Read rows and weights at fixed offsets, keeping the sums in registers. A threadgroup takes one tile at 104 rows and two at 128.
 	/// DARKBLOOM_QWEN4_SETTLED_TEXT_DOWN=0 keeps the ordinary reads.
 	private static let textDown = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_TEXT_DOWN")

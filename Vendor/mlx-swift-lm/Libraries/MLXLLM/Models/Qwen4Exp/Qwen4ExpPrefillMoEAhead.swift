@@ -1522,9 +1522,8 @@ qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTE
 			ensureRowContiguous: true, mathMode: .safe)
 	}
 
-	/// Read one or two 16-column fragments at a time. At each even step the next two fragments
-	/// become current, then their successors are read. The last unused reads stay in the row.
-	private static func pairsAheadHeader(_ base: String, two: Bool) -> String? {
+	// Gate/up with the pairs in 20 bits and the rows of the next 16 columns read one step ahead, as the codes are. Same reads, same products, same order.
+	private static let pairsAheadHeader: String? = pairsHeader.flatMap { base in
 		let changes: [(from: String, to: String)] = [
 		(#"""
       if constexpr (EARLY && kF > 0) {
@@ -1537,28 +1536,7 @@ qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTE
       }
 
 """#,
-two ? #"""
-      if constexpr (EARLY && kF > 0) {
-        const int step = (k >> 4) & 1;
-        if (step == 0) {
-          STEEL_PRAGMA_UNROLL for (short j = 0; j < 2; ++j) {
-            STEEL_PRAGMA_UNROLL for (short v = 0; v < (kF > 1 ? 4 : 2); ++v) now[j][v] = xn[j][v];
-          }
-          STEEL_PRAGMA_UNROLL for (short j = 0; j < 2; ++j) {
-            const int kn = min(k + 16 * (2 + j), K_C - 16);
-            xn[j][0] = *(const device vec<T, 4>*)(x + x_off[0][0] + kn);
-            xn[j][1] = *(const device vec<T, 4>*)(x + x_off[0][1] + kn);
-            if constexpr (kF > 1) {
-              xn[j][2] = *(const device vec<T, 4>*)(x + x_off[1][0] + kn);
-              xn[j][3] = *(const device vec<T, 4>*)(x + x_off[1][1] + kn);
-            }
-          }
-        }
-        a00 = now[step][0]; a01 = now[step][1];
-        if constexpr (kF > 1) { a10 = now[step][2]; a11 = now[step][3]; }
-      }
-
-"""# : #"""
+#"""
       if constexpr (EARLY && kF > 0) {
         a00 = xn[0]; a01 = xn[1];
         if constexpr (kF > 1) { a10 = xn[2]; a11 = xn[3]; }
@@ -1573,22 +1551,7 @@ two ? #"""
   for (int kb = 0; kb < K_it; kb++) {
 
 """#,
-two ? #"""
-  vec<T, 4> now[2][4], xn[2][4];
-  if constexpr (kF > 0) {
-    STEEL_PRAGMA_UNROLL for (short j = 0; j < 2; ++j) {
-      xn[j][0] = *(const device vec<T, 4>*)(x + x_off[0][0] + 16 * j);
-      xn[j][1] = *(const device vec<T, 4>*)(x + x_off[0][1] + 16 * j);
-      if constexpr (kF > 1) {
-        xn[j][2] = *(const device vec<T, 4>*)(x + x_off[1][0] + 16 * j);
-        xn[j][3] = *(const device vec<T, 4>*)(x + x_off[1][1] + 16 * j);
-      }
-    }
-  }
-  STEEL_PRAGMA_NO_UNROLL
-  for (int kb = 0; kb < K_it; kb++) {
-
-"""# : #"""
+#"""
   vec<T, 4> xn[4];
   if constexpr (kF > 0) { xn[0] = *(const device vec<T, 4>*)(x + x_off[0][0] + 0); xn[1] = *(const device vec<T, 4>*)(x + x_off[0][1] + 0); }
   if constexpr (kF > 1) { xn[2] = *(const device vec<T, 4>*)(x + x_off[1][0] + 0); xn[3] = *(const device vec<T, 4>*)(x + x_off[1][1] + 0); }
@@ -1606,7 +1569,21 @@ two ? #"""
 		return text.replacingOccurrences(of: "METAL_FUNC ", with: "[[clang::always_inline]] inline ")
 			.replacingOccurrences(of: "template <typename T> T operator()", with: "template <typename T> [[clang::always_inline]] T operator()")
 	}
-	// From 0bb7ee1c (Meganpark980320).
+	private static let pairsAheadKernel: MLXFast.MLXFastKernel? = pairsAheadHeader.map {
+		MLXFast.metalKernel(
+			name: "qwen4_pfmoe_panels_pairs_ahead_nax",
+			inputNames: ["x", "panels", "tiles", "tile_count", "row_map", "pairs", "keys"], outputNames: ["y"],
+			source: """
+threadgroup uint4 store[2 * 32 * 8];
+\(panelOrder)
+qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTES, false, false, FRACTION, ONE_ROW>(
+    x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y,
+    tg, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, nullptr, pairs, keys, store);
+""",
+			header: MiMoV26NAXMetalSources.mlxHeader + "\n" + stripHeader + codesHeader + $0,
+			ensureRowContiguous: true, mathMode: .safe)
+	}
+
 	// The down projection with the pairs in 20 bits and its rows held two steps of 16 columns ahead: a step takes its rows and reads those of the
 	// second step after it into their place. Same reads, same products, same order.
 	private static let pairsHeldHeader: String? = pairsHeader.flatMap { base in
@@ -1677,26 +1654,6 @@ qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTE
 			ensureRowContiguous: true, mathMode: .safe)
 	}
 
-
-	private static let pairsAheadKernel = aheadRows(two: false)
-	private static let pairs32Kernel = aheadRows(two: true)
-
-	private static func aheadRows(two: Bool) -> MLXFast.MLXFastKernel? {
-		guard let pairsHeader, let text = pairsAheadHeader(pairsHeader, two: two) else { return nil }
-		return MLXFast.metalKernel(
-			name: two ? "qwen4_pfmoe_panels_pairs_rows32_nax" : "qwen4_pfmoe_panels_pairs_ahead_nax",
-			inputNames: ["x", "panels", "tiles", "tile_count", "row_map", "pairs", "keys"], outputNames: ["y"],
-			source: """
-threadgroup uint4 store[2 * 32 * 8];
-\(panelOrder)
-qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTES, false, false, FRACTION, ONE_ROW>(
-    x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y,
-    tg, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, nullptr, pairs, keys, store);
-""",
-			header: MiMoV26NAXMetalSources.mlxHeader + "\n" + stripHeader + codesHeader + text,
-			ensureRowContiguous: true, mathMode: .safe)
-	}
-
 	// Unroll two 64-column blocks together and issue a load in
 	// both halves. Clamp the last (unused) prefetch within its panel.
 	private static let pairedKHeader = header.replacingOccurrences(
@@ -1764,16 +1721,15 @@ qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES>(
 		var tilePairs = false
 		var oneRow = false  // an expert's last row, when it is alone in its 16-row step, on the normal cores
 		var pairs: Qwen4ExpPanelPairs.Made?  // scale and bias in 20 bits, read once a SIMD group
-		var rowsHeld = false
-		var aheadColumns = 0  // with `pairs`, 16 or 32 columns read ahead
+		var rowsAhead = false  // with `pairs`, gate/up: `pairsAheadKernel`
+		var rowsHeld = false  // with `pairs`, down: `pairsHeldKernel`
 
 		var sb20: Bool { meta != nil }
 		var label: String {
 			let s = sb20 ? "-s20" : (pairedK ? "-k2" : "")
-			let rows = rowsHeld ? "-xh" : aheadColumns == 32 ? "-xa32" : aheadColumns == 16 ? "-xa" : ""
 			return bn256
 				? "bn256-gx\(gx)-b\(bytePairs ? 1 : 0)\(s)"
-				: "bn64-gx\(gx)-a\(ahead)-b\(bytePairs ? 1 : 0)\(s)\(merged ? "-m64" : "")\(fractional ? "-frac" : "")\(tilePairs ? "-tf2" : (tilesFirst ? "-tf" : ""))\(oneRow ? "-one" : "")\(pairs != nil ? "-p20" : "")\(rows)"
+				: "bn64-gx\(gx)-a\(ahead)-b\(bytePairs ? 1 : 0)\(s)\(merged ? "-m64" : "")\(fractional ? "-frac" : "")\(tilePairs ? "-tf2" : (tilesFirst ? "-tf" : ""))\(oneRow ? "-one" : "")\(pairs != nil ? "-p20" : "")\(rowsAhead ? "-xa" : "")\(rowsHeld ? "-xh" : "")"
 		}
 
 		func project(_ x: MLXArray, _ sorted: Qwen4ExpPrefillMoE.Sorted, _ rowMap: MLXArray?)
@@ -1796,8 +1752,8 @@ qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES>(
 					outputShapes: outShape, outputDTypes: [.bfloat16])[0]
 			}
 			let gx = tilesFirst ? 1 : self.gx
-			let selected = rowsHeld ? pairsHeldKernel : (aheadColumns == 32 ? pairs32Kernel : aheadColumns == 16 ? pairsAheadKernel : pairsKernel)
-			let small = pairs != nil && !sb20 && !merged && !pairedK ? selected : nil
+			let reading: MLXFast.MLXFastKernel? = rowsHeld ? pairsHeldKernel : (rowsAhead ? pairsAheadKernel : nil)
+			let small = pairs != nil && !sb20 && !merged && !pairedK ? reading ?? pairsKernel : nil
 			let groups = (sorted.maxTiles + gx - 1) / gx * (n / 64)
 			let kernel = small ?? (sb20 ? (merged ? panelMergedSB20Kernel : panelSB20Kernel) : (merged ? panelMergedKernel : (pairedK ? pairedKKernel : panelKernel)))
 			return kernel(
@@ -2365,16 +2321,9 @@ qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES>(
 		serveOneRow(layers, probes, gateUp: true)
 		if oneRowDown { serveOneRow(layers, probes, gateUp: false) }
 		if pairs20 { servePairs(layers, probes, gateUp: true) }
-		if pairsAhead {
-			if !upRows32 || !servePairsAhead(layers, probes, columns: 32) {
-				_ = servePairsAhead(layers, probes, columns: 16)
-			}
-		}
-		if pairs20Down {
-			servePairs(layers, probes, gateUp: false)
-			if downRows32 { _ = servePairsAhead(layers, probes, columns: 32, gateUp: false) }
-			if pairsHeld { servePairsHeld(layers, probes) }
-		}
+		if pairsAhead { servePairsAhead(layers, probes) }
+		if pairs20Down { servePairs(layers, probes, gateUp: false) }
+		if pairsHeld { servePairsHeld(layers, probes) }
 	}
 
 	/// Gate/up: an expert's last row, when it is alone in its 16-row step (29 of 359 steps a layer on real prompts), on the normal cores, which wait for the
@@ -2452,51 +2401,28 @@ qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES>(
 		} catch { say("failed, off") }
 	}
 
-	/// With 20-bit pairs, read the next 32 columns of gate/up together. With the switch off, read 16.
-	private static let upRows32 = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_UP_ROWS32")
-	/// Down uses the same two-fragment reads on sorted rows. With the switch off it reads each fragment at use.
-	private static let downRows32 = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_DOWN_ROWS32")
+	/// Gate/up's rows one step ahead, on top of the pairs in 20 bits: 0.08 ms of the prompt pass on 40 cores. `DARKBLOOM_QWEN4_PFMOE_PAIRS_20_AHEAD=0`: no.
 	private static let pairsAhead = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_PAIRS_20_AHEAD")
 
 	/// Against the launch with the pairs alone, on the routes and rows of `servePairs`. One bit anywhere and every layer keeps that one.
-	private static func servePairsAhead(_ layers: [Qwen4ExpDecoderLayer], _ probes: [RaceProbe], columns: Int, gateUp: Bool = true) -> Bool {
-		let shape = gateUp ? [512, 2048] : [4096, 512]
-		let panels: [Panel] = layers.compactMap { gateUp ? $0.promptPanels.up : $0.promptPanels.down }
-		let name = gateUp ? "gate/up" : "down"
-		let title = name + (columns == 32 ? "'s rows 32 columns ahead" : "'s rows one step ahead")
-		guard !panels.isEmpty, panels.count == layers.count, panels.allSatisfy({ $0.pairs != nil }),
-			let prompt = probes.first(where: { $0.gateUp == gateUp && $0.promptLike }), prompt.x.shape == shape, prompt.sorted.tileRows == 32
-		else { return false }
-		if columns == 32 {
-			// Only these two panel layouts use the longer look-ahead. Tiles first sets GX to 1.
-			// The serving call checks the input type and requires a row map exactly for gate/up.
-			let n = gateUp ? 1024 : 2048
-			guard tileStrips, !stripHeader.isEmpty, codesInPlace,
-				prompt.x.dtype == .bfloat16, (prompt.rowMap != nil) == gateUp,
-				panels.allSatisfy({ p in
-					p.gateUp == gateUp && p.bank.weight.dim(1) == n && p.bank.weight.dim(2) * 8 == shape[1]
-						&& p.ahead == 1 && !p.bytePairs && p.fractional && p.tilesFirst && p.tilePairs == (!gateUp)
-						&& p.oneRow && !p.bn256 && !p.sb20 && !p.pairedK && !p.merged
-				}), pairs32Kernel != nil
-			else {
-				log(title + (gateUp ? " off, checking one step ahead" : " off, keeping the pairs alone"))
-				return false
-			}
-		} else if pairsAheadKernel == nil { return false }
+	private static func servePairsAhead(_ layers: [Qwen4ExpDecoderLayer], _ probes: [RaceProbe]) {
+		let panels: [Panel] = layers.compactMap { $0.promptPanels.up }
+		guard pairsAheadKernel != nil, !panels.isEmpty, panels.count == layers.count, panels.allSatisfy({ $0.pairs != nil }),
+			let prompt = probes.first(where: { $0.gateUp && $0.promptLike }), prompt.x.shape == [512, 2048]
+		else { return }
 		let same = (try? withError { fault -> Bool in
-			let powers = MLXArray((0 ..< shape[1]).map { Float(sign: .plus, exponent: $0 * 37 % 41 - 20, significand: 1) })
-			let small = MLXArray((0 ..< shape[1]).map { $0 % 7 == 3 ? Float(0x1p-110) : 1 })
+			let powers = MLXArray((0 ..< 2048).map { Float(sign: .plus, exponent: $0 * 37 % 41 - 20, significand: 1) })
+			let small = MLXArray((0 ..< 2048).map { $0 % 7 == 3 ? Float(0x1p-110) : 1 })
 			let spread: MLXArray = (prompt.x.asType(.float32) * powers).asType(.bfloat16)
 			let tiny: MLXArray = (spread.asType(.float32) * small).asType(.bfloat16)
 			try checkedEval([spread, tiny])
 			for turn in 0 ..< 4 {
 				guard let sorted = quarters(turn) else { return false }
-				let rowMap = gateUp ? sorted.rowMap : nil
 				for x in [prompt.x, spread, tiny] {
 					for panel in panels {
 						var trial = panel
-						trial.aheadColumns = columns
-						let want = panel.project(x, sorted, rowMap), got = trial.project(x, sorted, rowMap)
+						trial.rowsAhead = true
+						let want = panel.project(x, sorted, sorted.rowMap), got = trial.project(x, sorted, sorted.rowMap)
 						try checkedEval(want, got)
 						try fault.check()
 						guard Qwen4ExpPrefillMoE.sameBits(want, got) else { return false }
@@ -2505,21 +2431,15 @@ qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES>(
 			}
 			return true
 		}) ?? false
-		if same {
-			for layer in layers {
-				if gateUp { layer.promptPanels.up?.aheadColumns = columns }
-				else { layer.promptPanels.down?.aheadColumns = columns }
-			}
-		}
-		log(title + ": " + (same ? "same bits in \(panels.count) layers on 12 routes, serves" : "a layer differs or a launch failed, off"))
-		return same
+		if same { for layer in layers { layer.promptPanels.up?.rowsAhead = true } }
+		log("gate/up's rows one step ahead: " + (same ? "same bits in \(panels.count) layers on 12 routes, serves" : "a layer differs or a launch failed, the pairs alone serve"))
 	}
 
 	/// The down projection's rows held two steps ahead, on top of the pairs in 20 bits: 3.4 of 203 us a launch on 40 cores, 39 launches a prompt.
-	/// `DARKBLOOM_QWEN4_PFMOE_DOWN_HELD=0`: disable.
-	private static let pairsHeld = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PFMOE_DOWN_HELD"] != "0"
+	/// `DARKBLOOM_QWEN4_PFMOE_DOWN_HELD=0`: no.
+	private static let pairsHeld = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_DOWN_HELD")
 
-	/// Against the serving launch, including 32 columns ahead when active.
+	/// Against the launch with the pairs alone, on the routes and rows of `servePairs`. One bit anywhere and every layer keeps that one.
 	private static func servePairsHeld(_ layers: [Qwen4ExpDecoderLayer], _ probes: [RaceProbe]) {
 		let panels: [Panel] = layers.compactMap { $0.promptPanels.down }
 		guard pairsHeldKernel != nil, !panels.isEmpty, panels.count == layers.count, panels.allSatisfy({ $0.pairs != nil }),
@@ -2547,7 +2467,7 @@ qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES>(
 			return true
 		}) ?? false
 		if same { for layer in layers { layer.promptPanels.down?.rowsHeld = true } }
-		log("down's rows held two steps ahead: " + (same ? "same bits in \(panels.count) layers on 12 routes, serves" : "a layer differs or a launch failed, off"))
+		log("down's rows held two steps ahead: " + (same ? "same bits in \(panels.count) layers on 12 routes, serves" : "a layer differs or a launch failed, the pairs alone serve"))
 	}
 
 	/// Quarters of the experts with 1, 1, 17 and 45 rows; over four turns every quarter takes every part.

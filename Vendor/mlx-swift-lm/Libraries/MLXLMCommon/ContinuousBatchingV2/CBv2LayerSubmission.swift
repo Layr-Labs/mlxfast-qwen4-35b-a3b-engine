@@ -72,7 +72,7 @@ public final class CBv2LayerSubmission {
 	/// Partial submissions attempted in this scope, failed ones included.
 	private(set) var attempts = 0
 	/// A partial submission failed. Later layers no longer submit, and the
-	/// engine ends the step (`CBv2SubmissionFaults`).
+	/// step's own evaluation reports the error where it did before.
 	private(set) var failed = false
 
 	/// Operations a command buffer from the scope's third submission on, nil: the caller's limit.
@@ -163,7 +163,6 @@ public final class CBv2LayerSubmission {
 			Self.lock.withLock { Self.submittedTotal += 1 }
 		} catch {
 			failed = true
-			CBv2SubmissionFaults.note(error)
 		}
 		if CBv2StepProfiler.enabled {
 			CBv2StepProfiler.record(
