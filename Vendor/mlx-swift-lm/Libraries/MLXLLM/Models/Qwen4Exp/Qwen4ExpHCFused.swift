@@ -5439,6 +5439,7 @@ else {
 					let bits: MLXArray = stacked(pairs.map { arrayEqual($0.0.view(dtype: $0.2), $0.1.view(dtype: $0.2)) }).all()
 					equal.append(bits)
 					if let covered = front.covered(a, down: bank) { enough.append(covered) }
+					if let joined = front.joinedAgrees(a, down: bank) { enough.append(joined) }
 				}
 				try checkedEval(equal + enough)
 				try error.check()
@@ -6011,13 +6012,15 @@ else {
 					}
 					eval(streams.map { $0.0 })
 					let times = streams.count == cold.count ? chainedTimes([base.set] + candidates.map(\.set), mixers: cold, inputs: streams) : nil
-					let ranked: [(index: Int, time: Double?)] = times.map { ts in
+					var ranked: [(index: Int, time: Double?)] = times.map { ts in
 						candidates.indices.map { ($0, ts[$0 + 1]) }.sorted { $0.1 < $1.1 }
 					} ?? candidates.indices.map { ($0, nil) }
+					let pinned = Qwen4ExpHCFront.pinned(w, among: candidates.map(\.front))
+					if let at = ranked.firstIndex(where: { $0.index == pinned }) { ranked.insert(ranked.remove(at: at), at: 0) }
 					var winner: (front: Qwen4ExpHCFront.Plan, set: WideSet, time: Double?)?
 					var lastFault: String?
 					for item in ranked {
-						let beats = Qwen4ExpHCFront.forced || (times != nil && (item.time ?? .infinity) < 0.99 * (times?[0] ?? 0))
+						let beats = item.index == pinned || Qwen4ExpHCFront.forced || (times != nil && (item.time ?? .infinity) < 0.99 * (times?[0] ?? 0))
 						guard beats else { continue }
 						let cand = candidates[item.index]
 						let fault = frontFault(cand.front, base.set, mixers: banked, inputs: probeInputs, branch: samples[0].1, inject: samples[0].2)
@@ -6121,12 +6124,13 @@ else {
 				if fault == nil { chosen?.set.down = down }
 			}
 			// Launches of the front in other shapes, each on top of what serves and only if every mixer gives the same bits.
-			if w == 104 {
-				let shapes: [(name: String, make: (Qwen4ExpHCFront.Plan) -> Qwen4ExpHCFront.Plan?)] = [
-					("tiles 1x2", Qwen4ExpHCFront.columnTiles),
+			if w == 104 || w == 128 {
+				let shapes: [(name: String, rows: Int, make: (Qwen4ExpHCFront.Plan) -> Qwen4ExpHCFront.Plan?)] = [
+					("tiles 1x2", 104, Qwen4ExpHCFront.columnTiles),
+					("joined runs", 128, Qwen4ExpHCFront.joinedRuns),
 				]
 				let probeInputs = [samples[0].0] + Qwen4ExpHCFront.probes(w)
-				for shape in shapes {
+				for shape in shapes where shape.rows == w {
 					guard let base = chosen?.set, let front = base.front, let next = shape.make(front) else { continue }
 					var set = base
 					set.front = next

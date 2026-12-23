@@ -13,15 +13,15 @@ enum Qwen4ExpSpread {
 	typealias Launch = MLXFast.MLXFastKernel.Launch
 	static let widths = [104, 128]
 
-	/// One form, for the widths in `at`. `DARKBLOOM_QWEN4_<name>=0` turns it off, `=1` asks for it at both widths. Written while the model loads, only
-	/// read from then on.
+	/// One form, for the widths in `at`. `DARKBLOOM_QWEN4_<name>=0` turns it off, `=1` asks for it at both widths. With `standard` false it is off
+	/// unless `=1` asks for it, at the widths in `at`. Written while the model loads, only read from then on.
 	final class Form: @unchecked Sendable {
 		let name: String, wanted: Bool
 		let widths: Set<Int>
 		fileprivate var held = Set<Int>(), failed = Set<Int>(), serving = Set<Int>()
-		init(_ name: String, at own: [Int] = Qwen4ExpSpread.widths) {
-			(self.name, wanted) = (name, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_" + name))
-			let all = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_" + name] == "1"
+		init(_ name: String, at own: [Int] = Qwen4ExpSpread.widths, standard: Bool = true) {
+			let asked: Bool = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_" + name] == "1", all: Bool = standard && asked
+			(self.name, wanted) = (name, standard ? Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_" + name) : asked)
 			widths = Set(wanted ? (all ? Qwen4ExpSpread.widths : own) : [])
 		}
 		func serves(_ w: Int) -> Bool { serving.contains(w) }
@@ -56,11 +56,15 @@ enum Qwen4ExpSpread {
 	/// One launch as it stands and, where it was made, in another form with the same outputs.
 	struct Twin {
 		let now: Launch, other: Launch?, form: Form, width: Int
+		/// One more form of the same launch, which goes before `other` once its own check held.
+		var first: (launch: Launch, form: Form)?
+		var forms: [Form] { (other == nil ? [] : [form]) + (first.map { [$0.form] } ?? []) }
 		init(_ now: Launch, _ form: Form, width: Int, other: @autoclosure () -> Launch?) {
 			(self.now, self.form, self.width) = (now, form, width)
 			self.other = form.widths.contains(width) ? other() : nil
 		}
 		func callAsFunction(_ inputs: [MLXArray]) -> [MLXArray] {
+			if let first, first.form.serves(width) { return first.launch(inputs) }
 			guard let other, form.serves(width) else { return now(inputs) }
 			return other(inputs)
 		}

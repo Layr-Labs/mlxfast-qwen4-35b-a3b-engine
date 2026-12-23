@@ -49,6 +49,7 @@ enum Qwen4ExpReplayFront {
 	static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_FRONT_REPLAY")
 	/// The codes once more in the order in which `tiles` reads them, so that its four SIMD groups read on without gaps: one copy for both widths, 1 GiB for
 	/// four layers, compared with the bank bit by bit at load. Without room for it the panel serves. `DARKBLOOM_QWEN4_REPLAY_STREAM_CODES=0`: the panel.
+	/// From submission 7427d922-1402-4e12-9fdc-936f59fb3e10 (patternrecognition9-del).
 	private static let streamCodes = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_STREAM_CODES")
 	static let widths = [104, 128]
 	/// Layers that keep the front beside it. Layer 0's activations span so many powers of two that 6 % of its sums of sixteen fail `prep`'s test (0.05 to
@@ -596,8 +597,11 @@ else replay_tile<2>(xs, sums, marks, panel, coef, list, y, hold, (threadgroup fl
 	private static let rowShare = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_ROW_SHARE")
 	private static let markWord = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_MARK_WORD")
 
+	/// The streamed tile keeps the marks with the lane that read the ticket. `DARKBLOOM_QWEN4_REPLAY_LOCAL_MARKS=0`: not.
+	static let localMarks = sumLate && rowShare && markWord && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_LOCAL_MARKS")
+
 	/// `text`: `tileHeader`, or for `small` the one with `smallChanges`.
-	private static func makeTiles(_ name: String, _ text: String, small: Bool = false) -> MLXFast.MLXFastKernel? {
+	private static func makeTiles(_ name: String, _ text: String, small: Bool = false, keepMarks: Bool = false) -> MLXFast.MLXFastKernel? {
 		guard let body = small ? changed(tilesSource, smallSource) : tilesSource else { return nil }
 		var head = matrixHeader + activation + codes + (small ? unpack : "") + text
 		var label = name
@@ -680,6 +684,11 @@ else replay_tile<2>(xs, sums, marks, panel, coef, list, y, hold, (threadgroup fl
 
 """, "    own_marks[r] = at < own ? marks[tok[r] * 4u + sid] : 0u;\n", 1) else { return nil }
 			}
+			if keepMarks {
+				guard let local = changed(head, localChanges) else { return nil }
+				head = local
+				label += "_local_marks"
+			}
 		}
 		return MLXFast.metalKernel(
 			name: label, inputNames: ["xs", "sums", "marks", "panel", "coef"] + (small ? ["pairs", "keys"] : []) + ["frags", "list", "frag_count"], outputNames: ["y"],
@@ -688,8 +697,38 @@ else replay_tile<2>(xs, sums, marks, panel, coef, list, y, hold, (threadgroup fl
 	private static let tilesKernel = makeTiles("qwen4_replay_front_tiles", tileHeader)
 	private static let smallTilesKernel = changed(tileHeader, smallChanges).flatMap { makeTiles("qwen4_replay_front_tiles_20", $0, small: true) }
 	private static let streamTiles = changed(tileHeader, smallChanges).flatMap {
-		makeTiles("qwen4_replay_front_stream", "#define STREAM_CODES 1\n" + $0, small: true)
+		makeTiles("qwen4_replay_front_stream", "#define STREAM_CODES 1\n" + $0, small: true, keepMarks: localMarks)
 	}
+
+	/// Lane i reads row i and unused lanes have zero marks. The OR of the words therefore gives the same union as the
+	/// four copies per row in the matrix layout. For a marked bit, lane i contributes bit i, still visited in row order.
+	private static let localChanges: [(from: String, to: String)] = [
+		("own_marks[LIVE], ", ""),
+		("""
+    own_marks[r] = simd_shuffle(packed, ushort(at));
+    evs |= own_marks[r];
+  }
+  evs = simd_or(evs);
+""", """
+  }
+  evs = simd_or(packed);
+"""),
+		("""
+          uint left = 0u;                             // rows of this fragment whose sum is marked
+          EACH(r, LIVE) left |= ((own_marks[r] >> (8u * k + bit)) & 1u) << (ry + 8u * r);
+          left = simd_or(left);
+          _Pragma("clang loop unroll(disable)")
+          while (left != 0u) {
+            const uint row = ctz(left), r8 = row & 7u; left &= left - 1u;
+            const uint t = simd_broadcast(LIVE == 2 && row >= 8u ? tok[LIVE - 1] : tok[0], ushort(((r8 & 3u) << 1u) | ((r8 & 4u) << 2u)));
+""", """
+          uint left = simd_or(((packed >> (8u * k + bit)) & 1u) << lane);
+          _Pragma("clang loop unroll(disable)")
+          while (left != 0u) {
+            const uint row = ctz(left); left &= left - 1u;
+            const uint t = simd_broadcast(ticket, ushort(row)) >> 3u;
+"""),
+	]
 
 	private static let smallSource: [(from: String, to: String)] = [
 		("hold[8 * 32 * 4], spare[4 * 40];", "hold[4 * 32 * 4], spare[4 * 40]; threadgroup uint4 share[4 * 64];"),
@@ -1029,7 +1068,7 @@ value[thread_position_in_grid.y * 65536u + x] = isnan(product) ? 0x7FC00000u : a
 		let stream = plan.small && plan.banks.streamed
 		let prefix = stream ? "#define STREAM_CODES 1\n" : ""
 		guard let base = Qwen4ExpExpertFront.wideGroupedHeader(), let served = plan.small ? changed(tileHeader, smallChanges) : tileHeader, let text = changed(served, countChanges),
-			let countKernel = makeTiles("qwen4_replay_front_count" + (stream ? "_stream" : plan.small ? "_20" : ""), prefix + countHeader + text, small: plan.small),
+			let countKernel = makeTiles("qwen4_replay_front_count" + (stream ? "_stream" : plan.small ? "_20" : ""), prefix + countHeader + text, small: plan.small, keepMarks: stream && localMarks),
 			let panel = stream ? built.replay.stream : built.replay.panel
 		else { return "a text is not there" }
 		let coefs = [panel, built.replay.coef] + (plan.small ? built.replay.small.map { [$0.pairs, $0.keys] } ?? [] : [])

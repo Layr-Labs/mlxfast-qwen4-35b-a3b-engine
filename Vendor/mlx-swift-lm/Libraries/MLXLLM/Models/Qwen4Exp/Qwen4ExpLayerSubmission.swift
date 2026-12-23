@@ -84,6 +84,19 @@ enum Qwen4ExpLayerSubmission {
         private static let shortLayers =
             Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_FIRST_FOUR"].flatMap { Int($0) } ?? 2
         private var shortSubmissions = 0
+
+        // Rounds of 104 and 128 rows: a buffer is free again only once its command buffer is done, and the host runs far ahead of the GPU. So it can
+        // hand over every layer by itself and wait for the one this many before it: the next layers then get the memory of finished ones. The last
+        // four layers run on without a wait, so that the host's work behind them still overlaps with the GPU. The launches and their order stay.
+        // From submission d1c74287-5120-4238-9659-1276a1e9d8ea (Meganpark980320). Two layers; `DARKBLOOM_QWEN4_WIDE_PACE=1...8`: that many, `=0`: no wait.
+        private static let pace: Int = {
+            let set = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_PACE"] ?? "on"
+            if set == "on" { return 2 }
+            return Int(set).flatMap { (1 ... 8).contains($0) ? $0 : nil } ?? 0
+        }()
+        private static let freeLayers = 4
+        private var ahead: [MLXArray] = []
+        private let paced: Bool
         private var failed = false
         private var verifyLayersLeft: Int
         private var recent: (MLXArray?, MLXArray?, MLXArray?, MLXArray?) = (nil, nil, nil, nil)
@@ -98,6 +111,7 @@ enum Qwen4ExpLayerSubmission {
             self.caches = caches
             self.every = max(1, every)
             self.verifyLayersLeft = verifyLayers
+            paced = Self.pace > 0 && verifyLayers > 0 && (sequenceWidth == 104 || sequenceWidth == 128)
             // Pool identity is fixed. Each pool shares a single write-fault latch.
             if verifyLayers > 0, let first = caches.first,
                 caches.allSatisfy({ $0.poolIdentity == first.poolIdentity })
@@ -111,6 +125,13 @@ enum Qwen4ExpLayerSubmission {
         private var healthy: Bool {
             if let sharedFaultCache { return !sharedFaultCache.qwen4HasWriteFault }
             return caches.allSatisfy { !$0.qwen4HasWriteFault }
+        }
+
+        /// MLX reports an error once, so with the pace the final checked evaluation would no longer see it.
+        /// The engine reads this flag right after the forward, before any token.
+        private func gaveUp(_ error: any Error) {
+            failed = true
+            if paced { _ = caches.first?.qwen4RefuseWindow("a layer of a wide round failed: \(error)") }
         }
 
         /// Enqueue the current valid layer or let the next one consume it. The
@@ -129,7 +150,7 @@ enum Qwen4ExpLayerSubmission {
                 // the oldest of four submitted branches is unfinished, three
                 // newer submissions are queued behind it. Check once per
                 // boundary, never wait. A ready branch or probe error submits.
-                if verifyLayersLeft > 0, layersSinceSubmit < 3, let oldest = recent.0 {
+                if verifyLayersLeft > 0, layersSinceSubmit < 3, !paced, let oldest = recent.0 {
                     var ready = false
                     if _mlx_array_is_available(&ready, oldest.ctx) == 0 && !ready { return false }
                 }
@@ -169,11 +190,24 @@ enum Qwen4ExpLayerSubmission {
             } catch {
                 // Stop early submissions on this plan. The engine retains the
                 // original roots for its final checked evaluation.
-                failed = true
+                gaveUp(error)
                 return false
             }
             if verifyLayersLeft > 0 {
                 recent = (recent.1, recent.2, recent.3, hidden)
+                if paced {
+                    ahead.append(hidden)
+                    // Submitted already, so this only waits.
+                    if ahead.count > Self.pace, verifyLayersLeft >= Self.freeLayers {
+                        let done = ahead.removeFirst()
+                        do {
+                            try withError { error in
+                                eval(done)
+                                try error.check()
+                            }
+                        } catch { gaveUp(error) }
+                    }
+                }
             }
             Qwen4ExpLayerSubmissionInvocation.record(width: sequenceWidth)
             return true

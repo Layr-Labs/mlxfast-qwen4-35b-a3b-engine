@@ -15,6 +15,7 @@
 // the column factor the norm times the rest of the weight; both are rounded up.
 //
 // From `974daa50` (ercumentyildirim), as written there but for the barrier in front of the open scores: another lane writes them again.
+// `DARKBLOOM_QWEN4_ROUTER_DEAL=0`: without the other form of the two loops (`dealtSource`).
 // `DARKBLOOM_QWEN4_SETTLED_ROUTER=0`: the present launch. Load log: `[qwen4-settled-router]`.
 import Foundation
 import MLX
@@ -48,14 +49,40 @@ enum Qwen4ExpSettledRouter {
 		return plan(x, linear.weight, site.caps)
 	}
 
-	private static func makePlan(_ w: Int) -> Plan {
+	/// `dealtSource` serves at each width where it gives the bits of `source` on every layer. `DARKBLOOM_QWEN4_ROUTER_DEAL=0`: no.
+	private static let deal = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_ROUTER_DEAL"]?.trimmingCharacters(in: .whitespacesAndNewlines) != "0"
+
+	private static func makePlan(_ w: Int, dealt: String? = nil) -> Plan {
 		Plan(
 			product: MLXFast.metalKernel(
-				name: "qwen4_settled_router", inputNames: ["w", "caps", "x"], outputNames: ["y"], source: source,
+				name: dealt == nil ? "qwen4_settled_router" : "qwen4_settled_router_deal", inputNames: ["w", "caps", "x"], outputNames: ["y"], source: dealt ?? source,
 				header: Qwen4ExpSettledQ8.matrixHeader, ensureRowContiguous: true
 			).prepare(
 				template: [("K", k), ("N", n), ("W", w), ("PARTS", 8)], grid: (32 * 8 * ((w + 15) / 16), n / 32, 1),
 				threadGroup: (32 * 8, 1, 1), outputShapes: [[w, n]], outputDTypes: [.bfloat16]))
+	}
+
+	/// The dealt form at `w` rows, once it gives the bits of `plain` on every layer and every kind of input. nil: `plain` stays.
+	private static func dealtPlan(_ w: Int, beside plain: Plan, _ own: [Site]) -> (plan: Plan?, note: String) {
+		guard let text = dealtSource else { return (nil, "the text has moved, not used") }
+		let next = makePlan(w, dealt: text)
+		var note = "a launch failed, not used"
+		let same: Bool = (try? withError { fault -> Bool in
+			let kinds = Qwen4ExpSettledQ8.probes(w: w, Qwen4ExpSettledQ8.query)
+			try checkedEval(kinds.map(\.x))
+			for (i, site) in own.enumerated() {
+				var equal = [MLXArray]()
+				for kind in kinds {
+					guard let want = plain(kind.x, site.linear.weight, site.caps), let got = next(kind.x, site.linear.weight, site.caps) else { return false }
+					equal.append(Qwen4ExpSettledQ8.alike(want, got))
+				}
+				try checkedEval(equal)
+				try fault.check()
+				if let j = equal.firstIndex(where: { !$0.item(Bool.self) }) { note = "layer \(i) differs on \(kinds[j].name), not used"; return false }
+			}
+			return true
+		}) ?? false
+		return same ? (next, "bit-exact on \(own.count) layers, used") : (nil, note)
 	}
 
 	/// Every layer against the launch that serves now, on every kind of `Qwen4ExpSettledQ8.probes`, then the time of the two.
@@ -90,7 +117,12 @@ enum Qwen4ExpSettledRouter {
 		guard let own = made ?? nil else { return say("a layer is outside the range of the bound") }
 		var kept = [Int: Plan]()
 		for w in widths {
-			let plan = makePlan(w)
+			var plan = makePlan(w)
+			if deal {
+				let dealt = dealtPlan(w, beside: plan, own)
+				if let next = dealt.plan { plan = next }
+				say("W=\(w), open scores dealt: \(dealt.note)")
+			}
 			var note = "a launch failed"
 			let won = (try? withError { fault -> Bool in
 				let kinds = Qwen4ExpSettledQ8.probes(w: w, shape)
@@ -237,4 +269,72 @@ while (true) {
   if (lane == 0u) y[(which >> 16u) * uint(N) + (which & 0xffffu)] = bfloat(s);
 }
 """
+
+	/// `source` with a tile's open scores going round to its eight SIMD groups, where the four that found them had to form them alone, and with two
+	/// products started in a turn of the tile's loop before the first is read. The same sums in the same order. A row that two tiles share is written
+	/// by the first of them. From submission d1c74287-5120-4238-9659-1276a1e9d8ea (Meganpark980320), text `deal`. nil when `source` has moved.
+	private static let dealtSource: String? = Qwen4ExpWideWindows.edited(source, [
+		("""
+_Pragma("clang loop unroll(disable)")
+for (uint r = 0; r < Runs; ++r) {
+  const uint i = p * Runs + r;
+  AT as(const_cast<device bfloat*>(x) + top * uint(K) + i * 32u, extents<int32_t, 32, 16>(), array<int32_t, 2>{1, K});
+  YT ys(const_cast<device bfloat*>(w) + nt * 32u * uint(K) + i * 32u, extents<int32_t, 32, 32>(), array<int32_t, 2>{1, K});
+  op.run(as, ys, d);
+  EACH tot[c] += FOUR(d);
+}
+
+""",
+"""
+static_assert(PARTS == 8, "eight SIMD groups");
+#define RUN(q) { \\
+  const uint i = p * Runs + r + q; \\
+  AT as(const_cast<device bfloat*>(x) + top * uint(K) + i * 32u, extents<int32_t, 32, 16>(), array<int32_t, 2>{1, K}); \\
+  YT ys(const_cast<device bfloat*>(w) + nt * 32u * uint(K) + i * 32u, extents<int32_t, 32, 32>(), array<int32_t, 2>{1, K}); \\
+  op.run(as, ys, d##q); }
+static_assert(Runs % 2u == 0u, "two products a turn");
+auto d0 = op.template get_destination_cooperative_tensor<AT, YT, float>();
+auto d1 = op.template get_destination_cooperative_tensor<AT, YT, float>();
+_Pragma("clang loop unroll(disable)")
+for (uint r = 0; r < Runs; r += 2u) {
+  RUN(0)
+  RUN(1)
+  EACH tot[c] += FOUR(d0);
+  EACH tot[c] += FOUR(d1);
+}
+
+"""),
+		("threadgroup_barrier(mem_flags::mem_threadgroup);\nif (p >= 4u) return;\n", "threadgroup_barrier(mem_flags::mem_threadgroup);\n"),
+		("  if (row < uint(W)) {\n", "  if (row >= mt * 16u) {  // the tile before has the others\n"),
+		("""
+simdgroup_barrier(mem_flags::mem_device);
+while (true) {
+  const uint first = simd_min(left != 0u ? lane : 32u);
+  if (first == 32u) break;
+  uint which = 0u;
+  if (lane == first) { const uint b = ctz(left), c = b >> 2u; which = ((top + mi[c]) << 16u) | (nt * 32u + ni[c] + (b & 3u)); left &= left - 1u; }
+  which = simd_or(which);
+
+""",
+"""
+// Four lists in the place of `size`: the words of list q, and its count, are of vector q, which SIMD group q alone has read.
+static_assert(PARTS >= 4, "four lists");
+threadgroup uint* list = (threadgroup uint*)size;
+#define COUNT(q) list[512u + (q) * 128u]
+simdgroup_barrier(mem_flags::mem_threadgroup);
+if (p < 4u) {
+  const uint mine = popcount(left), before = simd_prefix_exclusive_sum(mine), all = simd_sum(mine);
+  if (lane == 0u) COUNT(p) = all;
+  for (uint at = p * 128u + before; left != 0u; left &= left - 1u) {
+    const uint b = ctz(left), c = b >> 2u;
+    list[at++] = ((top + mi[c]) << 16u) | (nt * 32u + ni[c] + (b & 3u));
+  }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);  // the scores written above come first
+const uint e0 = COUNT(0u), e1 = e0 + COUNT(1u), e2 = e1 + COUNT(2u), total = e2 + COUNT(3u);
+for (uint j = p; j < total; j += uint(PARTS)) {
+  const uint which = list[j < e0 ? j : j < e1 ? j - e0 + 128u : j < e2 ? j - e1 + 256u : j - e2 + 384u];
+
+"""),
+	])
 }

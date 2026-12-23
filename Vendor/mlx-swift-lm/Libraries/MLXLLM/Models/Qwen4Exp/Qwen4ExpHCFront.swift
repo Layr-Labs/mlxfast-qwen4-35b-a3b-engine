@@ -102,7 +102,8 @@ enum Qwen4ExpHCFront {
 		/// Spread the open down outputs over twelve SIMD groups per row, at 104 rows. At 128 rows a row has eight, and twelve save nothing.
 		case closeTwelve
 		/// Form `runs` with the paired norm: the allowance's factors by 256 columns, not 64, and the octets' sums formed in the closing, where a
-		/// few of them are read, not written by the norm. `DARKBLOOM_QWEN4_HC_FRONT_WIDE_BOUNDS=0`: no.
+		/// few of them are read, not written by the norm. From submission 9205c16e-1ec7-4b6f-a90b-f0d4d4ef6936 (Meganpark980320), in this form from
+		/// 7427d922-1402-4e12-9fdc-936f59fb3e10 (patternrecognition9-del). `DARKBLOOM_QWEN4_HC_FRONT_WIDE_BOUNDS=0`: no.
 		case wideBounds
 		var enabled: Bool { Detail.on.contains(self) }
 		private static let on = Set([
@@ -134,6 +135,14 @@ enum Qwen4ExpHCFront {
 	static let runsGroups: [TileGroup] =
 		[runsGroup] + (Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_2D")
 			? [TileGroup(tm: 2, tn: 2), TileGroup(tm: 4, tn: 2), TileGroup(tm: 2, tn: 4)] : [])
+	/// At 128 rows this form serves once it passed the checks, whatever the short race says: it was the fastest in every load that ran undisturbed.
+	/// `DARKBLOOM_QWEN4_HC_FRONT_PIN_128=0`: the fastest of the race, as at the other widths.
+	static func pinned(_ w: Int, among plans: [Plan]) -> Int? {
+		guard w == 128, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_PIN_128") else { return nil }
+		return plans.firstIndex { $0.form == .runs && $0.pairedNorm && $0.group == TileGroup(tm: 2, tn: 2) }
+	}
+	/// The widths of `closeTwelve`. `DARKBLOOM_QWEN4_HC_CLOSE_TWELVE_128=0`: not at 128 rows.
+	private static let twelveAt: Set<Int> = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_CLOSE_TWELVE_128") ? [104, 128] : [104]
 	/// Four SIMD groups a row for the injection, one a stream, from `305d5c6b` (dadon) by way of `32cabb39`.
 	/// `DARKBLOOM_QWEN4_HC_FRONT_SPLIT_INJECT=0`: one for all four.
 	private static let splitInject = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_SPLIT_INJECT")
@@ -219,6 +228,8 @@ enum Qwen4ExpHCFront {
 		fileprivate let tables: Tables
 		fileprivate let pairedNorm: Bool, details: Set<Detail>
 		fileprivate let before: (norm: Launch, product: Launch)?  // `Detail.wideBounds`: the launches with the narrow factors, for the load check
+		fileprivate let joined: Bool  // `joinedRuns`
+		fileprivate var apart = [Plan]()  // `joinedRuns`: the plan with the runs apart, for the load check
 		fileprivate var wide: Bool { before != nil }
 
 		/// Codes, scales with biases, and the column factors this plan reads.
@@ -228,18 +239,18 @@ enum Qwen4ExpHCFront {
 		}
 		var form: Form { tables.form }
 		/// The forms of `Qwen4ExpSpread` that this plan holds.
-		var spread: [Qwen4ExpSpread.Form] { [close].filter { $0.other != nil }.map(\.form) }
+		var spread: [Qwen4ExpSpread.Form] { close.forms }
 
 		/// The same plan with one more of the forms below, nil where it has no place.
 		func refined(_ detail: Detail) -> Plan? {
-			guard detail.enabled, detail != .closeTwelve || (form == .runs && width == 104) else { return nil }
+			guard detail.enabled, detail != .closeTwelve || (form == .runs && twelveAt.contains(width)) else { return nil }
 			// At 104 rows, beside a round of 24, the wide factors gave no gain, and `columnTiles` takes the narrow ones.
 			guard detail != .wideBounds || (form == .runs && pairedNorm && width == 128) else { return nil }
 			return makePlan(rows: width, tables: tables, group: group, pairedNorm: pairedNorm, details: details.union([detail]))
 		}
 		/// Load only: this plan with next to no allowance in the closing, which the comparison with the present launches has to notice.
 		func blinded() -> Plan? {
-			makePlan(rows: width, tables: tables, group: group, pairedNorm: pairedNorm, details: details, blind: true)
+			makePlan(rows: width, tables: tables, group: group, pairedNorm: pairedNorm, details: details, blind: true, joined: joined)
 		}
 		var label: String {
 			form == .pieces ? "\(group.label) in \(form.name)"
@@ -306,6 +317,25 @@ enum Qwen4ExpHCFront {
 			return stacked([totals, rows, columns]).all()
 		}
 
+		/// Load only, for `joinedRuns`: whether the product gives the sums of the runs apart, added, and the same allowance, and sizes no smaller than
+		/// the closing would have charged, but for 1 / 64. nil for a plan with the runs apart.
+		func joinedAgrees(_ a: [MLXArray], down: [MLXArray]) -> MLXArray? {
+			guard let old = apart.first, let key = Bank.key(down[0], down[1], down[2]), let table = tables.entries[key]?.table, let t = served(table) else { return nil }
+			let x = plain(a)
+			guard x.count == (wide ? 4 : 5) else { return nil }
+			let inputs = [x[1], x[2], x[3]] + t
+			let new = product(inputs), two = old.product(inputs)
+			guard new.count == 3, two.count == 3 else { return nil }
+			let runs2: MLXArray = two[0].reshaped([width, 2, 4, n]), sizes2: MLXArray = two[1].reshaped([width, 2, 4, n / 4])
+			let sums: MLXArray = (runs2[0..., 0] + runs2[0..., 1]).reshaped([width * 4, n])
+			let most: MLXArray = abs(sums).reshaped([width * 4, n / 4, 4]).max(axis: -1)
+			let charged: MLXArray = (sizes2[0..., 0] + sizes2[0..., 1]).reshaped([width * 4, n / 4]) + most
+			let enough: MLXArray = (new[1] .>= charged * Float(1 - 0x1p-6)) .|| isNaN(new[1])
+			let same: MLXArray = arrayEqual(new[0].view(dtype: .uint32), sums.view(dtype: .uint32))
+			let bounds: MLXArray = arrayEqual(new[2].view(dtype: .uint32), two[2].view(dtype: .uint32))
+			return stacked([enough.all(), same, bounds]).all()
+		}
+
 		/// Load only. Whether the product places its sums and the allowance alike, and stores every output once: each result carries its place.
 		func placed() throws -> Bool {
 			guard let t = tables.entries.values.first?.table.prefix(3) else { return false }
@@ -328,7 +358,7 @@ enum Qwen4ExpHCFront {
 		/// The serving product of form `runs` on whole numbers, one half group a row, scales 1 and biases -128: every sum has to stand in its
 		/// place, off by no more than FP32 roundings can make it (as in `Qwen4ExpAccelQ8.checkSingle`), with sizes no smaller than itself.
 		private func placedNumbers() throws -> Bool {
-			let w = width, tasks = 4 * runs, blocks = (w + tile.rows - 1) / tile.rows
+			let w = width, tasks = 4 * (joined ? 1 : runs), blocks = (w + tile.rows - 1) / tile.rows
 			func half(_ m: Int) -> Int { (m * 37 + 5) % groups * 2 + m % 2 }  // of 32 columns
 			func code(_ o: Int, _ c: Int) -> Int { c % 7 == 0 ? -128 : (c % 7 == 1 ? 127 : (c * 97 + o * 51) % 256 - 128) }
 			var x = [Float](repeating: 0, count: w * k), limit = [Int](repeating: 0, count: w), codes = [Int8](repeating: 0, count: n * k)
@@ -368,7 +398,7 @@ enum Qwen4ExpHCFront {
 	}
 
 	/// `group`: the tiles a threadgroup, of `candidateGroups` for form `pieces` and of `runsGroups` for form `runs`.
-	static func makePlan(rows w: Int, tables: Tables, group: TileGroup = TileGroup(tm: 1, tn: 1), pairedNorm: Bool = false, details: Set<Detail> = [], blind: Bool = false) -> Plan? {
+	static func makePlan(rows w: Int, tables: Tables, group: TileGroup = TileGroup(tm: 1, tn: 1), pairedNorm: Bool = false, details: Set<Detail> = [], blind: Bool = false, joined: Bool = false) -> Plan? {
 		guard enabled, widths.contains(w), group.tm >= 1, group.tn >= 1, (n / tile.columns) % group.tn == 0,
 			let text = Qwen4ExpHCFused.frontNormSource else { return nil }
 		let split = tables.form == .pieces, blocks = (w + tile.rows - 1) / tile.rows, suffix = split ? "" : "_runs", sgs = group.sgs
@@ -389,6 +419,11 @@ enum Qwen4ExpHCFront {
 		let normSource: String = normHead + normRows
 		let pairMark: String = one ? "#define HC_PAIR_RUNS 1\n" : ""
 		let normHeader: String = "using namespace metal;\n#define HC_WIDE_SUMS 1\n" + pairMark + wideMark + layout
+		// Behind the joined product the closing finds one run a node.
+		let left: Int = joined ? 1 : runs
+		let joinedName: String = joined ? "_joined" : ""
+		let joinedText: String = joined ? (joinedSource ?? "") : ""
+		guard !joined || (!split && !joinedText.isEmpty) else { return nil }
 		let normKernel = MLXFast.metalKernel(
 			name: normName, inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv"],
 			outputNames: normOutputs, source: normSource, header: normHeader, ensureRowContiguous: true)
@@ -409,6 +444,15 @@ enum Qwen4ExpHCFront {
 				outputDTypes: [.bfloat16, .bfloat16, .float32, .bfloat16, .float32])
 		}
 		func product(probe: Bool) -> Launch {
+			if joined {
+				return MLXFast.metalKernel(
+					name: "qwen4_hc_front_product_runs_joined" + wideName, inputNames: ["x", "grp", "lim", "codes", "co", "cl"], outputNames: ["sums", "sizes", "bounds"],
+					source: joinedText, header: matrixHeader + wideMark, ensureRowContiguous: true
+				).prepare(
+					template: [("K", k), ("N", n), ("W", w), ("RUNS", runs), ("TOGETHER", 2), ("BESIDE", 1), ("BLOCKS", blocks)],
+					grid: (64 * runs * ((blocks + 1) / 2), n / tile.columns, 5), threadGroup: (64 * runs, 1, 1),
+					outputShapes: [[w * 4, n], [w * 4, n / 4], [w, n]], outputDTypes: [.float32, .float32, .float32])
+			}
 			guard split else {
 				return MLXFast.metalKernel(
 					name: "qwen4_hc_front_product_runs" + wideName, inputNames: ["x", "grp", "lim", "codes", "co", "cl"], outputNames: ["sums", "sizes", "bounds"],
@@ -449,14 +493,15 @@ enum Qwen4ExpHCFront {
 			outputShapes: [[1, w, 260]], outputDTypes: [.bfloat16])
 		let closeHalves: String = halves ? "_halves" : ""
 		let closeBlind: String = blind ? "_blind" : ""
-		let closeName: String = "qwen4_hc_front_close" + suffix + closeHalves + wideName + closeBlind
+		let closeName: String = "qwen4_hc_front_close" + suffix + joinedName + closeHalves + wideName + closeBlind
 		let closeParts: [String] = split ? ["parts"] : ["sums", "sizes", "bounds"]
 		let closeInputs: [String] = ["x", "w", "sc", "bi"] + closeParts + octetNames
 		let halvesMark: String = halves ? "#define LIST_HALVES 1\n" : ""
-		let runsMark: String = split ? "" : "#define HC_FRONT_RUNS \(runs)\n"
+		let runsMark: String = split ? "" : "#define HC_FRONT_RUNS \(left)\n"
 		let blindMark: String = blind ? "#define HC_BLIND 1\n" : ""
 		let closeMarks: String = halvesMark + runsMark + wideMark + blindMark
-		let closeHeader: String = "using namespace metal;\n" + Qwen4ExpAccelQ8.upLoss + closeMarks + layout + qwen4HCActHeader
+		let forced: String = qwen4HCActHeader.replacingOccurrences(of: "\ninline T ", with: "\n[[clang::always_inline]] inline T ")
+		let closeHeader: String = "using namespace metal;\n" + Qwen4ExpAccelQ8.upLoss + closeMarks + layout + (joined ? forced : qwen4HCActHeader)
 		let close = MLXFast.metalKernel(
 			name: closeName, inputNames: closeInputs,
 			outputNames: ["rest", "up_grp", "up_lim", "up_oct"], source: closeSource, header: closeHeader,
@@ -465,14 +510,28 @@ enum Qwen4ExpHCFront {
 			template: [("K", k), ("N", n), ("W", w), ("STRIPS", strips)], grid: (32 * strips * w, 1, 1), threadGroup: (32 * strips, 1, 1),
 			outputShapes: [[1, w, n], [w, 4, 2], [w, 16], [w, 36]], outputDTypes: [.bfloat16, .float32, .bfloat16, .float32])
 		// Eight SIMD groups for each half of the outputs.
-		let closeTwo = Qwen4ExpSpread.Twin(close, closeInTwo, width: w, other: split || !halves || blind || wide ? nil : closeTwoSource.map {
+		var closeTwo = Qwen4ExpSpread.Twin(close, closeInTwo, width: w, other: split || !halves || blind || wide ? nil : closeTwoSource.map {
 			MLXFast.metalKernel(
-				name: "qwen4_hc_front_close_two", inputNames: closeInputs, outputNames: ["rest", "up_grp", "up_lim", "up_oct"], source: $0, header: closeHeader,
+				name: "qwen4_hc_front_close_two" + joinedName, inputNames: closeInputs, outputNames: ["rest", "up_grp", "up_lim", "up_oct"], source: $0, header: closeHeader,
 				ensureRowContiguous: true
 			).prepare(
 				template: [("K", k), ("N", n), ("W", w), ("STRIPS", 8)], grid: (32 * 8 * 2 * w, 1, 1), threadGroup: (32 * 8, 1, 1),
 				outputShapes: [[1, w, n], [w, 4, 2], [w, 16], [w, 36]], outputDTypes: [.bfloat16, .float32, .bfloat16, .float32])
 		})
+		// The same closing, in two threadgroups a row where that is wanted, with fewer outputs formed again.
+		let inTwo: Bool = closeTwo.other != nil
+		if closeAlike.widths.contains(w), !split, halves, !blind, wide || w == 104, let text = inTwo ? closeTwoAlikeSource : closeAlikeSource {
+			let sgs: Int = inTwo ? 8 : strips, parts: Int = inTwo ? 2 : 1
+			let alikeName: String = "qwen4_hc_front_close" + (inTwo ? "_two" : "") + "_alike" + joinedName + wideName
+			let alikeHeader: String = closeHeader.replacingOccurrences(of: "\ninline T ", with: "\n[[clang::always_inline]] inline T ")
+			let launch: Launch = MLXFast.metalKernel(
+				name: alikeName, inputNames: closeInputs, outputNames: ["rest", "up_grp", "up_lim", "up_oct"], source: text, header: alikeHeader,
+				ensureRowContiguous: true
+			).prepare(
+				template: [("K", k), ("N", n), ("W", w), ("STRIPS", sgs)], grid: (32 * sgs * parts * w, 1, 1), threadGroup: (32 * sgs, 1, 1),
+				outputShapes: [[1, w, n], [w, 4, 2], [w, 16], [w, 36]], outputDTypes: [.bfloat16, .float32, .bfloat16, .float32])
+			closeTwo.first = (launch: launch, form: closeAlike)
+		}
 		var before: (norm: Launch, product: Launch)?
 		if wide {
 			guard let old = makePlan(rows: w, tables: tables, group: group, pairedNorm: true, details: details.subtracting([.wideBounds])) else { return nil }
@@ -480,7 +539,7 @@ enum Qwen4ExpHCFront {
 		}
 		return Plan(
 			width: w, group: group, norm: norm(true), plain: norm(false), product: product(probe: false), probe: split ? product(probe: true) : nil,
-			inject: inject, close: closeTwo, tables: tables, pairedNorm: one, details: details, before: before)
+			inject: inject, close: closeTwo, tables: tables, pairedNorm: one, details: details, before: before, joined: joined)
 	}
 
 	// MARK: Other shapes of two launches at 104 rows, on top of the race's winner
@@ -488,6 +547,9 @@ enum Qwen4ExpHCFront {
 	/// The closing in two threadgroups a row, 128 outputs each, at 104 rows, where it stands in for `closeTwelve`. At 128 rows a row has eight SIMD
 	/// groups already, and both halves would form the octets' sums of the whole row. `DARKBLOOM_QWEN4_HC_CLOSE_TWO=0`: one threadgroup a row.
 	private static let closeInTwo = Qwen4ExpSpread.Form("HC_CLOSE_TWO", at: [104])
+	/// An open output whose two possible values activate to the same bits is not formed again (`alike`), at 104 and 128 rows.
+	/// `DARKBLOOM_QWEN4_HC_CLOSE_SAME_ACTIVATION=0`: it is.
+	private static let closeAlike = Qwen4ExpSpread.Form("HC_CLOSE_SAME_ACTIVATION")
 
 	/// Form `runs` with its product in tiles of 16 rows by 64 columns, two SIMD groups a threadgroup, the pieces of a tile next to each other in
 	/// the grid. Alternating requests: 0.044 ms less with 24 and 104 rows. `DARKBLOOM_QWEN4_HC_FRONT_TILES_1X2=0`: the race's winner.
@@ -509,6 +571,17 @@ enum Qwen4ExpHCFront {
 			template: [("K", k), ("N", n), ("W", w), ("RUNS", runs), ("TOGETHER", group.tm), ("BESIDE", group.tn), ("BLOCKS", blocks)],
 			grid: (threads * (4 * runs + 1), n / tile.columns / group.tn, blocks), threadGroup: (threads, 1, 1),
 			outputShapes: [[w * 4 * runs, n], [w * 4 * runs, n / 4], [w, n]], outputDTypes: [.float32, .float32, .float32])
+		return plan
+	}
+
+	/// From `d1c74287-5120-4238-9659-1276a1e9d8ea` (Meganpark980320): the two runs of a node in one threadgroup, two tiles below each other, four SIMD
+	/// groups. They are added there in the closing's order and charged as there, so the closing reads half as many sums. At 128 rows; at 104 the
+	/// product loses what the closing gains. `DARKBLOOM_QWEN4_HC_FRONT_JOIN_RUNS=0`: the runs apart.
+	static func joinedRuns(_ base: Plan) -> Plan? {
+		guard Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_JOIN_RUNS"), base.form == .runs, base.width == 128, base.apart.isEmpty,
+			var plan = makePlan(rows: base.width, tables: base.tables, group: base.group, pairedNorm: base.pairedNorm, details: base.details, joined: true)
+		else { return nil }
+		plan.apart = [base]
 		return plan
 	}
 
@@ -1011,6 +1084,39 @@ EACH {
 }
 """
 
+	/// `runsProductSource` with the runs of a node side by side in a threadgroup, `TOGETHER` tiles each (`joinedRuns`). Task p forms node p, the last one the bounds.
+	private static let joinedSource = Qwen4ExpWideWindows.edited(runsProductSource, [
+		("TASKS = 4u * uint(RUNS), STEPS = G / TASKS;", "TASKS = 4u, STEPS = G / (4u * uint(RUNS));"),
+		("""
+const uint nt = threadgroup_position_in_grid.y * uint(BESIDE) + sid / uint(TOGETHER);
+if (tile >= uint(BLOCKS)) return;
+""", """
+const uint nt = threadgroup_position_in_grid.y, own = sid / uint(TOGETHER), lane = thread_index_in_simdgroup;
+const bool here = tile < uint(BLOCKS);
+threadgroup float4 parts[RUNS * TOGETHER * 4 * 32]; threadgroup float extents_[RUNS * TOGETHER * 4 * 32];
+"""),
+		("if (task == TASKS) {\n", "if (task == TASKS) {\n  if (own != 0u || !here) return;\n"),
+		("const uint node = task & 3u, from = (task >> 2u) * STEPS;", "const uint node = task, from = own * STEPS;"),
+		("for (uint i = from; i < from + STEPS; ++i) {", "for (uint i = from; here && i < from + STEPS; ++i) {"),
+		("""
+EACH {
+  const uint m = m0 + mi[c], o = nt * 32u + ni[c], at = m * TASKS + task;
+""", """
+#define PART(q) ((((sid % uint(TOGETHER)) * uint(RUNS) + (q)) * C + c) * 32u + lane)
+if (own != 0u) { EACH { parts[PART(own)] = tot[c]; extents_[PART(own)] = most[c] + (alike ? 0.0f : INFINITY); } }
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (own != 0u || !here) return;
+// The first run, then the others; every sum that joins two is charged with its size.
+_Pragma("clang loop unroll(full)")
+for (uint q = 1; q < uint(RUNS); ++q) EACH {
+  tot[c] += parts[PART(q)];
+  const float4 z = abs(tot[c]); most[c] += extents_[PART(q)] + max(max(z.x, z.y), max(z.z, z.w));
+}
+EACH {
+  const uint m = m0 + mi[c], o = nt * 32u + ni[c], at = m * TASKS + task;
+"""),
+	])
+
 	/// `closeSource` for half a row: outputs 128 part ... 128 part + 127, whose activations one SIMD group makes.
 	private static let closeTwoSource: String? = Qwen4ExpWideWindows.edited(closeSource, [
 		("me = sid * 32u + lane, m = threadgroup_position_in_grid.x;",
@@ -1033,6 +1139,28 @@ EACH {
 		("up_oct[m * 36u + lane] = s;", "if (lane < 16u) up_oct[m * 36u + part * 16u + lane] = s;"),
 		("if ((lane & 7u) == 0u) {\n  const uint g = lane >> 3u, at", "if (lane == 0u || lane == 8u) {\n  const uint g = part * 2u + (lane >> 3u), at"),
 	])
+
+	/// A closing's text with fewer outputs formed again. The engine's output rounds to lo, to hi or to a value between them. Neighbours have none
+	/// between them, so if both activate to the same bits, `acts`, which holds one of the two, stands for it: behind the closing only the activation
+	/// is read. From submission e24118ec-e67f-4ea0-ba95-066baee5d6e8 (Meganpark980320).
+	private static func alike(_ source: String?, _ me: String) -> String? {
+		source.flatMap {
+			Qwen4ExpWideWindows.edited($0, [
+				("  const bool4 same = as_type<ushort4>(bfloat4(tot - d)) == as_type<ushort4>(bfloat4(tot + d)) && d > 0x1p-100f && d < INFINITY;",
+					"  const bfloat4 lo = bfloat4(tot - d), hi = bfloat4(tot + d);\n  const bool4 sure = d > 0x1p-100f && d < INFINITY, same = as_type<ushort4>(lo) == as_type<ushort4>(hi) && sure;"),
+				// Neighbours of one sign: their bits differ by one.
+				("  acts[\(me)] = bfloat4(tot);", """
+  acts[\(me)] = bfloat4(tot);
+  for (uint left = own; left != 0u; left &= left - 1u) {
+    const uint j = ctz(left); const bfloat p = lo[j], q = hi[j];
+    const int apart = int(as_type<ushort>(p)) - int(as_type<ushort>(q));
+    if (sure[j] && abs(apart) == 1 && as_type<ushort>(hca_activate(p)) == as_type<ushort>(hca_activate(q))) own &= ~(1u << j);
+  }
+"""),
+			])
+		}
+	}
+	private static let closeAlikeSource: String? = alike(closeSource, "me"), closeTwoAlikeSource: String? = alike(closeTwoSource, "lane")
 
 	/// x bf16 [1, W, K], codes int8 [N, K], sc bi bf16 [N, G], parts, octets f32 [W, K / 8 + G] -> the activations, and what
 	/// `Qwen4ExpAccelQ8.singleRowsLaunch` makes of them for K = 256. A row a threadgroup, four or eight SIMD groups, two open outputs at once each.

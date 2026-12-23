@@ -148,6 +148,7 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
                     stride: 1,
                     mayEvaluate: { !pool.writeValidation.isFaulted },
                     ahead: Self.standalonePromptWritesAhead ? { pool.groups.values.map(\.writeFence) } : nil,
+                    operations: Self.standalonePromptOperations,
                     afterFailedSubmission: { Stream.gpu.synchronize() }
                 ) {
                     let logits = recurrent.cbv2Forward(
@@ -218,6 +219,15 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PREFILL_WRITES_AHEAD"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
+    /// `DARKBLOOM_QWEN4_PREFILL_CB_OPS`: operations a command buffer of such a prompt from its third submission on, the first two
+    /// keep 50. It decides where inside a layer a buffer ends, so the best number belongs to the launches a layer has: measure
+    /// again when one is added or removed. Evaluation order only. From `d1c74287-5120-4238-9659-1276a1e9d8ea` (Meganpark980320). `0` or anything above 50: 50 throughout. Read once.
+    static let standalonePromptOperations: Int? = {
+        let value = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PREFILL_CB_OPS"]
+            .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 25
+        return (1 ... 50).contains(value) ? value : nil
     }()
 
     /// `DARKBLOOM_QWEN4_PREFILL_UNLIMITED_CB_MB`: remove the 50 MB input-byte
