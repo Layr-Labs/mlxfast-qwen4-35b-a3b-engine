@@ -786,6 +786,9 @@ enum Qwen4ExpHCFused {
 		else { return nil }
 		let inverse = scalar(Float(1.0 / Double(plan.hidden)), key: "inv\(plan.hidden)")
 		let eps = scalar(norm.eps, key: "eps\(norm.eps.bitPattern)")
+		if let s = streams(of: hyper) {
+			return normOnlyFromHalves([s.0, s.1, pending.branch, pending.injection, norm.weight, eps, inverse]).first
+		}
 		return launch([hyper, pending.branch, pending.injection, norm.weight, eps, inverse]).first
 	}
 
@@ -820,12 +823,104 @@ enum Qwen4ExpHCFused {
 		}
 		guard let launch = doubleInjectLaunch(tokens: tokens, weight: norm.weight.dtype)
 		else { return nil }
-		let outputs = launch([
-			hyper, first.branch, first.injection, second.branch, second.injection,
-			norm.weight, eps, inverse,
-		])
+		let rest: [MLXArray] = [first.branch, first.injection, second.branch, second.injection, norm.weight, eps, inverse]
+		let outputs: [MLXArray] = streams(of: hyper).map { doubleInjectFromHalves([$0.0, $0.1] + rest) } ?? launch([hyper] + rest)
 		guard outputs.count == 2 else { return nil }
 		return (outputs[0], outputs[1])
+	}
+
+	// MARK: - The mixer behind a prompt's DeltaNet layer in halves
+	// The DeltaNet's output comes in two launches on the matrix units. The injection and norm of the first 256 rows need only memory and read
+	// nothing of the second launch, so they run beside it: [out B, inject A] [inject B] [down] [sum] [up]. The streams and the normed streams
+	// are then two arrays, which the launches behind pick by the row. Every row keeps its arithmetic.
+	// Kill: DARKBLOOM_QWEN4_MIXER_HALVES=0.
+	static let mixerHalvesEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MIXER_HALVES")
+	nonisolated(unsafe) private static var mixerHalvesWeight: DType?
+	/// The newest stream array that exists as two halves. The joined array is a lazy concatenation: a reader that finds its halves here never makes it.
+	nonisolated(unsafe) private static var newestStreams: (joined: MLXArray, first: MLXArray, second: MLXArray)?
+	private static func streams(of hyper: MLXArray) -> (MLXArray, MLXArray)? {
+		launchCacheLock.withLock {
+			guard let s = newestStreams, s.joined === hyper else { return nil }
+			return (s.first, s.second)
+		}
+	}
+	private static let pickStreams = "const device T* hyper = threadgroup_position_in_grid.z >= 256u ? hyper_b - size_t(256) * 4 * H : hyper_a;\n"
+	private static func fromHalves(_ name: String, _ source: String, _ inputs: [String], _ outputs: [String]) -> MLXFast.MLXFastKernel.Launch {
+		MLXFast.metalKernel(
+			name: name, inputNames: ["hyper_a", "hyper_b"] + inputs + ["weight", "eps", "inv"], outputNames: outputs,
+			source: pickStreams + source, header: "", ensureRowContiguous: true
+		).prepare(
+			template: [("T", DType.bfloat16), ("H", 2048)], grid: (512, 1, 512), threadGroup: (512, 1, 1),
+			outputShapes: outputs.map { _ in [1, 512, 8192] }, outputDTypes: outputs.map { _ in .bfloat16 })
+	}
+	nonisolated(unsafe) private static let normOnlyFromHalves = fromHalves(
+		"qwen4_hc_prefill_norm_only_halves", sharedBranchNormOnlySource, ["branch", "inject"], ["normed"])
+	nonisolated(unsafe) private static let doubleInjectFromHalves = fromHalves(
+		"qwen4_hc_prefill_double_inject_halves", doubleInjectSource, ["branch1", "inject1", "branch2", "inject2"], ["hidden", "normed"])
+
+	/// `(hidden, mixed, injection)` as `normalizeDoubleInject` and the low rank products give them, or nil where the halves do not serve.
+	static func mixerInHalves(
+		hyper: MLXArray, first: (branch: MLXArray, injection: MLXArray), halves: Qwen4ExpGDNPrefill.OutputHalves,
+		injection: MLXArray, norm: Qwen4ExpRMSNorm, down: Linear, inject: Linear, up: Linear, probe: Bool = false
+	) -> (MLXArray, MLXArray, MLXArray)? {
+		guard mixerHalvesEnabled, probe || launchCacheLock.withLock({ mixerHalvesWeight == norm.weight.dtype }),
+			hyper.shape == [1, 512, 8192], halves.first.shape == [1, 256, 2048], halves.second.shape == [1, 256, 2048],
+			[hyper, first.branch, first.injection, halves.first, halves.second, injection].allSatisfy({ $0.dtype == .bfloat16 }),
+			let launch = doubleInjectLaunch(tokens: 256, weight: norm.weight.dtype)
+		else { return nil }
+		func rows(_ x: MLXArray, _ half: Int) -> MLXArray { half == 0 ? x[0..., ..<256, 0...] : x[0..., 256..., 0...] }
+		let s: (MLXArray, MLXArray) = streams(of: hyper) ?? (rows(hyper, 0), rows(hyper, 1))
+		let tail: [MLXArray] = [norm.weight, scalar(norm.eps, key: "eps\(norm.eps.bitPattern)"), scalar(Float(1.0 / 2048), key: "inv2048")]
+		// `depends` only fixes the order; a launch waits where it reads what an open one writes.
+		let a: [MLXArray] = launch([
+			s.0, rows(first.branch, 0), rows(first.injection, 0), depends(input: halves.first, dependencies: [halves.second]), rows(injection, 0),
+		] + tail)
+		let b: [MLXArray] = launch([
+			s.1, rows(first.branch, 1), rows(first.injection, 1), depends(input: halves.second, dependencies: [a[1]]), rows(injection, 1),
+		] + tail)
+		guard let low = Qwen4ExpHCPrefillDown.projectHalves((a[1], b[1]), down: down, inject: inject),
+			let out = Qwen4ExpHCPrefillNax.upTailHalves(low.act, up: up, normed: (a[1], b[1]), raw: low.raw)
+		else { return nil }
+		let joined: MLXArray = concatenated([a[0], b[0]], axis: 1)
+		launchCacheLock.withLock { newestStreams = (joined, a[0], b[0]) }
+		return (joined, out.0, out.1)
+	}
+
+	/// Load check on the banks of a few layers: this mixer in halves against the launches it replaces, and both readers of streams in halves.
+	static func preCheckMixerHalves(_ mixers: [Qwen4ExpGatedResidual]) {
+		launchCacheLock.withLock { (mixerHalvesWeight, newestStreams) = (nil, nil) }
+		guard mixerHalvesEnabled, let weight = mixers.first?.hcNorm.weight.dtype else { return }
+		let ok = (try? withError { fault -> Bool in
+			for (n, mixer) in mixers.enumerated() {
+				func sample(_ rows: Int, _ width: Int, _ seed: Int, _ scale: Float = 1) -> MLXArray {
+					(MLXRandom.normal([1, rows, width], key: MLXRandom.key(UInt64(18400 + 20 * n + seed))) * scale).asType(.bfloat16)
+				}
+				let hyper = sample(512, 8192, 0), b1 = sample(512, 2048, 1), i1 = sample(512, 4, 2), i2 = sample(512, 4, 3)
+				let out = Qwen4ExpGDNPrefill.OutputHalves(first: sample(256, 2048, 4), second: sample(256, 2048, 5, 4))
+				guard let inject = mixer.blockInjectWeight,
+					let want = mixer.injectTwoThenProject(
+						firstBranch: b1, firstInjection: i1, secondBranch: concatenated([out.first, out.second], axis: 1),
+						secondInjection: i2, hyper: hyper),
+					let got = mixerInHalves(
+						hyper: hyper, first: (b1, i1), halves: out, injection: i2, norm: mixer.hcNorm,
+						down: mixer.inputMixWeightDown, inject: inject, up: mixer.inputMixWeightUp, probe: true),
+					let s = streams(of: got.0), let normOnly = normOnlyLaunch(tokens: 512, weight: weight),
+					let double = doubleInjectLaunch(tokens: 512, weight: weight)
+				else { return false }
+				let tail: [MLXArray] = [mixer.hcNorm.weight, MLXArray([mixer.hcNorm.eps]), MLXArray([Float(1) / 2048])]
+				let c = sample(512, 2048, 6)
+				try fault.check()
+				guard try Qwen4ExpGDNPrefill.sameBits([got.0, got.1, got.2], [want.0, want.1, want.2]),
+					try Qwen4ExpGDNPrefill.sameBits(
+						normOnlyFromHalves([s.0, s.1, b1, i1] + tail) + doubleInjectFromHalves([s.0, s.1, b1, i1, c, i2] + tail),
+						normOnly([want.0, b1, i1] + tail) + double([want.0, b1, i1, c, i2] + tail))
+				else { return false }
+				try fault.check()
+			}
+			return true
+		}) ?? false
+		launchCacheLock.withLock { (mixerHalvesWeight, newestStreams) = (ok ? weight : nil, nil) }
+		FileHandle.standardError.write(Data("[qwen4-hc-mixer-halves] load-time bit check: \(ok ? "passed" : "declined")\n".utf8))
 	}
 
 	/// Compare both outputs of the double-inject norm using separate GDN
@@ -5442,7 +5537,10 @@ else {
 				}
 				try checkedEval(equal + enough)
 				try error.check()
-				if let j = enough.firstIndex(where: { !$0.item(Bool.self) }) { fault = "mixer \(i) input \(j): the allowance is too small"; return false }
+				for (j, e) in enough.enumerated() {
+					let parts = zip(["totals", "rows", "outputs"], e.asArray(Bool.self)).filter { !$0.1 }.map { $0.0 }
+					if !parts.isEmpty { fault = "mixer \(i) input \(j): the allowance is too small (\(parts.joined(separator: ", ")))"; return false }
+				}
 				if let j = equal.firstIndex(where: { !$0.item(Bool.self) }) { fault = "mixer \(i) input \(j) differs"; return false }
 			}
 			return true
@@ -6039,6 +6137,11 @@ else {
 						for detail in Qwen4ExpHCFront.Detail.allCases {
 							guard let next = winner.front.refined(detail) else { continue }
 							var fault = frontFault(next, base.set, mixers: banked, inputs: probeInputs, branch: samples[0].1, inject: samples[0].2)
+							if fault == nil, detail == .sameActivation {
+								var whole = winner.set
+								whole.front = next
+								if exact(whole) == nil { fault = "the whole mixer differs" }
+							}
 							if fault == nil, detail == .wideBounds {
 								let caught = next.blinded().flatMap {
 									frontFault($0, base.set, mixers: quickMixers, inputs: probeInputs, branch: samples[0].1, inject: samples[0].2)

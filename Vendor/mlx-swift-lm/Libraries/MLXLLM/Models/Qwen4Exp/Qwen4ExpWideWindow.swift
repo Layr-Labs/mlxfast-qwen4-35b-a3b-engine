@@ -1933,20 +1933,20 @@ if (sid<Out) {
 	/// With `gate`, `query` holds the query's columns alone and `gate` the gate's; without, `query` holds both.
 	static func attentionProjections(
 		_ a: Qwen4ExpAttention, _ x: MLXArray
-	) -> (query: MLXArray, gate: MLXArray?, lateGate: Qwen4ExpAccelQ8.Late?, keys: [MLXArray])? {
+	) -> (query: MLXArray, gate: MLXArray?, lateGate: Qwen4ExpAccelQ8.Late?, gateSteps: CBv2LateGate.Steps?, keys: [MLXArray])? {
 		let w = rows
 		let (split, joint, parts) = stateLock.withLock { (splitQSA[w], qsaSet[w], splitParts.contains(w)) }
 		if parts, let split, let y = split.applyParts(a, x) {
 			Qwen4ExpServedLog.note(.q8, split.name + ", query and gate apart", (2048, 1152, w))
-			return (y.arrays[0], y.arrays[1], Qwen4ExpAccelQ8.lateEnabled ? y.late : nil, Array(y.arrays[2...]))
+			return (y.arrays[0], y.arrays[1], Qwen4ExpAccelQ8.lateEnabled ? y.late : nil, y.steps, Array(y.arrays[2...]))
 		}
 		if let split, let y = split.apply(a, x) {
 			Qwen4ExpServedLog.note(.q8, split.name, (2048, 1152, w))
-			return (y[0], nil, nil, [y[1], y[2], y[3]])
+			return (y[0], nil, nil, nil, [y[1], y[2], y[3]])
 		}
 		guard let joint, let y = joint.apply(a, x) else { return nil }
 		Qwen4ExpServedLog.note(.q8, "joint launch", (2048, 9344, w))
-		return (y[0], nil, nil, [y[1], y[2], y[3]])
+		return (y[0], nil, nil, nil, [y[1], y[2], y[3]])
 	}
 
 	/// The query on the matrix units and the three keys in a launch of their own, in place
@@ -1987,12 +1987,12 @@ if (sid<Out) {
 		/// The query's columns, the gate's, then the keys as in `apply`: rows, pack | query, key fragments | gate, the query's
 		/// recompute, and the gate's recompute beside what follows. `late`: the gate again, its recompute behind given launches.
 		/// Or both from one settled product, without `late`.
-		func applyParts(_ a: Qwen4ExpAttention, _ x: MLXArray) -> (arrays: [MLXArray], late: Qwen4ExpAccelQ8.Late?)? {
+		func applyParts(_ a: Qwen4ExpAttention, _ x: MLXArray) -> (arrays: [MLXArray], late: Qwen4ExpAccelQ8.Late?, steps: CBv2LateGate.Steps?)? {
 			guard find(a, x) != nil, let beside = keysBeside(a), a.headDim == 256, a.attentionHeads == 16,
 				let (q, qb, k, n) = asQ8(a.qProj), k == 2048, n == 8192 else { return nil }
 			guard let y = Qwen4ExpAccelQ8.queryApart(q, qb, x, k: k, n: n, beside: beside),
 				y.parts.count == 2, y.beside.count == 3 else { return nil }
-			return (y.parts + y.beside, y.late)
+			return (y.parts + y.beside, y.late, y.steps)
 		}
 
 		func apply(_ a: Qwen4ExpAttention, _ x: MLXArray) -> [MLXArray]? {

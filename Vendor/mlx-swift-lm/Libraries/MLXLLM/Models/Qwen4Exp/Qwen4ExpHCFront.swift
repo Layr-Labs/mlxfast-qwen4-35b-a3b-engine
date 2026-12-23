@@ -104,12 +104,17 @@ enum Qwen4ExpHCFront {
 		/// Form `runs` with the paired norm: the allowance's factors by 256 columns, not 64, and the octets' sums formed in the closing, where a
 		/// few of them are read, not written by the norm. `DARKBLOOM_QWEN4_HC_FRONT_WIDE_BOUNDS=0`: no.
 		case wideBounds
+		/// An open output whose two possible values are neighbours in bf16 and activate to the same bits is not formed again: behind the closing
+		/// only the activation is read. About one open output in seven. From `e24118ec` (Meganpark980320).
+		/// `DARKBLOOM_QWEN4_HC_CLOSE_SAME_ACTIVATION=0`: no.
+		case sameActivation
 		var enabled: Bool { Detail.on.contains(self) }
 		private static let on = Set([
 			Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_CLOSE_HALVES") ? Detail.halves : nil,
 			Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_INJECT_FOUR") && Qwen4ExpHCFront.splitInject ? Detail.injectFour : nil,
 			Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_CLOSE_TWELVE") ? Detail.closeTwelve : nil,
 			Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_WIDE_BOUNDS") ? Detail.wideBounds : nil,
+			Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_CLOSE_SAME_ACTIVATION") ? Detail.sameActivation : nil,
 		].compactMap { $0 })
 	}
 
@@ -271,7 +276,8 @@ enum Qwen4ExpHCFront {
 		/// Load only. Whether each factor for 256 columns pays for the four narrow ones it stands for, by row or output and step, but for the 1 / 64
 		/// that rounding them up can make: |w| the root of their squares' sum; |s| and |b| their sum for a row, the largest for an output.
 		/// NaN leaves everything open. `wide`: [blocks, places, factors, steps]; `narrow`: [blocks, 4, places, factors, steps].
-		private func factorsCover(_ wide: MLXArray, _ narrow: MLXArray, places: Int, largest: Bool) -> MLXArray {
+		/// `unused`: the first places of the last block, which no row fills and the closing never reads (8 at 104 rows).
+		private func factorsCover(_ wide: MLXArray, _ narrow: MLXArray, places: Int, unused: Int = 0, largest: Bool) -> MLXArray {
 			let steps = k / 256
 			let new: MLXArray = wide.asType(.float32).reshaped([-1, places, sets, steps])
 			let old: MLXArray = narrow.asType(.float32).reshaped([-1, 4, places, sets, steps])
@@ -282,11 +288,16 @@ enum Qwen4ExpHCFront {
 			let rest: MLXArray = largest ? others.max(axis: 1) : others.sum(axis: 1)
 			let least: MLXArray = concatenated([root, rest], axis: 2) * Float(1 - 0x1p-6)
 			let enough: MLXArray = new .>= least
-			return (enough .|| isNaN(new)).all()
+			let open: MLXArray = enough .|| isNaN(new)
+			guard unused > 0 else { return open.all() }
+			let last = new.dim(0) - 1
+			let full: MLXArray = open[0 ..< last].all(), part: MLXArray = open[last, unused...].all()
+			return full .&& part
 		}
 
 		/// Load only. With wide factors: whether each of them covers the narrow ones (`factorsCover`), and whether no output's allowance is below the
 		/// narrow factors' one by more than the same 1 / 64. The totals alone would hide most mistakes. nil for a plan without them.
+		/// Three answers: the totals, the rows' factors, the outputs' factors.
 		func covered(_ a: [MLXArray], down: [MLXArray]) -> MLXArray? {
 			guard let before, let key = Bank.key(down[0], down[1], down[2]), let table = tables.entries[key]?.table, let t = served(table) else { return nil }
 			let x = plain(a), y = before.norm(a)
@@ -296,9 +307,9 @@ enum Qwen4ExpHCFront {
 			let least: MLXArray = old[2] * Float(1 - 0x1p-6)
 			let enough: MLXArray = new[2] .>= least, none: MLXArray = isNaN(new[2])
 			let totals: MLXArray = (enough .|| none).all()
-			let rows: MLXArray = factorsCover(x[3], y[3], places: tile.rows, largest: false)
+			let rows: MLXArray = factorsCover(x[3], y[3], places: tile.rows, unused: (tile.rows - width % tile.rows) % tile.rows, largest: false)
 			let columns: MLXArray = factorsCover(t[2], table[2], places: tile.columns, largest: true)
-			return stacked([totals, rows, columns]).all()
+			return stacked([totals, rows, columns])
 		}
 
 		/// Load only. Whether the product places its sums and the allowance alike, and stores every output once: each result carries its place.
@@ -444,13 +455,16 @@ enum Qwen4ExpHCFront {
 			outputShapes: [[1, w, 260]], outputDTypes: [.bfloat16])
 		let closeHalves: String = halves ? "_halves" : ""
 		let closeBlind: String = blind ? "_blind" : ""
-		let closeName: String = "qwen4_hc_front_close" + suffix + closeHalves + wideName + closeBlind
+		let alike: Bool = details.contains(.sameActivation)
+		let closeAlike: String = alike ? "_act" : ""
+		let closeName: String = "qwen4_hc_front_close" + suffix + closeHalves + closeAlike + wideName + closeBlind
 		let closeParts: [String] = split ? ["parts"] : ["sums", "sizes", "bounds"]
 		let closeInputs: [String] = ["x", "w", "sc", "bi"] + closeParts + octetNames
 		let halvesMark: String = halves ? "#define LIST_HALVES 1\n" : ""
 		let runsMark: String = split ? "" : "#define HC_FRONT_RUNS \(runs)\n"
 		let blindMark: String = blind ? "#define HC_BLIND 1\n" : ""
-		let closeMarks: String = halvesMark + runsMark + wideMark + blindMark
+		let alikeMark: String = alike ? "#define SAME_ACTIVATION 1\n" : ""
+		let closeMarks: String = halvesMark + alikeMark + runsMark + wideMark + blindMark
 		let closeHeader: String = "using namespace metal;\n" + Qwen4ExpAccelQ8.upLoss + closeMarks + layout + qwen4HCActHeader
 		let close = MLXFast.metalKernel(
 			name: closeName, inputNames: closeInputs,
@@ -999,6 +1013,18 @@ const device float* octet = octets + m * uint(K / 8 + K / 64);
 #define CODES(at) (*(const device uint2*)(w + (at)) ^ 0x80808080u)
 #endif
 uint own = 0u;
+#ifdef SAME_ACTIVATION
+// The engine's output rounds to lo, to hi or to a value between them. Neighbours have none between them, so with equal activations either
+// one, and `acts` holds one of the two, stands for it. Neighbours of one sign: their bits differ by one.
+#define SETTLE_ALIKE \\
+  for (uint left = own; left != 0u; left &= left - 1u) { \\
+    const uint j = ctz(left); const bfloat p = lo[j], q = hi[j]; \\
+    const int apart = int(as_type<ushort>(p)) - int(as_type<ushort>(q)); \\
+    if (sure[j] && abs(apart) == 1 && as_type<ushort>(hca_activate(p)) == as_type<ushort>(hca_activate(q))) own &= ~(1u << j); \\
+  }
+#else
+#define SETTLE_ALIKE
+#endif
 #ifdef HC_FRONT_RUNS
 if (me < FOURS) {
   constexpr uint TASKS = 4u * HC_FRONT_RUNS;
@@ -1021,9 +1047,11 @@ if (me < FOURS) {
   #else
   const float4 d = (size + 3.0f * abs(tot)) * (0x1p-24f * (1.0f + 0x1p-6f));
   #endif
-  const bool4 same = as_type<ushort4>(bfloat4(tot - d)) == as_type<ushort4>(bfloat4(tot + d)) && d > 0x1p-100f && d < INFINITY;
+  const bfloat4 lo = bfloat4(tot - d), hi = bfloat4(tot + d);
+  const bool4 sure = d > 0x1p-100f && d < INFINITY, same = as_type<ushort4>(lo) == as_type<ushort4>(hi) && sure;
   own = (same.x ? 0u : 1u) | (same.y ? 0u : 2u) | (same.z ? 0u : 4u) | (same.w ? 0u : 8u);
   acts[me] = bfloat4(tot);
+  SETTLE_ALIKE
 }
 #else
 if (me < FOURS) {
@@ -1039,9 +1067,10 @@ if (me < FOURS) {
   const float4 a = v[0] + v[1], b = v[2] + v[3], tot = a + b;
   d = ((1.0f + 0x1p-6f) * 0x1p-24f) * (d + abs(a) + abs(b) + 2.0f * abs(tot));
   const bfloat4 lo = bfloat4(tot - d), hi = bfloat4(tot + d);
-  const bool4 same = lo == hi && isfinite(d) && isfinite(lo) && abs(tot) > 0x1p-60f;
+  const bool4 sure = isfinite(d) && isfinite(lo) && abs(tot) > 0x1p-60f, same = lo == hi && sure;
   own = (same.x ? 0u : 1u) | (same.y ? 0u : 2u) | (same.z ? 0u : 4u) | (same.w ? 0u : 8u);
   acts[me] = lo;
+  SETTLE_ALIKE
 }
 #endif
 #ifdef LIST_HALVES
