@@ -135,8 +135,6 @@ extension EngineLoopV2 {
             }
             step.forwardShapes = shapes
             step.nativePagedMTPWork = pagedMTPWork
-            step.lastLayer = adjacent.lastLayer
-            adjacent.lastLayer = nil
             // Capture historical target windows before any later step can mutate
             // their rings. The settled assistant is attached after its real
             // observation fence; this boundary never snapshots speculative state.

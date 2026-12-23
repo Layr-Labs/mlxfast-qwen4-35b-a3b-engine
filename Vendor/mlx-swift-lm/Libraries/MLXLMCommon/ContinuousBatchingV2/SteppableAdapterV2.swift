@@ -148,6 +148,7 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
                     stride: 1,
                     mayEvaluate: { !pool.writeValidation.isFaulted },
                     ahead: Self.standalonePromptWritesAhead ? { pool.groups.values.map(\.writeFence) } : nil,
+                    operations: Self.standalonePromptOperations,
                     afterFailedSubmission: { Stream.gpu.synchronize() }
                 ) {
                     let logits = recurrent.cbv2Forward(
@@ -199,6 +200,17 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_STANDALONE_PROMPT_SUBMIT"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
+    /// `DARKBLOOM_QWEN4_PREFILL_CB_OPS`: operations a command buffer of such a prompt from its third submission on (the first two
+    /// keep 50). The number moves where a buffer ends inside a layer, and with that the GPU's work time. Against 50, a
+    /// prompt: 24 -0.16 ms, 25 -0.37 and -0.46 (two loads), 26 -0.33, but 23 +0.47, 27 +0.61. It holds for the launches a layer has
+    /// today: measure again when one is added or removed. Evaluation order only. Default 25, `0`: 50 throughout. Read once.
+    static let standalonePromptOperations: Int? = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PREFILL_CB_OPS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let value: Int = raw.flatMap { Int($0) } ?? 25
+        return value > 0 ? value : nil
     }()
 
     /// `DARKBLOOM_QWEN4_PREFILL_TAIL_INSIDE`: such a prompt also submits the layers behind its last attention boundary, the

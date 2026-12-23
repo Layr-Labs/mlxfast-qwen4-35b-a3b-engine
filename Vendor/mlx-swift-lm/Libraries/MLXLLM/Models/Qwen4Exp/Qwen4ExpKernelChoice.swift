@@ -731,9 +731,6 @@ enum Qwen4ExpKernelChoice {
 	/// So that one disturbed race at load can't leave a faster form out for the whole run. Read after the bit comparison, like every pin.
 	/// Kill: `DARKBLOOM_QWEN4_LOAD_PINS=0`.
 	private static let loadCalibrated: [String: Bool] = [
-		// The 32-row kernels without which the plans at 104 and 128 rows aren't tried. Over 518 loads of ours the race lost the first in 2 and the
-		// second in 1, at 1.33 to 1.63; else they read 0.38 to 0.90, 0.40 to 0.60 and 0.32 to 0.94.
-		"wide Q8 32 4096x2048 vs base": true, "wide Q8 32 2048x12352 vs base": true, "wide Q8 32 2048x8192 vs base": true,
 		// Below 0.90 in every load (35 to 104 each). The settled input and query need the accelerated plans; without its INT8 screen the head scans
 		// with a slower one.
 		"wide Q8 accel104 2048x12352": true, "wide Q8 accel128 2048x12352": true,
