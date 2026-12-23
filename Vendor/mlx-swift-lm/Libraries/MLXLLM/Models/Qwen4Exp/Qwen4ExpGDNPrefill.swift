@@ -279,11 +279,11 @@ enum Qwen4ExpGDNPrefill {
 			case .sigmoid = gdn.norm.gateActivation,
 			let plan = Qwen4ExpPrefillDense.delayedZ(gdn), let half = Qwen4ExpGDNHalfOut.supports(gdn.outProj)
 		{
-			let a = plan.project(inputs, 0), early = Qwen4ExpPrefillDense.delayedWidths[0] - 64
+			let a = plan.project(inputs, 0), first = Qwen4ExpPrefillDense.delayedWidths[0] - 64
 			let qa = a[0..., 0..., ..<8192]
 			guard let preA = prework(convState, qa),
-				let recA = recur((preA.q, preA.k, preA.v), a: a[0..., 0..., (early + 32)...],
-					b: a[0..., 0..., early..<early + 32], state: ssmState, besideInput: true)
+				let recA = recur((preA.q, preA.k, preA.v), a: a[0..., 0..., (first + 32)...],
+					b: a[0..., 0..., first ..< first + 32], state: ssmState, besideInput: true)
 			else { return nil }
 			let b = plan.project(depends(input: inputs, dependencies: [recA.0]), 1), gates = Qwen4ExpPrefillDense.delayedWidths[1] - 64
 			let qb = b[0..., 0..., ..<8192]
@@ -601,6 +601,7 @@ enum Qwen4ExpGDNPrefillPrework {
 		let channels: Int
 		let sliding: Bool
 		let stream: Bool
+		let near: Bool
 	}
 	private static let launchLock = NSLock()
 	nonisolated(unsafe) private static var launchCache:
@@ -713,6 +714,7 @@ enum Qwen4ExpGDNPrefillPrework {
 		guard slideStreamMode != "off" else { return }
 		let t0 = DispatchTime.now().uptimeNanoseconds
 		var ratioNote = ""
+		var near: Bool = slidingNearKernel != nil
 		let streamWon = (try? withError { error -> Bool in
 			CBv2DeferredHostFill.resolveBeforeEvaluation()
 			let scale = MLXArray(pow(Float(128), -0.5)).asType(.bfloat16).reshaped([1])
@@ -729,6 +731,10 @@ enum Qwen4ExpGDNPrefillPrework {
 				guard ref.count == 4, try Qwen4ExpGDNPrefill.sameBits(got, ref) else {
 					ratioNote = "DIFF"; return false
 				}
+				guard near else { continue }
+				let other: [MLXArray] = csOutputs(args, keyHeads: 16, valueHeads: 32, probe: true, streamProbe: true, nearProbe: true)
+				try error.check()
+				near = try Qwen4ExpGDNPrefill.sameBits(other, ref)
 			}
 			if slideStreamMode == "force" { ratioNote = "forced"; return true }
 			// 8 distinct fused [1, 512, 12352] buffers (~96 MiB >> 48 MB SLC, cutoff=0.985)
@@ -763,16 +769,17 @@ enum Qwen4ExpGDNPrefillPrework {
 		}) ?? false
 		launchLock.withLock {
 			useSlidingStream = streamWon
+			useNear = streamWon && near
 			if streamWon { useSliding = true }
 		}
 		let ms = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6
 		FileHandle.standardError.write(
-			Data(String(format: "[qwen4-gdn-slide-stream] %@ (%@), %.0f ms\n", streamWon ? "selected" : "kept", ratioNote, ms).utf8))
+			Data(String(format: "[qwen4-gdn-slide-stream] %@ (%@), %@, %.0f ms\n", streamWon ? "selected" : "kept", ratioNote, useNear ? "near rows bit-exact, used" : "near rows off", ms).utf8))
 	}
 
 	private static func csOutputs(
 		_ args: [MLXArray], keyHeads: Int, valueHeads: Int,
-		probe: Bool? = nil, streamProbe: Bool? = nil
+		probe: Bool? = nil, streamProbe: Bool? = nil, nearProbe: Bool? = nil
 	) -> [MLXArray] {
 		let steps = args[1].dim(1)
 		let channels = args[1].dim(2)
@@ -782,11 +789,13 @@ enum Qwen4ExpGDNPrefillPrework {
 			() -> (MLXFast.MLXFastKernel.Launch, Bool, Bool) in
 			let sliding = eligible && (probe ?? useSliding)
 			let stream = sliding && (streamProbe ?? useSlidingStream)
+			let near: Bool = stream && slidingNearKernel != nil && (nearProbe ?? useNear)
 			let key = LaunchKey(
 				steps: steps, keyHeads: keyHeads, valueHeads: valueHeads, channels: channels,
-				sliding: sliding, stream: stream)
+				sliding: sliding, stream: stream, near: near)
 			if let cached = launchCache[key] { return (cached, sliding, stream) }
-			let kObj = stream ? slidingStreamKernel : (sliding ? slidingKernel : csKernel)
+			let streamed: MLXFast.MLXFastKernel = near ? slidingNearKernel ?? slidingStreamKernel : slidingStreamKernel
+			let kObj = stream ? streamed : (sliding ? slidingKernel : csKernel)
 			let built = kObj.prepare(
 				template: [("T", DType.bfloat16), ("HK", keyHeads), ("HV", valueHeads)],
 				grid: (32, sliding ? steps / 4 : steps, 2 * keyHeads + valueHeads),
@@ -995,11 +1004,79 @@ for (int i = 0; i < 4; ++i) {
 			header: csHeader, ensureRowContiguous: false)
 	}()
 
-	private static let slidingStreamKernel = MLXFast.metalKernel(
-		name: "darkbloom_qwen4_gdn_prefill_slide4_stream",
-		inputNames: ["st", "xin", "w", "qs"],
-		outputNames: ["qn", "kn", "vn", "cs"],
-		source: """
+	private static func streamKernel(_ name: String, _ source: String) -> MLXFast.MLXFastKernel {
+		MLXFast.metalKernel(
+			name: "darkbloom_qwen4_gdn_prefill_slide4_stream" + name, inputNames: ["st", "xin", "w", "qs"],
+			outputNames: ["qn", "kn", "vn", "cs"], source: source, header: slidingStreamHeader, ensureRowContiguous: false, mathMode: .safe)
+	}
+	private static let slidingStreamKernel = streamKernel("", slidingStreamSource)
+	/// The streamed rows read and written from addresses worked out once a threadgroup, in vectors, with the four steps written out. A threadgroup that
+	/// reads the kept rows, or any other layout, goes the old way. Same arithmetic, same order; serves once `prepareSliding` finds equal bits.
+	/// Only with `DARKBLOOM_QWEN4_GDN_PREFILL_NEAR=1`: whole prompts are no shorter with it.
+	private static let slidingNearKernel: MLXFast.MLXFastKernel? = {
+		guard Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_PREFILL_NEAR"] == "1", let source = Qwen4ExpWideWindows.edited(slidingStreamSource, [
+("""
+vec<T, 4> r0 = q4_load_row<T>(fast, t0 + 0, c0, st, ss1, ss2, xin, xs1, xs2);
+vec<T, 4> r1 = q4_load_row<T>(fast, t0 + 1, c0, st, ss1, ss2, xin, xs1, xs2);
+vec<T, 4> r2 = q4_load_row<T>(fast, t0 + 2, c0, st, ss1, ss2, xin, xs1, xs2);
+""", """
+// Where the row behind this group's first three begins (`fast`: t0 is not 0) and how far apart rows lie, in vectors.
+const device vec<T, 4>* const near = (const device vec<T, 4>*)(xin + (fast ? int64_t(t0) * xs1 : 0) + c0);
+const int apart = int(xs1 >> 2);
+vec<T, 4> r0 = fast ? near[-3 * apart] : q4_load_row<T>(false, t0 + 0, c0, st, ss1, ss2, xin, xs1, xs2);
+vec<T, 4> r1 = fast ? near[-2 * apart] : q4_load_row<T>(false, t0 + 1, c0, st, ss1, ss2, xin, xs1, xs2);
+vec<T, 4> r2 = fast ? near[-apart] : q4_load_row<T>(false, t0 + 2, c0, st, ss1, ss2, xin, xs1, xs2);
+"""),
+("""
+  const vec<T, 4> r3 = q4_load_row<T>(fast, t0 + uint(u) + 3, c0, st, ss1, ss2, xin, xs1, xs2);
+""", """
+  const vec<T, 4> r3 = fast ? near[u * apart] : q4_load_row<T>(false, t0 + uint(u) + 3, c0, st, ss1, ss2, xin, xs1, xs2);
+"""),
+("""
+#pragma clang loop unroll(disable)
+for (int u = 0; u < 4; ++u) {
+""", """
+// Where the group's first results go; the arrays are the launch's own, a lane's four values begin at a multiple of eight bytes.
+device vec<T, 4>* const v_to = (device vec<T, 4>*)(vn + (int(t0) * HV + int(head) - 2 * HK) * D + int(lane) * 4);
+device vec<T, 4>* const qk_to = (device vec<T, 4>*)((head < uint(HK) ? qn : kn) + (int(t0) * HK + int(head % uint(HK))) * D + int(lane) * 4);
+#pragma clang loop unroll(full)
+for (int u = 0; u < 4; ++u) {
+"""),
+("""
+  const size_t row = size_t(t0 + uint(u));
+  if (head >= uint(2 * HK)) {
+    device T* dst = vn + (row * HV + (head - 2 * HK)) * D + lane * 4;
+    if (fast) *(device vec<T, 4>*)dst = vec<T, 4>(x[0], x[1], x[2], x[3]);
+    else { for (int i = 0; i < 4; ++i) dst[i] = x[i]; }
+    continue;
+  }
+""", """
+  if (head >= uint(2 * HK)) {
+    v_to[u * (HV * D / 4)] = vec<T, 4>(x[0], x[1], x[2], x[3]);
+    continue;
+  }
+"""),
+("""
+device T* dst = (is_q ? qn : kn) + (row * HK + (is_q ? head : head - HK)) * D + lane * 4;
+for (int i = 0; i < 4; i++) {
+    T y = x[i] * inv;
+    if (is_q) { y = y * scale; }
+    dst[i] = y;
+}
+""", """
+vec<T, 4> y;
+for (int i = 0; i < 4; i++) {
+    y[i] = x[i] * inv;
+    if (is_q) { y[i] = y[i] * scale; }
+}
+qk_to[u * (HK * D / 4)] = y;
+"""),
+		]) else { return nil }
+		return streamKernel("_near", source)
+	}()
+	nonisolated(unsafe) private static var useNear = false
+
+	private static let slidingStreamSource = """
 constexpr int D = 128;
 const uint lane = thread_index_in_simdgroup;
 const uint t0 = 4 * threadgroup_position_in_grid.y;
@@ -1059,8 +1136,9 @@ if (t0 + 4 == S) {
     }
   }
 }
-""",
-		header: csHeader + """
+"""
+
+	private static let slidingStreamHeader = csHeader + """
 template <typename U>
 METAL_FUNC vec<U, 4> q4_load_row(
     bool fast, uint r, uint c0,
@@ -1075,8 +1153,7 @@ METAL_FUNC vec<U, 4> q4_load_row(
   }
   return v;
 }
-""",
-		ensureRowContiguous: false, mathMode: .safe)
+"""
 
 	private static let csHeader = """
 struct Qwen4PreworkSigmoid {

@@ -1423,7 +1423,7 @@ if (lane < uint(TOKENS) * R && rr >= r0) y[(t0 + lane / R) * uint(N) + rr] = T(v
 	/// The fused GDN input projection of a wide window as [q, k, b, a], [v], [z] (`Qwen4ExpAccelQ8.Plan.apart`), or nil. `late`: z again.
 	static func inputParts(
 		_ linear: Linear, _ x: MLXArray, checking: Bool
-	) -> (parts: [MLXArray], late: Qwen4ExpAccelQ8.Late?)? {
+	) -> (parts: [MLXArray], late: Qwen4ExpAccelQ8.Late?, front: MLXArray?)? {
 		guard rows == x.dim(1), x.dim(0) == 1, let (q, qb, k, n) = asQ8(linear) else { return nil }
 		return Qwen4ExpAccelQ8.apart(q, qb, x, k: k, n: n, checking: checking)
 	}

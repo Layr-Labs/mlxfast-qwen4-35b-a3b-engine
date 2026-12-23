@@ -43,6 +43,10 @@ enum Qwen4ExpSettledGateUp {
 	/// Other steps around the same ones in the launch with a short list: codes as FP16 numbers, reads at fixed distances from addresses worked out once.
 	/// Serves where every layer has the same bits with it. `DARKBLOOM_QWEN4_SHARED_TEXT=0`: as before.
 	private static let short: Set<Int> = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SHARED_TEXT") ? [104, 128] : []
+	/// The same at 24 rows on top of the wide rounds' list of open outputs (`shortLists`), the operands by hand as `Qwen4ExpSettledQ8.smallByHand` takes
+	/// them. `DARKBLOOM_QWEN4_SHARED_TEXT_24=0`: the launch before, with marks.
+	private static let smallText: String? = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SHARED_TEXT_24") && Qwen4ExpSettledQ8.smallLayout
+		? Qwen4ExpSettledQ8.smallByHand(productSource).flatMap { Qwen4ExpWideWindows.edited($0, Array(shortEdits[2...])) } : nil
 
 	struct Plan {
 		let w: Int
@@ -76,7 +80,7 @@ enum Qwen4ExpSettledGateUp {
 
 	/// `tile`: its rows.
 	static func makePlan(w: Int, tables: Table, tile: Int = 16, steps: Int = Qwen4ExpSettledQ8.roundingSteps(), short: Bool = false, text: String? = nil) -> Plan? {
-		guard w % 8 == 0, tile == 16 || (!short && tile == 24), let base = Qwen4ExpExpertFront.wideGroupedHeader() else { return nil }
+		guard w % 8 == 0, tile == 16 || tile == 24, let base = Qwen4ExpExpertFront.wideGroupedHeader() else { return nil }
 		let across = (w + tile - 1) / tile, padded = across * tile, packs = Qwen4ExpAffineQMV.packsPerThread(inputDim: k, outputDim: 1, bits: 8)
 		let header = short ? base.replacingOccurrences(of: "\ninline ", with: "\n[[clang::always_inline]] inline ")
 			.replacingOccurrences(of: "  U operator()(U x)", with: "  [[clang::always_inline]] U operator()(U x)") + "\n#define SHORT_LIST 1\n" : base
@@ -165,6 +169,7 @@ enum Qwen4ExpSettledGateUp {
 		let other: String? = fixed && shortLayout() ? Qwen4ExpWideWindows.edited(productSource, shortEdits) : nil
 		if fixed && other == nil { say("W=\(w), short turns unavailable, incompatible layout or source") }
 		var last = other.flatMap { makePlan(w: w, tables: tables, tile: tile, short: true, text: $0) }
+		if tile == 24 { last = smallText.flatMap { makePlan(w: w, tables: tables, tile: tile, short: true, text: $0) } }
 		let kinds = probes(w: w, k: k)
 		try checkedEval(kinds)
 		for bank in fronts {
@@ -190,6 +195,10 @@ enum Qwen4ExpSettledGateUp {
 			say("W=\(w): short list \(compact == nil ? "unavailable" : "bit-exact on all layers")")
 		}
 		if other != nil { say("W=\(w): short turns \(last == nil || compact == nil ? "not used" : "bit-exact on all layers, serves")") }
+		if tile == 24 {
+			say("W=\(w): list of open outputs, operands by hand \(last == nil ? "not used" : "bit-exact on all layers, serves")")
+			return last ?? plan
+		}
 		return compact == nil ? plan : last ?? compact
 	}
 
@@ -566,7 +575,7 @@ for (uint i = 0; i < G / 4u; ++i) {
 // The first SIMD group adds the nodes in the engine's order. Its own node is still in registers.
 #if SHORT_LIST
 constexpr uint First = 1u;
-threadgroup ushort list[256];
+threadgroup ushort list[16u * uint(W)];
 threadgroup uint opened;
 #else
 constexpr uint First = 0u;
@@ -608,7 +617,7 @@ if (p == 0u) {
     #endif
   }
   #if SHORT_LIST
-  // Disjoint intervals of output indices in the 16 by 16 tile.
+  // Disjoint intervals of output indices in the tile.
   const uint count = popcount(pending);
   uint start = simd_prefix_exclusive_sum(count);
   const uint total = simd_sum(count);

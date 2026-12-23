@@ -833,26 +833,23 @@ enum Qwen4ExpHCFused {
 	// The DeltaNet's output comes in two launches on the matrix units. The injection and norm of the first 256 rows need only memory and read
 	// nothing of the second launch, so they run beside it: [out B, inject A] [inject B] [down] [sum] [up]. The streams and the normed streams
 	// are then two arrays, which the launches behind pick by the row. Every row keeps its arithmetic.
-	// From submission cb73d714-09bb-44fd-a247-c022137e1db1 (patternrecognition9-del), here with the up projection of `Qwen4ExpPromptLayout`.
-	// On once the load check passes. DARKBLOOM_QWEN4_MIXER_HALVES=0: off.
+	// Kill: DARKBLOOM_QWEN4_MIXER_HALVES=0. Goes with the up launch of `Qwen4ExpPromptLayout.mlpUp`: without that one the halves do not serve either.
 	static let mixerHalvesEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MIXER_HALVES")
 	nonisolated(unsafe) private static var mixerHalvesWeight: DType?
 	/// The newest stream array that exists as two halves. The joined array is a lazy concatenation: a reader that finds its halves here never makes it.
 	nonisolated(unsafe) private static var newestStreams: (joined: MLXArray, first: MLXArray, second: MLXArray)?
 	private static func streams(of hyper: MLXArray) -> (MLXArray, MLXArray)? {
-		guard mixerHalvesEnabled else { return nil }
-		return launchCacheLock.withLock {
+		launchCacheLock.withLock {
 			guard let s = newestStreams, s.joined === hyper else { return nil }
 			return (s.first, s.second)
 		}
 	}
-	/// The rows of `hyper` from `start` on, out of its second half where they lie there.
-	static func lastStreams(_ hyper: MLXArray, from start: Int) -> MLXArray {
-		if start >= 256, let s = streams(of: hyper) { return s.1[0..., (start - 256)..., 0...] }
-		return hyper[0..., start..., 0...]
+	/// The last rows of the streams, read from their second half where they exist as halves: a slice of the joined array would make it, 8 MiB
+	/// copied for a few rows. nil: no halves, or more rows than the second one has.
+	static func lastRows(_ rows: Int, of hyper: MLXArray) -> MLXArray? {
+		guard let second = streams(of: hyper)?.1, second.dim(1) >= rows else { return nil }
+		return second[0..., (second.dim(1) - rows)..., 0...]
 	}
-	/// Before the load's checks of the ordinary launches.
-	static func resetMixerHalves() { launchCacheLock.withLock { (mixerHalvesWeight, newestStreams) = (nil, nil) } }
 	private static let pickStreams = "const device T* hyper = threadgroup_position_in_grid.z >= 256u ? hyper_b - size_t(256) * 4 * H : hyper_a;\n"
 	private static func fromHalves(_ name: String, _ source: String, _ inputs: [String], _ outputs: [String]) -> MLXFast.MLXFastKernel.Launch {
 		MLXFast.metalKernel(
@@ -872,7 +869,7 @@ enum Qwen4ExpHCFused {
 		hyper: MLXArray, first: (branch: MLXArray, injection: MLXArray), halves: Qwen4ExpGDNPrefill.OutputHalves,
 		injection: MLXArray, norm: Qwen4ExpRMSNorm, down: Linear, inject: Linear, up: Linear, probe: Bool = false
 	) -> (MLXArray, MLXArray, MLXArray)? {
-		guard mixerHalvesEnabled, probe || launchCacheLock.withLock({ mixerHalvesWeight == norm.weight.dtype }),
+		guard mixerHalvesEnabled, !Qwen4ExpPromptLayout.inCheck, probe || launchCacheLock.withLock({ mixerHalvesWeight == norm.weight.dtype }),
 			hyper.shape == [1, 512, 8192], halves.first.shape == [1, 256, 2048], halves.second.shape == [1, 256, 2048],
 			[hyper, first.branch, first.injection, halves.first, halves.second, injection].allSatisfy({ $0.dtype == .bfloat16 }),
 			let launch = doubleInjectLaunch(tokens: 256, weight: norm.weight.dtype)
@@ -888,16 +885,16 @@ enum Qwen4ExpHCFused {
 			s.1, rows(first.branch, 1), rows(first.injection, 1), depends(input: halves.second, dependencies: [a[1]]), rows(injection, 1),
 		] + tail)
 		guard let low = Qwen4ExpHCPrefillDown.projectHalves((a[1], b[1]), down: down, inject: inject),
-			let out = Qwen4ExpPromptLayout.mlpUpHalves(low.act, up: up, normed: (a[1], b[1]), raw: low.raw)
+			let out = Qwen4ExpHCPrefillNax.upTailHalves(low.act, up: up, normed: (a[1], b[1]), raw: low.raw)
 		else { return nil }
 		let joined: MLXArray = concatenated([a[0], b[0]], axis: 1)
 		launchCacheLock.withLock { newestStreams = (joined, a[0], b[0]) }
 		return (joined, out.0, out.1)
 	}
 
-	/// Load check on the mixers behind every DeltaNet layer: this mixer in halves against the launches it replaces, and the readers of streams in halves.
+	/// Load check on the banks of a few layers: this mixer in halves against the launches it replaces, and both readers of streams in halves.
 	static func preCheckMixerHalves(_ mixers: [Qwen4ExpGatedResidual]) {
-		resetMixerHalves()
+		launchCacheLock.withLock { (mixerHalvesWeight, newestStreams) = (nil, nil) }
 		guard mixerHalvesEnabled, let weight = mixers.first?.hcNorm.weight.dtype else { return }
 		let ok = (try? withError { fault -> Bool in
 			for (n, mixer) in mixers.enumerated() {
@@ -921,16 +918,15 @@ enum Qwen4ExpHCFused {
 				try fault.check()
 				guard try Qwen4ExpGDNPrefill.sameBits([got.0, got.1, got.2], [want.0, want.1, want.2]),
 					try Qwen4ExpGDNPrefill.sameBits(
-						normOnlyFromHalves([s.0, s.1, b1, i1] + tail) + doubleInjectFromHalves([s.0, s.1, b1, i1, c, i2] + tail)
-							+ [lastStreams(got.0, from: 448)],
-						normOnly([want.0, b1, i1] + tail) + double([want.0, b1, i1, c, i2] + tail) + [want.0[0..., 448..., 0...]])
+						normOnlyFromHalves([s.0, s.1, b1, i1] + tail) + doubleInjectFromHalves([s.0, s.1, b1, i1, c, i2] + tail),
+						normOnly([want.0, b1, i1] + tail) + double([want.0, b1, i1, c, i2] + tail))
 				else { return false }
 				try fault.check()
 			}
 			return true
 		}) ?? false
 		launchCacheLock.withLock { (mixerHalvesWeight, newestStreams) = (ok ? weight : nil, nil) }
-		FileHandle.standardError.write(Data("[qwen4-hc-mixer-halves] \(mixers.count) mixers: \(ok ? "bit-exact, serves; " + Qwen4ExpPromptLayout.halfTexts : "stays out")\n".utf8))
+		FileHandle.standardError.write(Data("[qwen4-hc-mixer-halves] load-time bit check: \(ok ? "passed" : "declined")\n".utf8))
 	}
 
 	/// Compare both outputs of the double-inject norm using separate GDN
@@ -4395,9 +4391,22 @@ for (int half_idx = 0; half_idx < 2; ++half_idx) {
 		/// shorter. Here both are: tiles of 8 rows by 8 outputs, both loops unrolled, and the light threadgroups of the inject rows behind the
 		/// tiles. The same sums in the same order. `DARKBLOOM_QWEN4_HC_DOWN_SHORT=0`: the race's winner.
 		static let shortEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_DOWN_SHORT")
+		/// The same chains with each inject row as the ninth SIMD group of a tile's threadgroup: 96 tiles, 96 inject rows, no light threadgroup left, and the
+		/// tiles' loop as it was. `DARKBLOOM_QWEN4_HC_DOWN_NINE=0`: the inject rows in threadgroups of their own.
+		static let nineEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_DOWN_NINE")
+		private static let nineEdits: [(String, String)] = [
+			("constexpr uint injectGroups = SPLIT_INJECT ? W/2 : (W+31)/32;", "constexpr uint injectGroups = 0;"),
+			(
+				"#pragma clang loop unroll(disable)\nfor (uint k=0; k<K/64; k+=4u) {",
+				"if (sid == uint(Groups)) {\n    hc_lane_project<T,4,256,1,1>(x, inject_w, inject_s, inject_b, combined, act, sums, act_sums, id%4u, id/4u, lane);\n} else {\n#pragma clang loop unroll(disable)\nfor (uint k=0; k<K/64; k+=4u) {"
+			),
+			("// First two stages of the original butterfly in registers, then", "}\n// First two stages of the original butterfly in registers, then"),
+			("        parts[(sid*Out+r)*32+lane] = lo+hi;", "        if (sid < uint(Groups)) parts[(sid*Out+r)*32+lane] = lo+hi;"),
+		]
 		static func makeShort(bank: Bank) -> WideDown? {
+			let nine: Bool = nineEnabled
 			guard shortEnabled, bank.k == 8192, bank.n == 256,
-				let source = Qwen4ExpWideWindows.edited(Bank.dotSource, [
+				let source = Qwen4ExpWideWindows.edited(Bank.dotSource, nine ? nineEdits : [
 					("if (group < injectGroups) {", "constexpr uint Tiles = uint(W/(8*P)) * uint(N/(8*Q));\nif (group >= Tiles) {"),
 					("const uint task = group * 8u + sid;", "const uint task = (group - Tiles) * 8u + sid;"),
 					("const uint id = group - injectGroups;", "const uint id = group;"),
@@ -4405,15 +4414,16 @@ for (int half_idx = 0; half_idx < 2; ++half_idx) {
 				])
 			else { return nil }
 			let w = 24, tiles = (w / 8) * (256 / 8), injects = w / 2
+			let grid: (Int, Int, Int) = nine ? (32, tiles * 9, 1) : (32, (tiles + injects) * 8, 1)
 			let launch = MLXFast.metalKernel(
-				name: "qwen4_hc_down_fragments_short",
+				name: nine ? "qwen4_hc_down_fragments_nine" : "qwen4_hc_down_fragments_short",
 				inputNames: ["x", "w", "params", "inject_w", "inject_s", "inject_b", "sums"],
 				outputNames: ["combined", "act", "act_sums"], source: source,
 				header: "#include <metal_simdgroup_matrix>\n#define HC_DOWN_FRAGMENTS 1\n#define HC_SPLIT_INJECTION 1\n" + sumsDefine + frontLaneHeader,
 				ensureRowContiguous: true
 			).prepare(
 				template: [("T", DType.bfloat16), ("W", w), ("K", 8192), ("N", 256), ("P", 1), ("Q", 1)],
-				grid: (32, (tiles + injects) * 8, 1), threadGroup: (32, 8, 1),
+				grid: grid, threadGroup: (32, nine ? 9 : 8, 1),
 				outputShapes: [[1, w, 260], [1, w, 256], [w, 32]],
 				outputDTypes: [.bfloat16, .bfloat16, .float32])
 			return WideDown(bank: bank, width: w, shape: [1, 1], launch: launch)
@@ -5412,13 +5422,10 @@ else {
 		else { return nil }
 		let res = pending != nil
 		let (inv, eps) = decodeConstants(hidden: 2048, eps: mixer.hcNorm.eps, short: false)
-		let arrays: Qwen4ExpRoundArrays? = override == nil ? Qwen4ExpRoundArrays.open : nil
-		let stream: Qwen4ExpRoundArrays.Slot? = arrays?.stream(of: mixer)
 		if let front = set.front, let tiles = set.tiles,
 			let f = front(
 				[hyper, pending?.branch ?? hyper, pending?.inject ?? hyper, mixer.hcNorm.weight, eps, inv], residual: res,
-				down: [downW.weight, downW.scales, db], injection: [injW.weight, injW.scales, ib],
-				round: arrays.flatMap { a in stream.map { (arrays: a, stream: $0) } }),
+				down: [downW.weight, downW.scales, db], injection: [injW.weight, injW.scales, ib]),
 			let u = tiles.late(
 				[f.combined, plan.up.weight, plan.up.scales, ub, f.normed],
 				rows: front.warmed(f.rows, f.combined) { tiles.warm($0, [plan.up.weight, plan.up.scales, ub]) })
@@ -6275,27 +6282,20 @@ else {
 					}, "\(banked.count) mixers")
 				}
 			}
-			// The same launches with the code of each brought in beside the one ahead of it, last: once as they stand and once with the forms above that
-			// passed, which is how they serve.
-			if let base = chosen?.set, let front = base.front, let next = Qwen4ExpHCFront.warmed(front), let tiles = base.tiles?.warmed(),
-				let plain = passed.first(where: { !$0.set.sums })?.set.up
-			{
+			// The same launches with the code of each brought in a phase ahead, last: once as they stand and once with the forms above that passed, which
+			// is how they serve.
+			if let base = chosen?.set, let front = base.front, let next = Qwen4ExpHCFront.warmed(front) {
 				var set = base
 				set.front = next
-				set.tiles = tiles
 				set.lateOnly = true
 				let probeInputs = [samples[0].0] + Qwen4ExpHCFront.probes(w)
 				func fault() -> String? {
 					frontFault(next, base, mixers: banked, inputs: probeInputs, branch: samples[0].1, inject: samples[0].2)
 						?? (exact(set) == nil ? "the whole mixer differs" : nil)
 				}
-				let ups: String? = tiles.differs(banked, inputs: samples.map { $0.0 }, reference: plain)
-				let wrong: String? = ups ?? fault() ?? Qwen4ExpSpread.Form.settled(next.spread, at: w) { fault() }
-				if wrong == nil {
-					chosen?.set.front = next
-					chosen?.set.tiles = tiles
-				}
-				Qwen4ExpHCFront.say("W=\(w): warm code " + (wrong.map { "not used, " + $0 } ?? "bit-exact on \(banked.count) mixers, serves"))
+				let wrong: String? = fault() ?? Qwen4ExpSpread.Form.settled(next.spread, at: w) { fault() }
+				if wrong == nil { chosen?.set.front = next }
+				Qwen4ExpHCFront.say("W=\(w): code a phase ahead " + (wrong.map { "not used, " + $0 } ?? "bit-exact on \(banked.count) mixers, serves"))
 			}
 			launchCacheLock.withLock { wideHCSets[w] = chosen?.set }
 			FileHandle.standardError.write(Data("[qwen4-wide-hc] W=\(w): \(report.joined(separator: ", ")) -> \(chosen.map { "\($0.name) ENABLED" } ?? "off")\n".utf8))

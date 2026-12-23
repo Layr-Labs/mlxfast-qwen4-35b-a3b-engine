@@ -128,6 +128,7 @@ enum Qwen4ExpSettledDown {
 		return plan
 	}
 
+	/// From `261d9e02` (iwantaname21).
 	/// Read rows and weights at fixed offsets, keeping the sums in registers. A threadgroup takes one tile at 104 rows and two at 128.
 	/// DARKBLOOM_QWEN4_SETTLED_TEXT_DOWN=0 keeps the ordinary reads.
 	private static let textDown = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_TEXT_DOWN")

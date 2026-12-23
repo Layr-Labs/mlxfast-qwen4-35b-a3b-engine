@@ -65,6 +65,155 @@ enum Qwen4ExpHCPrefillDown {
 	nonisolated(unsafe) private static var jointMode = 0
 	nonisolated(unsafe) private static var useVecSilu = false
 
+	/// The down tiles of 512 rows dealt evenly. The GPU hands its four clusters eight neighbouring threadgroups in turn, so 128 tiles are 32 for
+	/// the ten cores of a cluster: two cores hold four, eight hold three. Here a cluster takes 30 whole tiles and its other two as four halves of
+	/// 32 columns, then its 16 injection groups, all by position in the grid. The same products in the same order of additions.
+	/// The injection reads a part's operands together and without branches: text of `b96c38af` (iwantaname21, PROMPT_DOWN_INJECTION); so do the tiles' loads.
+	/// Served after a bit check at load. `DARKBLOOM_QWEN4_HC_DOWN_DEAL=0`: whole tiles, as before.
+	private static let dealEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_DOWN_DEAL")
+	nonisolated(unsafe) private static var dealServes = false
+	private static let dealGroups = 224
+	/// `text` with its tiles in that order, or nil if a line it changes is not there once.
+	private static func dealt(_ text: String, halves: Bool) -> String? {
+		func with(_ source: String, _ changes: [(String, String)]) -> String? {
+			var out: String = source
+			for (old, new) in changes {
+				guard out.components(separatedBy: old).count == 2 else { return nil }
+				out = out.replacingOccurrences(of: old, with: new)
+			}
+			return out
+		}
+		let open = "if (tg < tiles) {\n", close = "} else {\n    typedef metal::simdgroup_matrix<float, 8, 8> mat_t;"
+		guard let from = text.range(of: open), let to = text.range(of: close), from.upperBound < to.lowerBound else { return nil }
+		let half: String? = with(String(text[from.upperBound ..< to.lowerBound]), [
+			("hcn_acc D[4] = {hcn_acc(0), hcn_acc(0), hcn_acc(0), hcn_acc(0)};", "hcn_acc D[2] = {hcn_acc(0), hcn_acc(0)};"),
+			("for (short j = 0; j < 4; j += 2) {", "for (short j = 0; j < 2; j += 2) {"),
+			("for (short j = 0; j < 4; j++) {", "for (short j = 0; j < 2; j++) {"),
+			("(32 * tix) / 64;", "(16 * tix) / 64;"), ("(32 * tix) % 64;", "(16 * tix) % 64;"), ("HcdLoad8<T> ld;", "HcdLoadWords<T, 4> ld;"),
+			("const int y_col = (tg % (N / 64)) * 64;", "const int y_col = (tg % (N / 64)) * 64 + (part_of & 1) * 32;"),
+		])
+		let place: String = """
+const int slot = int(threadgroup_position_in_grid.x);
+const int cluster = (slot / 8) % 4, nth = (slot / 32) * 8 + slot % 8;
+if (nth >= 50) return;
+const int part_of = nth - 30;
+const int tg = nth < 30 ? slot : nth < 34 ? 102 + cluster * 8 + part_of / 2 : tiles + cluster * 16 + nth - 34;
+"""
+		guard let half else { return nil }
+		let rows: String = halves ? "const device T* x = row0 >= 256 ? x_b - size_t(256) * size_t(8192) : x_a;" : ""
+		return with(String(text[..<to.lowerBound]) + close + dealtInjection.replacingOccurrences(of: "ROWS_OF_HALF", with: rows), [
+			("HcdLoad8<T> ld;", "HcdLoadWords<T, 8> ld;"),
+			("const int tg = int(threadgroup_position_in_grid.x);", place),
+			(open, "if (part_of >= 0 && part_of < 4) {\n" + half + "} else if (tg < tiles) {\n"),
+		])
+	}
+	private static let dealtHeader: String = Qwen4ExpHCPrefillNax.header + loaderHeader + """
+template <typename T, short W>
+struct HcdLoadWords {
+  uint4 raw[W / 4];
+  T scale;
+  T bias;
+  void fetch(const device uint8_t* src, const device T* sc, const device T* bs, int k) thread {
+    _Pragma("clang loop unroll(full)")
+    for (short i = 0; i < W / 4; i++) raw[i] = *(const device uint4*)(src + k + 16 * i);
+    const int g = k / 64;
+    scale = sc[g];
+    bias = bs[g];
+  }
+  void store(threadgroup T* dst) const thread {
+    const float s = float(scale), bb = float(bias);
+    _Pragma("clang loop unroll(full)")
+    for (short i = 0; i < W; i++) {
+      const float4 q = float4(as_type<uchar4>(raw[i / 4][i % 4]));
+      vec<T, 4> v;
+      _Pragma("clang loop unroll(full)")
+      for (short c = 0; c < 4; c++) v[c] = static_cast<T>(s * q[c] + bb);
+      *(threadgroup vec<T, 4>*)(dst + 4 * i) = v;
+    }
+  }
+};
+
+"""
+	// Behind `typedef ... mat_t;` of the joint text. Columns 4 to 7 of a product are not used: their lanes repeat 0 to 3 instead of branching.
+	private static let dealtInjection = """
+
+    const int row0 = (tg - tiles) * 8;
+    ROWS_OF_HALF
+    const short lane = short(thread_index_in_simdgroup), qid = lane / 4;
+    const short fm = (qid & 4) + ((lane / 2) % 4), fn = (qid & 2) * 2 + (lane % 2) * 2;
+    constexpr int KP = KI / IP, EACH = IP / S, NB = KP / 8, NG = KP / 64;
+    threadgroup float (*park)[32] = (threadgroup float (*)[32])(Ws);
+    const int c0 = fn & 3, c1 = c0 + 1;
+    const device T* xr = x + size_t(row0 + fm) * size_t(KI) + fn;
+    const device uint8_t* wa = (const device uint8_t*)iw + c0 * KI + fm;
+    for (int e = 0; e < EACH; e++) {
+        const int k0 = (int(sg) * EACH + e) * KP;
+        uint xa[NB];
+        uchar2 wq[NB];
+        T sv[2][NG], bv[2][NG];
+        _Pragma("clang loop unroll(full)")
+        for (int i = 0; i < NB; i++) {
+            xa[i] = *(const device uint*)(xr + k0 + 8 * i);
+            wq[i] = uchar2(wa[k0 + 8 * i], wa[KI + k0 + 8 * i]);
+        }
+        _Pragma("clang loop unroll(full)")
+        for (int g = 0; g < NG; g++) {
+            sv[0][g] = iscales[c0 * (KI / 64) + k0 / 64 + g];
+            sv[1][g] = iscales[c1 * (KI / 64) + k0 / 64 + g];
+            bv[0][g] = ibiases[c0 * (KI / 64) + k0 / 64 + g];
+            bv[1][g] = ibiases[c1 * (KI / 64) + k0 / 64 + g];
+        }
+        float2 C = float2(0.0f);
+        _Pragma("clang loop unroll(full)")
+        for (int i = 0; i < NB; i++) {
+            const int g = i / 8;
+            const float2 A = float2(float(as_type<T>(ushort(xa[i] & 0xffffu))), float(as_type<T>(ushort(xa[i] >> 16))));
+            const float2 B = float2(
+                float(static_cast<T>(float(sv[0][g]) * float(wq[i][0]) + float(bv[0][g]))),
+                float(static_cast<T>(float(sv[1][g]) * float(wq[i][1]) + float(bv[1][g]))));
+            mat_t Am, Bm, Cm, Dm;
+            reinterpret_cast<thread float2&>(Am.thread_elements()) = A;
+            reinterpret_cast<thread float2&>(Bm.thread_elements()) = B;
+            reinterpret_cast<thread float2&>(Cm.thread_elements()) = C;
+            simdgroup_multiply_accumulate(Dm, Am, Bm, Cm);
+            C = reinterpret_cast<thread float2&>(Dm.thread_elements());
+        }
+        if (fn < 4) {
+            park[int(sg) * EACH + e][fm * 4 + fn] = C[0];
+            park[int(sg) * EACH + e][fm * 4 + fn + 1] = C[1];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        float total = 0;
+        for (int p = 0; p < IP; p++) total += park[p][lane];
+        raw[(row0 + lane / 4) * 4 + lane % 4] = static_cast<T>(total);
+    }
+}
+"""
+	private static let jointDealt: MLXFast.MLXFastKernel? = dealt(jointSource, halves: false).map {
+		MLXFast.metalKernel(
+			name: "qwen4_hc_down_inject_dealt", inputNames: ["x", "w", "scales", "biases", "iw", "iscales", "ibiases"],
+			outputNames: ["part", "raw"], source: $0, header: dealtHeader, ensureRowContiguous: true)
+	}
+	/// Both dealt launches against the served ones on this mixer's banks.
+	private static func checkDeal(down: Bank, inject: Bank, mode: Int) -> Bool {
+		guard dealEnabled, mode == 0 || mode == 4, jointDealt != nil, jointHalvesDealt != nil else { return false }
+		return (try? withError { fault -> Bool in
+			for seed in 0 ..< 2 {
+				let x: MLXArray = (MLXRandom.normal([512, 8192], key: MLXRandom.key(UInt64(8760 + seed))) * Float(1 + 7 * seed)).asType(.bfloat16)
+				let halves: (MLXArray, MLXArray) = (contiguous(x[..<256]), contiguous(x[256...]))
+				let want: [MLXArray] = runJoint(x, down: down, inject: inject, rows: 512, mode: mode, deal: false)
+				let a: [MLXArray] = runJoint(x, down: down, inject: inject, rows: 512, mode: mode, deal: true)
+				let b: [MLXArray] = runHalves(halves, down: down, inject: inject, mode: mode, deal: true)
+				try fault.check()
+				guard want.count == 2, try Qwen4ExpGDNPrefill.sameBits(a, want), try Qwen4ExpGDNPrefill.sameBits(b, want) else { return false }
+				try fault.check()
+			}
+			return true
+		}) ?? false
+	}
+
 	private struct ResidentEntry {
 		let down: QuantizedLinear
 		let inject: QuantizedLinear
@@ -112,7 +261,7 @@ enum Qwen4ExpHCPrefillDown {
 
 	/// `(act, raw)`: silu(down(normed) / 4) `[1, T, 256]` and the raw inject
 	/// rows `[1, T, 4]`, or nil when the launch does not serve this window.
-	static func project(_ normed: MLXArray, down: Linear, inject: Linear, mlpMixer: Bool = false) -> (MLXArray, MLXArray)? {
+	static func project(_ normed: MLXArray, down: Linear, inject: Linear) -> (MLXArray, MLXArray)? {
 		guard enabled else { return nil }
 		if Qwen4ExpHCPrefillNax.residentEnabled,
 			normed.ndim == 3, normed.dim(0) == 1, normed.dim(1) == 512, normed.dim(2) == 8192,
@@ -133,7 +282,7 @@ enum Qwen4ExpHCPrefillDown {
 		}
 		let state = lock.withLock { (verified, jointMode, useVecSilu) }
 		guard state.0 else { return nil }
-		return launch(normed, down: down, inject: inject, mode: state.1, vecSilu: state.2, mlpMixer: mlpMixer)
+		return launch(normed, down: down, inject: inject, mode: state.1, vecSilu: state.2)
 	}
 
 	// The M dimension moves fastest in the new dispatch. Each group
@@ -165,7 +314,7 @@ enum Qwen4ExpHCPrefillDown {
 	}
 
 	private static func runJoint(
-		_ x2d: MLXArray, down d: Bank, inject i: Bank, rows: Int, mode: Int, mlpMixer: Bool = false
+		_ x2d: MLXArray, down d: Bank, inject i: Bank, rows: Int, mode: Int, deal: Bool? = nil
 	) -> [MLXArray] {
 		let tiles = (256 / 64) * ((rows + 63) / 64) * 4, groups = (rows + 7) / 8
 		let inputs = [x2d, d.weight, d.scales, d.biases, i.weight, i.scales, i.biases]
@@ -176,11 +325,10 @@ enum Qwen4ExpHCPrefillDown {
 		let tpl = stock
 			? baseTpl + [("SB", mode == 4 || singleBuffer)]
 			: baseTpl + [("DB", mode != 3), ("PREF_A", mode == 2)]
-		return Qwen4ExpPromptLayout.apply(rows == 512 ? (mlpMixer ? Qwen4ExpPromptLayout.mlpDown : Qwen4ExpPromptLayout.attentionDown) : nil, inputs) {
-			(stock ? joint : jointBCF)(
-			inputs, template: tpl, grid: ((tiles + groups) * 128, 1, 1), threadGroup: (128, 1, 1),
+		let even: MLXFast.MLXFastKernel? = stock && rows == 512 && (deal ?? lock.withLock { dealServes }) ? jointDealt : nil
+		return (even ?? (stock ? joint : jointBCF))(
+			inputs, template: tpl, grid: ((even == nil ? tiles + groups : dealGroups) * 128, 1, 1), threadGroup: (128, 1, 1),
 			outputShapes: [[4, rows, 256], [rows, 4]], outputDTypes: [.float32, .bfloat16])
-		}
 	}
 
 	private static func runSumSilu(_ part: MLXArray, rows: Int, vecSilu: Bool) -> [MLXArray] {
@@ -190,24 +338,29 @@ enum Qwen4ExpHCPrefillDown {
 			outputShapes: [[rows, 256]], outputDTypes: [.bfloat16])
 	}
 
-	/// `project` for 512 rows whose halves are arrays of their own (`Qwen4ExpHCFused.mixerInHalves`): the joint launch that serves there, each tile reading its half.
-	/// From submission cb73d714-09bb-44fd-a247-c022137e1db1 (patternrecognition9-del).
+	/// `project` for 512 rows whose halves are arrays of their own (`Qwen4ExpHCFused.mixerInHalves`): the stock joint launch, each tile reading its half.
 	static func projectHalves(_ x: (MLXArray, MLXArray), down: Linear, inject: Linear) -> (act: MLXArray, raw: MLXArray)? {
 		let state = lock.withLock { (verified, jointMode, useVecSilu) }
-		guard enabled, state.0, state.1 == 0 || state.1 == 4, let jointHalves,
+		guard enabled, state.0, state.1 == 0 || state.1 == 4, jointHalves != nil,
 			x.0.shape == [1, 256, 8192], x.1.shape == x.0.shape, x.0.dtype == .bfloat16, x.1.dtype == .bfloat16,
 			let d = bank(down, outputs: 256), let i = bank(inject, outputs: 4)
 		else { return nil }
-		let inputs: [MLXArray] = [x.0, x.1, d.weight, d.scales, d.biases, i.weight, i.scales, i.biases]
-		let made: [MLXArray] = Qwen4ExpPromptLayout.mlpDownHalves(inputs) ?? jointHalves(
-			inputs,
-			template: [("T", DType.bfloat16), ("P", 4), ("IP", 32), ("S", 4), ("KI", 8192), ("SB", state.1 == 4 || singleBuffer)],
-			grid: ((4 * 8 * 4 + 64) * 128, 1, 1), threadGroup: (128, 1, 1),
-			outputShapes: [[4, 512, 256], [512, 4]], outputDTypes: [.float32, .bfloat16])
+		let made: [MLXArray] = runHalves(x, down: d, inject: i, mode: state.1)
 		guard made.count == 2, let act = runSumSilu(made[0], rows: 512, vecSilu: state.2).first else { return nil }
 		return (act, made[1])
 	}
-	private static let jointHalves: MLXFast.MLXFastKernel? = {
+	private static func runHalves(_ x: (MLXArray, MLXArray), down d: Bank, inject i: Bank, mode: Int, deal: Bool? = nil) -> [MLXArray] {
+		let even: MLXFast.MLXFastKernel? = (deal ?? lock.withLock { dealServes }) ? jointHalvesDealt : nil
+		guard let kernel = even ?? jointHalves else { return [] }
+		return kernel(
+			[x.0, x.1, d.weight, d.scales, d.biases, i.weight, i.scales, i.biases],
+			template: [("T", DType.bfloat16), ("P", 4), ("IP", 32), ("S", 4), ("KI", 8192), ("SB", mode == 4 || singleBuffer)],
+			grid: ((even == nil ? 4 * 8 * 4 + 64 : dealGroups) * 128, 1, 1), threadGroup: (128, 1, 1),
+			outputShapes: [[4, 512, 256], [512, 4]], outputDTypes: [.float32, .bfloat16])
+	}
+	private static let jointHalves: MLXFast.MLXFastKernel? = halvesKernel(dealt: false)
+	private static let jointHalvesDealt: MLXFast.MLXFastKernel? = halvesKernel(dealt: true)
+	private static func halvesKernel(dealt even: Bool) -> MLXFast.MLXFastKernel? {
 		let pick: (String) -> String = { "\nconst device T* x = \($0) >= 256 ? x_b - size_t(256) * size_t(8192) : x_a;" }
 		let tile = "const int y_row = ((tg / (N / 64)) % mt) * 64;", row = "const bool live = row < M;"
 		var text: String = jointSource
@@ -215,14 +368,18 @@ enum Qwen4ExpHCPrefillDown {
 			guard text.components(separatedBy: old).count == 2 else { return nil }
 			text = text.replacingOccurrences(of: old, with: new)
 		}
+		if even {
+			guard let changed = dealt(text, halves: true) else { return nil }
+			text = changed
+		}
 		return MLXFast.metalKernel(
-			name: "qwen4_hc_down_inject_halves", inputNames: ["x_a", "x_b", "w", "scales", "biases", "iw", "iscales", "ibiases"],
+			name: even ? "qwen4_hc_down_inject_halves_dealt" : "qwen4_hc_down_inject_halves", inputNames: ["x_a", "x_b", "w", "scales", "biases", "iw", "iscales", "ibiases"],
 			outputNames: ["part", "raw"], source: text,
-			header: Qwen4ExpHCPrefillNax.header + loaderHeader, ensureRowContiguous: true)
-	}()
+			header: even ? dealtHeader : Qwen4ExpHCPrefillNax.header + loaderHeader, ensureRowContiguous: true)
+	}
 
 	private static func launch(
-		_ normed: MLXArray, down: Linear, inject: Linear, mode: Int = 0, vecSilu: Bool = false, mlpMixer: Bool = false
+		_ normed: MLXArray, down: Linear, inject: Linear, mode: Int = 0, vecSilu: Bool = false
 	) -> (MLXArray, MLXArray)? {
 		guard normed.ndim == 3, normed.dim(0) == 1, normed.dim(2) == 8192,
 			normed.dtype == .bfloat16, (481 ... 512).contains(normed.dim(1)),
@@ -239,7 +396,7 @@ enum Qwen4ExpHCPrefillDown {
 			return nil
 		}
 		let rows = normed.dim(1)
-		let first = runJoint(normed.reshaped([rows, 8192]), down: d, inject: i, rows: rows, mode: mode, mlpMixer: mlpMixer)
+		let first = runJoint(normed.reshaped([rows, 8192]), down: d, inject: i, rows: rows, mode: mode)
 		guard first.count == 2 else { return nil }
 		let second = runSumSilu(first[0], rows: rows, vecSilu: vecSilu)
 		guard let act = second.first else { return nil }
@@ -252,6 +409,7 @@ enum Qwen4ExpHCPrefillDown {
 		let down = mixer.inputMixWeightDown
 		var pickMode = 0, pickVecSilu = false, raceInfo = ""
 		let labels = ["stock", "bcf16k", "bcf16k_pref", "bcf8k", "stock9k"]
+		lock.withLock { dealServes = false }
 		let ok = (try? withError { fault -> Bool in
 			var xs: [MLXArray] = [], wantActs: [MLXArray] = [], wantRaws: [MLXArray] = []
 			for (seed, rows) in [481, 496, 512, 512].enumerated() {
@@ -342,7 +500,10 @@ enum Qwen4ExpHCPrefillDown {
 			}
 			return true
 		}) ?? false
-		lock.withLock { verified = ok; jointMode = ok ? pickMode : 0; useVecSilu = ok && pickVecSilu }
+		var even = false
+		if ok, let d = bank(down, outputs: 256), let i = bank(inject, outputs: 4) { even = checkDeal(down: d, inject: i, mode: pickMode) }
+		lock.withLock { verified = ok; jointMode = ok ? pickMode : 0; useVecSilu = ok && pickVecSilu; dealServes = even }
+		FileHandle.standardError.write(Data("[qwen4-hc-down-inject] tiles dealt evenly: \(even ? "same bits, served" : "off")\n".utf8))
 		FileHandle.standardError.write(Data(
 			("[qwen4-hc-down-inject] load-time comparison \(ok ? "passed" : "declined")"
 				+ (ok ? " (joint=\(labels[pickMode]), vecSilu=\(pickVecSilu ? "on" : "off")\(raceInfo.isEmpty ? "" : "; \(raceInfo)"))" : "")
@@ -547,7 +708,7 @@ enum Qwen4ExpHCPrefillDown {
 
 	// MLX quantized_nax.h, QuantizedBlockLoaderStaged for 8-bit 64 x 64 tiles
 	// and 128 threads (Apple, MIT): 32 bytes of one weight row per thread.
-	static let loaderHeader = """
+	private static let loaderHeader = """
 #include <metal_simdgroup_matrix>
 
 template <typename T>
