@@ -84,6 +84,15 @@ enum Qwen4ExpLayerSubmission {
         private static let shortLayers =
             Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_FIRST_FOUR"].flatMap { Int($0) } ?? 2
         private var shortSubmissions = 0
+
+        /// How many layers a round of 24, 104 or 128 rows stays ahead of the GPU. Each layer is handed over by itself, and the host goes on
+        /// once the layer that many before it has ended, so that the next one gets the memory of a finished one. The last four run on without
+        /// a wait. The launches, their order and all values stay. After `ad6fb563` (Meganpark980320), which takes 3.
+        /// `DARKBLOOM_QWEN4_WIDE_PACE=<layers>` (default 2, `=0`: no pace, up to three layers together).
+        static let widePace =
+            Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_PACE"].flatMap { Int($0) } ?? 2
+        private let pace: Int
+        private var ahead = [MLXArray]()
         private var failed = false
         private var verifyLayersLeft: Int
         private var recent: (MLXArray?, MLXArray?, MLXArray?, MLXArray?) = (nil, nil, nil, nil)
@@ -98,6 +107,9 @@ enum Qwen4ExpLayerSubmission {
             self.caches = caches
             self.every = max(1, every)
             self.verifyLayersLeft = verifyLayers
+            let paced = verifyLayers > 4 && batchSize == 1
+                && (sequenceWidth == 24 || sequenceWidth == 104 || sequenceWidth == 128)
+            self.pace = paced ? max(0, Self.widePace) : 0
             // Pool identity is fixed. Each pool shares a single write-fault latch.
             if verifyLayers > 0, let first = caches.first,
                 caches.allSatisfy({ $0.poolIdentity == first.poolIdentity })
@@ -121,15 +133,13 @@ enum Qwen4ExpLayerSubmission {
             guard !failed else { return false }
             layersSinceSubmit += 1
             guard layersSinceSubmit >= every else { return false }
-            var isLast = false
             if verifyLayersLeft > 0 {
                 verifyLayersLeft -= 1
-                isLast = verifyLayersLeft == 0
                 // Keep the first four submissions and the final one. If even
                 // the oldest of four submitted branches is unfinished, three
                 // newer submissions are queued behind it. Check once per
                 // boundary, never wait. A ready branch or probe error submits.
-                if verifyLayersLeft > 0, layersSinceSubmit < 3, let oldest = recent.0 {
+                if pace == 0, verifyLayersLeft > 0, layersSinceSubmit < 3, let oldest = recent.0 {
                     var ready = false
                     if _mlx_array_is_available(&ready, oldest.ctx) == 0 && !ready { return false }
                 }
@@ -162,9 +172,14 @@ enum Qwen4ExpLayerSubmission {
                         asyncEval([hidden])
                     }
                     try error.check()
-                }
-                if isLast, paired == nil, sequenceWidth >= 24, CBv2EdgeCuts.wake {
-                    CBv2MTPCopyPrefixScope.adjacent?.lastLayer = hidden
+                    if pace > 0 {
+                        ahead.append(hidden)
+                        if ahead.count > pace {
+                            let ended = ahead.removeFirst()
+                            if verifyLayersLeft >= 4 { _ = _mlx_array_wait(ended.ctx) }
+                            try error.check()
+                        }
+                    }
                 }
             } catch {
                 // Stop early submissions on this plan. The engine retains the

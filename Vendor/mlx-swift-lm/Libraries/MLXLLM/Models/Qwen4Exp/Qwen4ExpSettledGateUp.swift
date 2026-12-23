@@ -32,6 +32,10 @@ enum Qwen4ExpSettledGateUp {
 		let rows = Int((Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SETTLED_SHARED_GATE_UP_24"] ?? "24").trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
 		return enabled && [16, 24].contains(rows) ? [24: rows] : [:]
 	}()
+	/// `DARKBLOOM_QWEN4_SHARED_SHORT_LIST`, the widths at which each tile's list of open outputs is divided among four SIMD groups: `104,128` by
+	/// default, `0`: none. The selected widths must also pass a raw bit comparison with the original product on every layer.
+	static let shortLists = Set((Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SHARED_SHORT_LIST"] ?? "104,128").split(separator: ",")
+		.compactMap { Int($0.trimmingCharacters(in: .whitespaces)) })
 	/// The units round to nearest, in this product's shape too.
 	static let nearest = Qwen4ExpAccelQ8.nearest32 && Qwen4ExpAccelQ8.checkNearest(16, 16, 32)
 	static let nearest24 = nearest && Qwen4ExpAccelQ8.checkNearest(24, 16, 32)
@@ -67,9 +71,11 @@ enum Qwen4ExpSettledGateUp {
 	}
 
 	/// `tile`: its rows.
-	static func makePlan(w: Int, tables: Table, tile: Int = 16, steps: Int = Qwen4ExpSettledQ8.roundingSteps()) -> Plan? {
-		guard w % 8 == 0, tile == 16 || tile == 24, let base = Qwen4ExpExpertFront.wideGroupedHeader() else { return nil }
+	static func makePlan(w: Int, tables: Table, tile: Int = 16, steps: Int = Qwen4ExpSettledQ8.roundingSteps(), short: Bool = false) -> Plan? {
+		guard w % 8 == 0, tile == 16 || (!short && tile == 24), let base = Qwen4ExpExpertFront.wideGroupedHeader() else { return nil }
 		let across = (w + tile - 1) / tile, padded = across * tile, packs = Qwen4ExpAffineQMV.packsPerThread(inputDim: k, outputDim: 1, bits: 8)
+		let header = short ? base.replacingOccurrences(of: "\ninline ", with: "\n[[clang::always_inline]] inline ")
+			.replacingOccurrences(of: "  U operator()(U x)", with: "  [[clang::always_inline]] U operator()(U x)") + "\n#define SHORT_LIST 1\n" : base
 		return Plan(
 			w: w,
 			rows: MLXFast.metalKernel(
@@ -80,10 +86,10 @@ enum Qwen4ExpSettledGateUp {
 				outputShapes: [[padded * k], [padded * 32], [padded * 128], [padded * 256], [padded * 8]],
 				outputDTypes: [.bfloat16, .float32, .bfloat16, .float32, .uint8]),
 			product: MLXFast.metalKernel(
-				name: "qwen4_settled_gate_up_whole",
+				name: short ? "qwen4_settled_gate_up_whole_short" : "qwen4_settled_gate_up_whole",
 				inputNames: ["xp0", "gx0", "lim0", "cs", "co", "caps", "sp0", "wild0", "x", "w_l", "s_l", "b_l"], outputNames: ["act", "yl"],
 				source: productSource,
-				header: base + "\n#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+				header: header + "\n#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
 					+ "using namespace metal;\nusing namespace mpp::tensor_ops;\n",
 				ensureRowContiguous: true
 			).prepare(
@@ -149,6 +155,8 @@ enum Qwen4ExpSettledGateUp {
 	/// `fronts`: each layer's front inputs without `x`: gate, up and gate logit, weight, scales and biases of each.
 	static func plan(w: Int, fronts: [[MLXArray]], tables: Table, tile: Int = 16, present: ([MLXArray]) -> [MLXArray]?) throws -> Plan? {
 		guard let plan = makePlan(w: w, tables: tables, tile: tile) else { return nil }
+		let requested = tile == 16 && widths.contains(w) && shortLists.contains(w)
+		var compact = requested ? makePlan(w: w, tables: tables, tile: tile, short: true) : nil
 		let kinds = probes(w: w, k: k)
 		try checkedEval(kinds)
 		for bank in fronts {
@@ -158,9 +166,17 @@ enum Qwen4ExpSettledGateUp {
 				let equal = zip(now, next).map { same($0, $1) }
 				try checkedEval(equal)
 				guard equal.allSatisfy({ $0.item(Bool.self) }) else { return nil }
+				if let test = compact {
+					guard let got = test.apply(x, a), got.count == next.count else { compact = nil; continue }
+					let bits = zip(next, got).map { ($0.view(dtype: .uint16) .== $1.view(dtype: .uint16)).all() }
+					if (try? checkedEval(bits)) == nil || !bits.allSatisfy({ $0.item(Bool.self) }) { compact = nil }
+				}
 			}
 		}
-		return plan
+		if requested {
+			say("W=\(w): short list \(compact == nil ? "unavailable" : "bit-exact on all layers")")
+		}
+		return compact ?? plan
 	}
 
 	/// Whether two bf16 arrays have the same bits, or NaN in the same places.
@@ -336,7 +352,13 @@ auto d = op.template get_destination_cooperative_tensor<AT, YT, float>();
 #define EACH ALL for (uint c = 0; c < C; ++c)
 ushort ni[C], mi[C];
 float4 run[C], tot[C];      // sizes of the running sums, and the node's value
+#if SHORT_LIST
+// The first fused step charges the preceding sum, the next two the new sum. Each output needs three times its own
+// running magnitude per group. Row and column factors pay for the other terms as before.
+float4 most[C];
+#else
 float most[C];      // 3 x the largest of a vector's four running sums, added up
+#endif
 EACH {
   const auto at = d.get_multidimensional_index(uint16_t(4 * c));
   ni[c] = ushort(at[0]);
@@ -365,7 +387,11 @@ for (uint i = 0; i < G / 4u; ++i) {
   EACH {
     tot[c] = fma(gm[c], bp[c], fma(FOUR(d), s[c], tot[c]));
     const float4 z = fabs(tot[c]);
+    #if SHORT_LIST
+    most[c] = fma(z, 3.0f, most[c]);
+    #else
     most[c] = fma(max(max(z.x, z.y), max(z.z, z.w)), 3.0f, most[c]);
+    #endif
   }
 }
 {
@@ -388,37 +414,76 @@ for (uint i = 0; i < G / 4u; ++i) {
     run[c] = most[c] + (alike ? 0.0f : INFINITY) + fabs(tot[c]) + FOUR(e);
   }
 }
-// The first SIMD group adds the nodes as the engine does and marks the open outputs: bit 16 m + n of the tile.
-threadgroup float4 value[4 * C * 32], size[4 * C * 32];
+// The first SIMD group adds the nodes in the engine's order. Its own node is still in registers.
+#if SHORT_LIST
+constexpr uint First = 1u;
+threadgroup ushort list[256];
+threadgroup uint opened;
+#else
+constexpr uint First = 0u;
+#endif
+threadgroup float4 value[(4u - First) * C * 32], size[(4u - First) * C * 32];
+#if !SHORT_LIST
 threadgroup uint marked[Words];
+#endif
 threadgroup bfloat4 formed[4 * uint(W)];
+#if SHORT_LIST
+if (p >= First)
+#endif
 EACH {
-  value[(p * C + c) * 32u + lane] = tot[c];
-  size[(p * C + c) * 32u + lane] = run[c];
+  value[((p - First) * C + c) * 32u + lane] = tot[c];
+  size[((p - First) * C + c) * 32u + lane] = run[c];
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 if (p == 0u) {
+  #if SHORT_LIST
+  uint pending = 0u;
+  #else
   uint bits[Words];
   ALL for (uint j = 0; j < Words; ++j) bits[j] = 0u;
+  #endif
   EACH {
-    #define NODE(of, q) of[((q) * C + c) * 32u + lane]
+    #define NODE(of, q) of[(((q) - First) * C + c) * 32u + lane]
     const float4 l = tot[c] + NODE(value, 1u), h = NODE(value, 2u) + NODE(value, 3u), v = l + h;
     const float4 all = run[c] + NODE(size, 1u) + NODE(size, 2u) + NODE(size, 3u) + 2.0f * (fabs(l) + fabs(h));
     formed[uint(mi[c]) * 4u + ni[c] / 4u] = bfloat4(v);
     const float4 D = (all + 3.0f * fabs(v)) * (0x1p-24f * (1.0f + 0x1p-6f));
     const bool4 same = (as_type<ushort4>(bfloat4(v - D)) == as_type<ushort4>(bfloat4(v + D))) && D > 0x1p-100f && D < INFINITY;
     const uint4 bit = select(uint4(1u, 2u, 4u, 8u), uint4(0u), same);
+    #if SHORT_LIST
+    // Only the real rows in the last tile. Each lane owns two quartets.
+    if (r0 + mi[c] < uint(ROWS)) pending |= (bit.x | bit.y | bit.z | bit.w) << (4u * c);
+    #else
     const uint at = uint(mi[c]) * 16u + ni[c], four = (bit.x | bit.y | bit.z | bit.w) << (at & 31u);
     ALL for (uint j = 0; j < Words; ++j) bits[j] |= j == (at >> 5u) ? four : 0u;
+    #endif
   }
+  #if SHORT_LIST
+  // Disjoint intervals of output indices in the 16 by 16 tile.
+  const uint count = popcount(pending);
+  uint start = simd_prefix_exclusive_sum(count);
+  const uint total = simd_sum(count);
+  if (lane == 0u) opened = total;
+  for (; pending; pending &= pending - 1u) {
+    const uint j = ctz(pending), c = j >> 2u;
+    list[start++] = ushort(uint(mi[c]) * 16u + ni[c] + (j & 3u));
+  }
+  #else
   ALL for (uint j = 0; j < Words; ++j) {
     const uint all = simd_or(bits[j]);
     if (lane == j) marked[j] = all;
   }
+  #endif
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
-uint turn = 0u;
 const uint half_block = ((lane >> 2u) & 1u) * 32u, column = (lane & 3u) * 8u;
+#if SHORT_LIST
+const uint total = opened;
+_Pragma("clang loop unroll(disable)")
+for (uint turn = p; turn < total; turn += 4u) {
+    const uint at = uint(list[turn]), m = at >> 4u, n = at & 15u;
+#else
+uint turn = 0u;
 _Pragma("clang loop unroll(disable)")
 for(uint word=0;word<Words && r0+2u*word<uint(ROWS);++word){
   uint wordBits=simd_broadcast_first(marked[word]);
@@ -429,6 +494,7 @@ for(uint word=0;word<Words && r0+2u*word<uint(ROWS);++word){
     if ((turn++ & 3u) != p) continue;
     // a value outside 2^-93 ... 2^60: codes are then read as they are
     const bool odd = simd_any(lane < P && wild[m * P + (lane < P ? lane : 0u)] != 0);
+    #endif
     uint2 ww[P];
     uint4 xw[P];
     float s1[P], b1[P], sm[P], sum = 0.0f;
@@ -458,11 +524,18 @@ for(uint word=0;word<Words && r0+2u*word<uint(ROWS);++word){
       const float4 c = float4(as_type<uchar4>(wv.x)), d = float4(as_type<uchar4>(wv.y)); \
       CHAIN(c.x, c.y, c.z, c.w, d.x, d.y, d.z, d.w) \
       sum += fma(s1[a], r, sm[i] * b1[a]);
+    #if SHORT_LIST
+    // Use the original integer codes at every magnitude.
+    FORM(PLAIN)
+    #else
     if (!odd) FORM(SMALL) else FORM(PLAIN)
+    #endif
     ALL for (ushort j = 1; j < 32; j *= 2) sum += simd_shuffle_xor(sum, j);
     if (lane == 0u) ((threadgroup bfloat*)formed)[m * 16u + n] = bfloat(sum);
   }
+#if !SHORT_LIST
 }
+#endif
 // Both factors of every activation are settled or formed again by now.
 threadgroup_barrier(mem_flags::mem_threadgroup);
 for (uint me = p * 32u + lane; me < 8u * uint(W); me += 128u) {

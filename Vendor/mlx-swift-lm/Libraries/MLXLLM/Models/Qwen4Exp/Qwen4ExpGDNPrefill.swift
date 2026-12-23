@@ -99,7 +99,7 @@ enum Qwen4ExpGDNPrefill {
 	static func recurrent(
 		_ gdn: Qwen35GatedDeltaNet, _ inputs: MLXArray, states: [CBv2RecurrentLayerState?],
 		tieStates: Bool = false, receiveHalves: ((OutputHalves) -> Void)? = nil,
-		projected: Qwen35GatedDeltaNet.PairedProjection? = nil
+		projected: Qwen35GatedDeltaNet.PairedProjection? = nil, beside: Qwen4ExpPLELayer.PromptStart? = nil
 	) -> (output: MLXArray, states: [CBv2RecurrentLayerState])? {
 		guard applies(gdn, inputs), states.count == 1 else { return nil }
 		typealias P = Qwen4ExpDecodeProfile
@@ -108,7 +108,7 @@ enum Qwen4ExpGDNPrefill {
 		if splitOverride ?? (splitRows && splitVerified),
 			let split = splitRecurrent(
 				gdn, inputs, states: states, tieStates: tieStates,
-				receiveHalves: receiveHalves, projected: projected)
+				receiveHalves: receiveHalves, projected: projected, beside: beside)
 		{
 			return split
 		}
@@ -225,7 +225,7 @@ enum Qwen4ExpGDNPrefill {
 	private static func splitRecurrent(
 		_ gdn: Qwen35GatedDeltaNet, _ inputs: MLXArray, states: [CBv2RecurrentLayerState?],
 		tieStates: Bool, trial: Schedule? = nil, receiveHalves: ((OutputHalves) -> Void)? = nil,
-		projected: Qwen35GatedDeltaNet.PairedProjection? = nil
+		projected: Qwen35GatedDeltaNet.PairedProjection? = nil, beside: Qwen4ExpPLELayer.PromptStart? = nil
 	) -> (output: MLXArray, states: [CBv2RecurrentLayerState])? {
 		let S = inputs.dim(1)
 		let h = S / 2
@@ -279,27 +279,27 @@ enum Qwen4ExpGDNPrefill {
 			case .sigmoid = gdn.norm.gateActivation,
 			let plan = Qwen4ExpPrefillDense.delayedZ(gdn), let half = Qwen4ExpGDNHalfOut.supports(gdn.outProj)
 		{
-			let a = plan.project(inputs, 0)
+			let a = plan.project(inputs, 0), n0 = plan.cut.widths[0], n1 = plan.cut.widths[1]
 			let qa = a[0..., 0..., ..<8192]
 			guard let preA = prework(convState, qa),
-				let recA = recur((preA.q, preA.k, preA.v), a: a[0..., 0..., 9248...],
-					b: a[0..., 0..., 9216..<9248], state: ssmState, besideInput: true)
+				let recA = recur((preA.q, preA.k, preA.v), a: a[0..., 0..., (n0 - 32)...],
+					b: a[0..., 0..., (n0 - 64) ..< (n0 - 32)], state: ssmState, besideInput: true)
 			else { return nil }
-			let b = plan.project(depends(input: inputs, dependencies: [recA.0]), 1)
+			let b = plan.project(depends(input: inputs, dependencies: [recA.0]), 1), gates = Qwen4ExpPrefillDense.delayedWidths[1] - 64
 			let qb = b[0..., 0..., ..<8192]
 			let convB = preA.convState ?? contiguous(qa[0..., (h - nKeep)..., 0...])
 			guard let preB = prework(convB, qb),
 				let normA = Qwen4ExpGDNGatedNorm.delayedZ(
-					out: depends(input: recA.0, dependencies: [preB.q]), early: a, late: b, first: true,
+					out: depends(input: recA.0, dependencies: [preB.q]), early: a, late: b, first: true, cut: plan.cut,
 					weight: gdn.norm.weight, eps: gdn.norm.eps),
 				let recB = recur((depends(input: preB.q, dependencies: [normA]), preB.k, preB.v),
-					a: b[0..., 0..., 13344...], b: b[0..., 0..., 13312..<13344], state: recA.1)
+					a: b[0..., 0..., (n1 - 32)...], b: b[0..., 0..., (n1 - 64) ..< (n1 - 32)], state: recA.1)
 			else { return nil }
 			let outA = Qwen4ExpGDNHalfOut.launch(
 				depends(input: normA.reshaped([h, -1]), dependencies: [recB.0]), half, besideRecurrence: true)
 			let c = plan.project(depends(input: inputs, dependencies: [outA]), 2)
 			guard let normB = Qwen4ExpGDNGatedNorm.delayedZ(
-				out: depends(input: recB.0, dependencies: [outA, c]), early: b, late: c, first: false,
+				out: depends(input: recB.0, dependencies: [outA, c]), early: b, late: c, first: false, cut: plan.cut,
 				weight: gdn.norm.weight, eps: gdn.norm.eps)
 			else { return nil }
 			let outB = Qwen4ExpGDNHalfOut.launch(normB.reshaped([h, -1]), half)
@@ -364,10 +364,13 @@ enum Qwen4ExpGDNPrefill {
 				p.b[0..., range, 0...], p.a[0..., range, 0...])
 		}
 		let a0 = rows(0 ..< h) ?? gdn.projectInputs(inputs[0..., ..<h, 0...], B: 1, S: h)
+		// With a looked-up input the recurrences run alone: `filler` uses the matrix units (`Qwen4ExpPLELayer.promptBeside`).
+		let filler = projected != nil && S == 512 && fullForm ? beside : nil
 		guard let preA = prework(convState, a0.qkv),
 			let recA = recur((preA.q, preA.k, preA.v), a: a0.a, b: a0.b, state: ssmState,
-				besideInput: projected == nil && S == 512)
+				besideInput: S == 512 && (projected == nil || filler != nil))
 		else { return nil }
+		let keys = filler?.keys(after: recA.0)
 		// Encode in(B) after rec(A): an order-only dependency, no shared buffer.
 		// Full form: A's gate rows are made contiguous here (the copy the gated
 		// norm makes anyway), so norm(A) needs no barrier of its own later.
@@ -382,7 +385,7 @@ enum Qwen4ExpGDNPrefill {
 			Qwen4ExpGDNPrefillPrework.reuseConvEnabled
 			? (preA.convState ?? contiguous(a0.qkv[0..., (h - nKeep)..., 0...]))
 			: contiguous(a0.qkv[0..., (h - nKeep)..., 0...])
-		guard let preB = prework(convB, b0.qkv)
+		guard let preB = prework(keys.map { depends(input: convB, dependencies: [$0]) } ?? convB, b0.qkv)
 		else { return nil }
 		let output: MLXArray
 		var outputHalves: OutputHalves?
@@ -396,7 +399,8 @@ enum Qwen4ExpGDNPrefill {
 				case let outA = Qwen4ExpGDNHalfOut.launch(
 					depends(input: normA.reshaped([h, -1]), dependencies: [rB.0]), half,
 					besideRecurrence: S == 512),
-				let normB = norm(depends(input: rB.0, dependencies: [outA]), b0.z)
+				case let values = filler?.values(after: outA),
+				let normB = norm(depends(input: rB.0, dependencies: [outA] + (values.map { [$0] } ?? [])), b0.z)
 			else { return nil }
 			recB = rB
 			let outB = Qwen4ExpGDNHalfOut.launch(normB.reshaped([h, -1]), half)
@@ -1235,10 +1239,33 @@ private struct PromptDelta {
 	private static let lock = NSLock()
 	nonisolated(unsafe) private static var prepared: (Device, [Int: Launch])?
 	nonisolated(unsafe) private static var trialHalf: Launch?  // at load, during `checkHalves`: serves 256 steps
+	/// The first half's four rows a lane with the sums for y shared by the lanes (`sharedSource`), once it gives the rows and the state of the plain
+	/// recurrence cold, warm and continued; then `checkHalves` compares the split windows with it. `DARKBLOOM_QWEN4_GDN_PROMPT_SHARED_SUMS=0`: no.
+	nonisolated(unsafe) private static var sharedFour: Launch?
+	private static func checkShared(_ layer: Qwen35GatedDeltaNet, _ probes: [Probe]) {
+		guard mrEnabled, fourFirst, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_PROMPT_SHARED_SUMS") else { return }
+		let launch = sharedKernel.prepare(
+			template: [("T", DType.bfloat16), ("STEPS", 256), ("KEEP_ZERO", false), ("R", 4), ("ALTERNATE", true)],
+			grid: (32, 8, 32), threadGroup: (32, 1, 1),
+			outputShapes: [[1, 256, 32, 128], [1, 32, 128, 128]], outputDTypes: [.bfloat16, .float32])
+		let same: Bool = (try? withError { fault -> Bool in
+			for probe in probes {
+				let got = probe.input.run(layer, launch)
+				guard got.count == 2, try Qwen4ExpGDNPrefill.sameBits(got, probe.reference) else { return false }
+				try fault.check()
+			}
+			return true
+		}) ?? false
+		if same { lock.withLock { sharedFour = launch } }
+		FileHandle.standardError.write(Data("[qwen4-gdn-prompt-xor] T=256 shared sums, four rows: \(same ? "bit-exact, stand in" : "differ, off")\n".utf8))
+	}
 	// The first recurrence shares the GPU with a much larger projection than the second.
 	// Four rows per lane halve the number of resident SIMD groups needed to cover it.
 	private static let fourFirst = Qwen4ExpPrefillDense.delayZ
 	nonisolated(unsafe) private static var inputHalf: Launch?
+	/// The second half's recurrence closes one sum a lane (`oneSumKernel`), once its rows, its state and the same split windows match.
+	/// `DARKBLOOM_QWEN4_GDN_HALF_ONE_SUM=0`: no.
+	private static let oneSum = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_HALF_ONE_SUM")
 
 	/// Whole split windows against each other, as the prompt runs them: the first half's recurrence beside the second half's projection, the
 	/// second's beside the first half's output. `run` gives the outputs of window `i` of three, by the launch that is set here.
@@ -1253,19 +1280,24 @@ private struct PromptDelta {
 			template: [("T", DType.bfloat16), ("STEPS", 256), ("KEEP_ZERO", false), ("R", 2), ("ALTERNATE", true)],
 			grid: (32, 16, 32), threadGroup: (32, 2, 1),
 			outputShapes: [[1, 256, 32, 128], [1, 32, 128, 128]], outputDTypes: [.bfloat16, .float32])
-		let first = fourFirst ? firstKernel.prepare(
+		let shared = lock.withLock { sharedFour }
+		let first = fourFirst ? shared ?? firstKernel.prepare(
 			template: [("T", DType.bfloat16), ("STEPS", 256), ("KEEP_ZERO", false), ("R", 4), ("ALTERNATE", true)],
 			grid: (32, 8, 32), threadGroup: (32, 1, 1),
 			outputShapes: [[1, 256, 32, 128], [1, 32, 128, 128]], outputDTypes: [.bfloat16, .float32]) : nil
+		var second = other
 		func trial(_ alternate: Bool, _ i: Int) -> [MLXArray] {
-			lock.withLock {
-				trialHalf = alternate ? other : nil
-				inputHalf = alternate ? first : nil
+			let served = lock.withLock {
+				defer {
+					trialHalf = alternate ? second : nil
+					inputHalf = alternate ? first : nil
+				}
+				return inputHalf
 			}
 			defer {
 				lock.withLock {
 					trialHalf = nil
-					inputHalf = nil
+					inputHalf = served
 				}
 			}
 			return run(i)
@@ -1293,9 +1325,46 @@ private struct PromptDelta {
 					prepared = (device, now)
 					inputHalf = first
 				}
-				if first != nil { say("four rows per lane beside input, checked") }
+				if first != nil { say("four rows per lane beside input\(shared != nil ? ", shared sums" : ""), checked") }
 			}
 			say(serves ? "bit-exact, serves" : "stays out")
+			guard serves, oneSum else { return }
+			guard let launch = oneSumKernel?.prepare(
+				template: [("T", DType.bfloat16), ("STEPS", 256), ("KEEP_ZERO", false), ("R", 2), ("ALTERNATE", true)],
+				grid: (32, 16, 32), threadGroup: (32, 2, 1),
+				outputShapes: [[1, 256, 32, 128], [1, 32, 128, 128]], outputDTypes: [.bfloat16, .float32])
+			else { return say("one sum a lane: no kernel, off") }
+			second = launch
+			let same = try withError { fault -> Bool in
+				// First the raw rows and the state: a window shows the rows only through the norm and the output's product, which can round a bit away.
+				var state = MLXArray.zeros([1, 32, 128, 128], dtype: .float32)
+				for i in 0 ..< 3 {
+					func noise(_ c: Int, _ shape: [Int]) -> MLXArray { MLXRandom.normal(shape, key: MLXRandom.key(UInt64(27600 + 8 * i + c))) }
+					let rows = [
+						(noise(0, [1, 256, 16, 128]) * 0.09).asType(.bfloat16), (noise(1, [1, 256, 16, 128]) * 0.09).asType(.bfloat16),
+						(noise(2, [1, 256, 32, 128]) * Float(i + 1)).asType(.bfloat16),
+						sigmoid(noise(3, [1, 256, 32]) + 3), sigmoid(noise(4, [1, 256, 32])), state,
+					]
+					let now = other(rows), next = launch(rows)
+					guard now.count == 2, try Qwen4ExpGDNPrefill.sameBits(next, now) else { return false }
+					try fault.check()
+					state = now[1]
+				}
+				for i in 0 ..< 3 {
+					let now = trial(false, i), next = trial(true, i)
+					guard !now.isEmpty, now.count == next.count, try Qwen4ExpGDNPrefill.sameBits(next, now) else { return false }
+					try fault.check()
+				}
+				return true
+			}
+			if same {
+				var now = winners
+				now[256] = launch
+				lock.withLock { prepared = (device, now) }
+			}
+			let four = lock.withLock { inputHalf != nil }
+			say("one sum a lane: " + (same ? "bit-exact, serves the second half" : "differs, off")
+				+ "; the first half has \(four ? "four" : "two") rows per lane" + (four && shared != nil ? ", shared sums" : ""))
 		} catch { say("load check failed, off") }
 	}
 
@@ -1303,6 +1372,7 @@ private struct PromptDelta {
 		lock.withLock {
 			prepared = nil
 			inputHalf = nil
+			sharedFour = nil
 		}
 	}
 
@@ -1487,6 +1557,7 @@ private struct PromptDelta {
 					FileHandle.standardError.write(Data("[qwen4-gdn-prompt-xor] \(msg)\n".utf8))
 				}
 			}
+			if t == 256 { checkShared(layer, probes) }
 		}
 		lock.withLock {
 			prepared = (device, winners)
@@ -1572,6 +1643,124 @@ private struct PromptDelta {
 		source: mrSource.replacingOccurrences(of: "unroll_count(4)", with: "unroll_count(1)")
 			.replacingOccurrences(of: "thread_position_in_grid.y >> 1u", with: "thread_position_in_grid.y"),
 		header: ilpHeader, ensureRowContiguous: true, mathMode: .safe)
+
+	// `mrSource` with four rows a lane, in blocks of four steps. There every lane formed every sum for y, and one of eight wrote them. Here the lanes share
+	// the rows and steps of a block, each keeps one sum on the way and writes two values a block, and a lane forms one row's correction, not all four.
+	// Operations a lane and block: 1,840 for 2,032. Every sum has the terms and the tree of `mrSource`; the two sides of an addition may change places.
+	private static let sharedKernel = MLXFast.metalKernel(
+		name: "qwen4_gdn_prompt_xor_block",
+		inputNames: ["q", "k", "v", "g", "beta", "state_in"], outputNames: ["y", "state_out"], source: sharedSource,
+		header: ilpHeader.replacingOccurrences(of: "METAL_FUNC float qwen4_", with: "[[clang::always_inline]] METAL_FUNC float qwen4_"),
+		ensureRowContiguous: true, mathMode: .safe)
+	private static let sharedSource = """
+static_assert(STEPS % 4 == 0 && R == 4, "prompt geometry");
+const uint lane = thread_index_in_simdgroup;
+// Neighbouring threadgroups take different heads: for a fixed y this is a permutation of the 32 heads.
+const uint hv = thread_position_in_grid.z ^ (ALTERNATE ? thread_position_in_grid.y : 0u);
+const uint lr = lane & 7u, loc = lr & uint(R - 1), d = lr * 16u;
+const uint row0 = hv * 128u + (thread_position_in_grid.y * 4u + (lane >> 3)) * uint(R);
+// Registers r hold row loc ^ r: a lane forms the correction of its registers 0 and gets the others from its neighbours.
+const bool four = (lr & 4u) != 0u;
+float4 s[R][4];
+_Pragma("clang loop unroll(full)")
+for (uint r = 0; r < uint(R); ++r) {
+  const device float4* from = (const device float4*)(state_in + (row0 + (loc ^ r)) * 128u + d);
+  _Pragma("clang loop unroll(full)")
+  for (int c = 0; c < 4; ++c) s[r][c] = from[c];
+}
+const device T* kp = k + (hv >> 1) * 128u + d; const device T* qp = q + (hv >> 1) * 128u + d;
+const device T* vp = v + row0 + loc; const device float* gp = g + hv; const device float* bp = beta + hv;
+// Of every four steps a lane writes two.
+device T* yp = y + row0 + loc + (lr >> 2u) * 4096u;
+_Pragma("clang loop unroll(disable)")
+for (int b = 0; b < STEPS / 4; ++b) {
+  float e[4];
+  _Pragma("clang loop unroll(full)")
+  for (int t = 0; t < 4; ++t) {
+    // A read asked for where its value is used holds up the chain from step to step, 11 % of the launch: so all of a step's values are read at its top.
+    const uint4 k0 = *(const device uint4*)(kp + t * 2048), k1 = *(const device uint4*)(kp + t * 2048 + 8), q0 = *(const device uint4*)(qp + t * 2048), q1 = *(const device uint4*)(qp + t * 2048 + 8);
+    const float gt = gp[t * 32], bt = bp[t * 32], vt = float(vp[t * 4096]);
+    const float4 kf0 = float4(as_type<vec<T, 4>>(k0.xy)), kf1 = float4(as_type<vec<T, 4>>(k0.zw)), kf2 = float4(as_type<vec<T, 4>>(k1.xy)), kf3 = float4(as_type<vec<T, 4>>(k1.zw));
+    const float4 qf0 = float4(as_type<vec<T, 4>>(q0.xy)), qf1 = float4(as_type<vec<T, 4>>(q0.zw)), qf2 = float4(as_type<vec<T, 4>>(q1.xy)), qf3 = float4(as_type<vec<T, 4>>(q1.zw));
+    float m[R], o[R];
+    _Pragma("clang loop unroll(full)")
+    for (int r = 0; r < R; ++r) m[r] = qwen4_kahan4x4_ilp<KEEP_ZERO>(s[r][0], s[r][1], s[r][2], s[r][3], gt, kf0, kf1, kf2, kf3);
+    // The same tree over the eight lanes as three butterflies a row, in the engine's order.
+    float z = m[0] + simd_shuffle_xor(m[1], ushort(1));
+    const float z2 = m[R - 2] + simd_shuffle_xor(m[R - 1], ushort(1)); z += simd_shuffle_xor(z2, ushort(2));
+    z += simd_shuffle_xor(z, ushort(4));
+    const float own = (vt - z) * bt;
+    _Pragma("clang loop unroll(full)")
+    for (int r = 0; r < R; ++r)
+      o[r] = qwen4_update_dot4x4_ilp(s[r][0], s[r][1], s[r][2], s[r][3], kf0, kf1, kf2, kf3, qf0, qf1, qf2, qf3, r == 0 ? own : simd_shuffle_xor(own, ushort(r)));
+    const float y2 = o[R - 2] + simd_shuffle_xor(o[R - 1], ushort(1));
+    e[t] = (o[0] + simd_shuffle_xor(o[1], ushort(1))) + simd_shuffle_xor(y2, ushort(2));
+  }
+  // The last level of the sums of four steps at once: of two a lane keeps one step's and passes the other on.
+  *yp = T((four ? e[1] : e[0]) + simd_shuffle_xor(four ? e[0] : e[1], ushort(4)));
+  yp[8192] = T((four ? e[3] : e[2]) + simd_shuffle_xor(four ? e[2] : e[3], ushort(4)));
+  yp += 4 * 4096; kp += 4 * 2048; qp += 4 * 2048; vp += 4 * 4096; gp += 128; bp += 128;
+}
+_Pragma("clang loop unroll(full)")
+for (uint r = 0; r < uint(R); ++r) {
+  device float4* to = (device float4*)(state_out + (row0 + (loc ^ r)) * 128u + d);
+  _Pragma("clang loop unroll(full)")
+  for (int c = 0; c < 4; ++c) to[c] = s[r][c];
+}
+"""
+
+	/// `mrKernel` with two rows a lane, whose eight lanes close four sums a step: memory and output of both rows. There every lane takes part in
+	/// every addition of all four trees, 12 shuffles and 12 additions. Here lane bit 0 chooses memory or output and bit 1 the row, so each level halves
+	/// the sums a lane still holds: 4 shuffled values and 4 additions, and two broadcasts for the difference, which is formed once a row. Each
+	/// addition has the same two operands as before, in one order or the other.
+	private static let oneSumKernel: MLXFast.MLXFastKernel? = Qwen4ExpWideWindows.edited(mrSource, [
+		("""
+    float vt[R];
+    #pragma clang loop unroll(full)
+    for (int r = 0; r < R; ++r) vt[r] = float(v[t * 4096u + row0 + r]);
+
+""", """
+    const float vm = float(v[t * 4096u + row0 + ((lane & 2u) != 0u ? 1u : 0u)]);
+
+"""),
+		("""
+    #pragma clang loop unroll(full)
+    for (ushort m = 1; m < 8; m *= 2) {
+        #pragma clang loop unroll(full)
+        for (int r = 0; r < R; ++r) {
+            mem[r] += simd_shuffle_xor(mem[r], m);
+            pending[r] += simd_shuffle_xor(pending[r], m);
+        }
+    }
+
+""", """
+    const bool out = (lane & 1u) != 0u, second = (lane & 2u) != 0u;
+    float2 own = out ? float2(pending[0], pending[1]) : float2(mem[0], mem[1]);
+    const float2 other = out ? float2(mem[0], mem[1]) : float2(pending[0], pending[1]);
+    own += quad_shuffle_xor(other, ushort(1));
+    float sum = (second ? own.y : own.x) + quad_shuffle_xor(second ? own.x : own.y, ushort(2));
+    sum += simd_shuffle_xor(sum, ushort(4));
+    if (t != 0 && out && lr < 4u) y[(t - 1) * 4096u + row0 + (second ? 1u : 0u)] = T(sum);
+    const float due = (vm - sum) * bt;
+    const float deltas[2] = {quad_broadcast(due, 0), quad_broadcast(due, 2)};
+
+"""),
+		("""
+        const float delta = (vt[r] - mem[r]) * bt;
+        if (t != 0 && lr == 0) y[(t - 1) * 4096u + row0 + r] = T(pending[r]);
+
+""", """
+        const float delta = deltas[r];
+
+"""),
+		("static_assert(R == 2 || R == 4, ", "static_assert(R == 2, "),
+	]).map { source in
+		MLXFast.metalKernel(
+			name: "qwen4_gdn_prompt_one_sum",
+			inputNames: ["q", "k", "v", "g", "beta", "state_in"],
+			outputNames: ["y", "state_out"], source: source,
+			header: ilpHeader, ensureRowContiguous: true, mathMode: .safe)
+	}
 
 	// `ilpSource` with R value rows per lane: lane (lr, rg) of SIMD group y
 	// keeps rows dv = (y * 4 + rg) * R + r, r < R, all with the same 16-key
