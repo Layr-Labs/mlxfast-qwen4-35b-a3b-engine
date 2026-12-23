@@ -88,10 +88,11 @@ enum Qwen4ExpLayerSubmission {
 		// Rounds of 104 and 128 rows: a buffer is free again only once its command buffer is done, and the host runs far ahead of the GPU. So it can
 		// hand over every layer by itself and wait for the one this many before it: the next layers then get the memory of finished ones. The last
 		// layer runs on without a wait, so that the host's work behind it still overlaps with the GPU. The launches and their order stay.
-		// From submission d1c74287-5120-4238-9659-1276a1e9d8ea (Meganpark980320). Two layers; `DARKBLOOM_QWEN4_WIDE_PACE=1...8`: that many, `=0`: no wait.
+		// From submission d1c74287-5120-4238-9659-1276a1e9d8ea (Meganpark980320). There two layers, here one:
+		// the GPU still has a whole layer in hand. `DARKBLOOM_QWEN4_WIDE_PACE=1...8`: that many (2: as before), `=0`: no wait.
 		private static let pace: Int = {
 			let set = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_PACE"] ?? "on"
-			if set == "on" { return 2 }
+			if set == "on" { return 1 }
 			return Int(set).flatMap { (1 ... 8).contains($0) ? $0 : nil } ?? 0
 		}()
 		/// The opening round of 24 rows at the same pace, as in the same submission. `DARKBLOOM_QWEN4_WIDE_PACE_24=0`: no.
@@ -99,6 +100,13 @@ enum Qwen4ExpLayerSubmission {
 		/// The layers at the end of a round of 104 or 128 rows that run on without a wait. Not four, but the last one alone: after submission
 		/// cb73d714-09bb-44fd-a247-c022137e1db1 (patternrecognition9-del). `DARKBLOOM_QWEN4_WIDE_PACE_FREE=4`: as before.
 		private static let wideFreeLayers = max(1, Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_PACE_FREE"].flatMap { Int($0) } ?? 1)
+		/// The same for the opening round of 24 rows: four, as before. Submission cb73d714 has one here too and timed that for all three widths at a pace of two
+		/// layers (0.282 +- 0.038 ms for 24 and 104 rows together); at this tree's pace of one it has no time, and no race at load can give it one, since it is
+		/// the host's waiting in a whole round. No launch, order or value changes with it. `DARKBLOOM_QWEN4_WIDE_PACE_FREE_24=1...4`: that many.
+		private static let openingFreeLayers: Int = {
+			let asked = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_PACE_FREE_24"].flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+			return asked.flatMap { (1 ... 4).contains($0) ? $0 : nil } ?? 4
+		}()
 		private let freeLayers: Int
 		private var ahead: [MLXArray] = []
 		private let paced: Bool
@@ -116,7 +124,7 @@ enum Qwen4ExpLayerSubmission {
 			self.caches = caches
 			self.every = max(1, every)
 			self.verifyLayersLeft = verifyLayers
-			freeLayers = sequenceWidth == 24 ? 4 : Self.wideFreeLayers
+			freeLayers = sequenceWidth == 24 ? Self.openingFreeLayers : Self.wideFreeLayers
 			paced = Self.pace > 0 && verifyLayers > 0 && (sequenceWidth == 104 || sequenceWidth == 128 || sequenceWidth == 24 && Self.pacesOpening)
 			// Pool identity is fixed. Each pool shares a single write-fault latch.
 			if verifyLayers > 0, let first = caches.first,

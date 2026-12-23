@@ -945,6 +945,14 @@ extension Qwen4ExpPairExperts {
 	/// `DARKBLOOM_QWEN4_FRONT_PAIRS_20=0`: gate and up at 24 rows not on them.
 	private static let frontPairs20 = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FRONT_PAIRS_20")
 	nonisolated(unsafe) private static var shortFront: Qwen4ExpAccelTail.Short.Served?
+	/// `DARKBLOOM_QWEN4_FRONT_PAIRS_ONCE=0`: the 24-row gate and up widen their pairs in every block, as before (`wideRoutedOnlyLaunch(once:)`).
+	private static let frontPairsOnce = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FRONT_PAIRS_ONCE")
+	/// `DARKBLOOM_QWEN4_FRONT_READY_ROWS=0`: they prepare their activations in every SIMD group, as before (`wideRoutedOnlyLaunch(ready:)`).
+	private static let frontReadyRows = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FRONT_READY_ROWS")
+	/// `DARKBLOOM_QWEN4_FRONT_CODES_AHEAD=0`: they read a block's codes in front of its own products, as before (`wideRoutedOnlyLaunch(ahead:)`).
+	private static let frontCodesAhead = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FRONT_CODES_AHEAD")
+	/// The route launch that also prepares the rows, where `shortFront` reads them.
+	nonisolated(unsafe) private static var readyRoute: Launch?
 	nonisolated(unsafe) private static var wideSelected:
 		[Int: (front: Launch, tail: Launch, sb: Bool, sb20i: Bool, route: Launch?, sums: Launch?, sharedFour: Launch?, settled: Qwen4ExpSettledGateUp.Plan?)] = [:]
 	nonisolated(unsafe) static var wideServed = 0
@@ -1049,7 +1057,7 @@ extension Qwen4ExpPairExperts {
 	/// product beside the routed experts: as many barriers as before. `bound`: the layer's tables, looked up before a trace.
 	private static func runSettledFront(
 		_ front: Launch, route: Launch, sums: Launch?, settled: Qwen4ExpSettledGateUp.Plan, bound: [MLXArray]?,
-		banks: ExpertBanks, x: MLXArray, logits: MLXArray, short: Qwen4ExpAccelTail.Short.Served? = nil
+		banks: ExpertBanks, x: MLXArray, logits: MLXArray, short: Qwen4ExpAccelTail.Short.Served? = nil, ready: Launch? = nil
 	) -> [MLXArray]? {
 		/// The routed experts, with the scales and biases in 20 bits where `short` has them.
 		func experts(_ inputs: [MLXArray]) -> [MLXArray] {
@@ -1078,8 +1086,11 @@ extension Qwen4ExpPairExperts {
 			guard y.count == 1 else { return nil }
 			return [shared[0], shared[1], y[0], r[0], r[1]]
 		}
-		let routed = banks.routed.gateUp, r = route([logits])
-		guard r.count == 2 else { return nil }
+		// With `ready` the route also leaves the rows as `short` reads them: two more arrays of its own launch, so the routed experts wait for them
+		// as they wait for the ids.
+		let prepared: Bool = ready != nil && short != nil && sums == nil && !sharedBesideRoute
+		let routed = banks.routed.gateUp, r = prepared ? ready!([logits, x]) : route([logits])
+		guard r.count == (prepared ? 4 : 2) else { return nil }
 		// The input of a compiled trace has no stream of its own: a reshape puts it on this one.
 		let late: MLXArray = depends(input: x.reshaped([settled.w, 2048]).reshaped([1, settled.w, 2048]), dependencies: [r[0]])
 		guard let ready = settled.prep(late) else { return nil }
@@ -1094,9 +1105,143 @@ extension Qwen4ExpPairExperts {
 		}
 		guard let sh = settled.apply(ready: before, a, bound: bound) else { return nil }
 		own.insert(depends(input: r[0], dependencies: [sh[0]]), at: 4)
+		if prepared { own += [r[2], r[3]] }
 		let yr = experts(own)
 		guard yr.count == 1 else { return nil }
 		return [sh[0], sh[1], yr[0], r[0], r[1]]
+	}
+
+	/// What differs between the routed experts at 24 rows as they serve (`now`, behind `route`) and a form of `wideRoutedOnlyLaunch(ready:once:)`
+	/// (`form`, behind `prepares` where it reads prepared rows), on every layer: the inputs of `shortFrontDiffers`, routes with every expert, and the ids
+	/// and scores of the route launch itself. nil: nothing.
+	fileprivate static func frontFormDiffers(
+		_ form: Qwen4ExpAccelTail.Short.Served, prepares: Launch?, now: Qwen4ExpAccelTail.Short.Served, route: Launch, _ blocks: [Qwen35SparseMoeBlock], rows: Int
+	) throws -> String? {
+		for (i, block) in blocks.enumerated() {
+			guard let bank = ExpertBanks(block)?.routed.gateUp else { return "no bank" }
+			for j in 0 ..< 6 {
+				let sizes: [Float] = [0.5, 4, 0.05, 1, 1, 1], key: MLXArray = MLXRandom.key(UInt64(0x5749_7800 + 8 * i + j))
+				var x: MLXArray = MLXRandom.normal([1, rows, 2048], key: key) * MLXArray(sizes[j])
+				if j == 3 {
+					let tiny: [Float] = (0 ..< 2048).map { (c: Int) -> Float in c % 7 == 3 ? 0x1p-110 : 1 }
+					x = x * MLXArray(tiny)
+				}
+				if j == 4 {
+					let large: [Float] = (0 ..< 2048).map { (c: Int) -> Float in c % 97 == 5 ? 0x1p105 : 1 }
+					x = x * MLXArray(large)
+				}
+				if j == 5 {
+					let odd: [Float] = (0 ..< rows * 2048).map { (c: Int) -> Float in
+						if c % 6151 == 9 { return Float.infinity }
+						return c % 9001 == 4 ? Float.nan : 0
+					}
+					x = x + MLXArray(odd, [1, rows, 2048])
+				}
+				x = x.asType(.bfloat16)
+				let logits: MLXArray = frontFormLogits(rows: rows, seed: 8 * i + j, shared: j % 2 == 1)
+				let r = route([logits])
+				guard r.count == 2 else { return "no route" }
+				var inputs: [MLXArray] = [x, bank.weight, bank.scales, bank.biases, r[0]]
+				guard let want = now(inputs, bank.weight) else { return "no launch" }
+				var routes: [MLXArray] = []
+				if let prepares {
+					let p = prepares([logits, x])
+					guard p.count == 4 else { return "no route" }
+					inputs[4] = p[0]
+					inputs += [p[2], p[3]]
+					routes = [p[0], p[1]]
+				}
+				guard let got = form(inputs, bank.weight) else { return "no launch" }
+				guard try Qwen4ExpExpertFront.matches([want] + (routes.isEmpty ? [] : [r[0], r[1]]), [got] + routes) else { return "layer \(i) input \(j) differs" }
+			}
+		}
+		return nil
+	}
+
+	/// Router logits of `rows` rows with eight experts each. `shared`: as a copied passage has them, several rows an expert
+	/// (`Qwen4ExpWideGroupFront.routeIDs(.uneven)`); else every slot another expert in turn.
+	fileprivate static func frontFormLogits(rows: Int, seed: Int, shared: Bool) -> MLXArray {
+		let turn: [UInt32] = (0 ..< rows * 8).map { (c: Int) -> UInt32 in UInt32((c * 5 + seed * 97) % 256) }
+		let ids: [UInt32] = shared ? Qwen4ExpWideGroupFront.routeIDs(.uneven, rows: rows, seed: 0x5749_7900 + seed) : turn
+		var values = [Float](repeating: 0, count: rows * 256)
+		for (c, e) in ids.enumerated() { values[c / 8 * 256 + Int(e)] = 2 + 0.1 * Float(c % 8) }
+		return MLXArray(values, [rows, 256]).asType(.bfloat16)
+	}
+
+	/// On top of `shortFront`, each behind its own switch and its own race: the codes read a block ahead, the pairs widened once a SIMD group, then the rows
+	/// prepared once in the route launch. A form is first compared on every layer (`frontFormDiffers`), then raced against what serves, route launch and routed experts together, one
+	/// run behind the other on eight layers in turn, with routes as a copied passage has them. `whole`: whole blocks, after each change.
+	private static func speedFront(_ all: [Qwen4ExpDecoderLayer], windows n: Int, route: Launch, whole: () -> Bool) {
+		let rows = 4 * n, blocks = all.map(\.mlp)
+		guard rows == 24, frontPairsOnce || frontReadyRows || frontCodesAhead, let today = wideLock.withLock({ shortFront }) else { return }
+		var best = today
+		var once = false, early = false, notes = [String]()
+		let banks: [Packed] = (0 ..< 8).compactMap { i in ExpertBanks(blocks[(2 * i + 1) * blocks.count / 16])?.routed.gateUp }
+		guard banks.count == 8 else { return }
+		let cases: [(x: MLXArray, logits: MLXArray)] = (0 ..< 8).map { i in
+			let x: MLXArray = (MLXRandom.normal([1, rows, 2048], key: MLXRandom.key(UInt64(0x5749_7A00 + i))) * MLXArray(Float(0.25))).asType(.bfloat16)
+			return (x, frontFormLogits(rows: rows, seed: 64 + i, shared: true))
+		}
+		eval(cases.map(\.x) + cases.map(\.logits))
+		let zero = MLXArray(Float(0)).asType(.bfloat16)
+		func faster(_ name: String, _ form: Qwen4ExpAccelTail.Short.Served, _ prepares: Launch?, than now: Qwen4ExpAccelTail.Short.Served, _ nowPrepares: Launch?) throws -> Bool {
+			var last: MLXArray?, calls = 0
+			return try Qwen4ExpKernelChoice.preferAlternative(name, outputs: 3, timeGraphConstruction: false, trials: 24, cutoff: 0.98) { alt, i in
+				let at = (calls / 6 * 3 + i) % 8
+				calls += 1
+				var x = cases[at].x, logits = cases[at].logits
+				if i > 0, let last {
+					x = x + last
+					logits = logits + last
+				}
+				let launch = alt ? form : now, lead = alt ? prepares : nowPrepares, bank = banks[at]
+				let r = lead.map { $0([logits, x]) } ?? route([logits])
+				guard r.count == (lead == nil ? 2 : 4) else { return [] }
+				guard let y = launch([x, bank.weight, bank.scales, bank.biases, r[0]] + (lead == nil ? [] : [r[2], r[3]]), bank.weight) else { return [] }
+				last = y[0, 0] * zero
+				return [y, r[0], r[1]]
+			}
+		}
+		var lead: Launch?
+		for step in 0 ..< 3 {
+			let ready = step == 2, kept = lead != nil
+			guard [frontCodesAhead, frontPairsOnce, frontReadyRows][step] else { continue }
+			let name: String = ["24-row front codes a block ahead", "24-row front pairs widened once", "24-row front prepared rows"][step]
+			var note = "not offered"
+			let made = attempt { () -> (Qwen4ExpAccelTail.Short.Served, Launch?)? in
+				guard let launch = Qwen4ExpExpertFront.wideRoutedOnlyLaunch(
+					rows: rows, small: true, pairs: true, ready: ready || kept, once: once || step == 1, ahead: early || step == 0)
+				else { return nil }
+				let prepares: Launch? = ready ? Qwen4ExpExpertFront.wideReadyRouteLaunch(rows: rows) : lead
+				guard !ready || prepares != nil else { return nil }
+				let form = Qwen4ExpAccelTail.Short.Served(launch: launch, tables: best.tables)
+				if let wrong = try frontFormDiffers(form, prepares: prepares, now: today, route: route, blocks, rows: rows) { note = wrong; return nil }
+				guard try faster(name, form, prepares, than: best, lead) else { note = "bit-exact on \(blocks.count) layers, slower"; return nil }
+				return (form, prepares)
+			}
+			if let made {
+				let before = wideLock.withLock { () -> (Qwen4ExpAccelTail.Short.Served?, Launch?) in
+					let held = (shortFront, readyRoute)
+					shortFront = made.0
+					readyRoute = made.1
+					return held
+				}
+				for l in all { l.wideExperts.reset(windows: n) }
+				if whole() {
+					best = made.0
+					lead = made.1
+					if step == 0 { early = true }
+					if step == 1 { once = true }
+					note = "bit-exact on \(blocks.count) layers and whole blocks, selected"
+				} else {
+					wideLock.withLock { shortFront = before.0; readyRoute = before.1 }
+					note = "a whole block differs"
+				}
+				for l in all { l.wideExperts.reset(windows: n) }
+			}
+			notes.append("\(name): \(note)")
+		}
+		FileHandle.standardError.write(Data("[qwen4-wide-moe] W=\(rows) routed gate and up, \(notes.joined(separator: "; "))\n".utf8))
 	}
 
 	// Only the activation is traced. Resolve the immutable coefficient
@@ -1109,6 +1254,8 @@ extension Qwen4ExpPairExperts {
 		var shared: (plan: Qwen4ExpSettledGateUp.Plan, bound: [MLXArray]?)?
 		/// The routed experts of the front at 24 rows on 20-bit pairs.
 		var short: Qwen4ExpAccelTail.Short.Served?
+		/// Its route launch, where `short` reads prepared rows.
+		var ready: Launch? = nil
 	}
 
 	static func plansForTrace(_ block: Qwen35SparseMoeBlock, rows: Int) -> TracePlans? {
@@ -1148,7 +1295,8 @@ extension Qwen4ExpPairExperts {
 		if let whole = tail?.whole { tail?.whole?.bound = whole.plan.table(banks.down.weight, banks.down.scales, banks.down.biases) }
 		let g = banks.gate
 		let shared = wideLock.withLock { wideSelected[rows / 4]?.settled }.map { (plan: $0, bound: $0.table(g.weight, g.scales, g.biases)) }
-		return TracePlans(front: front, tail: tail, shared: shared, short: rows == 24 ? wideLock.withLock({ shortFront }) : nil)
+		let short: (Qwen4ExpAccelTail.Short.Served?, Launch?) = rows == 24 ? wideLock.withLock({ (shortFront, readyRoute) }) : (nil, nil)
+		return TracePlans(front: front, tail: tail, shared: shared, short: short.0, ready: short.0 == nil ? nil : short.1)
 	}
 
 	/// Preserve the full activation through router, front and tail. This
@@ -1177,7 +1325,8 @@ extension Qwen4ExpPairExperts {
 			cut = grouped.routed
 		} else if let shared, let route = sel.route, sel.sharedFour != nil {
 			guard let sf = runSettledFront(
-				sel.front, route: route, sums: sel.sums, settled: shared.plan, bound: shared.bound, banks: banks, x: x, logits: logits, short: plans?.short) else { return nil }
+				sel.front, route: route, sums: sel.sums, settled: shared.plan, bound: shared.bound, banks: banks, x: x, logits: logits, short: plans?.short,
+				ready: plans?.ready) else { return nil }
 			f = sf
 		} else {
 			guard let sf = runWideFront(sel.front, route: sel.route, sums: sel.sums, sharedFour: sel.sharedFour, banks: banks, x: x, logits: logits) else { return nil }
@@ -1234,10 +1383,13 @@ extension Qwen4ExpPairExperts {
 			for l in all { l.wideExperts.reset(windows: n) }
 		}
 		FileHandle.standardError.write(Data("[qwen4-wide-moe] W=\(4 * n) routed gate and up on 20-bit pairs: \(note)\n".utf8))
+		if wideLock.withLock({ shortFront }) != nil, let route = sel.route {
+			speedFront(all, windows: n, route: route) { attempt({ try wideMatches(some, windows: n) ? true : nil }) == true }
+		}
 	}
 
 	fileprivate static func prepareWide(_ model: Qwen4ExpTextModelInner, tailLabel: String?, tailSB20: Bool) -> (sb: Bool, sb20i: Bool) {
-		wideLock.withLock { wideSelected = [:]; shortFront = nil }
+		wideLock.withLock { wideSelected = [:]; shortFront = nil; readyRoute = nil }
 		for l in model.layers { l.wideExperts.reset() }
 		guard wideWindows > 0, Qwen4ExpWideWindow.raceMode != "off", let cur = current(), !cur.packed else { return (false, false) }
 		let layers = spread(model.layers)
@@ -1471,6 +1623,22 @@ extension Qwen4ExpPairExperts {
 				for l in model.layers { l.wideExperts.reset(windows: n) }
 			}
 			report.append("\(rows) \(ok ? "bit-exact" : "off")")
+		}
+		// Behind both widths, whose replay fronts read one copy of the codes: the copy in the order of the matrix units, or as it is.
+		if Qwen4ExpReplayFront.widths.allSatisfy({ CBv2CopiedWide.widths.contains($0) }) {
+			let windows: [Int] = Qwen4ExpReplayFront.widths.map { $0 / 4 }
+			var touched = false
+			_ = Qwen4ExpWideGroupFront.serveUnitCodes(
+				experts,
+				reset: {
+					touched = true
+					for n in windows { for l in model.layers { l.wideExperts.reset(windows: n) } }
+				},
+				whole: { rows in
+					let same: Bool? = attempt { try wideMatches(layers, windows: rows / 4) ? true : nil }
+					return same == true
+				})
+			if touched { for n in windows { _ = attempt { try warmWideTraces(model.layers, windows: n) ? true : nil } } }
 		}
 		// Every served width must still hold all its traces: one lost here is rebuilt in the first timed round.
 		let traced = CBv2CopiedWide.widths.sorted().map { rows in

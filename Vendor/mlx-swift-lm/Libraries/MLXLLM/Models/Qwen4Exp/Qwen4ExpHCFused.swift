@@ -4395,18 +4395,72 @@ for (int half_idx = 0; half_idx < 2; ++half_idx) {
 		/// shorter. Here both are: tiles of 8 rows by 8 outputs, both loops unrolled, and the light threadgroups of the inject rows behind the
 		/// tiles. The same sums in the same order. `DARKBLOOM_QWEN4_HC_DOWN_SHORT=0`: the race's winner.
 		static let shortEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_DOWN_SHORT")
-		static func makeShort(bank: Bank) -> WideDown? {
-			guard shortEnabled, bank.k == 8192, bank.n == 256,
-				let source = Qwen4ExpWideWindows.edited(Bank.dotSource, [
+		/// `makeShort(near:)` is offered only with `DARKBLOOM_QWEN4_HC_DOWN_NEAR=1`: its gain is small for the races it takes at load.
+		static let nearEnabled = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_DOWN_NEAR"] == "1"
+		/// The tile's loop of `makeShort` written again for one tile a threadgroup. A launch of 24 rows lasts as long as one thread's 32 steps, so what a
+		/// step costs is what the launch costs. Here the four places a thread reads from are formed once and a step adds a constant to each, and a step's
+		/// activations, codes, sums and pair are read and widened one step ahead, so that its four products and four additions wait for no read. Every
+		/// operand, product and addition is the one of the loop it replaces, in the same order.
+		private static let nearLoop = #"""
+float2 acc[Out][4*Seg] = {};
+static_assert(P == 1 && Q == 1 && Seg == 1, "one tile a threadgroup");
+const device uint* xp = (const device uint*)(x+(xi*8u+i)*K+sid*32u+j);
+const device float4* sp = (const device float4*)(sums+((xi*8u+i)*K+sid*32u)/8u);
+const device uint2* wp = (const device uint2*)(w+((wi*(K/64))*2u+sid)*64u+lane*2u);
+const device uint2* pp = (const device uint2*)(params+(wi*(K/64)+sid/2u)*8u+j);
+float2 ax[4], wv[4];
+float4 sm, coeff;
+#define HC_NEAR_READ() { \
+    const uint2 bb = *wp; \
+    _Pragma("clang loop unroll(full)") \
+    for (int r=0; r<4; ++r) { \
+        ax[r] = float2(as_type<bfloat2>(xp[r*4])); \
+        const uint bits = (bb[r/2] >> ((r%2)*8)) & 0x00ff00ffu; \
+        wv[r] = float2(as_type<half2>(bits | 0x64006400u) - half(1024)); \
+    } \
+    sm = *sp; coeff = float4(as_type<bfloat4>(*pp)); }
+HC_NEAR_READ()
+#pragma clang loop unroll_count(2)
+for (uint k=0; k<K/64; k+=4u) {
+    const float2 a0[4] = {ax[0], ax[1], ax[2], ax[3]}, w0[4] = {wv[0], wv[1], wv[2], wv[3]};
+    const float4 s0 = sm, c0 = coeff;
+    if (k+4u < K/64) {
+        xp += 128; sp += 8; wp += 256; pp += 16;
+        HC_NEAR_READ()
+    }
+    #pragma clang loop unroll(full)
+    for (int r=0; r<4; ++r) {
+        Mat A, B, D;
+        A.thread_elements()[0] = a0[r].x;
+        A.thread_elements()[1] = a0[r].y;
+        B.thread_elements()[0] = w0[r].x;
+        B.thread_elements()[1] = w0[r].y;
+        simdgroup_multiply_accumulate(D,A,B,make_filled_simdgroup_matrix<float,8,8>(0.0f));
+        const float2 part = float2(D.thread_elements()[0],D.thread_elements()[1]);
+        acc[0][r] += c0.xz*part + s0[r]*c0.yw;
+    }
+}
+#undef HC_NEAR_READ
+
+"""#
+		static func makeShort(bank: Bank, near: Bool = false) -> WideDown? {
+			guard shortEnabled, !near || nearEnabled, bank.k == 8192, bank.n == 256,
+				var source = Qwen4ExpWideWindows.edited(Bank.dotSource, [
 					("if (group < injectGroups) {", "constexpr uint Tiles = uint(W/(8*P)) * uint(N/(8*Q));\nif (group >= Tiles) {"),
 					("const uint task = group * 8u + sid;", "const uint task = (group - Tiles) * 8u + sid;"),
 					("const uint id = group - injectGroups;", "const uint id = group;"),
 					("#pragma clang loop unroll(disable)\nfor (uint k=0; k<K/64; k+=4u) {", "#pragma clang loop unroll_count(2)\nfor (uint k=0; k<K/64; k+=4u) {"),
 				])
 			else { return nil }
+			if near {
+				guard let first = source.range(of: "float2 acc[Out][4*Seg] = {};"), let last = source.range(of: "// First two stages of the original butterfly"),
+					first.upperBound < last.lowerBound, source[first.lowerBound ..< last.lowerBound].contains("#pragma clang loop unroll_count(2)\nfor (uint k=0; k<K/64; k+=4u) {")
+				else { return nil }
+				source.replaceSubrange(first.lowerBound ..< last.lowerBound, with: nearLoop)
+			}
 			let w = 24, tiles = (w / 8) * (256 / 8), injects = w / 2
 			let launch = MLXFast.metalKernel(
-				name: "qwen4_hc_down_fragments_short",
+				name: near ? "qwen4_hc_down_fragments_short_near" : "qwen4_hc_down_fragments_short",
 				inputNames: ["x", "w", "params", "inject_w", "inject_s", "inject_b", "sums"],
 				outputNames: ["combined", "act", "act_sums"], source: source,
 				header: "#include <metal_simdgroup_matrix>\n#define HC_DOWN_FRAGMENTS 1\n#define HC_SPLIT_INJECTION 1\n" + sumsDefine + frontLaneHeader,
@@ -5412,11 +5466,16 @@ else {
 		else { return nil }
 		let res = pending != nil
 		let (inv, eps) = decodeConstants(hidden: 2048, eps: mixer.hcNorm.eps, short: false)
+		let arrays: Qwen4ExpRoundArrays? = override == nil ? Qwen4ExpRoundArrays.open : nil
+		let stream: Qwen4ExpRoundArrays.Slot? = arrays?.stream(of: mixer)
 		if let front = set.front, let tiles = set.tiles,
 			let f = front(
 				[hyper, pending?.branch ?? hyper, pending?.inject ?? hyper, mixer.hcNorm.weight, eps, inv], residual: res,
-				down: [downW.weight, downW.scales, db], injection: [injW.weight, injW.scales, ib]),
-			let u = tiles.late([f.combined, plan.up.weight, plan.up.scales, ub, f.normed], rows: f.rows)
+				down: [downW.weight, downW.scales, db], injection: [injW.weight, injW.scales, ib],
+				round: arrays.flatMap { a in stream.map { (arrays: a, stream: $0) } }),
+			let u = tiles.late(
+				[f.combined, plan.up.weight, plan.up.scales, ub, f.normed],
+				rows: front.warmed(f.rows, f.combined) { tiles.warm($0, [plan.up.weight, plan.up.scales, ub]) })
 		{
 			return (res ? f.hidden : hyper, u[0], u[1])
 		}
@@ -5554,6 +5613,28 @@ else {
 			return true
 		}
 		return same == true ? nil : fault
+	}
+
+	/// Load only: `next`'s closings against those of `present` on eight mixers, behind norm and product of a stream like a recorded one each.
+	private static func closesFaster(
+		_ next: Qwen4ExpHCFront.Plan, than present: Qwen4ExpHCFront.Plan, mixers: [Qwen4ExpGatedResidual], x: MLXArray
+	) -> Bool {
+		let some: [Qwen4ExpGatedResidual] = stride(from: 0, to: mixers.count, by: max(1, mixers.count / 8)).prefix(8).map { mixers[$0] }
+		let won: Bool? = try? withError { error -> Bool in
+			var read = [(x: MLXArray, made: [MLXArray], down: [MLXArray])]()
+			for m in some {
+				guard let q = m.inputMixWeightDown as? QuantizedLinear, let b = q.biases, let stream = Qwen4ExpHCFront.recordedLike(m, x) else { return false }
+				let (inv, eps) = decodeConstants(hidden: 2048, eps: m.hcNorm.eps, short: false)
+				let down: [MLXArray] = [q.weight, q.scales, b]
+				guard let made = present.closing([stream, stream, stream, m.hcNorm.weight, eps, inv], down: down) else { return false }
+				read.append((made.x, made.made, down))
+			}
+			try checkedEval(read.flatMap { [$0.x] + $0.made })
+			let faster = try next.closesFaster(than: present, read)
+			try error.check()
+			return faster
+		}
+		return won == true
 	}
 
 	/// `DARKBLOOM_QWEN4_WIDE_HC_CHAINED=0`: the down launch stays with the set that won the race of whole sets.
@@ -6237,14 +6318,36 @@ else {
 				if !down.agrees(banked, inputs: samples.map { $0.0 }, using: base.proj) { fault = "a value differs" } else if exact(set) == nil { fault = "the whole mixer differs" }
 				report.append("short down " + (fault.map { "not used, " + $0 } ?? "bit-exact on \(banked.count) mixers, serves"))
 				if fault == nil { chosen?.set.down = down }
+				// The same launch with its step written again (`WideDown.nearLoop`): bits on every mixer and whole mixers, then all mixers chained
+				// (norm, down with its inject rows, closing, up, residual), the order alternated inside each run; it has to win two runs in a row by
+				// 1.5 % of the whole mixer, which a gain of 4 % of the down's own time reaches where the down is 17 of a mixer's 40 us.
+				if fault == nil, let near = WideDown.makeShort(bank: matrix, near: true), let now = chosen?.set {
+					var next = now
+					next.down = near
+					let note: String
+					if !near.agrees(banked, inputs: samples.map { $0.0 }, using: base.proj) { note = "not used, a value differs" } else if exact(next) == nil {
+						note = "not used, the whole mixer differs"
+					} else {
+						var ratios = [Double]()
+						for turn in 0 ..< 2 {
+							guard let t = chainedTimes([now, next], mixers: cold, inputs: mk(w, 2, 0x5748_5800 + UInt64(turn))), t.count == 2, t[0] > 0 else { break }
+							ratios.append(t[1] / t[0])
+							if t[1] / t[0] > 0.985 { break }
+						}
+						let won: Bool = ratios.count == 2 && ratios.allSatisfy { $0 <= 0.985 }
+						if won { chosen?.set.down = near }
+						note = "bit-exact on \(banked.count) mixers, " + (won ? String(format: "chained %.3f and %.3f of the present, serves", ratios[0], ratios[1]) : "not faster twice, the present serves")
+					}
+					report.append("near down " + note)
+				}
 			}
 			// Launches of the front in other shapes, each on top of what serves and only if every mixer gives the same bits.
 			if w == 104 || w == 128 {
 				let shapes: [(name: String, rows: Int, make: (Qwen4ExpHCFront.Plan) -> Qwen4ExpHCFront.Plan?)] = [
 					("tiles 1x2", 104, Qwen4ExpHCFront.columnTiles),
 					("joined runs", 128, Qwen4ExpHCFront.joinedRuns),
-					("short turns", 104, Qwen4ExpHCFront.shortTurns),
-					("short turns", 128, Qwen4ExpHCFront.shortTurns),
+					("short turns", 104, { Qwen4ExpHCFront.shortTurns($0) }),
+					("short turns", 128, { Qwen4ExpHCFront.shortTurns($0) }),
 				]
 				let probeInputs = [samples[0].0] + Qwen4ExpHCFront.probes(w)
 				for shape in shapes where shape.rows == w {
@@ -6258,6 +6361,19 @@ else {
 					Qwen4ExpHCFront.say("W=\(w): \(shape.name) " + (fault.map { "not used, " + $0 } ?? "bit-exact on \(banked.count) mixers, serves"))
 				}
 			}
+			// The front's closing with scale and bias in one read, on every mixer and against the present closing's time on streams like recorded ones.
+			if w == 104 || w == 128, let base = chosen?.set, let front = base.front, let next = Qwen4ExpHCFront.pairedReads(front) {
+				var set = base
+				set.front = next
+				set.lateOnly = true
+				let probeInputs: [MLXArray] = [samples[0].0] + Qwen4ExpHCFront.probes(w)
+				let fault: String? = frontFault(next, base, mixers: banked, inputs: probeInputs, branch: samples[0].1, inject: samples[0].2)
+					?? (exact(set) == nil ? "the whole mixer differs" : nil)
+				let faster: Bool = fault == nil && closesFaster(next, than: front, mixers: cold, x: mk(w, 1, 0x5748_5100)[0].0)
+				if faster { chosen?.set.front = next }
+				let verdict: String = fault.map { "not used, " + $0 } ?? "bit-exact on \(banked.count) mixers, " + (faster ? "serves" : "not faster, the present closing stays")
+				Qwen4ExpHCFront.say("W=\(w): closing with paired reads " + verdict)
+			}
 			// The front's forms of `Qwen4ExpSpread`, each alone: on every mixer and every input of the front's own check, then whole mixers.
 			if let base = chosen?.set, let front = base.front, !front.spread.isEmpty {
 				var set = base
@@ -6268,6 +6384,125 @@ else {
 						frontFault(front, base, mixers: banked, inputs: probeInputs, branch: samples[0].1, inject: samples[0].2)
 							?? (exact(set) == nil ? "the whole mixer differs" : nil)
 					}, "\(banked.count) mixers")
+				}
+			}
+			// The same launches with the code of each brought in beside the one ahead of it, last: once as they stand and once with the forms above that
+			// passed, which is how they serve.
+			if let base = chosen?.set, let front = base.front, let next = Qwen4ExpHCFront.warmed(front), let tiles = base.tiles?.warmed(),
+				let plain = passed.first(where: { !$0.set.sums })?.set.up
+			{
+				var set = base
+				set.front = next
+				set.tiles = tiles
+				set.lateOnly = true
+				let probeInputs = [samples[0].0] + Qwen4ExpHCFront.probes(w)
+				func fault() -> String? {
+					frontFault(next, base, mixers: banked, inputs: probeInputs, branch: samples[0].1, inject: samples[0].2)
+						?? (exact(set) == nil ? "the whole mixer differs" : nil)
+				}
+				let ups: String? = tiles.differs(banked, inputs: samples.map { $0.0 }, reference: plain)
+				let wrong: String? = ups ?? fault() ?? Qwen4ExpSpread.Form.settled(next.spread, at: w) { fault() }
+				if wrong == nil {
+					chosen?.set.front = next
+					chosen?.set.tiles = tiles
+				}
+				Qwen4ExpHCFront.say("W=\(w): warm code " + (wrong.map { "not used, " + $0 } ?? "bit-exact on \(banked.count) mixers, serves"))
+			}
+			// Last, on the launches as they serve: threadgroup memory of the product and of the up projection, one size after the other against what serves.
+			// Whole mixers in a chain as above, twice; then the checks every other form went through.
+			if w == 104 || w == 128, let front = chosen?.set.front, front.form == .runs {
+				typealias HeldMemory = Qwen4ExpHCFront.HeldMemory
+				let xs = mk(w, 2, 0x5748_5000)
+				let streams = cold.enumerated().compactMap { i, m in
+					Qwen4ExpHCFront.recordedLike(m, xs[i % 2].0).map { ($0, xs[i % 2].1, xs[i % 2].2) }
+				}
+				eval(streams.map { $0.0 })
+				let probeInputs = [samples[0].0] + Qwen4ExpHCFront.probes(w)
+				// The up projection that asks for a turn's operands ahead of its products (`Qwen4ExpAccelUp.Plan.earlier`), before the sizes, which then stand on
+				// the text that won.
+				if streams.count == cold.count, let base = chosen?.set, let tiles = base.tiles, let next = tiles.earlier() {
+					var set = base
+					set.lateOnly = true
+					set.tiles = next
+					var ratios = [Double]()
+					for _ in 0 ..< 2 where ratios.allSatisfy({ $0 < HeldMemory.limit }) {
+						guard let times = chainedTimes([base, set], mixers: cold, inputs: streams), times[0] > 0 else { ratios.append(.infinity); break }
+						ratios.append(times[1] / times[0])
+					}
+					var fault: String? = ratios.count == 2 && ratios.allSatisfy { $0 < HeldMemory.limit } ? nil : "not faster twice"
+					if fault == nil {
+						fault = "nothing to compare with"
+						if let plain = passed.first(where: { !$0.set.sums })?.set.up, let bad = tiles.earlier(wrong: true), let first = banked.first {
+							let inputs: [MLXArray] = samples.map { $0.0 }
+							let seen: String? = bad.differs([first], inputs: inputs, reference: plain)
+							fault = seen?.hasSuffix("differs") == true ? next.differs(banked, inputs: inputs, reference: plain) : "a planted fault went unnoticed"
+						}
+						if fault == nil, exact(set) == nil { fault = "the whole mixer differs" }
+					}
+					if fault == nil { chosen?.set.tiles = next }
+					let parts: String = ratios.map { String(format: "%.4f", $0) }.joined(separator: ", ")
+					let said: String = fault.map { "\($0), not used" } ?? "bit-exact on \(banked.count) mixers, faster twice, serves"
+					Qwen4ExpHCFront.say("W=\(w), up with its operands asked for early: \(said) (of a mixer's time \(parts))")
+				}
+				for ups in [false, true] where streams.count == cold.count && (ups ? HeldMemory.up : HeldMemory.product) {
+					for bytes in HeldMemory.mixerSizes {
+						guard let base = chosen?.set, let front = base.front, let tiles = base.tiles else { continue }
+						var set = base
+						set.lateOnly = true
+						if ups {
+							guard let next = tiles.holding(bytes) else { continue }
+							set.tiles = next
+						} else {
+							guard let next = Qwen4ExpHCFront.holding(front, bytes) else { continue }
+							set.front = next
+						}
+						var ratios = [Double]()
+						for _ in 0 ..< 2 where ratios.allSatisfy({ $0 < HeldMemory.limit }) {
+							guard let times = chainedTimes([base, set], mixers: cold, inputs: streams), times[0] > 0 else { ratios.append(.infinity); break }
+							ratios.append(times[1] / times[0])
+						}
+						let quicker: Bool = ratios.count == 2 && ratios.allSatisfy { $0 < HeldMemory.limit }
+						var fault: String? = quicker ? nil : "not faster twice"
+						if quicker {
+							if ups {
+								fault = "nothing to compare with"
+								if let next = set.tiles, let plain = passed.first(where: { !$0.set.sums })?.set.up {
+									fault = next.differs(banked, inputs: samples.map { $0.0 }, reference: plain)
+								}
+							} else if let next = set.front {
+								fault = frontFault(next, base, mixers: banked, inputs: probeInputs, branch: samples[0].1, inject: samples[0].2)
+							}
+							if fault == nil, exact(set) == nil { fault = "the whole mixer differs" }
+						}
+						if fault == nil {
+							if ups { chosen?.set.tiles = set.tiles } else { chosen?.set.front = set.front }
+						}
+						let parts: String = ratios.map { String(format: "%.4f", $0) }.joined(separator: ", ")
+						let said: String = fault.map { "\($0), not used" } ?? "bit-exact on \(banked.count) mixers, faster twice, serves"
+						Qwen4ExpHCFront.say("W=\(w), \(ups ? "up" : "product"), \(bytes) bytes of threadgroup memory: \(said) (of a mixer's time \(parts))")
+					}
+				}
+				// Then the product with the next turn's first half read a product ahead (`Qwen4ExpHCFront.stepAhead`), on top of what serves now: the same
+				// race of whole mixers in a chain, twice, then the front's and the whole mixer's bits.
+				if streams.count == cold.count, let base = chosen?.set, let front = base.front, let next = Qwen4ExpHCFront.stepAhead(front) {
+					var set = base
+					set.lateOnly = true
+					set.front = next
+					var ratios = [Double]()
+					for _ in 0 ..< 2 where ratios.allSatisfy({ $0 < HeldMemory.limit }) {
+						guard let times = chainedTimes([base, set], mixers: cold, inputs: streams), times[0] > 0 else { ratios.append(.infinity); break }
+						ratios.append(times[1] / times[0])
+					}
+					let quicker: Bool = ratios.count == 2 && ratios.allSatisfy { $0 < HeldMemory.limit }
+					var fault: String? = quicker ? nil : "not faster twice"
+					if quicker {
+						fault = frontFault(next, base, mixers: banked, inputs: probeInputs, branch: samples[0].1, inject: samples[0].2)
+						if fault == nil, exact(set) == nil { fault = "the whole mixer differs" }
+					}
+					if fault == nil { chosen?.set.front = next }
+					let parts: String = ratios.map { String(format: "%.4f", $0) }.joined(separator: ", ")
+					let said: String = fault.map { "\($0), not used" } ?? "bit-exact on \(banked.count) mixers, faster twice, serves"
+					Qwen4ExpHCFront.say("W=\(w), product with the next turn read ahead: \(said) (of a mixer's time \(parts))")
 				}
 			}
 			launchCacheLock.withLock { wideHCSets[w] = chosen?.set }

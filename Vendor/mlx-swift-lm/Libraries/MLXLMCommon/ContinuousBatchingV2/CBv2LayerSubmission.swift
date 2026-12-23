@@ -65,6 +65,11 @@ public final class CBv2LayerSubmission {
 	private let mayEvaluate: () -> Bool
 	/// Arrays that every layer boundary but the first submits ahead of its own, in an evaluation of their own.
 	private let ahead: (() -> [MLXArray])?
+	/// Submissions the host stays ahead of the GPU, 0: as far as the scheduler allows. A block is free again only once its command
+	/// buffer is done: near the GPU, the next layers get the memory of the finished ones and not fresh memory of the system.
+	private let pace: Int
+	private var inFlight: [MLXArray] = []
+	private var newest: MLXArray?
 	private var layers = 0
 	private var lastLayer: Int?
 	/// Partial submissions issued in this scope.
@@ -79,12 +84,14 @@ public final class CBv2LayerSubmission {
 	private let operations: Int?
 
 	private init(
-		stride: Int, mayEvaluate: @escaping () -> Bool, ahead: (() -> [MLXArray])?, operations: Int?
+		stride: Int, mayEvaluate: @escaping () -> Bool, ahead: (() -> [MLXArray])?, operations: Int?,
+		pace: Int
 	) {
 		self.stride = stride
 		self.mayEvaluate = mayEvaluate
 		self.ahead = ahead
 		self.operations = operations
+		self.pace = pace
 	}
 
 	/// Runs `body` with a scope open on this thread. Without a positive
@@ -94,13 +101,13 @@ public final class CBv2LayerSubmission {
 	/// attempted partial submission, before the error propagates.
 	static func withScope<R>(
 		stride: Int, mayEvaluate: @escaping () -> Bool,
-		ahead: (() -> [MLXArray])? = nil, operations: Int? = nil,
+		ahead: (() -> [MLXArray])? = nil, operations: Int? = nil, pace: Int = 0,
 		afterFailedSubmission: () -> Void,
 		_ body: () throws -> R
 	) rethrows -> R {
 		guard stride > 0, current == nil else { return try body() }
 		let scope = CBv2LayerSubmission(
-			stride: stride, mayEvaluate: mayEvaluate, ahead: ahead, operations: operations)
+			stride: stride, mayEvaluate: mayEvaluate, ahead: ahead, operations: operations, pace: pace)
 		Thread.current.threadDictionary[threadKey] = scope
 		lock.withLock { openScopes += 1 }
 		defer {
@@ -122,6 +129,12 @@ public final class CBv2LayerSubmission {
 		scope.boundary(layer: layer, arrays())
 	}
 
+	/// The open scope stays near the GPU (`pace`): the model then submits every layer by itself.
+	public static var isPaced: Bool {
+		guard lock.withLock({ openScopes > 0 }), let scope = current else { return false }
+		return scope.pace > 0
+	}
+
 	/// A model's own submission point inside a prompt step (before its first
 	/// attention layer has reached `layerBoundary`): the same partial
 	/// submission, outside the per-attention-layer stride count. Evaluation
@@ -130,6 +143,7 @@ public final class CBv2LayerSubmission {
 		guard lock.withLock({ openScopes > 0 }), let scope = current else { return }
 		guard !scope.failed, scope.mayEvaluate() else { return }
 		scope.enqueue(arrays())
+		scope.stayNear()
 	}
 
 	private func boundary(layer: Int, _ arrays: [MLXArray]) {
@@ -142,6 +156,27 @@ public final class CBv2LayerSubmission {
 			guard !failed else { return }
 		}
 		enqueue(arrays)
+		stayNear()
+	}
+
+	/// Waits until the submission `pace` places before the last one is done. Everything in it is submitted: nothing is evaluated here.
+	/// MLX reports a failed command buffer once and then forgets it, so the step's own evaluation would not see an error taken here:
+	/// it is noted, as one of a submission is (`CBv2SubmissionFaults`).
+	private func stayNear() {
+		guard pace > 0, !failed, let last = newest else { return }
+		newest = nil
+		inFlight.append(last)
+		guard inFlight.count > pace else { return }
+		let oldest = inFlight.removeFirst()
+		do {
+			try withError { error in
+				eval([oldest])
+				try error.check()
+			}
+		} catch {
+			failed = true
+			CBv2SubmissionFaults.note(error)
+		}
 	}
 
 	private func enqueue(_ arrays: [MLXArray]) {
@@ -160,6 +195,7 @@ public final class CBv2LayerSubmission {
 				try error.check()
 			}
 			submissions += 1
+			if pace > 0 { newest = arrays.last }
 			Self.lock.withLock { Self.submittedTotal += 1 }
 		} catch {
 			failed = true

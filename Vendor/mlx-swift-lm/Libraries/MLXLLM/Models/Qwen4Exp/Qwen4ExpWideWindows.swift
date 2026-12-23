@@ -516,13 +516,27 @@ enum Qwen4ExpGDNWideSplit {
 		let produce, read: Launch
 		let final, thin: Bool
 		let values: Launch?
+		/// `read`'s code brought in behind the tape's launch.
+		var warm: Warm? = nil
 	}
+
+	/// A few threadgroups of the recurrence that serves next (`Qwen4ExpWarmCode`), on constant arrays. They run one block of steps and store nothing.
+	private struct Warm: @unchecked Sendable {
+		let read: Launch
+		/// The state, the tape and its gates.
+		let still: [MLXArray]
+
+		/// The tape for its reader.
+		func ahead(_ tape: MLXArray) -> MLXArray { Qwen4ExpWarmCode.ahead(tape, read(Qwen4ExpWarmCode.behind(tape, still))) }
+	}
+	/// The widths that try it; one whose check fails goes on without.
+	nonisolated(unsafe) private static var warmWidths: Set<Int> = Qwen4ExpWarmCode.recurrence
 
 	/// The reader with the last sums for y shared by the steps of a block (`sharedSums`). Off for good when a check of `prepareVariant` fails with it.
 	/// `DARKBLOOM_QWEN4_GDN_SHARED_SUMS=0`: no.
 	nonisolated(unsafe) private static var shared = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_SHARED_SUMS")
 
-	private static func compact(_ w: Int, _ producer: Produce, _ final: Bool, _ tag: String) -> (Launch, Launch)? {
+	private static func compact(_ w: Int, _ producer: Produce, _ final: Bool, _ tag: String) -> (Launch, Launch, Warm?)? {
 		guard let source = Qwen4ExpWideWindows.edited(rollingSource, [
 				("  if (which == 2) *(device V*)(tape + ((s * 3 + 2) * HV + (stream - 2 * HK)) * D + 4 * lane) = x;", "  *(device V*)(tape + (s * 64u + stream) * D + 4 * lane) = x;"),
 				("  else { const uint h = (stream % HK) * 2; device T* o = tape + ((s * 3 + which) * HV + h) * D + 4 * lane; *(device V*)o = x; *(device V*)(o + D) = x; }", ""),
@@ -555,15 +569,25 @@ enum Qwen4ExpGDNWideSplit {
 			grid: (32, 65, w / chunk), threadGroup: (32, 1, 1),
 			outputShapes: [[1, final ? 3 : w + 2, 8192], [1, w, 64, 128], [1, w, 32, 2]],
 			outputDTypes: [.bfloat16, .bfloat16, .float32])
-		let next = MLXFast.metalKernel(
-			name: "qwen4_gdn_read_single_qk_\(tag)\(shared ? "_shared" : "")", inputNames: ["state_in", "tape", "tape_gb"], outputNames: ["y", "state_final"],
-			source: shared ? sharedSums : update, header: header + "\n#define QWEN4_GDN_PAIR_ROTATED 1\n" + (w == 128 ? "#define QWEN4_PAIR_STORE 1\n" : ""),
-			ensureRowContiguous: true
-		).prepare(
-			template: shared ? template + [("HEADS", heads), ("TAPE", 2), ("BLOCK", 4)] : template,
-			grid: (64, heads ? 32 : 16, heads ? 16 : 32), threadGroup: (64, 1, 1),
+		let short: String? = shared && warmWidths.contains(w) ? shortSums : nil, text: String = short ?? (shared ? sharedSums : update)
+		let reader = MLXFast.metalKernel(
+			name: "qwen4_gdn_read_single_qk_\(tag)\(shared ? "_shared" : "")\(short == nil ? "" : "_short")", inputNames: ["state_in", "tape", "tape_gb"], outputNames: ["y", "state_final"],
+			source: text, header: header + "\n#define QWEN4_GDN_PAIR_ROTATED 1\n" + (w == 128 ? "#define QWEN4_PAIR_STORE 1\n" : ""),
+			ensureRowContiguous: true)
+		let given: [(String, any KernelTemplateArg)] = shared ? template + [("HEADS", heads), ("TAPE", 2), ("BLOCK", 4)] : template
+		let next = reader.prepare(
+			template: given, grid: (64, heads ? 32 : 16, heads ? 16 : 32), threadGroup: (64, 1, 1),
 			outputShapes: [[1, w, 32, 128], [1, 32, 128, 128]], outputDTypes: [.bfloat16, .float32])
-		return (produce, next)
+		guard short != nil else { return (produce, next, nil) }
+		// Threadgroups of one SIMD group, by which the text knows that it runs one block and stores nothing.
+		let few: Int = Qwen4ExpWarmCode.groups
+		let brief = reader.prepare(
+			template: given, grid: heads ? (32, few, 1) : (32, 1, few), threadGroup: (32, 1, 1), outputShapes: [[0], [0]], outputDTypes: [.bfloat16, .float32])
+		let still: [MLXArray] = [
+			MLXArray.zeros([1, 32, 128, 128], dtype: .float32), MLXArray.zeros([1, w, 64, 128], dtype: .bfloat16), MLXArray.zeros([1, w, 32, 2], dtype: .float32),
+		]
+		eval(still)
+		return (produce, next, Warm(read: brief, still: still))
 	}
 
 	private static func prepareVariant(_ layers: [Qwen35GatedDeltaNet], _ w: Int, key: Int, thin: Bool, history: Bool, bare: Bool) -> Bool {
@@ -574,9 +598,10 @@ enum Qwen4ExpGDNWideSplit {
 		let tag = "w\(w)_q\(thin ? 1 : 0)_f\(final ? 1 : 0)_v\(bare ? 1 : 0)"
 		let template: [(String, any KernelTemplateArg)] = [("T", DType.bfloat16), ("S", w)]
 		let produce, read: Launch
+		var warm: Warm?
 		if thin {
-			guard let pair = compact(w, base.0, final, tag) else { return false }
-			(produce, read) = pair
+			guard let made = compact(w, base.0, final, tag) else { return false }
+			(produce, read, warm) = made
 		} else if change {
 			produce = rollingApart.prepare(
 				template: template + [("CHUNK", 4), ("FINAL_ONLY", 1)],
@@ -596,7 +621,7 @@ enum Qwen4ExpGDNWideSplit {
 			).prepare(
 			template: template, grid: (32, 32, w), threadGroup: (32, 16, 1), outputShapes: [[1, w, 32, 128]], outputDTypes: [.bfloat16])
 		}
-		let trial = Variant(produce: produce, read: read, final: final, thin: thin, values: values), began = ContinuousClock.now
+		let trial = Variant(produce: produce, read: read, final: final, thin: thin, values: values, warm: warm), began = ContinuousClock.now
 		let same = (try? withError { error -> Bool in
 			let xs = Array(Qwen4ExpAccelQ8.probes(w: w, k: 2048).prefix(3))
 			let conv = (MLXRandom.normal([1, 3, 8192], key: MLXRandom.key(0x5752_5100)) * 0.1).asType(.bfloat16)
@@ -614,13 +639,18 @@ enum Qwen4ExpGDNWideSplit {
 			}
 			return true
 		}) ?? false
+		if !same, warm != nil {
+			warmWidths.remove(w)
+			Qwen4ExpWideWindows.report("gdn \(tag)", "with the recurrence's code ahead: MISMATCH, off")
+			return prepareVariant(layers, w, key: key, thin: thin, history: history, bare: bare)
+		}
 		if !same, thin, shared {
 			shared = false
 			Qwen4ExpWideWindows.report("gdn \(tag)", "shared sums: MISMATCH, off")
 			return prepareVariant(layers, w, key: key, thin: thin, history: history, bare: bare)
 		}
 		if same { lock.withLock { launches[w]?.0.choices[key] = trial } }
-		Qwen4ExpWideWindows.report("gdn \(tag)", same ? "bit-exact, \(layers.count) layers, all prefixes, \((ContinuousClock.now - began) / .milliseconds(1)) ms" : "MISMATCH, off")
+		Qwen4ExpWideWindows.report("gdn \(tag)", same ? "bit-exact\(warm == nil ? "" : ", the recurrence's code ahead"), \(layers.count) layers, all prefixes, \((ContinuousClock.now - began) / .milliseconds(1)) ms" : "MISMATCH, off")
 		return same
 	}
 
@@ -1118,6 +1148,8 @@ enum Qwen4ExpGDNWideSplit {
 			own = beside
 			tape = depends(input: tape, dependencies: [beside])
 		}
+		// Not in the layer that runs ahead of the decode request: only itself runs there.
+		if let warm = variant?.warm, !CBv2PromptLead.building { tape = warm.ahead(tape) }
 		let state = r([ssm, tape, rows[2]])
 		if let apart, apart.place == 2 { own = apart.lateZ?([state[0]]) }
 		// z's recompute right behind the recurrence's launch and in its group: only the norm reads either.
@@ -1447,6 +1479,17 @@ for (int b = 0; b < S / BLOCK; ++b) {
 _Pragma("clang loop unroll(full)")
 for (uint r = 0; r < 4u; ++r) *(device float4*)(state_final + ((hv * 128u + row) + ((r / 2u) ^ loc)) * 128u + 4u * (cl * 2u + r % 2u)) = state[r];
 """
+	/// `sharedSums` for `Warm` too, whose threadgroups are one SIMD group where the serving ones are two: those run the first block and store nothing.
+	private static let shortSums: String? = Qwen4ExpWideWindows.edited(sharedSums, [
+		("constexpr int HV = 32, D = 128;\n", "constexpr int HV = 32, D = 128;\n" + Qwen4ExpWarmCode.few),
+		("hv = HEADS ? threadgroup_position_in_grid.y : threadgroup_position_in_grid.z,", "hv = few ? 0u : HEADS ? threadgroup_position_in_grid.y : threadgroup_position_in_grid.z,"),
+		("eight = (cl & 8u) != 0u;", "eight = (cl & 8u) != 0u, silent = few || eight;"),
+		("for (int b = 0; b < S / BLOCK; ++b) {", "for (int b = 0; b < (few ? 1 : S / BLOCK); ++b) {"),
+		("if (BLOCK == 8) *yp = T(", "if (BLOCK == 8) { if (!few) *yp = T("),
+		("simd_shuffle_xor(eight ? e[0] : e[1], ushort(8)));", "simd_shuffle_xor(eight ? e[0] : e[1], ushort(8))); }"),
+		("if (!eight) *yp = T(whole);", "if (!silent) *yp = T(whole);"),
+		("for (uint r = 0; r < 4u; ++r) *(device float4*)(state_final", "for (uint r = 0; r < 4u; ++r) if (!few) *(device float4*)(state_final"),
+	])
 
 	private static let pairSource = """
 // Each half of the SIMD group owns two rows. A lane keeps

@@ -3995,7 +3995,7 @@ final class Qwen4ExpTextModelInner: Module {
 			layerSubmission == nil && inputs.dim(0) == 1
 				&& inputs.dim(1) >= Qwen4ExpGDNPrefill.minimumTokens
 				&& inputEmbeddings == nil && positionIds == nil && !captureRecurrentWindow
-			? Qwen4ExpPrefillLayerSubmit.earlyLayers : 0
+			? (CBv2LayerSubmission.isPaced ? layers.count : Qwen4ExpPrefillLayerSubmit.earlyLayers) : 0
 		var submitFirstMixer: ((MLXArray) -> Void)?
 		let led = startLayer == 1 && adoptedLead == nil && adjacent == nil && CBv2CopiedWide.widths.contains(inputs.dim(1))
 			? Self.ledWideFirst : 0
@@ -4057,8 +4057,12 @@ final class Qwen4ExpTextModelInner: Module {
 				let joined = startsPLE == 3 ? layers.first(where: { $0.ple != nil })?.ple?.startWindow(inputs, evaluation: recurrentState[0]) : nil
 				CBv2LayerSubmission.modelBoundary([branch] + (joined ?? []))
 				if startsPLE == 2 { startPLE() }
+			}
 		}
-		}
+		// A wide round's layers write their largest arrays again, but for the last layer's (`Qwen4ExpRoundArrays`).
+		let alone: Bool = adjacent == nil && prefixCheck == nil && checkLead == nil && recurrentState.count == 1 && inputs.dim(0) == 1
+		let rewrites: Bool = alone && captureRecurrentWindow && deferInjection && Qwen4ExpStageRepeat.spec == nil && inputs.dim(1) == Qwen4ExpWideWindow.rows
+		let arrays: Qwen4ExpRoundArrays? = rewrites ? Qwen4ExpRoundArrays.round(rows: inputs.dim(1)) : nil
 		for modelLayerIndex in startLayer ..< layers.count {
 			defer { if woven != nil { weave(after: modelLayerIndex) } }
 			let layer = layers[modelLayerIndex]
@@ -4106,7 +4110,7 @@ final class Qwen4ExpTextModelInner: Module {
 					held != nil && Qwen4ExpHCWindow.pairsMLP
 					? (first: Qwen4ExpHCWindow.MixerHold(), second: Qwen4ExpHCWindow.MixerHold()) : nil
 				let current = residual
-				residual = Qwen4ExpWeightWarm.$pairTouch.withValue(touch) {
+				func forward() -> Qwen4ExpDecoderLayer.Residual {
 					layer.cbv2ForwardDeferred(
 						current,
 						inputIds: inputs,
@@ -4122,6 +4126,12 @@ final class Qwen4ExpTextModelInner: Module {
 						submitFirstMixer: modelLayerIndex == startLayer ? submitFirstMixer : nil,
 						preparedInput: prepared?.0, attentionBranch: branches?.0,
 						expertsInput: held?.first, mixerHold: holds?.first)
+				}
+				if let arrays, modelLayerIndex < layers.count - 1 {
+					arrays.enter(layer.attnHyperConnection, layer.mlpHyperConnection)
+					residual = Qwen4ExpRoundArrays.$open.withValue(arrays) { forward() }
+				} else {
+					residual = Qwen4ExpWeightWarm.$pairTouch.withValue(touch) { forward() }
 				}
 				if let active {
 					Qwen4ExpWeightWarm.$pairTouch.withValue(touch) {
@@ -4190,9 +4200,9 @@ final class Qwen4ExpTextModelInner: Module {
 						// The window's final evaluation holds these roots as well.
 						do {
 							try withError { fault in
-							asyncEval(states)
-							try fault.check()
-						}
+								asyncEval(states)
+								try fault.check()
+							}
 						} catch { CBv2SubmissionFaults.note(error) }
 					}
 				} else if earlyPromptLayers > modelLayerIndex,
@@ -5937,7 +5947,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
 		// Verify the kept suffix with the expert schedules used in serving.
 		preparePromptMoEChecks()
 		if configuration.modelType.hasPrefix("qwen4_moe") {
-		Qwen4ExpPrefillMoE.preCheckMaskSort()
+			Qwen4ExpPrefillMoE.preCheckMaskSort()
 		}
 		Qwen4ExpLastLayerTail.preCheck(model.layers.last)
 		Qwen4ExpLastLayerTail.preCheckMixer(model.hyperConnectionMixer)
@@ -6030,6 +6040,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
 			Qwen4ExpWeightWarm.prepareWarmOnce(
 				packedHead: packedHead, lmHead: lmHead, mixer: model.hyperConnectionMixer,
 				pleLayer: model.layers.first(where: { $0.ple != nil }))
+			Qwen4ExpGDNDeferred.prepareNext(model.layers)
 		}
 		prepareVerifySDPASelfCheck()
 		if configuration.modelType.hasPrefix("qwen4_moe") {
@@ -6039,6 +6050,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
 				model, planeHead: planeHead, lmHead: lmHead,
 				validLimit: Qwen4ExpReservedTokenMask.reservedIDs.lowerBound,
 				hcWindow: hcWindow, verifyTile8: verifyTile8)
+			Qwen4ExpRoundArrays.prepare(model.layers)
 			// After every selection: the first decode's own pipelines.
 			Qwen4ExpFirstUse.prepare(model.layers)
 		}

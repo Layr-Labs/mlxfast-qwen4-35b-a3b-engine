@@ -27,6 +27,7 @@ enum Qwen4ExpSettledDown {
 	struct Plan {
 		let rows: Int
 		fileprivate let bank: Bank, made: Qwen4ExpSettledQ8.Plan
+		fileprivate let form: Qwen4ExpSettledQ8.Form
 
 		/// The codes less 128 in blocks, scales and biases by block, the column factors.
 		func table(_ w: MLXArray, _ s: MLXArray, _ b: MLXArray) -> [MLXArray]? {
@@ -114,14 +115,97 @@ enum Qwen4ExpSettledDown {
 		var note = "a launch failed"
 		let plan: Plan? = try? withError { fault -> Plan? in
 			guard let bank = try tables(banks) else { note = "a layer has another shape or range, or no room"; return nil }
-			let plan = Plan(rows: rows, bank: bank, made: Qwen4ExpSettledQ8.makePlan(shape, w: rows, form: .init(steps: Qwen4ExpSettledQ8.roundingSteps(both: true)), ends: true))
+			let form = Qwen4ExpSettledQ8.Form(steps: Qwen4ExpSettledQ8.roundingSteps(both: true))
+			let plan = Plan(rows: rows, bank: bank, made: Qwen4ExpSettledQ8.makePlan(shape, w: rows, form: form, ends: true), form: form)
 			let wrong = try difference(plan, banks, present)
 			try fault.check()
 			note = wrong ?? "the engine's values lie within their ends on \(banks.count) layers"
 			return wrong == nil ? plan : nil
 		}
+		if let plan, let fixed = fixedReads(plan, banks) {
+			say(note + ", fixed reads bit-exact")
+			return tall(fixed, banks, present) ?? fixed
+		}
 		say(note)
 		return plan
+	}
+
+	/// Read rows and weights at fixed offsets, keeping the sums in registers. A threadgroup takes one tile at 104 rows and two at 128.
+	/// DARKBLOOM_QWEN4_SETTLED_TEXT_DOWN=0 keeps the ordinary reads.
+	private static let textDown = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_TEXT_DOWN")
+
+	/// At 128 rows the fixed reads in tiles of 32 rows x 16 outputs (`Qwen4ExpSettledQ8.tallReady`). The units may add in another order there, so its ends need
+	/// not be those of `served`: the engine's values have to lie within them on every layer, as for the first product, and it has to win two races of eight layers
+	/// in a chain. nil: `served` stays.
+	private static func tall(_ served: Plan, _ banks: [Source], _ present: (Int, MLXArray) -> MLXArray?) -> Plan? {
+		let rows = served.rows
+		func say(_ text: String) { FileHandle.standardError.write(Data("[qwen4-settled-down] \(text)\n".utf8)) }
+		guard rows == 128, Qwen4ExpSettledQ8.tallReady(shape.factors, say) else { return nil }
+		var note = "a launch failed"
+		let made: Plan? = try? withError { fault -> Plan? in
+			var form = served.form
+			form.tall = true
+			let next = Plan(rows: rows, bank: served.bank, made: Qwen4ExpSettledQ8.makePlan(shape, w: rows, form: form, ends: true), form: form)
+			if let wrong = try difference(next, banks, present) { note = wrong; return nil }
+			let xs = (0 ..< 2).map { i -> MLXArray in
+				let v: MLXArray = MLXRandom.normal([1, rows, shape.k], key: MLXRandom.key(UInt64(0x5351_6000 + i))) * Float(0.25)
+				return contiguous(v.asType(.bfloat16))
+			}
+			let zero = MLXArray(Float(0)).asType(.bfloat16)
+			try checkedEval(xs + [zero])
+			func wins(_ turn: Int) throws -> Bool {
+				try Qwen4ExpKernelChoice.preferAlternative("settled shared down \(rows) tall turn \(turn)", outputs: 8, trials: 12, cutoff: 0.985) { other, t in
+					var out = [MLXArray](), last: MLXArray?
+					for j in 0 ..< 8 {
+						let b = banks[(8 * t + j + 5 * turn) % banks.count], plan = other ? next : served
+						// The marks lead from one layer to the next: an end may be NaN, a mark is a number.
+						let x: MLXArray = last.map { xs[j % 2] + $0[0, 0].asType(.bfloat16) * zero } ?? xs[j % 2]
+						guard let table = plan.table(b.0, b.1, b.2), let packed = plan.pack(x), let ends = plan(packed, table) else { return [] }
+						last = ends[1]
+						out.append(ends[1])
+					}
+					return out
+				}
+			}
+			let faster: Bool = try wins(0) && wins(1)
+			try fault.check()
+			note = "the engine's values lie within their ends on \(banks.count) layers, " + (faster ? "faster twice, serves" : "not faster twice, not used")
+			return faster ? next : nil
+		}
+		say("W=\(rows), tiles of 32 rows: \(note)")
+		return made ?? nil
+	}
+
+	/// Same lower ends, marks and upper ends as the checked product. A closed output has no upper end to compare.
+	private static func fixedReads(_ plan: Plan, _ banks: [Source]) -> Plan? {
+		let rows = plan.rows
+		guard textDown, Qwen4ExpSettledQ8.supportsRegisterReads(shape) else { return nil }
+		return try? withError { fault -> Plan? in
+			let form = Qwen4ExpSettledQ8.Form(local: rows == 104 ? 1 : 2, steps: Qwen4ExpSettledQ8.roundingSteps(both: true), near: true)
+			let made = Qwen4ExpSettledQ8.makePlan(shape, w: rows, form: form, ends: true)
+			let direct = Plan(rows: rows, bank: plan.bank, made: made, form: form)
+			let bits = MLXArray((0 ..< 32).map { UInt32(1) << UInt32($0) })
+			let inputs = probes(rows: rows)
+			let packed = inputs.compactMap { plan.pack($0) }
+			guard packed.count == inputs.count else { return nil }
+			try checkedEval(packed.flatMap { $0 })
+			for b in banks {
+				guard let table = plan.table(b.0, b.1, b.2) else { return nil }
+				var equal = [MLXArray]()
+				for rowsIn in packed {
+					guard let old = plan(rowsIn, table), let new = direct(rowsIn, table) else { return nil }
+					let open = (bitwiseAnd(expandedDimensions(old[1], axis: 2), bits) .!= 0).reshaped([rows, shape.n])
+					let upper = old[2].view(dtype: .uint16) .== new[2].view(dtype: .uint16)
+					equal.append((old[0].view(dtype: .uint16) .== new[0].view(dtype: .uint16)).all())
+					equal.append((old[1] .== new[1]).all())
+					equal.append((.!open .|| upper).all())
+				}
+				try checkedEval(equal)
+				try fault.check()
+				guard equal.allSatisfy({ $0.item(Bool.self) }) else { return nil }
+			}
+			return direct
+		}
 	}
 
 	/// The same against the shared down that `matrix` serves on the same layers.
