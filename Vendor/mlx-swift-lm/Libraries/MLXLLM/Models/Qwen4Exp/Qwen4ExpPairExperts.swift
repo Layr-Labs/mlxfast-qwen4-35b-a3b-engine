@@ -1484,6 +1484,34 @@ extension Qwen4ExpPairExperts {
 			}
 			report.append("\(rows) \(ok ? "bit-exact" : "off")")
 		}
+		// akki-rock05 (ecc4835f): behind both widths, whose replay fronts read one copy of the codes, the copy in the order of the
+		// matrix units, or as it is.
+		if Qwen4ExpReplayFront.widths.allSatisfy({ CBv2CopiedWide.widths.contains($0) }) {
+			let windows: [Int] = Qwen4ExpReplayFront.widths.map { $0 / 4 }
+			var touched = false
+			_ = Qwen4ExpWideGroupFront.serveUnitCodes(
+				experts,
+				reset: {
+					touched = true
+					for n in windows { for l in model.layers { l.wideExperts.reset(windows: n) } }
+				},
+				whole: { rows in
+					let same: Bool? = attempt { try wideMatches(layers, windows: rows / 4) ? true : nil }
+					return same == true
+				})
+			if touched { for n in windows { _ = attempt { try warmWideTraces(model.layers, windows: n) ? true : nil } } }
+		}
+		if Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_SHARED_SUMS") {
+			for rows in Qwen4ExpReplayFront.widths where CBv2CopiedWide.widths.contains(rows) {
+				let n: Int = rows / 4
+				Qwen4ExpWideGroupFront.shareReplaySums(experts, rows: rows) {
+					for layer in model.layers { layer.wideExperts.reset(windows: n) }
+					let same: Bool? = attempt { try wideMatches(layers, windows: n) }
+					let warmed: Bool? = attempt { try warmWideTraces(model.layers, windows: n) }
+					return same == true && warmed == true
+				}
+			}
+		}
 		// Every served width must still hold all its traces: one lost here is rebuilt in the first timed round.
 		let traced = CBv2CopiedWide.widths.sorted().map { rows in
 			"\(rows) \(model.layers.filter { $0.wideExperts.traced(windows: rows / 4) }.count)/\(model.layers.count)"

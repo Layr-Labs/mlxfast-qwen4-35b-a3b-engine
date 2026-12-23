@@ -178,7 +178,8 @@ enum Qwen4ExpAccelUp {
 		fileprivate let tables: Tables
 		/// A few threadgroups of one tile of `main`, which store nothing (`Qwen4ExpHCFront.Warm`).
 		fileprivate let brief: Launch?
-		fileprivate var near = false  // `shorter`
+		fileprivate var near: Bool = false  // `shorter`
+		fileprivate var twoOpen: Bool = false
 
 		/// `main`'s code brought in. `still`: rest, group sums, row factors, combined and normed streams, all constant; `bank`: the up projection's weight,
 		/// scales and biases.
@@ -198,7 +199,9 @@ enum Qwen4ExpAccelUp {
 			let widths = [104, 128]
 			guard widths.contains(width), single, tile.together > 1, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_OPEN2"),
 				let two = togetherTwoKernel else { return nil }
-			return makePlan(rows: width, tables: tables, single: true, tile: tile, together: two)
+			var plan: Plan? = makePlan(rows: width, tables: tables, single: true, tile: tile, together: two)
+			plan?.twoOpen = true
+			return plan
 		}
 
 		/// `openPairs` with other steps around the same ones. A turn's 64 columns went through one product whose own loop reads 32, waits and multiplies,
@@ -212,8 +215,32 @@ enum Qwen4ExpAccelUp {
 				say("W=\(width), short turns unavailable, incompatible fragment layout")
 				return nil
 			}
-			var plan = makePlan(rows: width, tables: tables, single: true, tile: tile, together: kernel)
+			var plan: Plan? = makePlan(rows: width, tables: tables, single: true, tile: tile, together: kernel)
+			plan?.twoOpen = true
 			plan?.near = true
+			return plan
+		}
+
+		/// Recover the exact selected loop (including the open batch and the two
+		/// half-products where enabled). Only the reads before its FMA change.
+		func sharingReads() -> Plan? {
+			// Only the warmed two-open fixed loop has a brief launch.
+			let warmed: Bool = brief != nil
+			let fixed: Bool = near || warmed
+			let edits: [(String, String)] = warmed ? shortEdits + warmEdits : shortEdits
+			guard single, tile.together > 1, tile.rows == 16, tile.columns == 32,
+				let original: String = twoOpen || fixed ? togetherTwoSource : togetherSource,
+				let text: String = fixed ? Qwen4ExpWideWindows.edited(original, edits) : original,
+				let body: String = sharedSource(text, near: fixed) else { return nil }
+			let name: String = warmed ? "_near_warm" : fixed ? "_near" : (twoOpen ? "_two" : "")
+			let header: String = "using namespace metal;\n" + Qwen4ExpLaneSums.header + own + Qwen4ExpSharedReads.header
+			let kernel: MLXFast.MLXFastKernel = MLXFast.metalKernel(
+				name: "qwen4_accel_up_together_shared" + name,
+				inputNames: ["rest", "grp", "lim", "codes", "pairs", "caps", "gate", "combined", "normed", "act"],
+				outputNames: ["mixed", "injection"], source: body, header: header, ensureRowContiguous: true)
+			var plan: Plan? = makePlan(rows: width, tables: tables, single: true, tile: tile, together: kernel, warm: warmed)
+			plan?.near = near
+			plan?.twoOpen = twoOpen
 			return plan
 		}
 
@@ -437,6 +464,33 @@ checked[lane] = marker[lane];
 			outputNames: ["mixed", "injection"], source: source,
 			header: "using namespace metal;\n" + Qwen4ExpLaneSums.header + own, ensureRowContiguous: true)
 	}
+	/// 16 rows of float2 sums and losses. Even lanes take sums, odd lanes
+	/// losses. Shuffle both raw words by row before doing any arithmetic.
+	private static func sharedSource(_ text: String, near: Bool) -> String? {
+		let old: String = near ? """
+      const device bfloat* k_ = kl + g * 64 + int(c >> 1) * 16;
+      const float4 sv = float4(*(const device bfloat4*)k_), bv = float4(*(const device bfloat4*)(k_ + 32));
+      const float2 gx = gl[g + int(c & 1) * 8 * (K / 64)];
+""" : """
+      const uint n = n0 + ni[c], at = ((n >> 5u) * uint(K / 64) + uint(g)) * 64u + (n & 31u);
+      const float4 sv = float4(*(const device bfloat4*)(pairs + at)), bv = float4(*(const device bfloat4*)(pairs + at + 32u));
+      const float2 gx = ((const device float2*)grp)[(m0 + mi[c]) * uint(K / 64) + uint(g)];
+"""
+		let start: String = "  for (int g = 0; g < K / 64; ++g) {"
+		let load: String = """
+    const uint word_ = ((const device uint*)pairs)[((n0 >> 5u) * uint(K / 64) + uint(g)) * 32u + lane];
+    const uint row_ = (m0 + (lane >> 1u)) * uint(K / 64) + uint(g);
+    const uint sum_ = ((const device uint*)grp)[2u * row_ + (lane & 1u)];
+"""
+		let use: String = """
+      const float4 sv = float4(as_type<bfloat4>(shared_four(word_, ni[c])));
+      const float4 bv = float4(as_type<bfloat4>(shared_four(word_, ushort(ni[c] + 32))));
+      const ushort src = ushort(2 * mi[c]);
+      const float2 gx = as_type<float2>(uint2(simd_shuffle(sum_, src), simd_shuffle(sum_, ushort(src + 1))));
+"""
+		return Qwen4ExpWideWindows.edited(text, [(start, start + "\n" + load), (old, use)])
+	}
+
 	private static let shortEdits: [(String, String)] = [
 		(#"""
 uint count = 0u; bool every = false;

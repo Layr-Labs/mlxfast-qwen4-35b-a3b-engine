@@ -227,7 +227,7 @@ enum Qwen4ExpHCFront {
 		static let groups = 20
 		fileprivate var product: Launch?
 		fileprivate var again: Launch?  // of `Plan.again`'s product
-		fileprivate let close: Qwen4ExpSpread.Twin
+		fileprivate var close: Qwen4ExpSpread.Twin
 		fileprivate let hyper: MLXArray  // the normed streams
 		fileprivate let made: [MLXArray]  // group sums and row factors
 		fileprivate let parts: [MLXArray]  // sums, sizes and bounds with two open outputs a row
@@ -256,6 +256,7 @@ enum Qwen4ExpHCFront {
 		/// Norm and product with their large outputs in arrays they are given (`Qwen4ExpRoundArrays`).
 		fileprivate var again: (norm: Launch, product: Launch)?
 		fileprivate var near = false  // `shortTurns`
+		fileprivate var tasksFirst: Bool = false
 		fileprivate var warm: Warm?  // `warmed`
 		fileprivate var wide: Bool { before != nil }
 
@@ -459,7 +460,10 @@ enum Qwen4ExpHCFront {
 	}
 
 	/// `group`: the tiles a threadgroup, of `candidateGroups` for form `pieces` and of `runsGroups` for form `runs`.
-	static func makePlan(rows w: Int, tables: Tables, group: TileGroup = TileGroup(tm: 1, tn: 1), pairedNorm: Bool = false, details: Set<Detail> = [], blind: Bool = false, joined: Bool = false, warm: Bool = false) -> Plan? {
+	static func makePlan(
+		rows w: Int, tables: Tables, group: TileGroup = TileGroup(tm: 1, tn: 1), pairedNorm: Bool = false,
+		details: Set<Detail> = [], blind: Bool = false, joined: Bool = false, warm: Bool = false, shareClose: Bool = false
+	) -> Plan? {
 		guard enabled, widths.contains(w), group.tm >= 1, group.tn >= 1, (n / tile.columns) % group.tn == 0,
 			let text = Qwen4ExpHCFused.frontNormSource else { return nil }
 		let split = tables.form == .pieces, blocks = (w + tile.rows - 1) / tile.rows, suffix = split ? "" : "_runs", sgs = group.sgs
@@ -486,7 +490,8 @@ enum Qwen4ExpHCFront {
 		let joinedText: String = joined ? (joinedSource ?? "") : ""
 		// `warm`: closings whose texts serve a launch of a few threadgroups too.
 		let sparse: String? = warm ? sparing(closeSource) : closeSource
-		guard !joined || (!split && !joinedText.isEmpty), !warm || (joined && wide && !blind), let closeText = sparse else { return nil }
+		guard !joined || (!split && !joinedText.isEmpty), !warm || (joined && wide && !blind),
+			let closeText: String = closingSource(sparse, sharing: shareClose) else { return nil }
 		let normKernel = MLXFast.metalKernel(
 			name: normName, inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv"],
 			outputNames: normOutputs, source: normSource, header: normHeader, ensureRowContiguous: true)
@@ -585,7 +590,7 @@ enum Qwen4ExpHCFront {
 			outputShapes: [[1, w, 260]], outputDTypes: [.bfloat16])
 		let closeHalves: String = halves ? "_halves" : ""
 		let closeBlind: String = blind ? "_blind" : ""
-		let warmName: String = warm ? "_warm" : ""
+		let warmName: String = (warm ? "_warm" : "") + (shareClose ? "_shared" : "")
 		let closeName: String = "qwen4_hc_front_close" + suffix + joinedName + closeHalves + wideName + closeBlind + warmName
 		let closeParts: [String] = split ? ["parts"] : ["sums", "sizes", "bounds"]
 		let closeInputs: [String] = ["x", "w", "sc", "bi"] + closeParts + octetNames
@@ -610,9 +615,10 @@ enum Qwen4ExpHCFront {
 		}
 		var closeFew: Qwen4ExpSpread.Twin? = warm ? Qwen4ExpSpread.Twin(few(closeKernel), closeInTwo, width: w, other: nil) : nil
 		// Eight SIMD groups for each half of the outputs.
-		var closeTwo = Qwen4ExpSpread.Twin(close, closeInTwo, width: w, other: split || !halves || blind || wide ? nil : closeTwoSource.map {
+		let two: String? = closingSource(closeTwoSource, sharing: shareClose)
+		var closeTwo = Qwen4ExpSpread.Twin(close, closeInTwo, width: w, other: split || !halves || blind || wide ? nil : two.map {
 			MLXFast.metalKernel(
-				name: "qwen4_hc_front_close_two" + joinedName, inputNames: closeInputs, outputNames: ["rest", "up_grp", "up_lim", "up_oct"], source: $0, header: closeHeader,
+				name: "qwen4_hc_front_close_two" + joinedName + warmName, inputNames: closeInputs, outputNames: ["rest", "up_grp", "up_lim", "up_oct"], source: $0, header: closeHeader,
 				ensureRowContiguous: true
 			).prepare(
 				template: [("K", k), ("N", n), ("W", w), ("STRIPS", 8)], grid: (32 * 8 * 2 * w, 1, 1), threadGroup: (32 * 8, 1, 1),
@@ -620,7 +626,9 @@ enum Qwen4ExpHCFront {
 		})
 		// The same closing, in two threadgroups a row where that is wanted, with fewer outputs formed again.
 		let inTwo: Bool = closeTwo.other != nil
-		if closeAlike.widths.contains(w), !split, halves, !blind, wide || w == 104, let text = inTwo ? closeTwoAlikeSource : (warm ? sparing(closeAlikeSource) : closeAlikeSource) {
+		let alike: String? = inTwo ? closeTwoAlikeSource : (warm ? sparing(closeAlikeSource) : closeAlikeSource)
+		if closeAlike.widths.contains(w), !split, halves, !blind, wide || w == 104,
+			let text: String = closingSource(alike, sharing: shareClose) {
 			let sgs: Int = inTwo ? 8 : strips, parts: Int = inTwo ? 2 : 1
 			let alikeName: String = "qwen4_hc_front_close" + (inTwo ? "_two" : "") + "_alike" + joinedName + wideName + warmName
 			let alikeHeader: String = closeHeader.replacingOccurrences(of: "\ninline T ", with: "\n[[clang::always_inline]] inline T ")
@@ -691,6 +699,7 @@ enum Qwen4ExpHCFront {
 		let w = base.width, blocks = (w + tile.rows - 1) / tile.rows, group = TileGroup(tm: 1, tn: 2), threads = 32 * group.sgs
 		var plan = base
 		plan.group = group
+		plan.tasksFirst = true
 		plan.product = MLXFast.metalKernel(
 			name: "qwen4_hc_front_product_runs_tasks_first", inputNames: ["x", "grp", "lim", "codes", "co", "cl"], outputNames: ["sums", "sizes", "bounds"],
 			source: source, header: matrixHeader, ensureRowContiguous: true
@@ -727,41 +736,87 @@ enum Qwen4ExpHCFront {
 	/// The product of `columnTiles` or `joinedRuns` with other steps around the same ones: codes decoded by hand, a turn's reads at fixed distances from
 	/// four addresses a lane works out once. Same products, sums and sizes. `DARKBLOOM_QWEN4_HC_FRONT_TEXT=0`: as before.
 	static func shortTurns(_ base: Plan) -> Plan? {
-		let w = base.width, blocks = (w + tile.rows - 1) / tile.rows
-		guard Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_TEXT"), base.form == .runs, base.joined ? (w == 128 && base.wide) : (w == 104 && !base.wide && base.group == TileGroup(tm: 1, tn: 2)),
-			let turns = (base.joined ? joinedSource : tasksFirstSource).flatMap({ Qwen4ExpWideWindows.edited($0, shortEdits) }),
-			let source = base.warm == nil ? turns : Qwen4ExpWideWindows.edited(turns, fewEdits)
+		let eligible: Bool = base.joined ? (base.width == 128 && base.wide)
+			: (base.width == 104 && !base.wide && base.group == TileGroup(tm: 1, tn: 2))
+		guard eligible, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_TEXT") else { return nil }
+		return turns(base, sharing: false)
+	}
+
+	/// Keep the selected grid and its round-array and warm launches. The near form
+	/// has already passed the independent cooperative tensor layout probe.
+	static func sharingDown(_ base: Plan) -> Plan? {
+		turns(base, sharing: true)
+	}
+
+	static func sharingClose(_ base: Plan) -> Plan? {
+		guard base.form == .runs, let built: Plan = makePlan(
+			rows: base.width, tables: base.tables, group: base.group, pairedNorm: base.pairedNorm,
+			details: base.details, joined: base.joined, warm: base.warm != nil, shareClose: true),
+			built.spread.count == base.spread.count else { return nil }
+		var plan: Plan = base
+		plan.close = built.close
+		if let warm: Warm = built.warm { plan.warm?.close = warm.close }
+		return plan
+	}
+
+	private static func turns(_ base: Plan, sharing: Bool) -> Plan? {
+		let w: Int = base.width
+		let blocks: Int = (w + tile.rows - 1) / tile.rows
+		let fixed: Bool = !sharing || base.near
+		let first: Bool = !base.joined && (fixed || base.tasksFirst)
+		let primary: String? = first ? tasksFirstSource : runsProductSource
+		guard base.form == .runs, let original: String = base.joined ? joinedSource : primary,
+			let loop: String = fixed ? Qwen4ExpWideWindows.edited(original, shortEdits) : original,
+			let text: String = sharing ? sharedDownText(loop, fixed: fixed) : loop,
+			let source: String = base.warm == nil ? text : Qwen4ExpWideWindows.edited(text, fewEdits)
 		else { return nil }
 		guard Qwen4ExpSettledQ8.nearLayout(3 * groups / 4) else {
 			say("W=\(w), short turns unavailable, incompatible fragment layout")
 			return nil
 		}
-		let kernel = MLXFast.metalKernel(
-			name: "qwen4_hc_front_product_runs" + (base.joined ? "_joined" : "_tasks_first") + (base.wide ? "_wide" : "") + "_near" + (base.warm == nil ? "" : "_warm"),
-			inputNames: ["x", "grp", "lim", "codes", "co", "cl"], outputNames: ["sums", "sizes", "bounds"],
-			source: source, header: matrixHeader + (base.wide ? "#define HC_WIDE_FACTORS 1\n" : ""), ensureRowContiguous: true)
+		let order: String = base.joined ? "_joined" : (first ? "_tasks_first" : "")
+		let shape: String = order + (base.wide ? "_wide" : "") + (fixed ? "_near" : "")
+		let suffix: String = (base.warm == nil ? "" : "_warm") + (sharing ? "_shared" : "")
+		let name: String = "qwen4_hc_front_product_runs" + shape + suffix
+		let extra: String = sharing ? Qwen4ExpSharedReads.header : ""
 		let left: Int = base.joined ? 1 : runs, columns: Int = n / tile.columns
+		let tm: Int = base.joined ? 2 : base.group.tm
+		let tn: Int = base.joined ? 1 : base.group.tn
+		let threads: Int = base.joined ? 64 * runs : 32 * tm * tn
+		let grid: (Int, Int, Int)
+		if base.joined {
+			grid = (threads * ((blocks + 1) / 2), columns, 5)
+		} else if first {
+			grid = (threads * (4 * runs + 1), columns / tn, blocks)
+		} else {
+			let rows: Int = tn == 1 ? 32 * blocks : threads * ((blocks + tm - 1) / tm)
+			grid = (rows, columns / tn, 4 * runs + 1)
+		}
+		let kernel: MLXFast.MLXFastKernel = MLXFast.metalKernel(
+			name: name,
+			inputNames: ["x", "grp", "lim", "codes", "co", "cl"], outputNames: ["sums", "sizes", "bounds"],
+			source: source, header: matrixHeader + extra + (base.wide ? "#define HC_WIDE_FACTORS 1\n" : ""), ensureRowContiguous: true)
 		let shapes: [[Int]] = [[w * 4 * left, n], [w * 4 * left, n / 4], [w, n]]
-		let grid: (Int, Int, Int) = base.joined ? (64 * runs * ((blocks + 1) / 2), columns, 5) : (64 * (4 * runs + 1), columns / 2, blocks)
 		var plan = base
 		let template: [(String, any KernelTemplateArg)] =
-			[("K", k), ("N", n), ("W", w), ("RUNS", runs), ("TOGETHER", base.joined ? 2 : 1), ("BESIDE", base.joined ? 1 : 2), ("BLOCKS", blocks)]
+			[("K", k), ("N", n), ("W", w), ("RUNS", runs), ("TOGETHER", tm), ("BESIDE", tn), ("BLOCKS", blocks)]
 		plan.product = kernel.prepare(
-			template: template, grid: grid, threadGroup: (base.joined ? 64 * runs : 64, 1, 1), outputShapes: shapes, outputDTypes: [.float32, .float32, .float32])
+			template: template, grid: grid, threadGroup: (threads, 1, 1), outputShapes: shapes, outputDTypes: [.float32, .float32, .float32])
 		plan.warm?.product = kernel.prepare(
 			template: template, grid: (32, 1, Warm.groups), threadGroup: (32, 1, 1), outputShapes: [[0], [0], [0]], outputDTypes: [.float32, .float32, .float32])
 		// The same behind the first mixer of a round, whose sums go to an array it is given (`Qwen4ExpRoundArrays`).
-		let own = MLXFast.metalKernel(
-			name: "qwen4_hc_front_product_runs" + (base.joined ? "_joined" : "_tasks_first") + (base.wide ? "_wide" : "") + "_near" + (base.warm == nil ? "" : "_warm") + "_again",
+		let own: MLXFast.MLXFastKernel = MLXFast.metalKernel(
+			name: name + "_again",
 			inputNames: ["x", "grp", "lim", "codes", "co", "cl", "sums"], outputNames: ["sizes", "bounds"],
-			source: source, header: matrixHeader + (base.wide ? "#define HC_WIDE_FACTORS 1\n" : ""), ensureRowContiguous: true, mutableInputs: ["sums"])
+			source: source, header: matrixHeader + extra + (base.wide ? "#define HC_WIDE_FACTORS 1\n" : ""), ensureRowContiguous: true, mutableInputs: ["sums"])
 		plan.again?.product = own.prepare(
-			template: template, grid: grid, threadGroup: (base.joined ? 64 * runs : 64, 1, 1), outputShapes: Array(shapes.dropFirst()), outputDTypes: [.float32, .float32])
+			template: template, grid: grid, threadGroup: (threads, 1, 1), outputShapes: Array(shapes.dropFirst()), outputDTypes: [.float32, .float32])
 		if plan.again != nil {
 			plan.warm?.again = own.prepare(
 				template: template, grid: (32, 1, Warm.groups), threadGroup: (32, 1, 1), outputShapes: [[0], [0]], outputDTypes: [.float32, .float32])
 		}
-		plan.near = true
+		plan.near = fixed
+		plan.tasksFirst = first
 		return plan
 	}
 	/// A product's text that serves `Warm.product` too, whose threadgroups are one SIMD group: one step of the first run or the bounds, nothing stored.
@@ -785,6 +840,39 @@ enum Qwen4ExpHCFront {
 			])
 		}
 	}
+	/// Use the same column and row owners for the fixed and tensor reads.
+	private static func sharedDownText(_ loop: String, fixed: Bool) -> String? {
+		let old: String = fixed ? """
+  float4 s[2], bp[2]; float gx[2];
+  _Pragma("clang loop unroll(full)")
+  for (int h = 0; h < 2; ++h) { s[h] = float4(*(const device bfloat4*)(k_ + 16 * h)); bp[h] = fma(s[h], 128.0f, float4(*(const device bfloat4*)(k_ + 32 + 16 * h))); gx[h] = s_[8 * h]; }
+""" : """
+  float4 s[2], bp[2]; float gx[2];
+  _Pragma("clang loop unroll(full)")
+  for (uint h = 0; h < 2u; ++h) {
+    const device bfloat* pair = co + block * 64u + ni[2u * h];
+    s[h] = float4(*(const device bfloat4*)pair); bp[h] = fma(s[h], 128.0f, float4(*(const device bfloat4*)(pair + 32)));
+    gx[h] = grp[(tile * G + g) * 16u + mi[h]];
+  }
+"""
+		let panel: String = fixed ? "(k_ - ni[0])" : "(co + block * 64u)"
+		let sums: String = fixed ? "s_ - mi[0]" : "grp + (tile * G + g) * 16u"
+		let shared: String = """
+  const uint id_ = thread_index_in_simdgroup;
+  const uint word_ = ((const device uint*)\(panel))[id_];
+  const uint sum_ = shared_sum(\(sums), id_);
+  float4 s[2], bp[2]; float gx[2];
+  _Pragma("clang loop unroll(full)")
+  for (int h = 0; h < 2; ++h) {
+    const ushort col = ni[2 * h];
+    s[h] = float4(as_type<bfloat4>(shared_four(word_, col)));
+    bp[h] = fma(s[h], 128.0f, float4(as_type<bfloat4>(shared_four(word_, ushort(col + 32)))));
+    gx[h] = as_type<float>(simd_shuffle(sum_, mi[h]));
+  }
+"""
+		return Qwen4ExpWideWindows.edited(loop, [(old, shared)])
+	}
+
 	private static let shortEdits: [(String, String)] = [
 		(#"""
 using AT = tensor<device bfloat, extents<int32_t, 32, 16>, tensor_inline>; using YT = tensor<device int8_t, extents<int32_t, 32, 32>, tensor_inline>;
@@ -1374,6 +1462,45 @@ EACH {
   const uint m = m0 + mi[c], o = nt * 32u + ni[c], at = m * TASKS + task;
 """),
 	])
+
+	/// Apply after any changes for half rows, activation ties or a warm launch.
+	/// A missing pattern leaves the original plan intact.
+	private static func closingSource(_ text: String?, sharing: Bool) -> String? {
+		guard sharing, let base: String = text else { return text }
+		return Qwen4ExpWideWindows.edited(base, [
+			("""
+      _Pragma("clang loop unroll_count(4)")
+      for (uint i = 0; i < P; ++i) {
+""", """
+      // The four nodes of eight successive steps are contiguous. Each lane
+      // provides one (scale,bias) word to the eight octets that use it.
+      static_assert(P % 8u == 0u, "complete strips");
+      for (uint start = 0; start < P; start += 8u) {
+        uint coeff[TAKE];
+        _Pragma("clang loop unroll(full)")
+        for (uint r = 0; r < TAKE; ++r) {
+          const uint at = to[r] * G + 4u * start + lane;
+          coeff[r] = as_type<uint>(bfloat2(sc[at], bi[at]));
+        }
+      _Pragma("clang loop unroll_count(4)")
+      for (uint step = 0; step < 8u; ++step) {
+        const uint i = start + step;
+"""),
+			("""
+          const uint c = to[r] * G + i * 4u + (lane >> 3u);
+          sum[r] += fma(float(sc[c]) * back, q, sm * float(bi[c]));
+        }
+      }
+""", """
+          const ushort src = ushort(4u * step + (lane >> 3u));
+          const bfloat2 sb = as_type<bfloat2>(simd_shuffle(coeff[r], src));
+          sum[r] += fma(float(sb.x) * back, q, sm * float(sb.y));
+        }
+      }
+      }
+"""),
+		])
+	}
 
 	/// `closeSource` for half a row: outputs 128 part ... 128 part + 127, whose activations one SIMD group makes.
 	private static let closeTwoSource: String? = Qwen4ExpWideWindows.edited(closeSource, [

@@ -232,6 +232,7 @@ enum Qwen4ExpSettledQ8 {
 	/// Rows, product with its bound, open outputs again. `again` empty: the product's launch does that too.
 	struct Plan {
 		let shape: Shape, w: Int
+		fileprivate let form: Form
 		/// For a `Sink` alone: the residual is exact, the branch is not.
 		let absorbing: Bool
 		/// For a caller under `gateOnly` alone: the query and the gate's sigmoid are exact, the gate is not.
@@ -504,8 +505,8 @@ if (helps || own >= here) return;
 	/// more here, so its size counts twice: for the engine's and for that one. Finished nodes wait in registers. Eight neighbouring threadgroups at a time go to
 	/// one of four clusters, whose cores have room for two each: 16 a cluster, then the rest in turn, with empty ones between them. This comes from
 	/// `b2c625f2-7236-4dca-9838-f3dd74cd4098` (Meganpark980320) too.
-	private static func helpedHalf() -> String? {
-		helpedProduct().flatMap { Qwen4ExpWideWindows.edited($0, [
+	private static func helpedHalf(_ served: String? = nearProduct()) -> String? {
+		helpedProduct(served).flatMap { Qwen4ExpWideWindows.edited($0, [
 			("// Tiles counted down the rows, then along the outputs: the first ones of a threadgroup read the same codes.", "// Tiles counted along the outputs, then down the rows."),
 			("const uint start = threadgroup_position_in_grid.x * uint(TILES)", #"""
 const uint group = threadgroup_position_in_grid.x;
@@ -582,13 +583,24 @@ threadgroup_barrier(
 		var near = false, nearLater = false
 		/// Another text of the one launch at 24 rows with the same bits, by its name in `smallTexts`.
 		var small: String?
+		var shareProduct: Bool = false
+		var shareList: Bool = false
 	}
 
 	/// Edits of `productSource`. A turn of 64 columns has eight 16 x 16 x 16 products and 355 other instructions: 64 integer conversions, some 60 steps to
 	/// work out addresses and decode. These texts read a turn's rows, codes, scales and sums at fixed distances from four addresses that a lane works out
 	/// once, and make a code of its bits as an FP16 number. The products, their order, every sum and the bound are as they were.
-	private static func nearProduct(_ local: Bool = false, short: Bool = false) -> String? {
-		let limit = short ? "(few ? 1u : G / 4u)" : "G / 4u"
+	private static func nearProduct(_ local: Bool = false, short: Bool = false, sharing: Bool = false) -> String? {
+		let coefficients: String = sharing ? #"""
+  const uint word_ = ((const device uint*)(k_ - ni[0]))[lane]; \
+  const uint sum_ = shared_sum(s_ - mi[0], lane); \
+  _Pragma("clang loop unroll(full)") for (int h = 0; h < 2; ++h) { \
+    to.k.s[h] = shared_four(word_, ni[2 * h]); to.k.b[h] = shared_four(word_, ushort(32 + ni[2 * h])); \
+    to.k.gm[h] = as_type<float>(simd_shuffle(sum_, mi[h])); } }
+"""# : #"""
+  _Pragma("clang loop unroll(full)") for (int h = 0; h < 2; ++h) { to.k.s[h] = *(const device ushort4*)(k_ + 16 * h); to.k.b[h] = *(const device ushort4*)(k_ + 32 + 16 * h); to.k.gm[h] = s_[8 * h]; } }
+"""#
+		let limit: String = short ? "(few ? 1u : G / 4u)" : "G / 4u"
 		return Qwen4ExpWideWindows.edited(productSource(local, short: short), [
 			(#"""
 using AT = tensor<device bfloat, extents<int32_t, 32, 16>, tensor_inline>;
@@ -623,7 +635,7 @@ const device float* gl = gx + mt * G * 16u + mi[0];
 #define TAKE(to, g_) { const device bfloat* x_ = xl + int(g_) * 1024; const device int8_t* c_ = cl + int(g_) * 2048; const device bfloat* k_ = kl + int(g_) * 64; const device float* s_ = gl + int(g_) * 16; \
   _Pragma("clang loop unroll(full)") for (int c = 0; c < 4; ++c) { const int at_ = (c & 1) * 256 + (c >> 1) * 16; to.h0.a[c] = *(const device ushort4*)(x_ + at_); to.h1.a[c] = *(const device ushort4*)(x_ + 512 + at_); } \
   _Pragma("clang loop unroll(full)") for (int c = 0; c < 8; ++c) { const int at_ = (c & 1) * 256 + (c >> 2) * 16 + ((c >> 1) & 1) * 512; to.h0.b[c] = *(const device uint*)(c_ + at_); to.h1.b[c] = *(const device uint*)(c_ + 1024 + at_); } \
-  _Pragma("clang loop unroll(full)") for (int h = 0; h < 2; ++h) { to.k.s[h] = *(const device ushort4*)(k_ + 16 * h); to.k.b[h] = *(const device ushort4*)(k_ + 32 + 16 * h); to.k.gm[h] = s_[8 * h]; } }
+\#(coefficients)
 _Pragma("clang loop unroll(disable)")
 """#),
 			(#"""
@@ -1112,33 +1124,44 @@ for (uint turn = p; turn < total; turn += 4u) {
 		let tests = "#define ABSORB \(absorb == nil ? 0 : 1)\n#define GATES \(absorb == nil && gates ? 1 : 0)\n#define ENDS \(ends ? 1 : 0)\n"
 		// The words of 32 outputs that a product makes: all of them, or those of a pass.
 		let split = made.split && !one && shape.passes.count == 2, words = split ? shape.passes : [0 ..< n / 32]
+		let extra: String = made.shareProduct ? Qwen4ExpSharedReads.header : ""
+		let sharedName: String = made.shareProduct ? "_shared" : ""
 		func product(_ part: Range<Int>, after: Bool = false, few: Bool = false) -> Launch {
 			let light = split ? (after ? made.later : made.light) : nil, across = local == nil && light == nil ? made.across : nil
 			let plain = after ? made.laterTiles ?? tiles : tiles, size = across ?? (light == nil ? plain : 4), rows = 32 * blocks, columns = 32 * part.count
 			let layout = across != nil ? "#define ACROSS 1\n" : (light == nil ? "" : "#define LIGHT 1\n")
 			let short = split && made.warm && size > 1 && across == nil
 			let grid = light.map { (32 * size * $0.count(blocks * part.count), 1, 1) } ?? (across == nil ? (rows, part.count, 1) : (columns, blocks, 1)), wide = grid.0 / (32 * size)
-			let replacement = (after ? made.nearLater : made.near) ? nearProduct(local != nil, short: short) : nil
+			let fixed: Bool = after ? made.nearLater : made.near
+			let replacement: String? = fixed ? nearProduct(local != nil, short: short, sharing: made.shareProduct) : nil
+			let body: String = replacement ?? productSource(local != nil, short: short, sharing: made.shareProduct)
 			let suffix = (short ? "_short" : "") + (replacement == nil ? "" : "_near")
 			let inlined = "[[clang::always_inline]] inline "
 			let absorbed = across != nil ? test.replacingOccurrences(of: "inline bool4", with: inlined + "bool4")
 				: split && gates ? test.replacingOccurrences(of: "\ninline ", with: "\n" + inlined) : test
+			let grouping: String = across == nil ? "" : "_across"
+			let parts: String = (split && gates ? "_half" : "") + (local == nil ? "" : "_registers")
+			let last: String = (after ? "_after" : "") + (light == nil ? "" : "_light")
+			let name: String = "qwen4_settled_product" + grouping + form + parts + last + suffix
 			return MLXFast.metalKernel(
-				name: "qwen4_settled_product\(across == nil ? "" : "_across")" + form + (split && gates ? "_half" : "") + (local == nil ? "" : "_registers") + (after ? "_after" : "") + (light == nil ? "" : "_light") + suffix,
+				name: name + sharedName,
 				inputNames: ["xp", "gx", "lim", "cs", "co", "caps"] + (after ? ["after"] : []) + (absorb == nil ? [] : ["hyper", "inject"]),
 				outputNames: ["y", "opened"] + (ends ? ["high"] : []),
-				source: replacement ?? productSource(local != nil, short: short), header: matrixHeader + absorbed + tests + layout, ensureRowContiguous: true
+				source: body, header: matrixHeader + extra + absorbed + tests + layout, ensureRowContiguous: true
 			).prepare(
 				template: template + bound + [("TILES", size), ("NT0", part.lowerBound), ("NY", 32 * part.count)] + (light.map { [("FROM", $0.from), ("LAST", $0.tiles)] } ?? []),
 				grid: few ? (32 * min(wide, Warm.groups), max(1, Warm.groups / wide), 1) : grid, threadGroup: (few ? 32 : 32 * size, 1, 1),
 				outputShapes: [[1, w, 32 * part.count], [w, part.count]] + (ends ? [[w, n]] : []), outputDTypes: [.bfloat16, .uint32] + (ends ? [.bfloat16] : []))
 		}
 		func helped(_ tiles: Int) -> Launch? {
-			guard absorb != nil, let source = w == 128 ? helpedHalf() : helpedProduct() else { return nil }
+			let fixed: String? = nearProduct(sharing: made.shareProduct)
+			guard absorb != nil, let source: String = w == 128 ? helpedHalf(fixed) : helpedProduct(fixed) else { return nil }
 			let threads = 32 * (tiles + 1), need = (blocks * (n / 32) + tiles - 1) / tiles, count = w == 128 && need > 64 ? 64 + 32 : need
+			let inlined: String = test.replacingOccurrences(of: "inline bool4", with: "[[clang::always_inline]] inline bool4")
+			let header: String = matrixHeader + extra + inlined + tests + "#define HELPED 1\n"
 			return MLXFast.metalKernel(
-				name: "qwen4_settled_product_helped\(tiles)" + form, inputNames: ["xp", "gx", "lim", "cs", "co", "caps", "hyper", "inject"], outputNames: ["y", "opened"],
-				source: source, header: matrixHeader + test.replacingOccurrences(of: "inline bool4", with: "[[clang::always_inline]] inline bool4") + tests + "#define HELPED 1\n",
+				name: "qwen4_settled_product_helped\(tiles)" + form + sharedName, inputNames: ["xp", "gx", "lim", "cs", "co", "caps", "hyper", "inject"], outputNames: ["y", "opened"],
+				source: source, header: header,
 				ensureRowContiguous: true
 			).prepare(
 				template: template + bound + [("TILES", tiles), ("NT0", 0), ("NY", n)], grid: (threads * count, 1, 1), threadGroup: (threads, 1, 1),
@@ -1158,14 +1181,22 @@ for (uint turn = p; turn < total; turn += 4u) {
 		func list(_ words: Range<Int>, _ span: Int, place: Bool = false) -> Launch {
 			let all = split ? words : 0 ..< n / 32      // what its product makes
 			let part = template + [("FIRST", words.lowerBound), ("WORDS", words.count), ("NT0", all.lowerBound), ("NY", 32 * all.count)], listed = span > 0, paired = listed && shape.paired
-			let whole: String? = listed && made.wholeLater && words.lowerBound > 0 ? wholeListSource : nil
+			let sharing: Bool = paired && made.shareList
+			let later: Bool = listed && made.wholeLater && words.lowerBound > 0
+			let whole: String? = later ? (sharing ? sharedWholeListSource : wholeListSource) : nil
+			let regular: String = sharing ? sharedListSource : againListSource
 			let two = shape.name == embedding.name, sizes = two ? [embeddingKeys, n - embeddingKeys] : [words.count * 32]
 			let arrays = two ? "#define KEYS \(embeddingKeys)\n" : ""
 			let lines = plain + columns + "#define TURNS \(turns ? 1 : 0)\n#define BATCH \(made.batch)\n" + (listed && counts ? "#define LISTS \(how)\n" : "") + (paired ? "#define PAIRS 1\n" : "") + (listed && made.direct ? "#define DIRECT 1\n" : "") + (place ? "#define PLACE 1\n" : "")
+			let batch: String = made.batch == 4 ? "" : "_by\(made.batch)"
+			let layout: String = (listed ? "_list" : "") + shape.label + (listed && counts ? "_counts\(how)" : "")
+			let fetch: String = (paired ? "_pairs" : "") + (listed && made.direct ? "_direct" : "")
+			let storage: String = (whole == nil ? "" : "_whole") + (place ? "_place" : "")
+			let oldName: String = "qwen4_settled_again" + batch + layout + fetch + storage
 			return MLXFast.metalKernel(
-				name: "qwen4_settled_again\(made.batch == 4 ? "" : "_by\(made.batch)")" + (listed ? "_list" : "") + shape.label + (listed && counts ? "_counts\(how)" : "") + (paired ? "_pairs" : "") + (listed && made.direct ? "_direct" : "") + (whole == nil ? "" : "_whole") + (place ? "_place" : ""),
+				name: oldName + (sharing ? "_shared" : ""),
 				inputNames: ["y1", "open", "wild", "sp", "x"] + (paired ? ["co"] : ["sc", "bi"]) + ["codes"], outputNames: place ? ["made"] : (two ? ["keys", "values"] : ["y"]),
-				source: whole ?? (listed ? againListSource : againSource), header: arrays + lines, ensureRowContiguous: true, mutableInputs: place ? ["y1"] : []
+				source: whole ?? (listed ? regular : againSource), header: arrays + lines, ensureRowContiguous: true, mutableInputs: place ? ["y1"] : []
 			).prepare(
 				template: listed ? part + [("SPAN", span)] : part,
 				grid: listed ? (128 * w * ((words.count * 32 + span - 1) / span), 1, 1) : (16 * words.count, w, 1),
@@ -1189,7 +1220,7 @@ for (uint turn = p; turn < total; turn += 4u) {
 			warm = Warm(rows: rowsPass(Warm.groups), first: product(words[0], few: true), later: product(words[1], after: true, few: true), x: x, made: read, opened: opened)
 		}
 		return Plan(
-			shape: shape, w: w, absorbing: absorb != nil, gates: gates,
+			shape: shape, w: w, form: made, absorbing: absorb != nil, gates: gates,
 			rows: rowsPass(rows),
 			product: one ? whole(0 ..< n / 32) : made.helped.flatMap { helped($0) } ?? product(words[0]),
 			lists: lists,
@@ -1732,6 +1763,12 @@ for (uint turn = p; turn < total; turn += 4u) {
 				}
 			}
 		}
+		// Compare only after the incumbent's layout, lists and absorption have been chosen.
+		for w in widths where Self.widths.contains(w) {
+			if let base: Plan = plans[w] { plans[w] = sharingReads(base, layers, say) }
+			if let base: Plan = gates[w] { gates[w] = sharingReads(base, layers, say) }
+			if let base: Plan = absorbing[w] { absorbing[w] = sharingReads(base, layers, say) }
+		}
 		if shape.name == output.name, absorbEnabled, smallAbsorbEnabled, CBv2CopiedWide.widths.contains(small) {
 			// Here the present kernel is the exact one.
 			let next = makePlan(shape, w: small, form: Form(steps: roundingSteps()), absorb: shape.n), wrong = attempt { try residualDiffers(next, nil, layers) ?? "" }
@@ -1752,6 +1789,87 @@ for (uint turn = p; turn < total; turn += 4u) {
 				gates: gates, stream: .default)
 		}
 		say("tables \((layers.count * shape.tableBytes) >> 20) MiB")
+	}
+
+	/// Try each change independently on the selected launches, including their warm and
+	/// in-place versions. Keep the prior plan until both the raw bits and the race pass.
+	private static func sharingReads(_ base: Plan, _ layers: [Layer], _ say: (String) -> Void) -> Plan {
+		let product: Bool, list: Bool
+		switch base.shape.name {
+		case input.name:
+			product = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_IN_SHARED_READS")
+			list = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_IN_LIST_SHARED_READS")
+		case output.name:
+			product = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_OUT_SHARED_READS")
+			list = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_OUT_LIST_SHARED_READS")
+		case query.name:
+			product = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_QUERY_SHARED_READS")
+			list = false
+		default: return base
+		}
+		let w: Int = base.w
+		let kind: String = base.absorbing ? "absorbing" : (base.gates ? "gates" : "plain")
+		var current: Plan = base
+		for retry in [false, true] where retry ? list : product {
+			if !retry && !nearLayout(base.shape.factors) { continue }
+			if retry && (!base.shape.paired || !base.lists.contains(where: { $0 > 0 })) { continue }
+			// A failed source edit must never turn a helper or an unrolled list
+			// into a race against a different implementation.
+			if retry && current.form.wholeLater && sharedWholeListSource == nil { continue }
+			if !retry && current.form.helped != nil {
+				let fixed: String? = nearProduct(sharing: true)
+				guard (w == 128 ? helpedHalf(fixed) : helpedProduct(fixed)) != nil else { continue }
+			}
+			var form: Form = current.form
+			if retry { form.shareList = true } else { form.shareProduct = true }
+			let site: String = retry ? "list" : "product"
+			let label: String = "W=\(w) \(base.shape.name) \(kind) \(site) shared reads"
+			var note: String = "launch failed"
+			let winner: Plan? = try? withError { fault -> Plan? in
+				let span: Int? = base.absorbing ? base.lists.first : nil
+				let next: Plan = makePlan(base.shape, w: w, form: form, absorb: span, gates: base.gates)
+				let probes: [MLXArray] = Self.probes(w: w, base.shape).map(\.x)
+				let sink: Sink? = base.absorbing ? Self.sink(for: probes[0], size: MLXArray(Float(1)), one: true, w) : nil
+				try checkedEval(probes + (sink.map { [$0.hyper, $0.injection] } ?? []))
+				func run(_ plan: Plan, _ x: MLXArray, _ layer: Layer) -> [MLXArray] {
+					if let sink: Sink = sink { return plan(x, layer.bank, layer.tables, sink).map { [$0] } ?? [] }
+					return outputs(plan, x, layer)
+				}
+				for (i, layer) in layers.enumerated() {
+					// Dense values and a rotating stress case, including cancellation and nonfinite inputs.
+					for x in [probes[0], probes[1 + i % (probes.count - 1)]] {
+						let want: [MLXArray] = run(current, x, layer)
+						let got: [MLXArray] = run(next, x, layer)
+						guard try Qwen4ExpWideWindows.bitEqual(want, got) else {
+							note = "layer \(i) failed or differed"
+							return nil
+						}
+						try fault.check()
+					}
+				}
+				note = "bit-exact on \(layers.count) layers"
+				let zero: MLXArray = MLXArray(Float(0)).asType(.bfloat16)
+				let faster: Bool = try Qwen4ExpSharedReads.wins(label) { use, t in
+					var keep: [MLXArray] = []
+					var prior: MLXArray?
+					for j in 0 ..< 4 {
+						let layer: Layer = layers[(4 * t + j) % layers.count]
+						let x: MLXArray = prior.map { probes[0] + $0 * zero } ?? probes[0]
+						let y: [MLXArray] = run(use ? next : current, x, layer)
+						guard let first: MLXArray = y.first else { return nil }
+						let end: MLXArray = y.count == 1 ? first : depends(input: first, dependencies: Array(y.dropFirst()))
+						prior = end[0, 0, 0]
+						keep += y
+					}
+					return keep
+				}
+				try fault.check()
+				return faster ? next : nil
+			}
+			if let winner: Plan = winner { current = winner }
+			say(label + ": " + note + (winner == nil ? ", kept original" : ", serves"))
+		}
+		return current
 	}
 
 	/// What serves now, in the arrays of `outputs`. `sums`: the octet sums, for the layers whose caller has them.
@@ -2166,7 +2284,27 @@ using namespace mpp::tensor_ops;
 	/// units' dots of 32 columns. The sum is measured after the first step and twice after the last: the second one's result is that less the
 	/// third's term, which the row factors have.
 	/// The last factor of D covers the FP32 roundings of the bound itself and the terms of second order, together below 2^-15 of it.
-	private static func productSource(_ local: Bool, short: Bool = false) -> String { """
+	private static func productSource(_ local: Bool, short: Bool = false, sharing: Bool = false) -> String {
+		let coefficients: String = sharing ? """
+    const uint word = ((const device uint*)co)[wb * 32u + lane];
+    const uint sm = shared_sum(gx + xb * 16u, lane);
+    _Pragma("clang loop unroll(full)")
+    for (uint h = 0; h < 2u; ++h) {
+      const ushort col = ni[2u * h];
+      s[h] = float4(as_type<bfloat4>(shared_four(word, col)));
+      bp[h] = fma(s[h], 128.0f, float4(as_type<bfloat4>(shared_four(word, ushort(col + 32)))));
+      gm[h] = as_type<float>(simd_shuffle(sm, mi[h]));
+    }
+""" : """
+    _Pragma("clang loop unroll(full)")
+    for (uint h = 0; h < 2u; ++h) {
+      const device bfloat* cf = co + wb * 64u + ni[2u * h];
+      s[h] = float4(*(const device bfloat4*)cf);
+      bp[h] = fma(s[h], 128.0f, float4(*(const device bfloat4*)(cf + 32)));
+      gm[h] = gx[xb * 16u + mi[h]];
+    }
+"""
+		return """
 const uint lane = thread_index_in_simdgroup, own = simdgroup_index_in_threadgroup;\(short ? "\n" + Warm.few : "")
 #ifdef LIGHT
 // Tiles counted down the rows, then along the outputs: TILES a threadgroup, from group FROM on LAST. A SIMD group without one is done.
@@ -2215,13 +2353,7 @@ for (uint p = 0; p < 4u; ++p) {
     // Vector c of a lane: outputs c / 2, row c % 2 (checked below).
     float4 s[2], bp[2];
     float gm[2];
-    _Pragma("clang loop unroll(full)")
-    for (uint h = 0; h < 2u; ++h) {
-      const device bfloat* cf = co + wb * 64u + ni[2u * h];
-      s[h] = float4(*(const device bfloat4*)cf);
-      bp[h] = fma(s[h], 128.0f, float4(*(const device bfloat4*)(cf + 32)));
-      gm[h] = gx[xb * 16u + mi[h]];
-    }
+\(coefficients)
     EACH {
       tot[c] = fma(FOUR(d), s[c >> 1u], tot[c]);
       size[c] += LARGEST(tot[c]);
@@ -2590,24 +2722,38 @@ while (true) {
 	/// `againListSource` for z: every place a constant from a pointer or one signed step, the first sums over the lanes and the loop over the columns
 	/// written out. The same operations on the same values in the same order. `DARKBLOOM_QWEN4_SETTLED_LIST_Z_WHOLE=0`: as before.
 	private static let listZWhole = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_LIST_Z_WHOLE")
-	private static let wholeListSource: String? = Qwen4ExpWideWindows.edited(againListSource, [
-		("// BATCH outputs: 32 lanes, K / 256 fused octets each.", #"""
+	private static let wholeListSource: String? = wholeList(false)
+	private static let sharedWholeListSource: String? = wholeList(true)
+
+	private static func wholeList(_ sharing: Bool) -> String? {
+		let source: String = sharing ? sharedListSource : againListSource
+		let pairBase: String = sharing
+			? "const device uint* const pair0 = (const device uint*)co + uint(N) * uint(K / 64) + (lane & 15u);"
+			: "const device uint4* const pair0 = (const device uint4*)co + uint(N) * uint(K / 256) + (lane >> 3u);"
+		let read: (String, String) = sharing
+			? ("sb[j] = ((const device uint*)co)[(uint(N) + from[slot]) * uint(K / 64) + 4u * i0 + (lane & 15u)];",
+				"sb[j] = pairs[slot][4 * i0];")
+			: ("sb[b] = ((const device uint4*)co)[(uint(N) + from[b]) * uint(K / 256) + i0 + (lane >> 3u)];", "sb[b] = pairs[b][i0];")
+		let word: String = sharing ? "uint" : "uint4"
+		let stride: Int = sharing ? 64 : 256
+		return Qwen4ExpWideWindows.edited(source, [
+			("// BATCH outputs: 32 lanes, K / 256 fused octets each.", #"""
 // Places from here on are signed or pointers: a sum of 32-bit indices can wrap, so the compiler would have to form each one again.
 const device uint2* const code0 = (const device uint2*)codes + lane;
 const auto x0 = xt + lane;
 const auto t0 = st + lane;
 #if PAIRS
-const device uint4* const pair0 = (const device uint4*)co + uint(N) * uint(K / 256) + (lane >> 3u);
+\#(pairBase)
 #endif
 // BATCH outputs: 32 lanes, K / 256 fused octets each.
 """#),
-		("sb[b] = ((const device uint4*)co)[(uint(N) + from[b]) * uint(K / 256) + i0 + (lane >> 3u)];", "sb[b] = pairs[b][i0];"),
-		(#"""
+			read,
+			(#"""
   for (uint i0 = 0; i0 < P; i0 += 4u) { \
 """#, #"""
   for (int i0 = 0, at0 = 0; i0 < int(P); i0 += 4, at0 += 128) { \
 """#),
-		(#"""
+			(#"""
     ALL for (uint i = 0; i < 4u; ++i) { \
       xw[i] = xt[(i0 + i) * 32u + lane]; \
       sm[i] = st[(i0 + i) * 32u + lane]; \
@@ -2616,39 +2762,39 @@ const device uint4* const pair0 = (const device uint4*)co + uint(N) * uint(K / 2
       xw[i] = x0[at0 + i * 32]; \
       sm[i] = t0[at0 + i * 32]; \
 """#),
-		(#"""
+			(#"""
         ww[b][i] = *(const device uint2*)((const device uchar*)codes + from[b] * uint(K) + (i0 + i) * 256u + 8u * lane); \
 """#, #"""
         ww[b][i] = code[b][at0 + i * 32]; \
 """#),
-		(#"""
+			(#"""
   const uint at = from[b] * uint(K / 64) + 4u * (i0 + i) + (lane >> 3u); \
 """#, #"""
   const uint at = from[b] * uint(K / 64) + 4u * uint(i0 + i) + (lane >> 3u); \
 """#),
-		(#"""
+			(#"""
   float four[BATCH];
 
 """#, #"""
   float four[BATCH];
   const device uint2* code[BATCH];
 #if PAIRS
-  const device uint4* pairs[BATCH];
+  const device \#(word)* pairs[BATCH];
 #endif
 
 """#),
-		(#"""
+			(#"""
     four[b] = 0.0f;
 
 """#, #"""
     four[b] = 0.0f;
     code[b] = code0 + int(from[b]) * int(K / 8);
 #if PAIRS
-    pairs[b] = pair0 + int(from[b]) * int(K / 256);
+    pairs[b] = pair0 + int(from[b]) * int(K / \#(stride));
 #endif
 
 """#),
-		(#"""
+			(#"""
   ALL for (uint b = 1; b < uint(BATCH); b *= 2u) {
     ALL for (uint r = 0; r < uint(BATCH / 2) / b; ++r) {
       const bool high = (lane & b) != 0u;
@@ -2668,15 +2814,47 @@ const device uint4* const pair0 = (const device uint4*)co + uint(N) * uint(K / 2
   FOLD(1, 0) FOLD(1, 1) FOLD(2, 0)
 
 """#),
-		(#"""
+			(#"""
 #define FORM(STEP) \
   _Pragma("clang loop unroll(disable)") \
 """#, #"""
 #define FORM(STEP) \
   _Pragma("clang loop unroll(full)") \
 """#),
-	])
-	private static let againListSource = """
+		])
+	}
+
+	private static let againListSource: String = listSource(false)
+	private static let sharedListSource: String = listSource(true)
+
+	/// Each output has four uint4s per turn. Its sixteen lanes take one (scale,bias)
+	/// word each, ordered by node then step. All eight octets of a node use that word.
+	private static func listSource(_ sharing: Bool) -> String {
+		let fetch: String = sharing ? #"""
+#if PAIRS
+static_assert(BATCH == 2 || BATCH == 4, "two outputs per SIMD group load");
+#define FETCH \
+  uint sb[BATCH / 2]; \
+  ALL for (uint j = 0; j < uint(BATCH / 2); ++j) { \
+    const uint slot = 2u * j + (lane >> 4u); \
+    sb[j] = ((const device uint*)co)[(uint(N) + from[slot]) * uint(K / 64) + 4u * i0 + (lane & 15u)]; \
+  }
+#define READ
+#define USE \
+  const ushort src = ushort((b & 1u) * 16u + (lane >> 3u) * 4u + i); \
+  const bfloat2 both = as_type<bfloat2>(simd_shuffle(sb[b >> 1u], src)); \
+  const float4 s1 = float4(float(both.x)), b1 = float4(float(both.y));
+"""# : """
+#if PAIRS
+#define FETCH \\
+  uint4 sb[BATCH]; \\
+  ALL for (uint b = 0; b < uint(BATCH); ++b) sb[b] = ((const device uint4*)co)[(uint(N) + from[b]) * uint(K / 256) + i0 + (lane >> 3u)];
+#define READ
+#define USE \\
+  const bfloat2 both = as_type<bfloat2>(sb[b][i]); \\
+  const float4 s1 = float4(float(both.x)), b1 = float4(float(both.y));
+"""
+		return """
 #define ALL _Pragma("clang loop unroll(full)")
 const uint lane = thread_index_in_simdgroup, me = thread_position_in_threadgroup.x, sid = me >> 5u;
 const uint m = threadgroup_position_in_grid.x % uint(W), first = threadgroup_position_in_grid.x / uint(W) * uint(SPAN);
@@ -2781,14 +2959,7 @@ if (total == 0u) return;
 // a value outside 2^-93 ... 2^60: codes are then read as they are
 const bool odd = simd_any(lane < P && wild[m * P + (lane < P ? lane : 0u)] != 0);
 // BATCH outputs: 32 lanes, K / 256 fused octets each. Four steps of codes and coefficients are read ahead.
-#if PAIRS
-#define FETCH \\
-  uint4 sb[BATCH]; \\
-  ALL for (uint b = 0; b < uint(BATCH); ++b) sb[b] = ((const device uint4*)co)[(uint(N) + from[b]) * uint(K / 256) + i0 + (lane >> 3u)];
-#define READ
-#define USE \\
-  const bfloat2 both = as_type<bfloat2>(sb[b][i]); \\
-  const float4 s1 = float4(float(both.x)), b1 = float4(float(both.y));
+\(fetch)
 #else
 #define FETCH float scale[BATCH][4], bias[BATCH][4];
 #define READ \\
@@ -2858,4 +3029,5 @@ while (true) {
   if (lane < uint(BATCH) && b0 + lane < total) y[SLOT(to[lane])] = bfloat(v);
 }
 """
+	}
 }

@@ -5602,6 +5602,42 @@ else {
 		}
 	}
 
+	/// As in the chained race, use the layer mixers and the front's synthetic
+	/// streams. Construct lazy chains before starting the clock.
+	private static func sharedMixerWins(
+		_ label: String, _ old: WideSet, _ new: WideSet, _ mixers: [Qwen4ExpGatedResidual],
+		_ samples: [(MLXArray, MLXArray, MLXArray)]
+	) -> Bool {
+		guard mixers.count >= 8, !samples.isEmpty else { return false }
+		return (try? withError { fault -> Bool in
+			var inputs: [MLXArray] = []
+			for (i, mixer) in mixers.enumerated() {
+				let x: MLXArray = samples[i % samples.count].0
+				guard let stream: MLXArray = Qwen4ExpHCFront.recordedLike(mixer, x) else { return false }
+				inputs.append(stream)
+			}
+			let zero: MLXArray = MLXArray(Float(0)).asType(.bfloat16)
+			try checkedEval(inputs + [zero])
+			try fault.check()
+			let win: Bool = try Qwen4ExpSharedReads.wins(label) { use, t in
+				var keep: [MLXArray] = []
+				var last: MLXArray?
+				for j in 0 ..< 8 {
+					let i: Int = (8 * t + j) % mixers.count
+					let x: (MLXArray, MLXArray, MLXArray) = samples[i % samples.count]
+					let hyper: MLXArray = last.map { inputs[i] + $0 * zero } ?? inputs[i]
+					guard let y: (MLXArray, MLXArray, MLXArray) = applyWide(
+						mixers[i], hyper: hyper, pending: (x.1, x.2), using: use ? new : old) else { return nil }
+					keep += [y.0, y.1, y.2]
+					last = y.1[0, 0, 0]
+				}
+				return keep
+			}
+			try fault.check()
+			return win
+		}) ?? false
+	}
+
 	static func prepareWideHC(
 		_ layers: [Qwen4ExpDecoderLayer], hcWindow: Qwen4ExpHCWindow,
 		finalMixer: Qwen4ExpGatedResidual? = nil
@@ -6296,6 +6332,57 @@ else {
 					chosen?.set.tiles = tiles
 				}
 				Qwen4ExpHCFront.say("W=\(w): warm code " + (wrong.map { "not used, " + $0 } ?? "bit-exact on \(banked.count) mixers, serves"))
+			}
+			// Compare after the race and the changes to the chosen grid. Each site
+			// starts from the last winner. Do not publish a candidate during its checks.
+			if Qwen4ExpHCFront.widths.contains(w), chosen?.set.front?.form == .runs {
+				let sites: [(String, Bool)] = [
+					("down", Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_DOWN_SHARED_READS")),
+					("close", Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_CLOSE_SHARED_READS")),
+					("up", Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_SHARED_READS")),
+				]
+				for (site, enabled) in sites where enabled {
+					guard let base: WideSet = chosen?.set, let front: Qwen4ExpHCFront.Plan = base.front else { continue }
+					let label: String = "W=\(w) HC \(site) shared reads"
+					var candidate: WideSet = base
+					candidate.lateOnly = true
+					if site == "up" {
+						guard let tiles: Qwen4ExpAccelUp.Plan = base.tiles?.sharingReads(),
+							let plain: MLXFast.MLXFastKernel.Launch = passed.first(where: { !$0.set.sums })?.set.up else { continue }
+						candidate.tiles = tiles
+						let inputs: [MLXArray] = samples.map { $0.0 }
+						if let fault: String = tiles.differs(banked, inputs: inputs, reference: plain) {
+							Qwen4ExpHCFront.say(label + ": " + fault)
+							continue
+						}
+					} else {
+						let down: Bool = site == "down"
+						let built: Qwen4ExpHCFront.Plan? = down ? Qwen4ExpHCFront.sharingDown(front) : Qwen4ExpHCFront.sharingClose(front)
+						guard let next: Qwen4ExpHCFront.Plan = built else { continue }
+						candidate.front = next
+					}
+					guard let next: Qwen4ExpHCFront.Plan = candidate.front else { continue }
+					func check() -> String? {
+						if site != "up" {
+							let inputs: [MLXArray] = [samples[0].0] + Qwen4ExpHCFront.probes(w)
+							if let fault: String = frontFault(next, base, mixers: banked, inputs: inputs,
+								branch: samples[0].1, inject: samples[0].2) { return fault }
+						}
+						return exact(candidate) == nil ? "whole mixer differs" : nil
+					}
+					let wrong: String? = check() ?? Qwen4ExpSpread.Form.settled(next.spread, at: w) { check() }
+					if let wrong: String = wrong { Qwen4ExpHCFront.say(label + ": " + wrong); continue }
+					var old: WideSet = base
+					old.lateOnly = true
+					let win: Bool = Qwen4ExpSpread.Form.settled(next.spread, at: w) {
+						sharedMixerWins(label, old, candidate, cold, samples)
+					}
+					if win {
+						candidate.lateOnly = base.lateOnly
+						chosen?.set = candidate
+					}
+					Qwen4ExpHCFront.say(label + ": bit-exact on \(banked.count) mixers" + (win ? ", serves" : ", kept original"))
+				}
 			}
 			launchCacheLock.withLock { wideHCSets[w] = chosen?.set }
 			FileHandle.standardError.write(Data("[qwen4-wide-hc] W=\(w): \(report.joined(separator: ", ")) -> \(chosen.map { "\($0.name) ENABLED" } ?? "off")\n".utf8))
