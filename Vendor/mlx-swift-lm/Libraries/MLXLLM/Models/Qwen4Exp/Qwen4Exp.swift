@@ -3068,11 +3068,13 @@ final class Qwen4ExpDecoderLayer: Module {
 		}
 	}
 
-	func materialize(_ residual: Residual) -> MLXArray {
+	/// `ahead`: of a per-layer embedding, where a wide round forms it in one launch (`Qwen4ExpLateResidual.ahead`).
+	func materialize(_ residual: Residual, ahead: Bool = false) -> MLXArray {
 		switch residual {
 		case .hidden(let hidden):
 			return hidden
 		case .pending(let branch, let hyper, let injection):
+			if ahead, let made = Qwen4ExpLateResidual.ahead(hyper, branch, injection) { return made }
 			return Qwen4ExpDecodeProfile.stage("mlp_residual") {
 				applyHyperInjection(branch: branch, hyper: hyper, injection: injection)
 			}
@@ -3358,15 +3360,17 @@ final class Qwen4ExpDecoderLayer: Module {
 				attnHyperConnection(hiddenStates)
 			}
 		} else {
-			hiddenStates = Qwen4ExpActivation.keep(materialize(input))
+			hiddenStates = Qwen4ExpActivation.keep(materialize(input, ahead: ple != nil))
 			if let ple {
 				// `hiddenStates + ple(...)`; decode and verify windows add it
 				// inside the PLE tail's kernel (`Qwen4ExpPLEFusedChains`).
+				var pending: Qwen4ExpPLEMixKernel.Pending?
+				if case .pending(let branch, let hyper, let injection) = input { pending = (hyper, branch, injection) }
 				hiddenStates = P.stage("ple") {
 					ple.cbv2Forward(
 						hiddenStates, inputIds: inputIds, recurrentState: recurrentState,
 						captureRecurrentWindow: captureRecurrentWindow,
-						tieState: tiesPrefillStates, addResidual: true, decode: decodePLE)
+						tieState: tiesPrefillStates, addResidual: true, decode: decodePLE, pending: pending)
 				}
 			}
 			P.dumpStage("input", layer: modelLayerIndex, hiddenStates)
@@ -6064,6 +6068,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
 			// A round has the kept arrays up to the last layer but one, and a per-layer embedding reads the residual itself.
 			let leaving: [Int] = model.layers.indices.dropLast(2).filter { !model.layers[$0 + 1].hasPLE && model.layers[$0 + 1].ple == nil }
 			Qwen4ExpLateResidual.install(Set(leaving))
+			Qwen4ExpLateResidual.checkAhead()
 			for rows in CBv2CopiedWide.widths where rows >= 104 {
 				let layers = model.layers, mixers = layers.flatMap { [$0.attnHyperConnection, $0.mlpHyperConnection] }
 				let recurrent: [Int] = layers.indices.filter { layers[$0].linearAttn != nil }

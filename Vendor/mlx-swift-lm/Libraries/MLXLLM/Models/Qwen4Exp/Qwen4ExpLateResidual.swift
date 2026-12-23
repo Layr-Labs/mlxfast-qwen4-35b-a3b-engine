@@ -43,6 +43,37 @@ const bfloat4 weighted = *(const device bfloat4*)(branch + m * 2048u + (c & 2047
 		return launch([hyper, branch, inject])[0]
 	}
 
+	/// The residual ahead of a per-layer embedding, which a round always forms: in `formed`'s launch where it was a product and a sum of whole streams.
+	/// Serves where the check at load found the same bits. `DARKBLOOM_QWEN4_HC_AHEAD_IN_ONE=0`: the two launches.
+	static func ahead(_ hyper: MLXArray, _ branch: MLXArray, _ inject: MLXArray) -> MLXArray? {
+		let w: Int = hyper.ndim == 3 ? hyper.dim(1) : 0
+		guard inOne.contains(w), Qwen4ExpWideWindow.rows == w, hyper.shape == [1, w, 8192], branch.shape == [1, w, 2048], inject.shape == [1, w, 4],
+			hyper.dtype == .bfloat16, branch.dtype == .bfloat16, inject.dtype == .bfloat16 else { return nil }
+		return formed(hyper, branch, inject)
+	}
+	/// Widths at which `ahead` serves. Written while a model loads.
+	nonisolated(unsafe) private static var inOne = Set<Int>()
+	static func checkAhead() {
+		inOne = []
+		guard Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_AHEAD_IN_ONE") else { return }
+		for w in [24, 104, 128] {
+			func normal(_ last: Int, _ k: Int) -> MLXArray { MLXRandom.normal([1, w, last], key: MLXRandom.key(UInt64(0x4c52_0000 + 32 * w + k))) }
+			let same: Bool? = try? withError { error -> Bool in
+				for (i, size) in [Float(0.25), 2.5, 0.02, 40].enumerated() {
+					let hyper: MLXArray = contiguous((normal(8192, 3 * i) * size).asType(.bfloat16)), branch: MLXArray = contiguous((normal(2048, 3 * i + 1) * size).asType(.bfloat16))
+					let inject: MLXArray = contiguous((sigmoid(normal(4, 3 * i + 2)) * Float(2)).asType(.bfloat16))
+					try checkedEval([hyper, branch, inject])
+					let want: MLXArray = Qwen4ExpGatedResidual.hyperInjectionGraph(branch: branch, hyper: hyper, injection: inject)
+					guard try Qwen4ExpWideWindows.bitEqual([want], [formed(hyper, branch, inject)]) else { return false }
+					try error.check()
+				}
+				return true
+			}
+			if same == true { inOne.insert(w) }
+			FileHandle.standardError.write(Data("[qwen4-late-residual] W=\(w): ahead of the embedding in one launch \(same == true ? "bit-exact, serves" : "differs, not used")\n".utf8))
+		}
+	}
+
 	/// What a mixer hands on in the place of the residual it leaves out.
 	static func hold(_ hyper: MLXArray, _ branch: MLXArray, _ inject: MLXArray) -> MLXArray {
 		let made: MLXArray = formed(hyper, branch, inject)
