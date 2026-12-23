@@ -1649,6 +1649,8 @@ final class Qwen4ExpAttention: Module {
 			var lateGate: CBv2LateGate?
 			if let fusedGate, let late = wideOutputs?.lateGate {
 				lateGate = CBv2LateGate(gate: fusedGate) { late($0)?.reshaped(fusedGate.shape) }
+			} else if let fusedGate, let steps = wideOutputs?.gateSteps {
+				lateGate = CBv2LateGate(gate: fusedGate, steps: steps)
 			}
 			output = CBv2LateGate.$current.withValue(lateGate) { attendProjectedImpl(
 				x, queries: queries, keys: keys, values: values,
@@ -5888,9 +5890,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
 		prepareTileSelfChecks()
 		// Verify the kept suffix with the expert schedules used in serving.
 		preparePromptMoEChecks()
-		if configuration.modelType.hasPrefix("qwen4_moe") {
-			Qwen4ExpPrefillMoE.preCheckMaskSort()
-		}
+		Qwen4ExpPrefillMoE.preCheckMaskSort()
 		Qwen4ExpLastLayerTail.preCheck(model.layers.last)
 		Qwen4ExpLastLayerTail.preCheckMixer(model.hyperConnectionMixer)
 		if configuration.modelType.hasPrefix("qwen4_moe"), let last = model.layers.last,
