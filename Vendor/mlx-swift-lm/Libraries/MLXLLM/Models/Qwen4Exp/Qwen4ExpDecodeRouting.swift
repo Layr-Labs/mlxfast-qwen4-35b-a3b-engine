@@ -566,28 +566,27 @@ struct RouterFold<1, STEP> {
 			outputShapes: [[rows, 256]], outputDTypes: [.bfloat16])
 	}
 
-	/// The opening round's scores with a shorter chain: four rows a threadgroup in place of eight, four steps of the loop unrolled in place of two.
-	/// Only if every layer gives the same bits. Off by default, no gain shown inside one load; `DARKBLOOM_QWEN4_ROUTER_SHORT=1`: on. From `aade0cba`.
-	private static let shortKernel = MLXFast.metalKernel(
-		name: "qwen4_router_gemv_mt_short",
-		inputNames: ["x", "w"], outputNames: ["y"],
-		source: makeMultiTokenSource(unrollCount: 4, grouped: true),
-		ensureRowContiguous: true)
-	private static func shortRouter(_ gates: [Linear], than old: MLXFast.MLXFastKernel.Launch) -> MLXFast.MLXFastKernel.Launch? {
-		guard Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_ROUTER_SHORT"] == "1" else { return nil }
+	/// From `d1c74287-5120-4238-9659-1276a1e9d8ea` (Meganpark980320): the opening round's scores with four rows a threadgroup in place of eight and four steps
+	/// unrolled in place of two, the same operations in the same order. Serves if every layer gives the bits of `now`. `DARKBLOOM_QWEN4_ROUTER_SHORT=0`: no.
+	private static let shortRouter = MLXFast.metalKernel(
+		name: "qwen4_router_gemv_mt_short", inputNames: ["x", "w"], outputNames: ["y"],
+		source: makeMultiTokenSource(unrollCount: 4, grouped: true), ensureRowContiguous: true)
+	private static func shortLaunch(_ gates: [Linear], than now: MLXFast.MLXFastKernel.Launch) -> MLXFast.MLXFastKernel.Launch? {
+		guard Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_ROUTER_SHORT") else { return nil }
 		let rows = 24
-		let next = shortKernel.prepare(
+		let next = shortRouter.prepare(
 			template: [("T", DType.bfloat16), ("K", 2048), ("N", 256), ("R", 4)],
-			grid: (32, 256, rows / 4), threadGroup: (32, 2, 1),
-			outputShapes: [[rows, 256]], outputDTypes: [.bfloat16])
+			grid: (32, 256, rows / 4), threadGroup: (32, 2, 1), outputShapes: [[rows, 256]], outputDTypes: [.bfloat16])
 		let same = (try? withError { fault -> Bool in
 			let xs = Array(Qwen4ExpAccelQ8.probes(w: rows, k: 2048).prefix(3))
 			try checkedEval(xs)
+			guard xs.count == 3 else { return false }
 			for gate in gates {
 				guard gate.bias == nil, gate.weight.dtype == .bfloat16, gate.weight.shape == [256, 2048] else { return false }
 				for x in xs {
-					let want = old([x, gate.weight]), got = next([x, gate.weight])
-					guard try Qwen4ExpWideWindows.bitEqual(want, got) else { return false }
+					let want = now([x, gate.weight]), got = next([x, gate.weight])
+					try fault.check()
+					guard !want.isEmpty, try Qwen4ExpWideWindows.bitEqual(want, got) else { return false }
 					try fault.check()
 				}
 			}
@@ -636,7 +635,7 @@ struct RouterFold<1, STEP> {
 					(alt ? next : old)(cases[i])
 				}
 			}) ?? false
-			let short = rows == 24 && !won ? shortRouter(gates, than: old) : nil
+			let short = rows == 24 && !won ? shortLaunch(gates, than: old) : nil
 			multiTokenLock.withLock { wideScores[rows] = short ?? (won ? next : old) }
 		}
 	}

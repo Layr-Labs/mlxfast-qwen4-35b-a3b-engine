@@ -262,6 +262,8 @@ enum Qwen4ExpGDNDeferred {
 		var pairBase: (base: MLXArray, tape8: MLXArray, tapeGB8: MLXArray)? = nil
 
 		var replayConv: ConvReplay? = nil
+		/// Its launch reads the output projection's weights (`Next`).
+		var readsNext = false
 		var outputs: [MLXArray] { [normed, convStack, stateFinal, tape, tapeGB] }
 	}
 
@@ -307,7 +309,7 @@ enum Qwen4ExpGDNDeferred {
 
 	private static func makeStepKernel(
 		vec: Bool, replay: Bool = false, packed: Bool = false, carry: Bool = false,
-		fixed: Bool = false
+		fixed: Bool = false, next: String? = nil, label: String = ""
 	) -> MLXFast.MLXFastKernel? {
 		let source = packed
 			? Qwen4ExpGDNPackedWindow.source(carry: carry) : deferredSource(vec: vec)
@@ -316,8 +318,9 @@ enum Qwen4ExpGDNDeferred {
 		else { return nil }
 		if packed { src = Qwen4ExpGDNPackedWindow.laneSummed(src) }
 		if packed && fixed { src = Qwen4ExpGDNPackedWindow.fixedLayout(src) }
+		if let next { src = next + src }
 		let suffix = (packed ? (carry ? "_packed_prefix" : "_packed") : (vec ? "_vec" : ""))
-			+ (packed && fixed ? "_fixed" : "")
+			+ (packed && fixed ? "_fixed" : "") + label
 		let prefix = slidingConv ? "#define QWEN4_SLIDING_CONV 1\n" : ""
 		return MLXFast.metalKernel(
 			name: "qwen4_gdn_window_step_deferred" + (replay ? "_replay" : "") + suffix + (slidingConv ? "_sliding" : ""),
@@ -325,8 +328,8 @@ enum Qwen4ExpGDNDeferred {
 				"qkv", "zg", "ga", "gb", "st", "cw", "state_in", "alog", "dtb", "qs",
 				"nw", "eps",
 			] + (replay ? ["prev_tape", "prev_gb"] : [])
-				+ (replay && packed ? ["PREV_KEEP"] : []),
-			outputNames: ["y", "conv_stack", "state_final", "tape", "tape_gb"],
+				+ (replay && packed ? ["PREV_KEEP"] : []) + (next == nil ? [] : ["next_w"]),
+			outputNames: ["y", "conv_stack", "state_final", "tape", "tape_gb"] + (next == nil ? [] : ["next_sink"]),
 			source: src,
 			header: prefix + (packed ? Qwen4ExpGDNPackedWindow.header : Qwen4ExpGDNFusedStep.header),
 			ensureRowContiguous: false)
@@ -551,7 +554,8 @@ for (int ps = 0; ps < PREV_KEEP; ++ps) {
 		convState: MLXArray, convWeight: MLXArray, ssm: MLXArray,
 		aLog: MLXArray, dtBias: MLXArray, qScale: MLXArray,
 		normWeight: MLXArray, eps: Float, keyHeads: Int, valueHeads: Int, vec: Bool,
-		packed: Bool = false, fusedLayout: Bool = false, fixedProbe: Bool = false
+		packed: Bool = false, fusedLayout: Bool = false, fixedProbe: Bool = false,
+		next: Next? = nil
 	) -> Step? {
 		guard qkv.ndim == 3, qkv.dim(0) == 1, convState.ndim == 3,
 			convState.dtype == .bfloat16, convState.dim(0) == 1,
@@ -573,9 +577,13 @@ for (int ps = 0; ps < PREV_KEEP; ++ps) {
 			&& Qwen4ExpGDNPackedWindow.fixedShapes(
 				qkv: qkv, z: z, a: a, b: b, convState: convState, convWeight: convWeight,
 				aLog: aLog, dtBias: dtBias, normWeight: normWeight)
-		guard let kernel = (fixed ? stepKernelPackedFixed : nil)
+		let reads: Next? = usePacked ? next : nil
+		let own: MLXFast.MLXFastKernel? = reads.flatMap { $0.kernel(fixed: fixed) }
+		if reads != nil, own == nil { return nil }
+		guard let kernel = own ?? (fixed ? stepKernelPackedFixed : nil)
 			?? (usePacked ? stepKernelPacked : (vec ? stepKernelVec : stepKernel))
 		else { return nil }
+		let more: Int = reads == nil ? 0 : Next.groups
 		let epsilon = ResidualRMSNorm.Constants.shared.epsilon(eps)
 		let launch = cachedStepLaunch(
 			for: StepLaunchKey(
@@ -591,22 +599,25 @@ for (int ps = 0; ps < PREV_KEEP; ++ps) {
 					("T", MLX.DType.bfloat16), ("HK", keyHeads), ("HV", valueHeads),
 					("C", channels), ("S", steps), ("RPS", rps),
 				],
-				grid: usePacked ? (1024, 1, valueHeads) : (32, 128 / rps, valueHeads),
+				grid: usePacked ? (1024, 1, valueHeads + more) : (32, 128 / rps, valueHeads),
 				threadGroup: usePacked ? (1024, 1, 1) : (32, 128 / rps, 1),
 				outputShapes: [
 					[1, steps, valueHeads, 128], slidingConv ? [1, steps + 2, channels] : [1, steps, 3, channels],
 					[1, valueHeads, 128, 128], [1, steps, 3, valueHeads, 128],
 					[1, steps, valueHeads, 2],
-				],
-				outputDTypes: [.bfloat16, .bfloat16, .float32, .bfloat16, .float32])
+				] + (reads == nil ? [] : [[1]]),
+				outputDTypes: [.bfloat16, .bfloat16, .float32, .bfloat16, .float32] + (reads == nil ? [] : [.uint32]),
+				initValue: reads?.wrong == true ? 0 : nil)
 		}
 		let o = launch([
 			qkv, z, a, b, convState, convWeight, ssm, aLog, dtBias, qScale.reshaped([1]),
 			normWeight, epsilon,
-		])
-		guard o.count == 5 else { return nil }
-		return Step(
+		] + (reads.map { [$0.weight] } ?? []))
+		guard o.count == (reads == nil ? 5 : 6) else { return nil }
+		var made = Step(
 			normed: o[0], storedConv: o[1], sliding: slidingConv, stateFinal: o[2], tape: o[3], tapeGB: o[4])
+		made.readsNext = reads != nil
+		return made
 	}
 
 	private static let foldKernel = MLXFast.metalKernel(
@@ -1126,32 +1137,171 @@ for (uint r = 0; r < 4; ++r)
 		let second: Step
 	}
 
-	private static let pairKernel: MLXFast.MLXFastKernel? = {
+	private static let pairKernel = makePairKernel()
+	private static func makePairKernel(next: String? = nil, label: String = "") -> MLXFast.MLXFastKernel? {
 		guard let source = Qwen4ExpGDNPackedWindow.pairSource() else { return nil }
 		return MLXFast.metalKernel(
-			name: "qwen4_gdn_window_step_deferred_pair",
+			name: "qwen4_gdn_window_step_deferred_pair" + label,
 			inputNames: [
 				"qkv", "zg", "ga", "gb", "st", "cw", "state_in", "alog", "dtb", "qs",
 				"nw", "eps",
-			],
-			outputNames: ["y", "conv_stack", "state_final", "tape", "tape_gb", "y_sums"],
-			source: source, header: Qwen4ExpGDNPackedWindow.header,
+			] + (next == nil ? [] : ["next_w"]),
+			outputNames: ["y", "conv_stack", "state_final", "tape", "tape_gb", "y_sums"] + (next == nil ? [] : ["next_sink"]),
+			source: (next ?? "") + source, header: Qwen4ExpGDNPackedWindow.header,
 			ensureRowContiguous: false)
-	}()
+	}
+
+	// MARK: The next product's weights
+
+	/// The packed step takes a threadgroup a head, 32 of them, and leaves cores idle. Eight more threadgroups in the same launch read the output
+	/// projection's 8 MiB, the next thing every core asks for. They write nothing and leave before the first barrier; no head's work changes.
+	/// Where this serves, the separate 4 MiB read (`Qwen4ExpWeightWarm`, `recurrentOut`) stays away: the bank is not read twice.
+	/// From submission 158c3d5d-7dfe-4636-8eb6-be4d9664cf97 (3519697f by joshuaswarren).
+	/// `DARKBLOOM_QWEN4_GDN_STEP_PREFETCH=0`: not in steps of 2 to 4 rows; `DARKBLOOM_QWEN4_GDN_PAIR_PREFETCH=0`: not in two windows' step.
+	struct Next {
+		static let groups = 8
+		let weight: MLXArray
+		/// The planted fault: the last head reads as well, and its outputs are missing.
+		var wrong = false
+
+		static func text(wrong: Bool) -> String {
+			"""
+const uint next_from = uint(HV) - \(wrong ? 1 : 0)u;
+if (threadgroup_position_in_grid.z >= next_from) {
+  const device uint4* next_words = (const device uint4*)next_w;
+  uint folded = 0u;
+  for (uint i = ((threadgroup_position_in_grid.z - next_from) & 7u) * 1024u + thread_index_in_threadgroup; i < 524288u; i += 8192u) {
+    const uint4 v = next_words[i]; folded ^= (v.x ^ v.y) ^ (v.z ^ v.w);
+  }
+  if (folded == 0x9E3779B9u && thread_index_in_threadgroup == 2048u) next_sink[0] = folded;   // never: it keeps the reads
+  return;
+}
+
+"""
+		}
+		private static let plain = makeStepKernel(vec: true, packed: true, next: text(wrong: false), label: "_next")
+		private static let fixed = makeStepKernel(vec: true, packed: true, fixed: true, next: text(wrong: false), label: "_next")
+		private static let faulty = makeStepKernel(vec: true, packed: true, next: text(wrong: true), label: "_next_wrong")
+		private static let pair = makePairKernel(next: text(wrong: false), label: "_next")
+		private static let faultyPair = makePairKernel(next: text(wrong: true), label: "_next_wrong")
+		func kernel(fixed own: Bool) -> MLXFast.MLXFastKernel? { wrong ? Next.faulty : (own ? Next.fixed : Next.plain) }
+		var pairKernel: MLXFast.MLXFastKernel? { wrong ? Next.faultyPair : Next.pair }
+	}
+
+	/// The rows of a step that reads ahead; 8: two windows of four.
+	nonisolated(unsafe) private static var nextRows = Set<Int>()
+
+	static func next(_ gdn: Qwen35GatedDeltaNet, rows: Int) -> Next? {
+		guard lock.withLock({ nextRows.contains(rows) }) else { return nil }
+		return Qwen4ExpWeightWarm.wholeOutput(gdn.outProj.weight) ? Next(weight: gdn.outProj.weight) : nil
+	}
+
+	/// Load only, after `selfCheck`: every output of both launches on every layer, bit for bit against the launch without the read, and the planted fault,
+	/// which must be noticed. Then a race for each number of rows against what serves otherwise, the 4 MiB read included: chained launches, each on
+	/// another layer than the one before, as a bank read a moment ago would be in the cache for both. A fault in here leaves all steps as they are.
+	static func prepareNext(_ layers: [Qwen4ExpDecoderLayer]) {
+		lock.withLock { nextRows = [] }
+		let steps = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_STEP_PREFETCH"), pairs = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_PAIR_PREFETCH")
+		let all: [Qwen35GatedDeltaNet] = layers.compactMap { $0.linearAttn }
+		guard steps || pairs, verified, all.count >= 8, all.allSatisfy({ Qwen4ExpWeightWarm.wholeOutput($0.outProj.weight) }) else { return }
+		let hk = all[0].numKHeads, hv = all[0].numVHeads, channels = all[0].convDim
+		var rows: [Int] = steps ? (2 ... 4).filter { options(hk: hk, hv: hv, channels: channels, steps: $0).packed.contains(0) } : []
+		if pairs, pairVerified { rows.append(8) }
+		guard !rows.isEmpty else { return }
+		let served: Set<Int>? = try? withError { fault -> Set<Int> in
+			let end: Int = channels + hv * 128
+			func noise(_ shape: [Int], _ n: UInt64, _ size: Float) -> MLXArray { MLXRandom.normal(shape, key: MLXRandom.key(0x5052_0100 + n)) * size }
+			let row: MLXArray = noise([1, 8, end + 2 * hv], 0, 0.5).asType(.bfloat16)
+			let conv: MLXArray = noise([1, 3, channels], 1, 0.5).asType(.bfloat16)
+			let state: MLXArray = noise([1, hv, 128, 128], 2, 0.1).asType(.float32)
+			try checkedEval([row, conv, state])
+			let scale: MLXArray = Qwen35DecodeFusions.qkScales(headDim: all[0].headKDim, dtype: .bfloat16).k
+			func cut(_ x: MLXArray, _ w: Int) -> (qkv: MLXArray, z: MLXArray, b: MLXArray, a: MLXArray) {
+				let p: MLXArray = x[0..., 0 ..< w]
+				let z: MLXArray = p[0..., 0..., channels ..< end].reshaped(1, w, hv, 128)
+				return (p[0..., 0..., 0 ..< channels], z, p[0..., 0..., end ..< (end + hv)], p[0..., 0..., (end + hv) ..< (end + 2 * hv)])
+			}
+			func one(_ g: Qwen35GatedDeltaNet, _ x: MLXArray, _ w: Int, _ next: Next?, fixed: Bool, probe: Bool) -> Step? {
+				let p = cut(x, w)
+				return step(
+					qkv: p.qkv, z: p.z, a: p.a, b: p.b, convState: conv, convWeight: g.conv1d.weight, ssm: state, aLog: g.aLog, dtBias: g.dtBias,
+					qScale: scale, normWeight: g.norm.weight, eps: g.norm.eps, keyHeads: hk, valueHeads: hv, vec: true, packed: true,
+					fusedLayout: fixed, fixedProbe: probe, next: next)
+			}
+			func two(_ g: Qwen35GatedDeltaNet, _ x: MLXArray, _ next: Next?) -> PairStep? {
+				let p = cut(x, 8)
+				return pairStep(g, qkv: p.qkv, z: p.z, a: p.a, b: p.b, convState: conv, ssm: state, next: next)
+			}
+			func values(_ g: Qwen35GatedDeltaNet, _ w: Int, _ next: Next?, fixed: Bool = false) -> [MLXArray]? {
+				guard w == 8 else { return one(g, row, w, next, fixed: fixed, probe: fixed)?.outputs }
+				return two(g, row, next).map { $0.first.outputs + $0.second.outputs + [$0.normedSums] }
+			}
+			func alike(_ g: Qwen35GatedDeltaNet, _ w: Int, _ next: Next, fixed: Bool = false) throws -> Bool {
+				guard let want = values(g, w, nil), let got = values(g, w, next, fixed: fixed) else { return false }
+				let same: Bool = bitEqual(want, got)
+				try fault.check()
+				return same
+			}
+			var good = [Int]()
+			for w in rows {
+				var ok: Bool = try !alike(all[0], w, Next(weight: all[0].outProj.weight, wrong: true))
+				for g in all where ok {
+					let next = Next(weight: g.outProj.weight)
+					ok = try alike(g, w, next)
+					if ok, w < 8 { ok = try alike(g, w, next, fixed: true) }
+				}
+				if ok { good.append(w) }
+			}
+			var turn = 0
+			var last: MLXArray?
+			func race(_ w: Int) throws -> Bool {
+				try Qwen4ExpKernelChoice.preferAlternative(
+					"gdn step reads the next weights (W=\(w))", outputs: 1, timeGraphConstruction: false, trials: 24, cutoff: 0.99
+				) { ahead, i in
+					if i == 0 { last = nil }
+					let g = all[turn % all.count]
+					turn += 1
+					let x: MLXArray = last.map { depends(input: row, dependencies: [$0]) } ?? row
+					let next: Next? = ahead ? Next(weight: g.outProj.weight) : nil
+					var out: MLXArray?
+					if w == 8 {
+						guard let p = two(g, x, next) else { return [] }
+						let a: MLXArray = p.first.normed.reshaped(1, 4, -1), b: MLXArray = p.second.normed.reshaped(1, 4, -1)
+						let both = Qwen4ExpVerifyTile8.pairOutput(g.outProj, a, b, joined: p.normed.reshaped(1, 8, -1), sums: p.normedSums)
+						out = both.map { concatenated([$0.0, $0.1], axis: 1) } ?? g.qwen4VerifyOutput(p.normed.reshaped(1, 8, -1))
+					} else {
+						guard let s = one(g, x, w, next, fixed: true, probe: false) else { return [] }
+						let y: MLXArray = s.normed.reshaped(1, w, -1)
+						let input: MLXArray = ahead ? y : Qwen4ExpWeightWarm.before(y, .recurrentOut, weights: [g.outProj.weight], anchor: cut(x, w).qkv)
+						out = g.qwen4VerifyOutput(input)
+					}
+					last = out
+					return out.map { [$0] } ?? []
+				}
+			}
+			var chosen = Set<Int>()
+			for w in good where try race(w) { chosen.insert(w) }
+			try fault.check()
+			return chosen
+		}
+		let rowsAhead: Set<Int> = served ?? []
+		lock.withLock { nextRows = rowsAhead }
+		FileHandle.standardError.write(Data("[qwen4-gdn-next] steps that read the next weights: \(rowsAhead.sorted()) of \(rows)\n".utf8))
+	}
 
 	/// Eight rows as two four-row windows: only `state_final` (after step 8)
 	/// is written to DRAM; `first.stateFinal` is a lazy `fold(keep: 4)` graph
 	/// skipped from eager roots (`deferFinalSSM = true`).
 	static func pairStep(
 		_ gdn: Qwen35GatedDeltaNet, qkv: MLXArray, z: MLXArray, a: MLXArray, b: MLXArray,
-		convState: MLXArray, ssm: MLXArray
+		convState: MLXArray, ssm: MLXArray, next: Next? = nil
 	) -> PairStep? {
 		let hk = gdn.numKHeads
 		let hv = gdn.numVHeads
 		let channels = gdn.convDim
 		let rps = Qwen4ExpGDNFusedStep.rowsPerSimdgroup
 		let qScale = Qwen35DecodeFusions.qkScales(headDim: gdn.headKDim, dtype: .bfloat16).k
-		guard pairEnabled, let kernel = pairKernel,
+		guard pairEnabled, let kernel = next == nil ? pairKernel : next?.pairKernel,
 			Qwen4ExpGDNPackedWindow.covers(hk: hk, hv: hv, rps: rps),
 			qkv.shape == [1, 8, channels],
 			convState.shape == [1, 3, channels], convState.dtype == .bfloat16,
@@ -1161,6 +1311,7 @@ for (uint r = 0; r < 4; ++r)
 				dtBias: gdn.dtBias, qScale: qScale, normWeight: gdn.norm.weight,
 				keyHeads: hk, valueHeads: hv)
 		else { return nil }
+		let more: Int = next == nil ? 0 : Next.groups
 		let launch = cachedStepLaunch(
 			for: StepLaunchKey(
 				kernel: ObjectIdentifier(kernel), keyHeads: hk, valueHeads: hv,
@@ -1171,19 +1322,20 @@ for (uint r = 0; r < 4; ++r)
 					("T", MLX.DType.bfloat16), ("HK", hk), ("HV", hv),
 					("C", channels), ("S", 8), ("RPS", rps),
 				],
-				grid: (1024, 1, hv), threadGroup: (1024, 1, 1),
+				grid: (1024, 1, hv + more), threadGroup: (1024, 1, 1),
 				outputShapes: [
 					[1, 8, hv, 128], [1, 8, 3, channels], [1, hv, 128, 128],
 					[1, 8, 3, hv, 128], [1, 8, hv, 2], [8 * hv * 16],
-				],
-				outputDTypes: [.bfloat16, .bfloat16, .float32, .bfloat16, .float32, .float32])
+				] + (next == nil ? [] : [[1]]),
+				outputDTypes: [.bfloat16, .bfloat16, .float32, .bfloat16, .float32, .float32] + (next == nil ? [] : [.uint32]),
+				initValue: next?.wrong == true ? 0 : nil)
 		}
 		let o = launch([
 			qkv, z, a, b, convState, gdn.conv1d.weight, ssm, gdn.aLog, gdn.dtBias,
 			qScale.reshaped([1]), gdn.norm.weight,
 			ResidualRMSNorm.Constants.shared.epsilon(gdn.norm.eps),
-		])
-		guard o.count == 6 else { return nil }
+		] + (next.map { [$0.weight] } ?? []))
+		guard o.count == (next == nil ? 6 : 7) else { return nil }
 		let tapeA = o[3][0..., 0 ..< 4]
 		let tapeGBA = o[4][0..., 0 ..< 4]
 		let lazyMid = fold(base: ssm, tape: tapeA, tapeGB: tapeGBA, keep: 4, valueHeads: hv)
@@ -1755,7 +1907,7 @@ extension Qwen35GatedDeltaNet {
 		else { return nil }
 		return Qwen4ExpGDNDeferred.pairStep(
 			self, qkv: projected.qkv, z: projected.z, a: projected.a, b: projected.b,
-			convState: conv, ssm: ssm)
+			convState: conv, ssm: ssm, next: Qwen4ExpGDNDeferred.next(self, rows: 8))
 	}
 
 	/// The output projection `qwen4DeferredVerify` ends with.
@@ -1845,7 +1997,7 @@ extension Qwen35GatedDeltaNet {
 					convWeight: conv1d.weight, ssm: ssmOf(), aLog: aLog, dtBias: dtBias,
 					qScale: qScale, normWeight: norm.weight, eps: norm.eps,
 					keyHeads: numKHeads, valueHeads: numVHeads, vec: vec, packed: packed,
-					fusedLayout: fusedLayout)
+					fusedLayout: fusedLayout, next: packed ? Qwen4ExpGDNDeferred.next(self, rows: S) : nil)
 			}
 			if options.packed.contains(0) { fused = ordinary(true) }
 			if fused == nil { fused = ordinary(false) }
@@ -1969,8 +2121,8 @@ extension Qwen35GatedDeltaNet {
 		}
 		// The caller projects this window together with the next one.
 		if beforeOutput { return fused.normed.reshaped(B, S, -1) }
-		// `out_proj`'s first weights, read beside the window step.
-		let projectionOutInput = Qwen4ExpWeightWarm.before(
+		// `out_proj`'s first weights, read beside the window step, unless the step has read them all.
+		let projectionOutInput = fused.readsNext ? fused.normed.reshaped(B, S, -1) : Qwen4ExpWeightWarm.before(
 			fused.normed.reshaped(B, S, -1), .recurrentOut, weights: [outProj.weight],
 			anchor: apart?.channels.qk ?? qkv)
 		if qwen4NarrowTile,

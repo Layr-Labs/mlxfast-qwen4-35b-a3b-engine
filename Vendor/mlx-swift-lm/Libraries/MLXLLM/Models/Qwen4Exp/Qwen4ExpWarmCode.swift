@@ -1,19 +1,20 @@
 import Foundation
 import MLX
 
-/// A layer of a wide round runs some 25 other pipelines before it comes back to one, whose code is out of the GPU's instruction caches by then.
-/// A launch of a few threadgroups of the same pipeline beside the work ahead of it brings the code in. It reads constant arrays and the weights,
-/// long loops run once (`few`), and nobody reads what it writes. `DARKBLOOM_QWEN4_WARM_CODE=0`: none.
+/// The code of a wide mixer's launches brought in a launch ahead (`Qwen4ExpHCFront.warmed`), as `Qwen4ExpSettledQ8.Warm` does it for the recurrence's
+/// input. From `cb73d714-09bb-44fd-a247-c022137e1db1` (patternrecognition9-del), in the form of Meganpark980320's `8bca70e6`. A few threadgroups of the
+/// pipeline that serves next run beside the launch ahead of it, on constant arrays. They store nothing and have outputs of size 0: with whole ones
+/// their author's round took 6 ms more. At 128 rows alone: with one of 24 and 104 rows the second author's decode took 0.43 ms more.
+/// `DARKBLOOM_QWEN4_WARM_MIXERS=0` or `DARKBLOOM_QWEN4_WARM_CODE=0`: none.
 enum Qwen4ExpWarmCode {
-	static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WARM_CODE")
+	static let mixers: Set<Int> = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WARM_CODE") && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WARM_MIXERS") ? [128] : []
 	/// Threadgroups of such a launch, one for every other core. The body has to run: a launch that returns at once brings nothing in.
 	static let groups = 20
-	/// Metal: `few` in such a launch, whose threadgroups are one SIMD group, for a kernel that serves with more of them. This signal costs the
-	/// serving launch nothing; the number of threadgroups or counts in a buffer cost it 1 to 3 us.
+	/// Metal: `few` in such a launch, whose threadgroups are one SIMD group, for a kernel that serves with more of them.
 	static let few = "const bool few = threads_per_threadgroup.x == 32u;\n"
 
-	/// `still`, constant arrays, for a launch to be encoded behind those that make `made`. It has to be the last one of its phase: 20 threadgroups
-	/// ahead of a product shift its threadgroups on the cores, which costs 8 to 25 us (kernel probe), where the same behind it save 5 to 7.
+	/// `still`, constant arrays, for a launch to be encoded behind those that make `made` and `others`. It should be the last one of its phase: 20
+	/// threadgroups ahead of a product shift that one's threadgroups on the cores, which costs more than the launch saves (`cb73d714`).
 	static func behind(_ made: MLXArray, and others: [MLXArray] = [], _ still: [MLXArray]) -> [MLXArray] {
 		// `depends` runs on the stream of its first input's maker.
 		Array(depends(inputs: [made] + still, dependencies: [made] + others).dropFirst())

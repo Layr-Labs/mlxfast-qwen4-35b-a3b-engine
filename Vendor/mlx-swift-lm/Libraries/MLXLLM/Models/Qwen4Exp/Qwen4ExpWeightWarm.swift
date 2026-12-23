@@ -171,6 +171,9 @@ enum Qwen4ExpWeightWarm {
 			&& _mlx_array_is_row_contiguous(&contiguous, weight.ctx) == 0 && contiguous
 	}
 
+	/// The recurrence's output projection, 8 MiB in one piece.
+	static func wholeOutput(_ weight: MLXArray) -> Bool { ready(weight, 2048, 1024) }
+
 	private static let soloMixer = mixerLaunch(shared: false)
 	private static let jointMixer = mixerLaunch(shared: true)
 	private static let attnJointMixer: MLXFast.MLXFastKernel.Launch = {
