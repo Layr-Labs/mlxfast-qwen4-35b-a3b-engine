@@ -249,10 +249,9 @@ enum Qwen4ExpGDNPrefill {
 				valueDim: gdn.headVDim)
 		}
 		func recur(_ p: (q: MLXArray, k: MLXArray, v: MLXArray), a: MLXArray, b: MLXArray,
-			state: MLXArray, besideInput: Bool = false
+			state: MLXArray
 		) -> (MLXArray, MLXArray)? {
-			PromptDelta(q: p.q, k: p.k, v: p.v, a: a, b: b, state: state)
-				.update(gdn, besideInput: besideInput)
+			PromptDelta(q: p.q, k: p.k, v: p.v, a: a, b: b, state: state).update(gdn)
 		}
 		// The whole-window path's own choice, per half (row-wise).
 		func norm(_ out: MLXArray, _ z: MLXArray) -> MLXArray? {
@@ -271,50 +270,55 @@ enum Qwen4ExpGDNPrefill {
 		// (-0.24 ms a prompt; beside the short prework launches it costs up to 1.3 ms). A barrier waits for every launch before it:
 		// [in A] [prework A] [rec A, qkv + gates B] [prework B, norm A] [rec B, out A, z B] [norm B] [out B]. `after` fixes the order only.
 		let selected: Schedule = trial ?? schedule
-		// The connected trial runs before preCheckPrompt. It compares against the
-		// unfused norm. Serving additionally requires the standalone norm check.
-		if selected == .delayed, projected == nil, fullForm, S == 512,
-			trial == .delayed || Qwen4ExpGDNGatedNorm.delayedZVerified,
-			inputs.dtype == .bfloat16, inputs.shape == [1, 512, 2048],
-			case .sigmoid = gdn.norm.gateActivation,
-			let plan = Qwen4ExpPrefillDense.delayedZ(gdn), let half = Qwen4ExpGDNHalfOut.supports(gdn.outProj)
+		if projected == nil, fullForm, selected == .delayed, S == 512, inputs.dtype == .bfloat16,
+			inputs.shape == [1, 512, 2048], case .sigmoid = gdn.norm.gateActivation,
+			let cut = Qwen4ExpPrefillDense.delayedInput(gdn), let half = Qwen4ExpGDNHalfOut.supports(gdn.outProj)
 		{
-			let a = plan.project(inputs, 0)
-			let qa = a[0..., 0..., ..<8192]
-			guard let preA = prework(convState, qa),
-				let recA = recur((preA.q, preA.k, preA.v), a: a[0..., 0..., 9248...],
-					b: a[0..., 0..., 9216..<9248], state: ssmState, besideInput: true)
-			else { return nil }
-			let b = plan.project(depends(input: inputs, dependencies: [recA.0]), 1)
-			let qb = b[0..., 0..., ..<8192]
-			let convB = preA.convState ?? contiguous(qa[0..., (h - nKeep)..., 0...])
-			guard let preB = prework(convB, qb),
-				let normA = Qwen4ExpGDNGatedNorm.delayedZ(
-					out: depends(input: recA.0, dependencies: [preB.q]), early: a, late: b, first: true,
-					weight: gdn.norm.weight, eps: gdn.norm.eps),
-				let recB = recur((depends(input: preB.q, dependencies: [normA]), preB.k, preB.v),
-					a: b[0..., 0..., 13344...], b: b[0..., 0..., 13312..<13344], state: recA.1)
-			else { return nil }
-			let outA = Qwen4ExpGDNHalfOut.launch(
-				depends(input: normA.reshaped([h, -1]), dependencies: [recB.0]), half, besideRecurrence: true)
-			let c = plan.project(depends(input: inputs, dependencies: [outA]), 2)
-			guard let normB = Qwen4ExpGDNGatedNorm.delayedZ(
-				out: depends(input: recB.0, dependencies: [outA, c]), early: b, late: c, first: false,
-				weight: gdn.norm.weight, eps: gdn.norm.eps)
-			else { return nil }
-			let outB = Qwen4ExpGDNHalfOut.launch(normB.reshaped([h, -1]), half)
-			let y = concatenated([outA, outB], axis: 0).reshaped(1, S, -1)
-			gdn.qwen4ClearRowBatch()
-			let conv = preB.convState ?? contiguous(qb[0..., (h - nKeep)..., 0...])
-			if let receiveHalves {
-				let data = outB.reshaped(1, h, -1)
-				let last = tieStates ? tie(data, to: [conv, recB.1]) : data
-				receiveHalves(OutputHalves(first: outA.reshaped(1, h, -1), second: last))
+			// [in 0] [prework A] [rec A, in 1] [prework B, norm A] [rec B, out A, in 2] [norm B] [out B]
+			typealias Cut = Qwen4ExpPrefillDense.DelayedInput
+			func after(_ v: MLXArray, _ last: MLXArray) -> MLXArray { depends(input: v, dependencies: [last]) }
+			func columns(_ y: MLXArray, _ from: Int, _ count: Int) -> MLXArray { y[0..., 0..., from ..< (from + count)] }
+			func norm(_ out: MLXArray, _ early: MLXArray, _ late: MLXArray, from: Int, own: Int) -> MLXArray {
+				Qwen4ExpGDNGatedNorm.delayedZ(
+					out: out, early: early, late: late, lateFrom: from, cut: own, weight: gdn.norm.weight, eps: gdn.norm.eps)
 			}
-			return (tieStates ? tie(y, to: [conv, recB.1]) : y,
-				[CBv2RecurrentLayerState(conv: conv, ssm: recB.1)])
+			let gateA: Int = 8192 + Cut.ownA
+			let gateB: Int = 8192 + Cut.ownB
+			let x: MLXArray = inputs.reshaped(512, 2048)
+			let in0: MLXArray = cut.project(x, 0)
+			let qkvA: MLXArray = columns(in0, 0, 8192)
+			guard let preA = prework(convState, qkvA) else { return nil }
+			let bA: MLXArray = columns(in0, gateA, 32)
+			let aA: MLXArray = columns(in0, gateA + 32, 32)
+			guard let recA = recur((preA.q, preA.k, preA.v), a: aA, b: bA, state: ssmState) else { return nil }
+			let in1: MLXArray = cut.project(after(x, recA.0), 1)
+			let qkvB: MLXArray = columns(in1, 0, 8192)
+			let tailA: MLXArray = preA.convState ?? contiguous(qkvA[0..., (h - nKeep)..., 0...])
+			guard let preB = prework(tailA, qkvB) else { return nil }
+			let normA: MLXArray = norm(after(recA.0, preB.q), in0, in1, from: gateB + 64, own: Cut.ownA)
+			let bB: MLXArray = columns(in1, gateB, 32)
+			let aB: MLXArray = columns(in1, gateB + 32, 32)
+			let qB: MLXArray = after(preB.q, normA)
+			guard let recB = recur((qB, preB.k, preB.v), a: aB, b: bB, state: recA.1) else { return nil }
+			let flatA: MLXArray = after(normA.reshaped([h, -1]), recB.0)
+			let outA: MLXArray = Qwen4ExpGDNHalfOut.launch(flatA, half, besideRecurrence: true)
+			let in2: MLXArray = cut.project(after(x, outA), 2)
+			let normB: MLXArray = norm(after(recB.0, in2), in1, in2, from: 0, own: Cut.ownB)
+			let outB: MLXArray = Qwen4ExpGDNHalfOut.launch(normB.reshaped([h, -1]), half)
+			let y: MLXArray = concatenated([outA, outB], axis: 0).reshaped(1, S, -1)
+			gdn.qwen4ClearRowBatch()
+			let conv: MLXArray = preB.convState ?? contiguous(qkvB[0..., (h - nKeep)..., 0...])
+			let ssm: MLXArray = recB.1
+			if let receiveHalves {
+				let first: MLXArray = outA.reshaped(1, h, -1)
+				let data: MLXArray = outB.reshaped(1, h, -1)
+				let second: MLXArray = tieStates ? tie(data, to: [conv, ssm]) : data
+				receiveHalves(OutputHalves(first: first, second: second))
+			}
+			let output: MLXArray = tieStates ? tie(y, to: [conv, ssm]) : y
+			return (output, [CBv2RecurrentLayerState(conv: conv, ssm: ssm)])
 		}
-		if projected == nil, fullForm, selected == .separate, S == 512, inputs.dtype == .bfloat16,
+		if projected == nil, fullForm, selected != .standard, S == 512, inputs.dtype == .bfloat16,
 			inputs.shape == [1, 512, 2048], let plan = Qwen4ExpPrefillDense.splitInput(gdn),
 			let half = Qwen4ExpGDNHalfOut.supports(gdn.outProj)
 		{
@@ -365,8 +369,7 @@ enum Qwen4ExpGDNPrefill {
 		}
 		let a0 = rows(0 ..< h) ?? gdn.projectInputs(inputs[0..., ..<h, 0...], B: 1, S: h)
 		guard let preA = prework(convState, a0.qkv),
-			let recA = recur((preA.q, preA.k, preA.v), a: a0.a, b: a0.b, state: ssmState,
-				besideInput: projected == nil && S == 512)
+			let recA = recur((preA.q, preA.k, preA.v), a: a0.a, b: a0.b, state: ssmState)
 		else { return nil }
 		// Encode in(B) after rec(A): an order-only dependency, no shared buffer.
 		// Full form: A's gate rows are made contiguous here (the copy the gated
@@ -394,8 +397,7 @@ enum Qwen4ExpGDNPrefill {
 					(depends(input: preB.q, dependencies: [normA]), preB.k, preB.v), a: b0.a,
 					b: b0.b, state: recA.1),
 				case let outA = Qwen4ExpGDNHalfOut.launch(
-					depends(input: normA.reshaped([h, -1]), dependencies: [rB.0]), half,
-					besideRecurrence: S == 512),
+					depends(input: normA.reshaped([h, -1]), dependencies: [rB.0]), half),
 				let normB = norm(depends(input: rB.0, dependencies: [outA]), b0.z)
 			else { return nil }
 			recB = rB
@@ -486,22 +488,7 @@ enum Qwen4ExpGDNPrefill {
 			}
 			if splitRows {
 				let run = splitTrial(gdn)
-				PromptDelta.checkHalves { run(Qwen4ExpPrefillDense.delayZ ? .standard : schedule, $0) }
-				if Qwen4ExpPrefillDense.delayZ, splitFull, Qwen4ExpGDNHalfOut.verified,
-					Qwen4ExpPrefillDense.delayedZ(gdn) != nil, case .sigmoid = gdn.norm.gateActivation
-				{
-					// Compare complete windows including both states and the selected recurrence.
-					let passed = try? withError { fault -> Bool in
-						for i in 0..<3 {
-							let ref = run(.standard, i), got = run(.delayed, i)
-							guard try sameBits(got, ref) else { return false }
-							try fault.check()
-						}
-						return true
-					}
-					if passed == true { schedule = .delayed }
-					FileHandle.standardError.write(Data("[qwen4-gdn-delay-z] windows \(passed == true ? "same, on" : "failed, off")\n".utf8))
-				}
+				PromptDelta.checkHalves { run(schedule, $0) }
 			}
 		}
 	}
@@ -546,6 +533,23 @@ enum Qwen4ExpGDNPrefill {
 		let verdict: String = same ? "served" : "check failed, whole product kept"
 		let line: String = "[qwen4-gdn-phases] z beside the recurrence: " + verdict + "\n"
 		FileHandle.standardError.write(Data(line.utf8))
+		guard same, Qwen4ExpPrefillDense.DelayedInput.served else { return }
+		let layers: (Int, Int) = Qwen4ExpPrefillDense.delayedLayers
+		let finer: Bool? = try? withError { fault -> Bool in
+			guard Qwen4ExpPrefillDense.delayedInput(gdn) != nil else { return false }
+			for i in 0 ..< 3 {
+				let new: [MLXArray] = run(.delayed, i)
+				let old: [MLXArray] = run(.standard, i)
+				guard try sameBits(new, old) else { return false }
+				try fault.check()
+			}
+			return true
+		}
+		let serves: Bool = finer ?? false
+		if serves { schedule = .delayed }
+		let result: String = serves ? "same bits, serves" : (finer == nil ? "launch error, off" : "check failed, off")
+		let note: String = "[qwen4-gdn-phases] finer cut of z, output A in groups of 8: \(layers.0) of \(layers.1) layers, \(result)\n"
+		FileHandle.standardError.write(Data(note.utf8))
 	}
 
 	/// The `qwen4L2` q/k normalization of `Qwen35GatedDeltaNet.normalizedQK`.
@@ -1235,10 +1239,6 @@ private struct PromptDelta {
 	private static let lock = NSLock()
 	nonisolated(unsafe) private static var prepared: (Device, [Int: Launch])?
 	nonisolated(unsafe) private static var trialHalf: Launch?  // at load, during `checkHalves`: serves 256 steps
-	// The first recurrence shares the GPU with a much larger projection than the second.
-	// Four rows per lane halve the number of resident SIMD groups needed to cover it.
-	private static let fourFirst = Qwen4ExpPrefillDense.delayZ
-	nonisolated(unsafe) private static var inputHalf: Launch?
 
 	/// Whole split windows against each other, as the prompt runs them: the first half's recurrence beside the second half's projection, the
 	/// second's beside the first half's output. `run` gives the outputs of window `i` of three, by the launch that is set here.
@@ -1249,25 +1249,13 @@ private struct PromptDelta {
 		func say(_ text: String) {
 			FileHandle.standardError.write(Data("[qwen4-gdn-prompt-xor] T=256 halves, two SIMD groups, alternating heads: \(text)\n".utf8))
 		}
-		let other = mrKernel.prepare(
+		let other = (halfAhead ? halfKernel : mrKernel).prepare(
 			template: [("T", DType.bfloat16), ("STEPS", 256), ("KEEP_ZERO", false), ("R", 2), ("ALTERNATE", true)],
 			grid: (32, 16, 32), threadGroup: (32, 2, 1),
 			outputShapes: [[1, 256, 32, 128], [1, 32, 128, 128]], outputDTypes: [.bfloat16, .float32])
-		let first = fourFirst ? firstKernel.prepare(
-			template: [("T", DType.bfloat16), ("STEPS", 256), ("KEEP_ZERO", false), ("R", 4), ("ALTERNATE", true)],
-			grid: (32, 8, 32), threadGroup: (32, 1, 1),
-			outputShapes: [[1, 256, 32, 128], [1, 32, 128, 128]], outputDTypes: [.bfloat16, .float32]) : nil
 		func trial(_ alternate: Bool, _ i: Int) -> [MLXArray] {
-			lock.withLock {
-				trialHalf = alternate ? other : nil
-				inputHalf = alternate ? first : nil
-			}
-			defer {
-				lock.withLock {
-					trialHalf = nil
-					inputHalf = nil
-				}
-			}
+			lock.withLock { trialHalf = alternate ? other : nil }
+			defer { lock.withLock { trialHalf = nil } }
 			return run(i)
 		}
 		do {
@@ -1289,21 +1277,14 @@ private struct PromptDelta {
 			if serves {
 				var now = winners
 				now[256] = other
-				lock.withLock {
-					prepared = (device, now)
-					inputHalf = first
-				}
-				if first != nil { say("four rows per lane beside input, checked") }
+				lock.withLock { prepared = (device, now) }
 			}
 			say(serves ? "bit-exact, serves" : "stays out")
 		} catch { say("load check failed, off") }
 	}
 
 	static func reset() {
-		lock.withLock {
-			prepared = nil
-			inputHalf = nil
-		}
+		lock.withLock { prepared = nil }
 	}
 
 	private func incumbent(_ layer: Qwen35GatedDeltaNet) -> (MLXArray, MLXArray) {
@@ -1330,12 +1311,10 @@ private struct PromptDelta {
 		return launch([q, k, v, gates.g, gates.beta, state])
 	}
 
-	func update(_ layer: Qwen35GatedDeltaNet, besideInput: Bool = false) -> (MLXArray, MLXArray) {
+	func update(_ layer: Qwen35GatedDeltaNet) -> (MLXArray, MLXArray) {
 		let t = q.dim(1)
 		if Self.enabled, t == 256 || t == 512,
-			let (device, winners, trial) = Self.lock.withLock({
-				Self.prepared.map { ($0.0, $0.1, (besideInput ? Self.inputHalf : nil) ?? Self.trialHalf) }
-			}),
+			let (device, winners, trial) = Self.lock.withLock({ Self.prepared.map { ($0.0, $0.1, Self.trialHalf) } }),
 			let launch = (t == 256 ? trial : nil) ?? winners[t], device == Device.defaultDevice(), matches(t)
 		{
 			let out = run(layer, launch)
@@ -1488,10 +1467,7 @@ private struct PromptDelta {
 				}
 			}
 		}
-		lock.withLock {
-			prepared = (device, winners)
-			inputHalf = nil
-		}
+		lock.withLock { prepared = (device, winners) }
 	}
 
 	private typealias Probe = (input: PromptDelta, reference: [MLXArray])
@@ -1563,20 +1539,100 @@ private struct PromptDelta {
 		header: ilpHeader,
 		ensureRowContiguous: true, mathMode: .safe)
 
-	// One group per threadgroup, so alternate heads every group. Keep each row's
-	// compensated sums, reduction order and delayed output unchanged.
-	private static let firstKernel = MLXFast.metalKernel(
-		name: "qwen4_gdn_prompt_first_four",
-		inputNames: ["q", "k", "v", "g", "beta", "state_in"],
-		outputNames: ["y", "state_out"],
-		source: mrSource.replacingOccurrences(of: "unroll_count(4)", with: "unroll_count(1)")
-			.replacingOccurrences(of: "thread_position_in_grid.y >> 1u", with: "thread_position_in_grid.y"),
-		header: ilpHeader, ensureRowContiguous: true, mathMode: .safe)
-
 	// `ilpSource` with R value rows per lane: lane (lr, rg) of SIMD group y
 	// keeps rows dv = (y * 4 + rg) * R + r, r < R, all with the same 16-key
 	// slice (lr * 16). Each row's state, operations, order and butterflies
 	// are ilpSource's; only the k/q loads and their widening are shared.
+	// After spariev (6176b421), reduce the preceding dot while the new keys load.
+	// Only the alternating 256-step path, with two rows per lane, stores a pair.
+	// Keep the other lengths, the race and the existing whole-window comparison unchanged.
+	private static let halfAhead = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PROMPT_DELTA_XOR_AHEAD"] == "1"
+	private static let halfKernel = MLXFast.metalKernel(
+		name: "qwen4_gdn_prompt_xor_half4",
+		inputNames: ["q", "k", "v", "g", "beta", "state_in"],
+		outputNames: ["y", "state_out"], source: halfSource,
+		header: ilpHeader, ensureRowContiguous: true, mathMode: .safe)
+
+	private static let halfSource = """
+static_assert(STEPS == 256, "prompt geometry");
+static_assert(R == 2, "rows per lane");
+const uint lane = thread_index_in_simdgroup;
+// ALTERNATE: the threadgroups of two SIMD groups at one z take different heads; for a fixed y this is a permutation of the 32 heads.
+const uint hv = thread_position_in_grid.z ^ (ALTERNATE ? thread_position_in_grid.y >> 1u : 0u);
+const uint lr = lane & 7u;
+const uint d = lr * 16u;
+const uint row0 = hv * 128u + (thread_position_in_grid.y * 4u + (lane >> 3)) * R;
+const uint qk = (hv >> 1) * 128u + d;
+float4 s[R][4];
+float pending[R];
+#pragma clang loop unroll(full)
+for (int r = 0; r < R; ++r) {
+    const uint base = (row0 + r) * 128u + d;
+    #pragma clang loop unroll(full)
+    for (int c = 0; c < 4; ++c) s[r][c] = *(const device float4*)(state_in + base + 4 * c);
+    pending[r] = 0.0f;
+}
+#pragma clang loop unroll_count(4)
+for (uint t = 0; t < STEPS; ++t) {
+    const uint off = t * 2048u + qk;
+    const float gt = g[t * 32u + hv];
+    const float bt = beta[t * 32u + hv];
+    float vt[R];
+    #pragma clang loop unroll(full)
+    for (int r = 0; r < R; ++r) vt[r] = float(v[t * 4096u + row0 + r]);
+    const uint4 kr0 = *(const device uint4*)(k + off);
+    const uint4 kr1 = *(const device uint4*)(k + off + 8);
+    const uint4 qr0 = *(const device uint4*)(q + off);
+    const uint4 qr1 = *(const device uint4*)(q + off + 8);
+    #pragma clang loop unroll(full)
+    for (ushort m = 1; m < 8; m *= 2) {
+        #pragma clang loop unroll(full)
+        for (int r = 0; r < R; ++r) pending[r] += simd_shuffle_xor(pending[r], m);
+    }
+    if (t != 0 && lr == 0)
+        *(device vec<T,2>*)(y + (t - 1) * 4096u + row0) = vec<T,2>(T(pending[0]), T(pending[1]));
+    const float4 kf0 = float4(as_type<vec<T, 4>>(kr0.xy));
+    const float4 kf1 = float4(as_type<vec<T, 4>>(kr0.zw));
+    const float4 kf2 = float4(as_type<vec<T, 4>>(kr1.xy));
+    const float4 kf3 = float4(as_type<vec<T, 4>>(kr1.zw));
+    const float4 qf0 = float4(as_type<vec<T, 4>>(qr0.xy));
+    const float4 qf1 = float4(as_type<vec<T, 4>>(qr0.zw));
+    const float4 qf2 = float4(as_type<vec<T, 4>>(qr1.xy));
+    const float4 qf3 = float4(as_type<vec<T, 4>>(qr1.zw));
+    float mem[R];
+    #pragma clang loop unroll(full)
+    for (int r = 0; r < R; ++r) {
+        mem[r] = qwen4_kahan4x4_ilp<KEEP_ZERO>(
+            s[r][0], s[r][1], s[r][2], s[r][3], gt, kf0, kf1, kf2, kf3);
+    }
+    #pragma clang loop unroll(full)
+    for (ushort m = 1; m < 8; m *= 2) {
+        #pragma clang loop unroll(full)
+        for (int r = 0; r < R; ++r) {
+            mem[r] += simd_shuffle_xor(mem[r], m);
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (int r = 0; r < R; ++r) {
+        const float delta = (vt[r] - mem[r]) * bt;
+        pending[r] = qwen4_update_dot4x4_ilp(
+            s[r][0], s[r][1], s[r][2], s[r][3], kf0, kf1, kf2, kf3,
+            qf0, qf1, qf2, qf3, delta);
+    }
+}
+#pragma clang loop unroll(full)
+for (int r = 0; r < R; ++r) {
+    float p = pending[r];
+    p += simd_shuffle_xor(p, 1);
+    p += simd_shuffle_xor(p, 2);
+    p += simd_shuffle_xor(p, 4);
+    if (lr == 0) y[(STEPS - 1) * 4096u + row0 + r] = T(p);
+    const uint base = (row0 + r) * 128u + d;
+    #pragma clang loop unroll(full)
+    for (int c = 0; c < 4; ++c) *(device float4*)(state_out + base + 4 * c) = s[r][c];
+}
+"""
+
 	private static let mrSource = """
 static_assert(STEPS == 256 || STEPS == 512, "prompt geometry");
 static_assert(R == 2 || R == 4, "rows per lane");

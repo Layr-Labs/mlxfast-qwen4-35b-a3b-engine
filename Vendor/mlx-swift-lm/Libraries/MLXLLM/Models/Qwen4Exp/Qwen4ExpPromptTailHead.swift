@@ -16,7 +16,8 @@ import MLXNN
 ///
 /// Kill: `DARKBLOOM_QWEN4_PROMPT_TAIL_HEAD=0` (full head),
 ///       `DARKBLOOM_QWEN4_PROMPT_TAIL_1ROW=0` (64-row tail),
-///       `DARKBLOOM_QWEN4_PROMPT_TAIL_1ROW_COALESCED=0` (legacy 1-row scalar).
+///       `DARKBLOOM_QWEN4_PROMPT_TAIL_1ROW_COALESCED=0` (legacy 1-row scalar),
+///       `DARKBLOOM_QWEN4_PROMPT_HEAD_LANES=0` (weights as stored, no second copy).
 enum Qwen4ExpPromptTailHead {
 	static let environmentKey = "DARKBLOOM_QWEN4_PROMPT_TAIL_HEAD"
 
@@ -53,6 +54,12 @@ enum Qwen4ExpPromptTailHead {
 		let identities: [UInt]
 		let stream: StreamOrDevice
 		let launch: MLXFast.MLXFastKernel.Launch
+		/// The three sources in lane order (`prepareLanes`), read in their place.
+		var lanes: MLXArray?
+
+		func callAsFunction(_ lastRow: MLXArray) -> MLXArray? {
+			launch([lastRow] + (lanes.map { [$0] } ?? sources)).first
+		}
 	}
 
 	private static let lock = NSLock()
@@ -82,9 +89,7 @@ enum Qwen4ExpPromptTailHead {
 			let biases = linear.biases, let active = lock.withLock({ bank }),
 			active.stream == .default,
 			identities([linear.weight, linear.scales, biases]) == active.identities,
-			let out = active.launch([
-				hidden[0..., (length - 1)..., 0...], linear.weight, linear.scales, biases,
-			]).first
+			let out = active(hidden[0..., (length - 1)..., 0...])
 		{
 			return out
 		}
@@ -226,6 +231,100 @@ enum Qwen4ExpPromptTailHead {
 		FileHandle.standardError.write(Data(msg.utf8))
 	}
 
+	/// The head once more in the order `roll2`'s lanes read it: for 32 output rows and 64 inputs the
+	/// 32 lanes' scale and bias, then their weights, three times 16 bytes a lane. Stored row by row, each
+	/// lane walks a row of its own and the prompt's head reads at 470 GB/s, in lane order at 530.
+	/// A second copy of the head (413 MB), so this runs behind everything else that takes memory at load
+	/// and stands down where 16 GB would not stay free. Compared bit for bit with the served launch.
+	static func prepareLanes() {
+		guard Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PROMPT_HEAD_LANES"),
+			let now = lock.withLock({ bank }), now.lanes == nil, now.stream == .default
+		else { return }
+		let start = DispatchTime.now().uptimeNanoseconds
+		let (n, k) = (now.sources[0].dim(0), now.sources[0].dim(1) * 16 / 3)
+		let words = n / 32 * (k / 64) * 416
+		var note = "off, no room"
+		if Qwen4ExpHCPrefillNax.residentMemoryFits(bytes: words * 4) {
+			note = "off, a launch failed"
+			let found = try? withError { error -> Bank? in
+				let template: [(String, any KernelTemplateArg)] = [("T", DType.bfloat16), ("K", k), ("N", n)]
+				let packed = laneOrderKernel(
+					now.sources, template: template, grid: (32, n / 32, 1), threadGroup: (32, 1, 1),
+					outputShapes: [[words]], outputDTypes: [.uint32])[0]
+				try checkedEval(packed)
+				let launch = roll2LanesKernel.prepare(
+					template: template + [("NSG", 4)], grid: (32, 4, n / 128), threadGroup: (32, 4, 1),
+					outputShapes: [[1, 1, n]], outputDTypes: [.bfloat16])
+				try error.check()
+				let candidate = Bank(
+					sources: now.sources, identities: now.identities, stream: now.stream, launch: launch,
+					lanes: packed)
+				for (i, scale) in [Float(0.5), 4, 0.01, 1].enumerated() {
+					let row = (MLXRandom.normal([1, 1, k], key: MLXRandom.key(UInt64(0x5054_4900 + i))) * scale)
+						.asType(.bfloat16)
+					guard let got = candidate(row), let want = now(row) else { return nil }
+					try error.check()
+					guard try Qwen4ExpGDNPrefill.sameBits([got], [want]) else {
+						note = "DIFFERENT, inputs \(i), off"
+						return nil
+					}
+				}
+				return candidate
+			}
+			if let found {
+				lock.withLock { bank = found }
+				note = "bit-identical, served"
+			}
+		}
+		let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+		FileHandle.standardError.write(
+			Data("[qwen4-prompt-tail-1row] weights in lane order, \(words * 4 / 1_000_000) MB: \(note); \(Int(ms)) ms\n".utf8))
+	}
+
+	private static let laneOrderKernel = MLXFast.metalKernel(
+		name: "qwen4_prompt_tail_head_lane_order", inputNames: ["w", "scales", "biases"],
+		outputNames: ["lanes"],
+		source: """
+const uint lane = thread_index_in_simdgroup, block = thread_position_in_grid.y;
+const short2 sc = BaseNAXFrag::get_coord();
+constexpr uint G = K / 64;
+const size_t row = size_t(block) * 32 + uint(sc.y) + 2 * uint(sc.x);
+const device uint4* wp = (const device uint4*)(w + row * (K * 3 / 16));
+device uint* out = lanes + size_t(block) * (G * 416) + lane;
+for (uint g = 0; g < G; ++g) {
+  out[g * 416] = as_type<uint>(vec<T, 2>(scales[row * G + g], biases[row * G + g]));
+  for (uint b = 0; b < 3; ++b) *(device uint4*)(out + g * 416 + 32 + b * 128 + 3 * lane) = wp[g * 3 + b];
+}
+""",
+		header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n",
+		ensureRowContiguous: true)
+
+	/// `roll2OneRowKernel` with its three pointers on the lane-order copy.
+	private static let roll2LanesKernel: MLXFast.MLXFastKernel = {
+		var text = roll2Source
+		func at(_ g: String, _ b: Int) -> String {
+			"(*(const device uint4*)(pn + (\(g)) * 416 + \(32 + 128 * b) + 3 * lane))"
+		}
+		for (from, to) in [
+			("const device uint4* wp = (const device uint4*)(w + size_t(wr) * size_t(k_words));",
+				"const device uint* pn = w + size_t(col / 32) * size_t(k_groups * 416) + lane;"),
+			("const device T* sp = scales + size_t(wr) * size_t(k_groups);\n", ""),
+			("const device T* bp = biases + size_t(wr) * size_t(k_groups);\n", ""),
+			("const int wr = col + int(sc.y) + 2 * int(sc.x);\n", ""),
+			("constexpr int k_words = (K * 3) / 16, k_groups", "constexpr int k_groups"),
+			("wp[0]", at("0", 0)), ("wp[1]", at("0", 1)), ("wp[g * 3 + 2]", at("g", 2)),
+			("wp[(g + 1) * 3]", at("g + 1", 0)), ("wp[(g + 1) * 3 + 1]", at("g + 1", 1)),
+			("as_type<uint>(vec<T, 2>(sp[0], bp[0]))", "pn[0]"),
+			("as_type<uint>(vec<T, 2>(sp[g + 1], bp[g + 1]))", "pn[(g + 1) * 416]"),
+		] { text = text.replacingOccurrences(of: from, with: to) }
+		return MLXFast.metalKernel(
+			name: "qwen4_prompt_tail_head_nax_6bit_lanes", inputNames: ["x", "w"], outputNames: ["y"],
+			source: text,
+			header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n"
+				+ transposeHeader,
+			ensureRowContiguous: true, mathMode: .safe)
+	}()
+
 	private static let transposeHeader = #"""
 METAL_FUNC uint4 qwen4_transpose_p24(uint4 p, uint lane) {
   const bool high = (lane & 8u) != 0, odd = (lane & 1u) != 0;
@@ -240,13 +339,7 @@ METAL_FUNC uint4 qwen4_transpose_p24(uint4 p, uint lane) {
 
 """#
 
-	/// Persistent-acc 2-`uint4` rolling-prefetch 6-bit 1-row NAX LM head:
-	/// `72 GPR` (`-20 GPR` vs `coalesced`), `0 B` spill, `4,096 B` TGP `xs`, direct 1-row store.
-	private static let roll2OneRowKernel = MLXFast.metalKernel(
-		name: "qwen4_prompt_tail_head_nax_6bit_roll2",
-		inputNames: ["x", "w", "scales", "biases"],
-		outputNames: ["y"],
-		source: #"""
+	private static let roll2Source = #"""
 threadgroup T xs[K];
 const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
 const uint tid = sg * 32u + lane;
@@ -308,7 +401,15 @@ if (sc.y == 0) {
   *(device vec<T, 4>*)(y + col + sc.x) = o0;
   *(device vec<T, 4>*)(y + col + 16 + sc.x) = o1;
 }
-"""#,
+"""#
+
+	/// Persistent-acc 2-`uint4` rolling-prefetch 6-bit 1-row NAX LM head:
+	/// `72 GPR` (`-20 GPR` vs `coalesced`), `0 B` spill, `4,096 B` TGP `xs`, direct 1-row store.
+	private static let roll2OneRowKernel = MLXFast.metalKernel(
+		name: "qwen4_prompt_tail_head_nax_6bit_roll2",
+		inputNames: ["x", "w", "scales", "biases"],
+		outputNames: ["y"],
+		source: roll2Source,
 		header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n"
 			+ transposeHeader,
 		ensureRowContiguous: true, mathMode: .safe)

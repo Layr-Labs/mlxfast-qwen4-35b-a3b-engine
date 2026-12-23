@@ -4416,6 +4416,9 @@ Qwen4ExpWideWindows.report(label, faster ? "bit-exact, used" : "bit-exact, slowe
 // 2^-17 for the last columns' sums). All stored norms round up.
 extension Qwen4ExpPlaneHead {
 static let turnedEnabled = i8Enabled && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HEAD_TURNED")
+/// The window is turned in 128 parts of 16 columns on four SIMD groups each, not in 32 of 64 on eight, so that a core works on several at once.
+/// `DARKBLOOM_QWEN4_HEAD_TURN_PARTS=0`: 32 parts.
+private static let turnedParts = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HEAD_TURN_PARTS")
 /// Places in the list, positions the table takes.
 private static let turnedPlaces = 1 << 19, turnedSlots = 8
 private struct Turned {
@@ -5024,13 +5027,28 @@ for rows in widths { if let wide = wides[rows] { installTurned(wide, made: made,
 }
 private static func installTurned(_ wide: Wide, made: [MLXArray], rows: Int, sources: [MLXArray], probes8: [MLXArray], limit: Int) {
 let label = "plane head wide \(rows) turned", planes = rows / 8, sg = 8
+let inputs = i8Windows(probes8, rows: rows), timed = turnedWindows(wide, rows: rows, share: made[6], turned: made[7], sources: sources, limit: limit)
+let terms = turnedTermsKernel.prepare(
+template: [("T", DType.bfloat16), ("WD", rows), ("LIMIT", limit)], grid: (256, rows, 1), threadGroup: (256, 1, 1),
+outputShapes: [[rows, 8, 288], [2 * rows, 2048], [rows, 8], [rows, 4], [rows]], outputDTypes: [.float32, .int8, .float32, .float32, .uint32])
+let turn = { (columns: Int, groups: Int) in
+turnedTurnKernel.prepare(
+template: [("WD", rows), ("SG", groups), ("RB", columns)], grid: (32 * groups, 1, 2048 / columns), threadGroup: (32 * groups, 1, 1),
+outputShapes: [[rows, 2048]], outputDTypes: [.float32])
+}
+let whole = turn(64, 8), small = turn(16, 4)
+let parts = turnedParts && ((try? withError { error -> Bool in
+for x in inputs + timed.map(\.x) {
+let p = terms([x, made[0], Route.normalizedSeeds(nil, rows: rows)] + sources)
+guard p.count == 5, let a = whole([p[1], p[2], made[1], made[2]]).first, let b = small([p[1], p[2], made[1], made[2]]).first,
+try Qwen4ExpWideWindows.bitEqual([a], [b]) else { return false }
+try error.check()
+}
+return !inputs.isEmpty
+}) ?? false)
 let screen = Turned(
 rows: rows, mean: made[0], basis: made[1], rho: made[2], codes: made[3], alpha: made[4], norms: made[5],
-terms: turnedTermsKernel.prepare(
-template: [("T", DType.bfloat16), ("WD", rows), ("LIMIT", limit)], grid: (256, rows, 1), threadGroup: (256, 1, 1),
-outputShapes: [[rows, 8, 288], [2 * rows, 2048], [rows, 8], [rows, 4], [rows]], outputDTypes: [.float32, .int8, .float32, .float32, .uint32]),
-turn: turnedTurnKernel.prepare(
-template: [("WD", rows), ("SG", sg), ("RB", 64)], grid: (32 * sg, 1, 32), threadGroup: (32 * sg, 1, 1), outputShapes: [[rows, 2048]], outputDTypes: [.float32]),
+terms: terms, turn: parts ? small : whole,
 lead: turnedLeadKernel.prepare(
 template: [("WD", rows), ("SLOTS", turnedSlots)], grid: (256, rows, 1), threadGroup: (256, 1, 1),
 outputShapes: [[rows, 2048], [rows, 512], [rows, 24]], outputDTypes: [.int8, .float16, .float32]),
@@ -5044,7 +5062,6 @@ refine: turnedRefineKernel.prepare(
 template: [("T", DType.bfloat16), ("LIMIT", limit), ("N_ROWS", Self.n), ("WD", rows), ("SG", sg), ("PLACES", turnedPlaces), ("SLOTS", turnedSlots)],
 grid: (32 * sg * ((limit + 255) / 256), 1, 1), threadGroup: (32 * sg, 1, 1), outputShapes: [[planes, 41]], outputDTypes: [.uint32], initValue: 0),
 merge: wide.merge)
-let inputs = i8Windows(probes8, rows: rows), timed = turnedWindows(wide, rows: rows, share: made[6], turned: made[7], sources: sources, limit: limit)
 let i8 = i8Screen(rows)
 let served = { (x: MLXArray, hint: MLXArray?) -> [MLXArray] in
 let out = i8.map { $0.run(x, sources, seedTokens: hint) } ?? wide.screen(x, launch: wide.runScan).map { wide.run($0, sources, seedTokens: hint) } ?? []
@@ -5098,6 +5115,6 @@ if faster {
 i8Lock.withLock { turnedScreens[rows] = screen }
 i8Drop(rows)
 }
-Qwen4ExpWideWindows.report(label, (faster ? "bit-exact, serves at \(rows) rows" : "bit-exact, slower, off") + ", listed \(counts)")
+Qwen4ExpWideWindows.report(label, (faster ? "bit-exact, serves at \(rows) rows" : "bit-exact, slower, off") + ", listed \(counts), window turned in \(parts ? 128 : 32) parts")
 }
 }

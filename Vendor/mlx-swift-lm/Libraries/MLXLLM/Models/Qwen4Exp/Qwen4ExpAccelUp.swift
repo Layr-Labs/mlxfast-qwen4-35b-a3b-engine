@@ -66,17 +66,27 @@ enum Qwen4ExpAccelUp {
 	private static let togetherMode =
 		(Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_UP_TOGETHER"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 	static let togetherForced = togetherMode == "force"
+	/// From `7427d922` (patternrecognition9-del): two neighbouring column tiles a threadgroup. `DARKBLOOM_QWEN4_HC_UP_GRID=0`: one.
+	private static let pairedTiles = !togetherForced && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_GRID")
+
+	// Two neighboring column tiles per group. The 128-row grid walks columns first.
+	private static func togetherGrid(_ w: Int, _ tile: Tile) -> (Int, Int, Int) {
+		if pairedTiles && w == 128 && tile.together == 4 { return (32 * 4 * (n / 64), 4, 1) }
+		if pairedTiles && w == 104 && tile.together == 8 { return (32 * 8 * 2, n / 64, 1) }
+		return (32 * ((w + tile.rows - 1) / tile.rows), n / tile.columns, 1)
+	}
+
 	/// Its choice for `w` rows first.
 	static func togetherTiles(_ w: Int) -> [Tile] {
 		guard !["0", "false", "off", "no"].contains(togetherMode) else { return [] }
-		return ([104: [7, 2], 128: [4, 2]][w] ?? []).map { Tile(rows: 16, columns: 32, groups: 1, together: $0) }
+		return ([104: [pairedTiles ? 8 : 7, 2], 128: [4, 2]][w] ?? []).map { Tile(rows: 16, columns: 32, groups: 1, together: $0) }
 	}
 
-	/// At 128 rows the four small tiles serve once they passed the checks, whichever form the short races put first: those lie within 1 % of each
-	/// other. `DARKBLOOM_QWEN4_HC_UP_PIN_128=0`: the fastest of the races, as at the other widths.
+	/// Seven small tiles at 104 rows and four at 128 serve once they passed the checks, whichever form the short races put first: the best of
+	/// those lie within 1 % of each other. `DARKBLOOM_QWEN4_HC_UP_PIN_104=0`, `..._128=0`: the fastest of the races, as at the other widths.
 	static func pinned(_ w: Int, among tiles: [Tile]) -> Int? {
-		guard w == 128, !togetherForced, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_PIN_128") else { return nil }
-		return tiles.firstIndex(of: Tile(rows: 16, columns: 32, groups: 1, together: 4))
+		guard let together = [104: pairedTiles ? 8 : 7, 128: 4][w], !togetherForced, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_PIN_\(w)") else { return nil }
+		return tiles.firstIndex(of: Tile(rows: 16, columns: 32, groups: 1, together: together))
 	}
 
 	static func say(_ text: String) {
@@ -268,7 +278,7 @@ enum Qwen4ExpAccelUp {
 			if several {
 				return (together ?? togetherKernel).prepare(
 					template: [("K", k), ("W", w), ("MT", tile.rows), ("NT", tile.columns), ("TOGETHER", tile.together), ("PROBE", probe), ("ALL", all)],
-					grid: (32 * ((w + tile.rows - 1) / tile.rows), n / tile.columns, 1), threadGroup: (32 * tile.together, 1, 1),
+					grid: togetherGrid(w, tile), threadGroup: (32 * tile.together, 1, 1),
 					outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16])
 			}
 			return (single ? singleKernel : mainKernel).prepare(
@@ -323,13 +333,21 @@ using namespace mpp::tensor_ops;
 typedef \(oneSize ? "float" : "float4") Size;
 #define LARGEST(v) \(oneSize ? "max(max(v.x, v.y), max(v.z, v.w))" : "v")
 inline bfloat4 up_gates(bfloat4 x, const device bfloat* gate) { const ushort4 u = as_type<ushort4>(x); return bfloat4(gate[u.x], gate[u.y], gate[u.z], gate[u.w]); }
-"""
+""" + Qwen4ExpAccelQ8.coverHeader
 
 	/// The single form as in `b9fef709`: nothing is shared between the SIMD groups of a threadgroup. Sizes and second pass as in `mainSource`.
 	private static let togetherSource = """
 const uint lane = thread_index_in_simdgroup, own_tile = simdgroup_index_in_threadgroup;
 // 104 rows are no whole number of tiles: the last one starts eight rows early and leaves the rows before `from` to its neighbour.
-const uint from = (threadgroup_position_in_grid.x * uint(TOGETHER) + own_tile) * uint(MT), m0 = min(from, uint(W - MT)), n0 = threadgroup_position_in_grid.y * uint(NT);
+constexpr bool swap_axes = \(pairedTiles ? "true" : "false") && W == 128 && TOGETHER == 4;
+constexpr bool beside = swap_axes || (\(pairedTiles ? "true" : "false") && W == 104 && TOGETHER == 8);
+constexpr uint tall = beside ? uint(TOGETHER / 2) : uint(TOGETHER);
+const uint bx = swap_axes ? threadgroup_position_in_grid.y : threadgroup_position_in_grid.x;
+const uint by = swap_axes ? threadgroup_position_in_grid.x : threadgroup_position_in_grid.y;
+const uint from = (bx * tall + own_tile % tall) * uint(MT), m0 = min(from, uint(W - MT));
+const uint n0 = (by * (beside ? 2u : 1u) + own_tile / tall) * uint(NT);
+// At 104 rows only seven of the eight row tiles contribute. All barriers here are local to one SIMD group.
+if (from >= uint(W)) return;
 threadgroup bfloat gates_[MT * NT * TOGETHER];
 threadgroup ushort open_[MT * NT * TOGETHER];
 threadgroup bfloat* gates = gates_ + own_tile * uint(MT * NT);
@@ -386,9 +404,14 @@ uint count = 0u; bool every = false;
       const float4 dg = float4(il[4 * c], il[4 * c + 1], il[4 * c + 2], il[4 * c + 3]);
       const float4 t = fma(dg, sv, gx.x * bp);
       tot[c] += t;
+#ifndef HC_UP_COVER
+      // With HC_UP_COVER, ib includes these charges per output. Using the exact group
+      // terms in the norm bound changes their charge by at most nine roundoffs times
+      // the error in the terms, within the 2^-6 margin on the complete allowance.
       float4 size = fma(abs(t), 5.0f, abs(tot[c]));
       size += gx.y * abs(sv);   // what the product itself can lose, from the rows pass
       run[c] += LARGEST(size);
+#endif
     }
   }
   bop.run(ps, zs, ib);
