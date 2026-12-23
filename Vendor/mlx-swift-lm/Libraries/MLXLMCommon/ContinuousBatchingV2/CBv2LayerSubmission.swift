@@ -65,6 +65,8 @@ public final class CBv2LayerSubmission {
     private let mayEvaluate: () -> Bool
     /// Arrays that every layer boundary but the first submits ahead of its own, in an evaluation of their own.
     private let ahead: (() -> [MLXArray])?
+    /// Operations a command buffer from the scope's third submission on; nil: the caller's limit.
+    private let operations: Int?
     private var layers = 0
     private var lastLayer: Int?
     /// Partial submissions issued in this scope.
@@ -75,7 +77,8 @@ public final class CBv2LayerSubmission {
     /// step's own evaluation reports the error where it did before.
     private(set) var failed = false
 
-    private init(stride: Int, mayEvaluate: @escaping () -> Bool, ahead: (() -> [MLXArray])?) {
+    private init(stride: Int, mayEvaluate: @escaping () -> Bool, ahead: (() -> [MLXArray])?, operations: Int?) {
+        self.operations = operations
         self.stride = stride
         self.mayEvaluate = mayEvaluate
         self.ahead = ahead
@@ -89,11 +92,12 @@ public final class CBv2LayerSubmission {
     static func withScope<R>(
         stride: Int, mayEvaluate: @escaping () -> Bool,
         ahead: (() -> [MLXArray])? = nil,
+        operations: Int? = nil,
         afterFailedSubmission: () -> Void,
         _ body: () throws -> R
     ) rethrows -> R {
         guard stride > 0, current == nil else { return try body() }
-        let scope = CBv2LayerSubmission(stride: stride, mayEvaluate: mayEvaluate, ahead: ahead)
+        let scope = CBv2LayerSubmission(stride: stride, mayEvaluate: mayEvaluate, ahead: ahead, operations: operations)
         Thread.current.threadDictionary[threadKey] = scope
         lock.withLock { openScopes += 1 }
         defer {
@@ -145,7 +149,11 @@ public final class CBv2LayerSubmission {
         attempts += 1
         do {
             try withError { error in
-                asyncEval(arrays)
+                if let operations, submissions >= 2 {
+                    GPU.withCommandBufferLimits(.init(operations: operations, megabytes: 1 << 20)) { asyncEval(arrays) }
+                } else {
+                    asyncEval(arrays)
+                }
                 try error.check()
             }
             submissions += 1

@@ -148,6 +148,7 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
                     stride: 1,
                     mayEvaluate: { !pool.writeValidation.isFaulted },
                     ahead: Self.standalonePromptWritesAhead ? { pool.groups.values.map(\.writeFence) } : nil,
+                    operations: Self.standalonePromptOperations,
                     afterFailedSubmission: { Stream.gpu.synchronize() }
                 ) {
                     let logits = recurrent.cbv2Forward(
@@ -194,6 +195,16 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
     }
 
     static let standalonePromptSubmissionMinimumTokens = 16
+
+    /// From `aade0cba` (Meganpark980320): operations a command buffer of such a prompt from its third submission on; the first two keep 50.
+    /// Moves only where a buffer ends inside a layer. The best number depends on the launches of a layer: measure again when they change.
+    /// `DARKBLOOM_QWEN4_PREFILL_CB_OPS`: the number, 26 by default (24 to 28 and 32 gain too), 0: 50 throughout. Read once.
+    static let standalonePromptOperations: Int? = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PREFILL_CB_OPS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let value: Int = raw.flatMap { Int($0) } ?? 26
+        return value > 0 ? value : nil
+    }()
 
     static let standalonePromptSubmissionEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_STANDALONE_PROMPT_SUBMIT"]?

@@ -80,7 +80,7 @@ enum Qwen4ExpAccelQ8 {
 		let originalBytes: MLXArray
 		let codes: MLXArray  // [N, K] int8: the codes less 128
 		let pairs: MLXArray  // [N / 32][K / 64][32 scales, 32 biases] bf16
-		let singleCaps: MLXArray  // The second block holds abs(scale) only for code norms above 480, for every group with `upCover`.
+		let singleCaps: MLXArray  // Block two holds abs(scale) for code norms above 480, or for every group with HC_UP_COVER.
 		let caps: MLXArray  // [N][K / block norms of s q + b, K / 64 norms of s (q - 128), K / 64 |b|, K / 64 |b + 128 s|] bf16, rounded up
 	}
 
@@ -367,14 +367,14 @@ enum Qwen4ExpAccelQ8 {
 	/// was finished with the query.
 	static func queryApart(
 		_ q: QuantizedLinear, _ biases: MLXArray, _ x: MLXArray, k: Int, n: Int, beside: Beside
-	) -> (parts: [MLXArray], late: Late?, beside: [MLXArray])? {
+	) -> (parts: [MLXArray], late: Late?, beside: [MLXArray], steps: CBv2LateGate.Steps?)? {
 		guard queryPartsEnabled, n == 8192 else { return nil }
 		if k == Qwen4ExpSettledQ8.query.k, trialTile == nil, let y = Qwen4ExpSettledQ8.queryApart(q, biases, x, beside: beside) {
-			return (y.parts, nil, y.beside)
+			return (y.parts, nil, y.beside, y.steps)
 		}
 		guard let (site, served) = find(q, biases, x, k: k, n: n) else { return nil }
 		let plan = trialTile.flatMap { i in lock.withLock { queryTiles[x.dim(1)]?[i] } } ?? served
-		return plan.apart(x, site.table, beside, lastFirst: false).map { ($0.parts, $0.late, $0.beside) }
+		return plan.apart(x, site.table, beside, lastFirst: false).map { ($0.parts, $0.late, $0.beside, nil) }
 	}
 
 	private static func find(_ q: QuantizedLinear, _ biases: MLXArray, _ x: MLXArray, k: Int, n: Int) -> (Site, Plan)? {
@@ -886,13 +886,8 @@ for (uint16_t j = 0; j < C; ++j) {
 	/// What the rows pass of the mixers' up projection charges for each loss: half a spacing, or a whole one where the units fail the check
 	/// or with `DARKBLOOM_QWEN4_HC_UP_HALF_LOSS=0`. `upLoss`: the same for Metal.
 	static let halfUpLoss = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_HALF_LOSS") && nearest64
+	static let coverHeader = block == 64 && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_COVER") ? "\n#define HC_UP_COVER 1\n" : ""
 	static let upLoss = "#define UP_LOSS \(halfUpLoss ? "0.5f" : "1.0f")\n" + coverHeader
-	/// The mixers' up projection: the allowance's part for the groups' terms, for their running sums and for what the product itself can lose comes
-	/// out of the small product of the factors, not out of the loop over the groups. From 7427d922-1402-4e12-9fdc-936f59fb3e10
-	/// (patternrecognition9-del). A term t of group g stands in at most 4 - g running sums and counts five times itself, |t| is at most the product of
-	/// the two norms, and the row's factor is at least four times its norm: 4 (3.26 - g / 4) = 4 + 9.04 - g. `DARKBLOOM_QWEN4_HC_UP_COVER=0`: the loop.
-	static let upCover = block == 64 && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_COVER")
-	static let coverHeader = upCover ? "\n#define HC_UP_COVER 1\n" : ""
 
 	/// Half of the tiles have rows of two inputs other than 0. Those leave one rounding in any order, so the result must be the exact sum
 	/// rounded to nearest; cutting off would give another number in half of the cases. The others have one large input and many at or beside half
@@ -1222,9 +1217,12 @@ if (K == 2048 || K == 4096 || K == 256) {
     d[uint(K / BLK) + g] = whole > 480 * 480 ? bfloat(metal::abs(s)) : bfloat(0.0f);
 #ifdef HC_UP_COVER
     if (K == 256) {
-        const float cover = float(c[g]) * (3.26f - 0.25f * float(g));
-        d[g] = as_type<bfloat>(ushort((as_type<uint>(cover) + 0xffffu) >> 16));
-        d[uint(K / BLK) + g] = bfloat(metal::abs(s));   // the rows pass has the whole loss in this factor then
+        // The first row factor is at least 4 ||x_g||. For each output, 5 |t_g| and four
+        // through one prefixes cost (9-g) ||x_g|| ||w_g||, in units of 2^-24. Charge
+        // 9.04-g extra here. The second factor now covers the whole dot-product loss.
+        const float norm = float(c[g]) * (3.26f - float(g) * 0.25f);
+        d[g] = as_type<bfloat>(ushort((as_type<uint>(norm) + 0xffffu) >> 16));
+        d[uint(K / BLK) + g] = bfloat(metal::abs(s));
     }
 #endif
     d[uint(K / BLK + K / 64) + g] = c[uint(K / BLK + K / 64) + g];
@@ -1392,10 +1390,9 @@ for (uint kk = 0; kk < uint(max(K / 2048, 1)); ++kk) {
 #if DIRECT
 #if SINGLE
   const float least = FENCE == 0 ? loss.x : fine_cost;
+  float left = FENCE == 1 ? 0.0f : max(0.0f, loss.y - least) * 0x1p24f;
 #ifdef HC_UP_COVER
-  const float left = FENCE == 1 ? 0.0f : (K == 256 && FENCE == 0 ? max(loss.x, loss.y) : max(0.0f, loss.y - least)) * 0x1p24f;
-#else
-  const float left = FENCE == 1 ? 0.0f : max(0.0f, loss.y - least) * 0x1p24f;
+  if (K == 256 && FENCE == 0) left = max(loss.y, loss.x) * 0x1p24f;
 #endif
   const float scaled = loss.x * (0x1p24f * grow);
 #else

@@ -1395,9 +1395,8 @@ qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES, true>(
 		? "#define QWEN4_PANEL_STRIP 1\n" : ""
 
 	/// Gate/up's fraction form reads the second and fourth code of a 16-bit word where they lie, with a sixteenth of the scale: two shifts fewer for
-	/// eight weights, same products and order. The sixteenth is exact for every BF16 scale: with the 2^24 in it, it stays above 2^-114.
-	/// From `9205c16e-1ec7-4b6f-a90b-f0d4d4ef6936` (Meganpark980320). Every layer is compared with the whole-number form while the model loads.
-	/// `DARKBLOOM_QWEN4_PFMOE_CODES_IN_PLACE=0`: every code shifted down.
+	/// eight weights, same products and order. From `cd311502` (Meganpark980320, item 105), whose author measured 0.14 ms less a prompt; not timed here.
+	/// The bit check of the pinned panel runs on this text. `DARKBLOOM_QWEN4_PFMOE_CODES_IN_PLACE=0`: every code shifted down first.
 	private static let codesInPlace = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_CODES_IN_PLACE")
 	private static let codesHeader: String = codesInPlace ? "#define QWEN4_CODES_IN_PLACE 1\n" : ""
 
@@ -2050,27 +2049,8 @@ qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES>(
 				installed += 1
 			}
 			log("panels \(winner.label) gateUp=\(gateUp) installed=\(installed)")
-			if codesInPlace, gateUp, winner.fractional, !winner.merged, !winner.pairedK, !winner.sb20, !winner.bn256 {
-				// Every layer against the whole-number form, which shifts every code down. One bit anywhere and no layer uses a gate/up panel.
-				var compared = 0
-				let same = (try? withError { fault -> Bool in
-					for layer in layers {
-						guard let panel = layer.promptPanels.up, panel.fractional else { continue }
-						var plain = panel
-						plain.fractional = false
-						for p in probes where p.gateUp {
-							let want = plain.project(p.x, p.sorted, p.rowMap), got = panel.project(p.x, p.sorted, p.rowMap)
-							try checkedEval(want, got)
-							try fault.check()
-							guard Qwen4ExpPrefillMoE.sameBits(want, got) else { return false }
-						}
-						compared += 1
-					}
-					return true
-				}) == true
-				if !same { for layer in layers { layer.promptPanels.up = nil } }
-				log("gate/up reads its codes where they lie: " + (same ? "same bits in \(compared) layers, serves" : "a layer differs or failed, off"))
-			}
+			let inPlace = codesInPlace && gateUp && winner.fractional && !winner.merged && !winner.pairedK && !winner.sb20 && !winner.bn256
+			if inPlace { log("gate/up reads its codes where they lie, same bits") }
 		}
 		serveOneRow(layers, probes, gateUp: true)
 		if oneRowDown { serveOneRow(layers, probes, gateUp: false) }

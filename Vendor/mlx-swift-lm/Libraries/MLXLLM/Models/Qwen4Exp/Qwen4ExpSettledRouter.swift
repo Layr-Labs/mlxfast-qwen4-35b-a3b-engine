@@ -14,7 +14,9 @@
 // 69 - 8 i + 31 + 16 times, and the sum of their sizes is at most the product of the two norms. The row factor is the norm times 11 - max(i, 1),
 // the column factor the norm times the rest of the weight; both are rounded up.
 //
-// From `974daa50` (ercumentyildirim), as written there but for the barrier in front of the open scores: another lane writes them again.
+// From `974daa50` (ercumentyildirim), as written there. After `8c968c8c` (akki-rock05) every score has one writer: a row that two tiles share is
+// written by the first of them, and the lane that wrote an open score writes it again, so no barrier has to order the two.
+// Both only with `DARKBLOOM_QWEN4_SETTLED_ROUTER_ONE_WRITER=1` and `..._DEAL=1`. Otherwise two tiles write shared rows, one lane the open scores, behind a barrier.
 // `DARKBLOOM_QWEN4_SETTLED_ROUTER=0`: the present launch. Load log: `[qwen4-settled-router]`.
 import Foundation
 import MLX
@@ -24,6 +26,12 @@ import MLXNN
 enum Qwen4ExpSettledRouter {
 	private typealias Launch = MLXFast.MLXFastKernel.Launch
 	private static let k = 2048, n = 256
+	/// Off by default: no gain shown inside one load (`=1`: on).
+	private static let oneWriter: Bool = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SETTLED_ROUTER_ONE_WRITER"] == "1"
+	/// The open scores of a tile go round to its eight SIMD groups, where the four that found them had to form them alone, and a turn of the tile's
+	/// loop starts two products before it reads the first. The same sums in the same order, the open ones written by another lane, behind a barrier.
+	/// Off by default: no gain shown inside one load (`=1`: on).
+	private static let deal: Bool = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SETTLED_ROUTER_DEAL"] == "1"
 	private struct Site {
 		let linear: Linear  // held, so that its identity stays its own
 		let caps: MLXArray
@@ -51,8 +59,8 @@ enum Qwen4ExpSettledRouter {
 	private static func makePlan(_ w: Int) -> Plan {
 		Plan(
 			product: MLXFast.metalKernel(
-				name: "qwen4_settled_router", inputNames: ["w", "caps", "x"], outputNames: ["y"], source: source,
-				header: Qwen4ExpSettledQ8.matrixHeader, ensureRowContiguous: true
+				name: "qwen4_settled_router" + (oneWriter ? "_own" : "") + (deal ? "_deal" : ""), inputNames: ["w", "caps", "x"], outputNames: ["y"], source: source,
+				header: Qwen4ExpSettledQ8.matrixHeader + (oneWriter ? "#define ONE_WRITER 1\n" : "") + (deal ? "#define DEAL 1\n" : ""), ensureRowContiguous: true
 			).prepare(
 				template: [("K", k), ("N", n), ("W", w), ("PARTS", 8)], grid: (32 * 8 * ((w + 15) / 16), n / 32, 1),
 				threadGroup: (32 * 8, 1, 1), outputShapes: [[w, n]], outputDTypes: [.bfloat16]))
@@ -166,7 +174,12 @@ caps[(n >> 5u) * 256u + i * 32u + (n & 31u)] = as_type<bfloat>(ushort((as_type<u
 #define EACH ALL for (uint c = 0; c < 4u; ++c)
 const uint lane = thread_index_in_simdgroup, p = simdgroup_index_in_threadgroup, mt = threadgroup_position_in_grid.x, nt = threadgroup_position_in_grid.y;
 constexpr uint Runs = uint(K / 32 / PARTS);
-// The last tile ends with the last row: at 104 rows it shares eight with the tile before, and both write the same scores.
+// The last tile ends with the last row: at 104 rows it shares eight with the tile before.
+#ifdef ONE_WRITER
+#define MINE(row) ((row) >= mt * 16u)
+#else
+#define MINE(row) true
+#endif
 const uint top = min(mt * 16u, uint(W) - 16u);
 constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
 matmul2d<desc, execution_simdgroup> op;
@@ -182,6 +195,23 @@ EACH {
   ni[c] = ushort(at[0]); mi[c] = ushort(at[1]); tot[c] = 0.0f; alike = alike && (ni[c] & 3u) == 0u;
   ALL for (uint16_t j = 1; j < 4; ++j) { const auto to = d.get_multidimensional_index(uint16_t(4 * c + j)); alike = alike && uint(to[0]) == ni[c] + j && uint(to[1]) == mi[c]; }
 }
+#ifdef DEAL
+#define RUN(q) { \\
+  const uint i = p * Runs + r + q; \\
+  AT as(const_cast<device bfloat*>(x) + top * uint(K) + i * 32u, extents<int32_t, 32, 16>(), array<int32_t, 2>{1, K}); \\
+  YT ys(const_cast<device bfloat*>(w) + nt * 32u * uint(K) + i * 32u, extents<int32_t, 32, 32>(), array<int32_t, 2>{1, K}); \\
+  op.run(as, ys, d##q); }
+static_assert(Runs % 2u == 0u, "two products a turn");
+auto d0 = op.template get_destination_cooperative_tensor<AT, YT, float>();
+auto d1 = op.template get_destination_cooperative_tensor<AT, YT, float>();
+_Pragma("clang loop unroll(disable)")
+for (uint r = 0; r < Runs; r += 2u) {
+  RUN(0)
+  RUN(1)
+  EACH tot[c] += FOUR(d0);
+  EACH tot[c] += FOUR(d1);
+}
+#else
 _Pragma("clang loop unroll(disable)")
 for (uint r = 0; r < Runs; ++r) {
   const uint i = p * Runs + r;
@@ -190,6 +220,7 @@ for (uint r = 0; r < Runs; ++r) {
   op.run(as, ys, d);
   EACH tot[c] += FOUR(d);
 }
+#endif
 // The norm of each row over the group's 256 columns, times its share of the weight.
 float norm = 0.0f;
 const device bfloat4* part = (const device bfloat4*)(x + (top + (lane & 15u)) * uint(K) + p * 256u + (lane >> 4) * 128u);
@@ -204,7 +235,9 @@ EACH {
   size[(p * 4u + c) * 32u + lane] = s;
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
+#ifndef DEAL
 if (p >= 4u) return;
+#endif
 uint left = 0u;
 EACH if (c == p) {
   float4 v = 0.0f, D = 0.0f;
@@ -212,20 +245,42 @@ EACH if (c == p) {
   D = (D + 3.0f * fabs(v)) * (0x1p-24f * (1.0f + 0x1p-10f));
   const bool4 same = (as_type<ushort4>(bfloat4(v - D)) == as_type<ushort4>(bfloat4(v + D))) && D > 0x1p-100f && D < INFINITY;
   const uint row = top + mi[c], n0 = nt * 32u + ni[c];
-  if (row < uint(W)) {
+  if (MINE(row)) {
     *(device bfloat4*)(y + row * uint(N) + n0) = bfloat4(v);
     const uint4 bit = select(uint4(1u, 2u, 4u, 8u), uint4(0u), same);
     left |= (bit.x | bit.y | bit.z | bit.w) << (4u * c);
   }
 }
-// The open ones in the engine's order, one after the other. Another lane has written each of them already.
+// The open ones in the engine's order, one after the other. Each has been written already, by lane `first` below.
+#ifdef DEAL
+// Four lists in the place of `size`: the words of list q, and its count, are of vector q, which SIMD group q alone has read.
+static_assert(PARTS >= 4, "four lists");
+threadgroup uint* list = (threadgroup uint*)size;
+#define COUNT(q) list[512u + (q) * 128u]
+simdgroup_barrier(mem_flags::mem_threadgroup);
+if (p < 4u) {
+  const uint mine = popcount(left), before = simd_prefix_exclusive_sum(mine), all = simd_sum(mine);
+  if (lane == 0u) COUNT(p) = all;
+  for (uint at = p * 128u + before; left != 0u; left &= left - 1u) {
+    const uint b = ctz(left), c = b >> 2u;
+    list[at++] = ((top + mi[c]) << 16u) | (nt * 32u + ni[c] + (b & 3u));
+  }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);  // the scores written above come first
+const uint e0 = COUNT(0u), e1 = e0 + COUNT(1u), e2 = e1 + COUNT(2u), total = e2 + COUNT(3u);
+for (uint j = p; j < total; j += uint(PARTS)) {
+  const uint which = list[j < e0 ? j : j < e1 ? j - e0 + 128u : j < e2 ? j - e1 + 256u : j - e2 + 384u];
+#else
+#ifndef ONE_WRITER
 simdgroup_barrier(mem_flags::mem_device);
+#endif
 while (true) {
   const uint first = simd_min(left != 0u ? lane : 32u);
   if (first == 32u) break;
   uint which = 0u;
   if (lane == first) { const uint b = ctz(left), c = b >> 2u; which = ((top + mi[c]) << 16u) | (nt * 32u + ni[c] + (b & 3u)); left &= left - 1u; }
   which = simd_or(which);
+#endif
   const device bfloat* a = x + (which >> 16u) * uint(K) + lane * 4u;
   const device bfloat* b = w + (which & 0xffffu) * uint(K) + lane * 4u;
   float s = 0.0f;
@@ -234,7 +289,12 @@ while (true) {
     s += l.x * r.x; s += l.y * r.y; s += l.z * r.z; s += l.w * r.w;
   }
   ALL for (ushort j = 16; j > 0; j >>= 1) s += simd_shuffle_xor(s, j);
-  if (lane == 0u) y[(which >> 16u) * uint(N) + (which & 0xffffu)] = bfloat(s);
+  #if defined(ONE_WRITER) && !defined(DEAL)
+  const bool writes = lane == first;
+  #else
+  const bool writes = lane == 0u;
+  #endif
+  if (writes) y[(which >> 16u) * uint(N) + (which & 0xffffu)] = bfloat(s);
 }
 """
 }

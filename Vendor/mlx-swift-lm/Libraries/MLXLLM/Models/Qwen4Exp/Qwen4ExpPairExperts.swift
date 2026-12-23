@@ -1318,8 +1318,8 @@ extension Qwen4ExpPairExperts {
 						})
 					if let route = Qwen4ExpWideGroupFront.served(rows: rows)?.accel?.route {
 						// The tail's cut: the front's own launch when the two are the same.
-						let own = Qwen4ExpAccelFront.tailCut(rows: rows) == Qwen4ExpAccelFront.frontCut
-							? nil : Qwen4ExpAccelFront.routeLaunch(rows: rows, Qwen4ExpAccelFront.tailCut(rows: rows))
+						let own = Qwen4ExpAccelFront.tailCut == Qwen4ExpAccelFront.frontCut
+							? nil : Qwen4ExpAccelFront.routeLaunch(rows: rows, Qwen4ExpAccelFront.tailCut)
 						Qwen4ExpWideGroupTail.accelerate(experts, rows: rows, cut: own ?? route, tables: &accelTailTables)
 						if Qwen4ExpWideGroupTail.served(rows: rows)?.accel != nil { Qwen4ExpWideGroupFront.setTailRoute(own, rows: rows) }
 						Qwen4ExpWideGroupTail.settle(experts, rows: rows, cut: own ?? route)
