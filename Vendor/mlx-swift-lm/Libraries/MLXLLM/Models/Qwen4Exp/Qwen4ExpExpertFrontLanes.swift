@@ -626,8 +626,14 @@ if (false) {
 	/// when the shared expert runs separately via `gf_shared_four`.
 	/// `small`: the codes are read as small halves, with no conversion (`pair_qdot_small4`). An activation of 2^104 and more makes every output it
 	/// reaches infinite or NaN there; a SIMD group with such an output forms its own again with the operands from before.
+	/// `ready` (with `pairs`): every lane's 16 scaled activations of a block and their sum come from `wideReadyRouteLaunch`, which formed them once a row
+	/// with `pair_load_small4`; here that ran in each of a row's 1,024 SIMD groups. Two more inputs behind `ids`: `prep`, `sums`.
+	/// `once` (with `pairs`): the lane that unpacks a group's pairs widens them to FP32 there, once a SIMD group and not in each of its four blocks.
+	/// `ahead` (with `pairs`): a block's eight code words are read while the block before it is multiplied, as the routed tail reads its codes a step ahead.
+	/// All three keep every operand, product, sum and order: the values are formed by the same expressions; only where they wait changes.
 	static func wideRoutedOnlyLaunch(
-		rows: Int, precomputedSums: Bool = false, small: Bool = false, pairs: Bool = false
+		rows: Int, precomputedSums: Bool = false, small: Bool = false, pairs: Bool = false, fixed: Bool = false, ready: Bool = false, once: Bool = false,
+		ahead: Bool = false
 	) -> MLXFast.MLXFastKernel.Launch? {
 		let baseSrc = oneGroupKernelSpec.source
 		let routeSource = "const uint expert = ids[slot];"
@@ -691,19 +697,176 @@ const int t = int(n_tile);
 			guard let text = Qwen4ExpAccelTail.Short.edited(served, pairsEdits) else { return nil }
 			served = text
 		}
-		let suffix: String = (precomputedSums ? "_routed_sums" : "_routed") + (small ? "_small" : "") + (pairs ? "_pairs_20" : "")
-		let inputNames = ["x", "w_r", "s_r", "b_r", "ids"] + (precomputedSums ? ["sums"] : []) + (pairs ? ["pairs", "keys"] : [])
+		var helper: String = pairs ? pairsHelper : ""
+		// `fixed` edits `pair_rows_held`, which `ready`, `once` and `ahead` replace: one or the other.
+		if fixed {
+			guard rows == 24, pairs, !(ready || once || ahead), let adjusted = Qwen4ExpAccelTail.Short.edited(helper, fixedPairs) else { return nil }
+			helper = adjusted
+		}
+		if ready || once || ahead {
+			guard pairs, rows == 24, let text = Qwen4ExpAccelTail.Short.edited(served, formEdits(ready: ready, once: once)),
+				let head = once ? Qwen4ExpAccelTail.Short.edited(pairsHelper, onceEdits) : pairsHelper
+			else { return nil }
+			served = text
+			helper = head + formHelper(ready: ready, once: once, ahead: ahead)
+		}
+		let suffix: String = (precomputedSums ? "_routed_sums" : "_routed") + (small ? "_small" : "") + (pairs ? "_pairs_20" : "") + (fixed ? "_fixed" : "")
+			+ (ready ? "_ready" : "") + (once ? "_once" : "") + (ahead ? "_ahead" : "")
+		let inputNames = ["x", "w_r", "s_r", "b_r", "ids"] + (precomputedSums ? ["sums"] : []) + (ready ? ["prep", "sums"] : []) + (pairs ? ["pairs", "keys"] : [])
 		let kernel = MLXFast.metalKernel(
 			name: (tall ? "qwen4_moe_front_wide_windows_r4" : "qwen4_moe_front_wide_windows") + suffix,
 			inputNames: inputNames,
 			outputNames: ["yr"],
 			source: served,
-			header: oneGroupKernelSpec.header + (pairs ? pairsHelper : ""), ensureRowContiguous: true)
+			header: oneGroupKernelSpec.header + helper, ensureRowContiguous: true)
 		return kernel.prepare(
 			template: [("T", DType.bfloat16), ("BAND", pairBand)],
 			grid: (32, rows, 8 * tiles), threadGroup: (32, 1, 1),
 			outputShapes: [[8 * rows, 512]],
 			outputDTypes: [.bfloat16])
+	}
+
+	/// `wideRouteLaunch` at 24 rows that also writes, for `wideRoutedOnlyLaunch(ready:)`, each row as `pair_load_small4` forms it: `prep` [rows, 2048] and
+	/// `sums` [rows, 128] in FP32. Its 24 SIMD groups each read their row once; no launch is added. Inputs `logits`, `x`.
+	static func wideReadyRouteLaunch(rows: Int) -> MLXFast.MLXFastKernel.Launch? {
+		guard pairScalarRoute, frontVecEnabled, smallCodes, rows == 24 else { return nil }
+		let source = """
+constexpr bool EARLY_RANKS = true;
+const uint b_idx = threadgroup_position_in_grid.y;
+const uint sg = 0;
+const uint lane = thread_index_in_simdgroup;
+const int t = 0;
+const int k = 0;
+for (uint b = 0; b < 4u; ++b) {
+  const uint at = b_idx * 2048u + b * 512u + lane * 16u;
+  float xv[16];
+  const float sum = pair_load_small4<T>(x + at, xv);
+  _Pragma("clang loop unroll(full)")
+  for (uint j = 0; j < 4u; ++j) *(device packed_float4*)(prep + at + 4u * j) = packed_float4(float4(xv[4u * j], xv[4u * j + 1u], xv[4u * j + 2u], xv[4u * j + 3u]));
+  sums[b_idx * 128u + b * 32u + lane] = sum;
+}
+\(scalarLaneRoute)
+(void)expert;
+"""
+		guard !source.contains("/*") else { return nil }
+		let kernel = MLXFast.metalKernel(
+			name: "qwen4_moe_front_wide_route_ready", inputNames: ["logits", "x"],
+			outputNames: ["ids_out", "scores_out", "prep", "sums"], source: source,
+			header: oneGroupKernelSpec.header, ensureRowContiguous: true)
+		return kernel.prepare(
+			template: [("T", DType.bfloat16)],
+			grid: (32, rows, 1), threadGroup: (32, 1, 1),
+			outputShapes: [[rows, 8], [rows, 8], [rows, 2048], [rows, 128]], outputDTypes: [.uint32, .bfloat16, .float32, .float32])
+	}
+
+	/// `front_pairs` as `front_pairs_once`: the same eight pairs, left in threadgroup memory as FP32, held4[4 group ...] = gate scales, gate biases, up
+	/// scales, up biases of the four outputs.
+	private static let onceEdits: Qwen4ExpAccelTail.Short.Edits = [
+		("inline void front_pairs(", "inline void front_pairs_once(", 1),
+		("uint lane, threadgroup uint4* held) {", "uint lane, threadgroup float4* held4) {", 1),
+		(
+			"  held[2u * lane] = mine[0]; held[2u * lane + 1u] = mine[1];\n",
+			"""
+			  _Pragma("clang loop unroll(full)")
+			  for (uint g = 0; g < 2u; ++g) {
+			    held4[4u * lane + 2u * g] = float4(as_type<vec<T, 4>>(ushort4(mine[g] & 0xFFFFu)));
+			    held4[4u * lane + 2u * g + 1u] = float4(as_type<vec<T, 4>>(ushort4(mine[g] >> 16u)));
+			  }
+
+			""", 1
+		),
+	]
+
+	private static func formEdits(ready: Bool, once: Bool) -> Qwen4ExpAccelTail.Short.Edits {
+		var edits: Qwen4ExpAccelTail.Short.Edits = [
+			(
+				"pair_rows_held<T>(x_row, we, we + size_t(I_SIZE) * 256, out_row, lane, held, gate, up);",
+				"pair_rows_form<T>(x_row, \(ready ? "prep + size_t(b_idx) * 2048u, sums + size_t(b_idx) * 128u, " : "")we, we + size_t(I_SIZE) * 256, out_row, lane, \(once ? "held4" : "held"), gate, up);",
+				1
+			)
+		]
+		if once {
+			edits.append(("front_pairs<T>(pairs, keys, se, be, expert, uint(out_row), lane, held);", "front_pairs_once<T>(pairs, keys, se, be, expert, uint(out_row), lane, held4);", 1))
+			edits.append(("threadgroup uint4 held[64];", "threadgroup float4 held4[128];", 1))
+		}
+		return edits
+	}
+
+	private static let plainLoop = """
+		  for (uint b = 0; b < 4u; ++b) {
+		    uint2 gw[4], uw[4];
+		    _Pragma("clang loop unroll(full)")
+		    for (uint r = 0; r < 4u; ++r) {
+		      gw[r] = uint2(*(const device packed_uint2*)(wg + at + r * 256u + b * 64u));
+		      uw[r] = uint2(*(const device packed_uint2*)(wu + at + r * 256u + b * 64u));
+		    }
+		"""
+	/// The same reads, each block's in front of the products of the block before it.
+	private static let aheadLoop = """
+		  uint2 gn[4], un[4];
+		  _Pragma("clang loop unroll(full)")
+		  for (uint r = 0; r < 4u; ++r) {
+		    gn[r] = uint2(*(const device packed_uint2*)(wg + at + r * 256u));
+		    un[r] = uint2(*(const device packed_uint2*)(wu + at + r * 256u));
+		  }
+		  _Pragma("clang loop unroll(full)")
+		  for (uint b = 0; b < 4u; ++b) {
+		    const uint2 gw[4] = {gn[0], gn[1], gn[2], gn[3]}, uw[4] = {un[0], un[1], un[2], un[3]};
+		    if (b < 3u) {
+		      _Pragma("clang loop unroll(full)")
+		      for (uint r = 0; r < 4u; ++r) {
+		        gn[r] = uint2(*(const device packed_uint2*)(wg + at + r * 256u + (b + 1u) * 64u));
+		        un[r] = uint2(*(const device packed_uint2*)(wu + at + r * 256u + (b + 1u) * 64u));
+		      }
+		    }
+		"""
+	/// `pair_rows_held` with the activations as `wideReadyRouteLaunch` left them (`ready`), the pairs as `front_pairs_once` left them (`once`) and the
+	/// codes read a block ahead (`ahead`).
+	private static func formHelper(ready: Bool, once: Bool, ahead: Bool) -> String {
+		let load: String = ready
+			? """
+				    float xv[16];
+				    const device packed_float4* pv = (const device packed_float4*)(prep_row + lane * 16u + b * 512u);
+				    _Pragma("clang loop unroll(full)")
+				    for (uint j = 0; j < 4u; ++j) { const float4 v = float4(pv[j]); xv[4u * j] = v.x; xv[4u * j + 1u] = v.y; xv[4u * j + 2u] = v.z; xv[4u * j + 3u] = v.w; }
+				    const float sum = sums_row[b * 32u + lane];
+				"""
+			: """
+				    float xv[16];
+				    const float sum = pair_load_small4<T>(x_row + lane * 16u + b * 512u, xv);
+				"""
+		let products: String = once
+			? """
+				    const uint g = 4u * (b * 8u + (lane >> 2u));
+				    const float4 gs = held[g], gb = held[g + 1u], us = held[g + 2u], ub = held[g + 3u];
+				    _Pragma("clang loop unroll(full)")
+				    for (uint r = 0; r < 4u; ++r) {
+				      gate[r] += pair_qdot_small4(gw[r], xv, gs[r], gb[r], sum);
+				      up[r] += pair_qdot_small4(uw[r], xv, us[r], ub[r], sum);
+				    }
+				"""
+			: """
+				    const uint g = 2u * (b * 8u + (lane >> 2u));
+				    const uint4 pg = held[g], pu = held[g + 1u];
+				    _Pragma("clang loop unroll(full)")
+				    for (uint r = 0; r < 4u; ++r) {
+				      const ushort2 a = as_type<ushort2>(pg[r]), c = as_type<ushort2>(pu[r]);
+				      gate[r] += pair_qdot_small4(gw[r], xv, float(as_type<T>(a.x)), float(as_type<T>(a.y)), sum);
+				      up[r] += pair_qdot_small4(uw[r], xv, float(as_type<T>(c.x)), float(as_type<T>(c.y)), sum);
+				    }
+				"""
+		return """
+
+			template <typename T>
+			inline void pair_rows_form(const device T* x_row, \(ready ? "const device float* prep_row, const device float* sums_row, " : "")const device uint* wg, const device uint* wu, int out_row, uint lane, const threadgroup \(once ? "float4" : "uint4")* held, thread float* gate, thread float* up) {
+			  const uint at = uint(out_row) * 256u + lane * 2u;
+			\(ahead ? aheadLoop : plainLoop)
+			\(load)
+			\(products)
+			  }
+			}
+
+			"""
 	}
 
 	private static let pairsHelper = #"""
@@ -757,6 +920,36 @@ inline void pair_rows_held(const device T* x_row, const device uint* wg, const d
 }
 
 """#
+	/// The same four columns and dot order as pairsHelper. Derived from the fixed reads of b96c38af (iwantaname21).
+	private static let fixedPairs: Qwen4ExpAccelTail.Short.Edits = [
+		(#"""
+  for (uint b = 0; b < 4u; ++b) {
+    uint2 gw[4], uw[4];
+    _Pragma("clang loop unroll(full)")
+    for (uint r = 0; r < 4u; ++r) {
+      gw[r] = uint2(*(const device packed_uint2*)(wg + at + r * 256u + b * 64u));
+      uw[r] = uint2(*(const device packed_uint2*)(wu + at + r * 256u + b * 64u));
+    }
+    const uint g = 2u * (b * 8u + (lane >> 2u));
+    const uint4 pg = held[g], pu = held[g + 1u];
+"""#, #"""
+  const device uint* gate0 = wg + at;
+  const device uint* up0 = wu + at;
+  const device T* x0 = x_row + lane * 16u;
+  const threadgroup uint4* step0 = held + 2u * (lane >> 2u);
+  _Pragma("clang loop unroll_count(2)")
+  for (uint b = 0; b < 4u; ++b) {
+    uint2 gw[4], uw[4];
+    _Pragma("clang loop unroll(full)")
+    for (uint r = 0; r < 4u; ++r) {
+      gw[r] = uint2(*(const device packed_uint2*)(gate0 + b * 64u + r * 256u));
+      uw[r] = uint2(*(const device packed_uint2*)(up0 + b * 64u + r * 256u));
+    }
+    const uint4 pg = step0[b * 16u], pu = step0[b * 16u + 1u];
+"""#, 1),
+		("x_row + lane * 16u + b * 512u", "x0 + b * 512u", 1),
+	]
+
 	private static let pairsEdits: Qwen4ExpAccelTail.Short.Edits = [
 			(#"""
 pair_rows_small<T, BITS_R, GS_R, 2, K_SIZE, QR>(x_row, we, se, be,

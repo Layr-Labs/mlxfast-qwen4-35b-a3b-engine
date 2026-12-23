@@ -1423,7 +1423,7 @@ if (lane < uint(TOKENS) * R && rr >= r0) y[(t0 + lane / R) * uint(N) + rr] = T(v
 	/// The fused GDN input projection of a wide window as [q, k, b, a], [v], [z] (`Qwen4ExpAccelQ8.Plan.apart`), or nil. `late`: z again.
 	static func inputParts(
 		_ linear: Linear, _ x: MLXArray, checking: Bool
-	) -> (parts: [MLXArray], late: Qwen4ExpAccelQ8.Late?)? {
+	) -> (parts: [MLXArray], late: Qwen4ExpAccelQ8.Late?, front: MLXArray?)? {
 		guard rows == x.dim(1), x.dim(0) == 1, let (q, qb, k, n) = asQ8(linear) else { return nil }
 		return Qwen4ExpAccelQ8.apart(q, qb, x, k: k, n: n, checking: checking)
 	}
@@ -2976,6 +2976,74 @@ if (sid < Out) {
     *(device bfloat2*)(y+row*N+col) = bfloat2(lo+hi);
 }
 """
+			// The loop of the 24-row tiles (one tile of rows, two of outputs, eight SIMD groups) written again as the mixers' down has it
+			// (`Qwen4ExpHCFused.WideDown.nearLoop`): the four places a thread reads from are formed once and a step adds a constant to each, and a
+			// step's activations, codes, sums and pairs are read and widened one step ahead. Every operand, product and addition is the one of the
+			// loop it replaces, in the same order. `DARKBLOOM_QWEN4_RAW_GDN_NEAR=0`: not offered.
+			let nearLoop = #"""
+float2 acc[Out][4*Seg] = {};
+static_assert(P == 1 && Q == 2 && Seg == 1, "one tile of rows, two of outputs");
+const device uint* xp = (const device uint*)(x+(xi*8u+i)*K+sid*32u+j);
+const device float4* sp = (const device float4*)(sums+((xi*8u+i)*K+sid*32u)/8u);
+const device uint2* wp = (const device uint2*)(w+((wi*(K/64))*2u+sid)*64u+lane*2u);
+const device uint2* pp = (const device uint2*)(params+(wi*(K/64)+sid/2u)*8u+j);
+float2 ax[4], wv[2][4];
+float4 sm, coeff[2];
+#define RAW_NEAR_READ() { \
+    _Pragma("clang loop unroll(full)") \
+    for (int r=0; r<4; ++r) ax[r] = float2(as_type<bfloat2>(xp[r*4])); \
+    sm = *sp; \
+    _Pragma("clang loop unroll(full)") \
+    for (int v=0; v<2; ++v) { \
+        const uint2 bb = wp[v*(K/64)*64]; \
+        _Pragma("clang loop unroll(full)") \
+        for (int r=0; r<4; ++r) { \
+            const uint bits = (bb[r/2] >> ((r%2)*8)) & 0x00ff00ffu; \
+            wv[v][r] = float2(as_type<half2>(bits | 0x64006400u) - half(1024)); \
+        } \
+        coeff[v] = float4(as_type<bfloat4>(pp[v*(K/64)*4])); \
+    } }
+RAW_NEAR_READ()
+#pragma clang loop unroll(disable)
+for (uint k=0; k<K/64; k+=4u) {
+    const float2 a0[4] = {ax[0], ax[1], ax[2], ax[3]};
+    const float2 w0[2][4] = {{wv[0][0], wv[0][1], wv[0][2], wv[0][3]}, {wv[1][0], wv[1][1], wv[1][2], wv[1][3]}};
+    const float4 s0 = sm, c0[2] = {coeff[0], coeff[1]};
+    if (k+4u < K/64) {
+        xp += 128; sp += 8; wp += 256; pp += 16;
+        RAW_NEAR_READ()
+    }
+    #pragma clang loop unroll(full)
+    for (int r=0; r<4; ++r) {
+        Mat A, B[2];
+        A.thread_elements()[0] = a0[r].x;
+        A.thread_elements()[1] = a0[r].y;
+        #pragma clang loop unroll(full)
+        for (int v=0; v<2; ++v) {
+            B[v].thread_elements()[0] = w0[v][r].x;
+            B[v].thread_elements()[1] = w0[v][r].y;
+        }
+        #pragma clang loop unroll(full)
+        for (int v=0; v<2; ++v) {
+            Mat D;
+            simdgroup_multiply_accumulate(D,A,B[v],make_filled_simdgroup_matrix<float,8,8>(0.0f));
+            const float2 part = float2(D.thread_elements()[0],D.thread_elements()[1]);
+            acc[v][r] += c0[v].xz*part + s0[r]*c0[v].yw;
+        }
+    }
+}
+#undef RAW_NEAR_READ
+
+"""#
+			let nearSource: String? = {
+				guard flagOn("DARKBLOOM_QWEN4_RAW_GDN_NEAR"), let first = rawSource.range(of: "float2 acc[Out][4*Seg] = {};"),
+					let last = rawSource.range(of: "threadgroup float2 parts[Groups*Out*32];"), first.upperBound < last.lowerBound,
+					rawSource[first.lowerBound ..< last.lowerBound].contains("#pragma clang loop unroll(disable)\nfor (uint k=0; k<K/64; k+=4u) {")
+				else { return nil }
+				var text = rawSource
+				text.replaceSubrange(first.lowerBound ..< last.lowerBound, with: nearLoop)
+				return text
+			}()
 			func rawKernel(_ four: Bool, sx: Bool) -> MLXFast.MLXFastKernel {
 				MLXFast.metalKernel(
 					name: (four ? "qwen4_q8_gdn_rows_4" : "qwen4_q8_gdn_rows_8") + (sx ? "_sx" : ""),
@@ -3055,6 +3123,61 @@ if (sid < Out) {
 				FileHandle.standardError.write(Data(
 					"[qwen4-matrix-rawgdn] W=\(w) p\(p)q\(q) sg\(groups)\(sx ? " sx" : ""): \(!exact ? "MISMATCH, off" : (won ? "bit-exact, used" : "slower, kept"))\n"
 						.utf8))
+				// The same tiles with their step written again, on top of what serves: every bank at three sizes against the original projection, then
+				// a race of four launches in turn against the serving pair, which stays unless the new text is clearly faster.
+				if w == 24, exact, let nearSource {
+					var near = pair
+					near.rawGDN = MLXFast.metalKernel(
+						name: "qwen4_q8_gdn_rows_8_near", inputNames: ["x", "w", "params", "sums"], outputNames: ["y"], source: nearSource,
+						header: "#include <metal_simdgroup_matrix>\nusing namespace metal;\n", ensureRowContiguous: true
+					).prepare(
+						template: [("K", 4096), ("N", 2048), ("W", w), ("P", 1), ("Q", 2)],
+						grid: (32, 8, (w / 8) * (2048 / 16)), threadGroup: (32, 8, 1),
+						outputShapes: [[1, w, 2048]], outputDTypes: [.bfloat16])
+					var same = false
+					let faster = (try? withError { fault -> Bool in
+						var inputs = [([MLXArray], MLXArray)]()
+						for (i, f) in scales.enumerated() {
+							let x = (MLXRandom.normal([1, w, 4096], key: MLXRandom.key(UInt64(0x5247_4000 + w * 4 + i))) * f).asType(.bfloat16)
+							for (qz, b) in all {
+								guard let sums = pair.first([x]).first else { return false }
+								inputs.append(([x, qz.weight, qz.scales, b], sums))
+							}
+						}
+						for (a, sums) in inputs {
+							guard let want = reference(a).first, let got = near.project(a, sums: sums).first else { return false }
+							let equal = arrayEqual(want.view(dtype: .uint16), got.view(dtype: .uint16))
+							try checkedEval(equal)
+							try fault.check()
+							if !equal.item(Bool.self) { return false }
+						}
+						same = true
+						var failed = false
+						// One launch behind the other, as a round waits for this launch: each reads the one before it, both sides alike.
+						let zero = MLXArray(Float(0)).asType(.bfloat16)
+						let wins = try Qwen4ExpKernelChoice.preferAlternative(
+							"wide Q8 raw\(w) 4096x2048 GDN rows, step ahead", outputs: 4, timeGraphConstruction: false, trials: 24, cutoff: 0.98
+						) { alt, i in
+							var last: MLXArray?
+							let out = (0 ..< 4).flatMap { offset -> [MLXArray] in
+								var (a, sums) = inputs[(4 * i + offset) % inputs.count]
+								if let last { a[0] = a[0] + last.flattened()[0] * zero }
+								let y = (alt ? near : pair).project(a, sums: sums)
+								last = y.first
+								return y
+							}
+							if out.count != 4 { failed = true }
+							return out
+						}
+						try fault.check()
+						return wins && !failed
+					}) ?? false
+					if faster {
+						pair = near
+						stateLock.withLock { q8WithSums[key] = pair }
+					}
+					FileHandle.standardError.write(Data("[qwen4-matrix-rawgdn] W=\(w) step ahead: \(!same ? "MISMATCH, off" : (faster ? "bit-exact, used" : "slower, kept"))\n".utf8))
+				}
 			}
 		}
 		for shape in Qwen4ExpAccelQ8.shapes {

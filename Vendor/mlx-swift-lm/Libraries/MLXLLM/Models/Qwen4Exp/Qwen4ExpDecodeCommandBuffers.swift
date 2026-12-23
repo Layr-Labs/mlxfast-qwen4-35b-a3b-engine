@@ -45,7 +45,7 @@ enum Qwen4ExpDecodeCommandBuffers {
     /// every MoE projection).
     static let decode = limits(ProcessInfo.processInfo.environment[decodeKey])
     static let mtp = limits(ProcessInfo.processInfo.environment[mtpKey])
-    static let wideMTP = limits(ProcessInfo.processInfo.environment[wideMTPKey])
+    nonisolated(unsafe) static var wideMTP = limits(ProcessInfo.processInfo.environment[wideMTPKey])
 
     /// Tests only: replaces the environment's choice for both kinds of step
     /// (`.some(nil)` keeps MLX's defaults). Set it only from a serialized test

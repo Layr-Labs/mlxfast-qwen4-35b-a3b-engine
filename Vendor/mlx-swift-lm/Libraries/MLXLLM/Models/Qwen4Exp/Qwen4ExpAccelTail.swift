@@ -110,19 +110,41 @@ enum Qwen4ExpAccelTail {
 
 	// The partial sums on this grid must preserve even the low bits of the
 	// integer dot. Check the tail descriptor independently from the front.
-	private static func vectorWidth(local: Bool = false) throws -> Int? {
+	private static func vectorWidth(local: Bool = false, fixed: Bool = false) throws -> Int? {
 		let columns = local ? 16 : 64, groups = local ? "1" : "TAIL_PROBE_SG"
 		let weights = local ? "w + simdgroup_index_in_threadgroup * 16u * 64u" : "w"
 		let offset = local ? "simdgroup_index_in_threadgroup * 16u + " : ""
 		let probe = MLXFast.metalKernel(
-			name: local ? "qwen4_accel_tail_local_layout" : interleave ? "qwen4_accel_tail_layout_4" : "qwen4_accel_tail_layout", inputNames: ["x", "w"], outputNames: ["places"],
+			name: fixed ? "qwen4_accel_tail_fixed_layout" : local ? "qwen4_accel_tail_local_layout" : interleave ? "qwen4_accel_tail_layout_4" : "qwen4_accel_tail_layout", inputNames: ["x", "w"], outputNames: ["places"],
 			source: """
 tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> X(const_cast<device bfloat*>(x), dextents<int32_t, 2>(512, 16));
 tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> Y((device uchar*)const_cast<device uint*>(\(weights)), dextents<int32_t, 2>(512, \(columns)));
 constexpr auto a = matmul2d_descriptor(16, \(columns), 64, false, true, false, matmul2d_descriptor::mode::multiply);
 matmul2d<a, execution_simdgroups<\(groups)>> op;
-auto u = X.template slice<64, 16>(0, 0); auto v = Y.template slice<64, \(columns)>(0, 0);
-auto y = op.template get_destination_cooperative_tensor<decltype(u), decltype(v), float>();
+auto v = Y.template slice<64, \(columns)>(0, 0);
+#if \(fixed ? 1 : 0)
+auto u = op.template get_left_input_cooperative_tensor<bfloat, uint4b_format, float>();
+bool good = u.get_capacity() == 32;
+if (good) {
+  for (uint16_t i = 0; i < 32; ++i) {
+    if (!u.is_valid_element(i)) { good = false; break; }
+    const auto at = u.get_multidimensional_index(i);
+    const auto start = u.get_multidimensional_index(uint16_t(i & ~3u));
+    if (uint(at[0]) >= 64u || uint(at[1]) >= 16u || (uint(start[0]) & 3u) != 0u ||
+        uint(at[0]) != uint(start[0]) + (i & 3u) || at[1] != start[1]) { good = false; break; }
+    u[i] = x[uint(at[1]) * 512u + uint(at[0])];
+  }
+}
+if (!simd_all(good)) {
+  for (uint i = 0; i < 8; ++i) places[thread_position_in_grid.x * 8u + i] = 0xffffffffu;
+  return;
+}
+using Left = metal::remove_addrspace_t<decltype(u)>;
+#else
+auto u = X.template slice<64, 16>(0, 0);
+using Left = decltype(u);
+#endif
+auto y = op.template get_destination_cooperative_tensor<Left, decltype(v), float>();
 op.run(u, v, y);
 for (uint16_t i = 0; i < 32 / TAIL_PROBE_SG; ++i) {
   uint index = 0xffffffffu;
@@ -942,7 +964,7 @@ extension Qwen4ExpAccelTail {
 		}
 
 		/// Packets and tiles as `plan` launches them.
-		static func launch(_ plan: Plan, local: Bool = false, staged: Bool = false, tickets: Bool = false) -> Launch? {
+		static func launch(_ plan: Plan, local: Bool = false, staged: Bool = false, tickets: Bool = false, fixed: Bool = false, hand: Hand? = nil) -> Launch? {
 			guard plan.tables.brief, plan.count > 0, interleave, let header, var head = edited(header, packetEdits + tileEdits),
 				var body = edited(mainSource, callEdits + bodyEdits) else { return nil }
 			let w = plan.rows, s = 8 * w, lists = (w == 104 || retryLists128) && retryLists
@@ -964,11 +986,20 @@ extension Qwen4ExpAccelTail {
 				guard local, let changed = edited(head, ticketEdits) else { return nil }
 				head = changed
 			}
+			if fixed {
+				guard tickets, let changed = edited(head, fixedEdits) else { return nil }
+				head = changed
+			}
+			// The hand tile edits the text that `fixedEdits` replaces: one or the other.
+			if let hand {
+				guard local, !fixed, let changed = hand.header(head) else { return nil }
+				head = changed
+			}
 			let run: Int = shortRuns ? (w == 128 ? 4 : 2) : 32
 			let defines: String = (lists ? "#define TAIL_RETRY_LISTS 1\n" : "") + briefly(true) + "#define COUNTED \(plan.count)\n" + "#define PAIRS_LEAST 1\n#define PAIRS_MOST 4\n"
 			let label = staged ? "_staged" : tickets ? "" : local ? "_local" : lists ? "_lists" : ""
 			return MLXFast.metalKernel(
-				name: "qwen4_accel_tail_pairs_20" + label + (tickets ? "_tickets" : "") + names[plan.count],
+				name: "qwen4_accel_tail_pairs_20" + label + (tickets ? "_tickets" : "") + (fixed ? "_fixed" : "") + (hand?.name ?? "") + names[plan.count],
 				inputNames: [
 					"rounded", "grp", "unsafeSlot", "w_r", "sb_r", "scores", "xr", "slots", "jobs2", "slots2", "count2", "tiles32", "tiles16", "tile_count", "pairs", "keys",
 				],
@@ -977,6 +1008,44 @@ extension Qwen4ExpAccelTail {
 				template: [("VEC", plan.tables.columnsPerLane), ("TILES_FIRST", plan.first ? 1 : 0), ("RUN", run)],
 				grid: (128 * 4 * (s + 768), 1, 1), threadGroup: (128, 1, 1), outputShapes: [[s, 2048]], outputDTypes: [.bfloat16])
 		}
+
+		/// Fixed distances after b96c38af (iwantaname21). The local tile has a 16×64 left operand per
+		/// SIMD group. vectorWidth checks its eight aligned bfloat4s per lane and the two output vectors.
+		/// Each of the eight steps advances by 64 activations, one group record and four coefficient vectors.
+		private static let fixedEdits: Edits = [
+			("auto il = op.template get_destination_cooperative_tensor<decltype(l0), decltype(y0), float>();", #"""
+auto ls = op.template get_left_input_cooperative_tensor<bfloat, uint4b_format, float>();
+  const auto a0 = ls.get_multidimensional_index(uint16_t(0));
+  const device bfloat* xp = rounded + (p0 + uint(a0[1])) * 512u + uint(a0[0]);
+  auto il = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(ls)>, decltype(y0), float>();
+"""#, 1),
+			(#"""
+  _Pragma("clang loop unroll(disable)")
+  for (int g = 0; g < 8; ++g) {
+    auto ls = L.template slice<64, MT>(g * 64, 0); auto ys = Y.template slice<64, NT>(g * 64, 0);
+"""#, #"""
+  const device uint4* grp0[C/VEC];
+  const threadgroup Bits* coeff0[C/VEC];
+  _Pragma("clang loop unroll(full)")
+  for (uint16_t c = 0; c < C / VEC; ++c) {
+    grp0[c] = ((const device uint4*)grp) + (p0 + mi[c]) * 8u;
+    coeff0[c] = (const threadgroup Bits*)(held + (ni[c] & ~uint(VEC - 1)));
+  }
+  _Pragma("clang loop unroll(disable)")
+  for (int g = 0; g < 8; ++g) {
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t h = 0; h < 8; ++h) {
+      const auto a = ls.get_multidimensional_index(uint16_t(h * 4));
+      const int n = (int(a[1]) - int(a0[1])) * 512 + int(a[0]) - int(a0[0]);
+      const bfloat4 v = *(const device bfloat4*)(xp + g * 64 + n);
+      _Pragma("clang loop unroll(full)")
+      for (uint16_t j = 0; j < 4; ++j) ls[4 * h + j] = v[j];
+    }
+    auto ys = Y.template slice<64, NT>(g * 64, 0);
+"""#, 1),
+			("((const device uint4*)grp)[(p0 + mi[c]) * 8u + uint(g)]", "grp0[c][g]", 1),
+			("*(const threadgroup Bits*)(held + uint(g) * 16u + (ni[c] & ~uint(VEC - 1)))", "coeff0[c][g * 4]", 1),
+		]
 
 		/// Lane r holds slot r and its score in the low and high halves of one word. A retry takes
 		/// both from that lane. In counted mode the row pass copies all 512 inputs to their sorted
@@ -1057,6 +1126,156 @@ extension Qwen4ExpAccelTail {
 			return (String(header[..<tile.lowerBound]) + result).replacingOccurrences(of: "\ninline ", with: "\n[[clang::always_inline]] inline ")
 		}
 
+		/// The tile of `localHeader` with its rows and codes read by hand at fixed distances from two addresses that a lane works out once, after the reads of
+		/// `Qwen4ExpSettledQ8.nearProduct` (iwantaname21, `b96c38af`). A group's 64 columns are two products of 32 and one addition of their sums: one more
+		/// order of adding the same 64 exact products, and `countedSource` counts for every order, so the allowance stays. It asks that this product rounds to
+		/// nearest too, which `checkNearest(fed:)` measures. The distances between a lane's vectors are the unit's own, read at load; the text has them as constants.
+		struct Hand {
+			let rows: [Int], codes: [Int]  // of vectors 1 to 3 from vector 0: row * 512 + column, and row * 256 + column / 2
+			var wrong = false  // load only: a planted fault, the second half's codes from the first
+			var name: String { wrong ? "_hand_wrong" : "_hand" }
+
+			private func at(_ d: [Int]) -> String { "(c == 0 ? 0 : c == 1 ? \(d[0]) : c == 2 ? \(d[1]) : \(d[2]))" }
+
+			/// The product's types and its operands, for the tile and for the probe.
+			static let operands = #"""
+  constexpr auto desc = matmul2d_descriptor(16, 16, 32, false, true, false, matmul2d_descriptor::mode::multiply);
+  matmul2d<desc, execution_simdgroup> op;
+  auto ca = op.template get_left_input_cooperative_tensor<bfloat, half, float>();
+  auto cb = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
+  auto il = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ca)>, metal::remove_addrspace_t<decltype(cb)>, float>();
+
+"""#
+			/// Reads and one product. Four codes of 4 bits lie in 16: each is the low bits of 1024 + (code) as a half, less 1024.
+			var reads: String { #"""
+  struct TailHalf { ushort4 a[4]; ushort b[4]; };
+  #define TAIL_TAKE(to, x_, c_) { _Pragma("clang loop unroll(full)") for (int c = 0; c < 4; ++c) { \
+    to.a[c] = *(const device ushort4*)((x_) + \#(at(rows))); to.b[c] = *(const device ushort*)((c_) + \#(at(codes))); } }
+  #define TAIL_TIMES(of) { \
+    _Pragma("clang loop unroll(full)") for (int c = 0; c < 4; ++c) { \
+      const bfloat4 v_ = as_type<bfloat4>(of.a[c]); const uint w_ = uint(of.b[c]); \
+      const half2 e_ = as_type<half2>((w_ & 15u) | ((w_ & 0xF0u) << 12u) | 0x64006400u) - half2(1024.0h); \
+      const half2 o_ = as_type<half2>(((w_ >> 8u) & 15u) | ((w_ & 0xF000u) << 4u) | 0x64006400u) - half2(1024.0h); \
+      ca[uint16_t(4 * c)] = v_.x; ca[uint16_t(4 * c + 1)] = v_.y; ca[uint16_t(4 * c + 2)] = v_.z; ca[uint16_t(4 * c + 3)] = v_.w; \
+      cb[uint16_t(4 * c)] = e_.x; cb[uint16_t(4 * c + 1)] = e_.y; cb[uint16_t(4 * c + 2)] = o_.x; cb[uint16_t(4 * c + 3)] = o_.y; } \
+    op.run(ca, cb, il); }
+  const auto a0_ = ca.get_multidimensional_index(uint16_t(0)), b0_ = cb.get_multidimensional_index(uint16_t(0));
+
+"""# }
+
+			/// nil when the text above has moved.
+			func header(_ head: String) -> String? {
+				guard let from = head.range(of: "  tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> L("),
+					let upto = head.range(of: "  // Require contiguous aligned columns within each vector.\n"), from.lowerBound < upto.lowerBound else { return nil }
+				let second: String = wrong ? "c_" : "c_ + 16"
+				let edits: Edits = [
+					(String(head[from.lowerBound ..< upto.lowerBound]), Self.operands + reads + #"""
+  const device bfloat* xl = rounded + (p0 + uint(a0_[1])) * 512u + uint(a0_[0]);
+  const device uchar* cl = (const device uchar*)(w_r + (row0 + uint(b0_[1])) * 64u) + uint(b0_[0]) / 2u;
+
+"""#, 1),
+					(#"""
+    auto ls = L.template slice<64, MT>(g * 64, 0); auto ys = Y.template slice<64, NT>(g * 64, 0);
+      op.run(ls, ys, il);
+
+"""#, #"""
+    const device bfloat* x_ = xl + g * 64; const device uchar* c_ = cl + g * 32;
+    TailHalf h0, h1; TAIL_TAKE(h0, x_, c_) TAIL_TAKE(h1, x_ + 32, \#(second))
+    TAIL_TIMES(h0)
+    float half_[C];
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t c = 0; c < C; ++c) half_[c] = il[c];
+    TAIL_TIMES(h1)
+
+"""#, 1),
+					("      pv[j] = il[VEC * c + j];\n", "      pv[j] = half_[VEC * c + j] + il[VEC * c + j];\n", 1),
+				]
+				return edited(head, edits)
+			}
+
+			/// What the matrix unit's layout gives, or nil: vectors that are not four neighbouring columns, or distances that differ between lanes.
+			/// Then both products of a tile against whole numbers.
+			static func found() throws -> Hand? {
+				let probe = MLXFast.metalKernel(
+					name: "qwen4_accel_tail_hand_layout", inputNames: ["marker"], outputNames: ["places"], source: operands + #"""
+const uint lane = thread_index_in_simdgroup;
+const bool sized = ca.get_capacity() == 16 && cb.get_capacity() == 16 && il.get_capacity() == 8 && lane == thread_position_in_grid.x;
+for (uint16_t c = 0; c < 4; ++c) {
+  const auto a = ca.get_multidimensional_index(uint16_t(4 * c)), b = cb.get_multidimensional_index(uint16_t(4 * c));
+  bool good = sized && (uint(a[0]) & 3u) == 0u && (uint(b[0]) & 3u) == 0u && uint(a[0]) < 32u && uint(b[0]) < 32u && uint(a[1]) < 16u && uint(b[1]) < 16u;
+  for (uint16_t j = 0; j < 4; ++j) {
+    const auto p = ca.get_multidimensional_index(uint16_t(4 * c + j)), q = cb.get_multidimensional_index(uint16_t(4 * c + j));
+    good = good && ca.is_valid_element(uint16_t(4 * c + j)) && cb.is_valid_element(uint16_t(4 * c + j));
+    good = good && p[0] == a[0] + j && p[1] == a[1] && q[0] == b[0] + j && q[1] == b[1];
+  }
+  places[lane * 8u + c] = good ? uint(a[1]) * 32u + uint(a[0]) + marker[0] : 0xffffffffu;
+  places[lane * 8u + 4u + c] = good ? uint(b[1]) * 32u + uint(b[0]) + marker[0] : 0xffffffffu;
+}
+"""#, header: Qwen4ExpAccelFront.header, ensureRowContiguous: true)
+				let made = probe([MLXArray([UInt32(0)])], grid: (32, 1, 1), threadGroup: (32, 1, 1), outputShapes: [[256]], outputDTypes: [.uint32])
+				guard made.count == 1 else { return nil }
+				try checkedEval(made)
+				let places: [Int] = made[0].asArray(UInt32.self).map { Int($0) }
+				guard places.count == 256, places.allSatisfy({ $0 < 512 }) else { return nil }
+				/// Distances of vectors 1 to 3 in values, the same in every lane, and every place of the operand once.
+				func distances(_ first: Int, _ stride: Int, _ per: Int) -> [Int]? {
+					var all: [Int] = [], shared: [Int]?
+					for lane in 0 ..< 32 {
+						let own: [Int] = (0 ..< 4).map { places[lane * 8 + first + $0] }
+						let at: [Int] = own.map { ($0 / 32) * stride + ($0 % 32) / per }
+						let d: [Int] = (1 ..< 4).map { at[$0] - at[0] }
+						if let shared, shared != d { return nil }
+						shared = d
+						all += own
+					}
+					return Set(all).count == 128 ? shared : nil
+				}
+				guard let rows = distances(0, 512, 1), let codes = distances(4, 256, 2) else { return nil }
+				let hand = Hand(rows: rows, codes: codes)
+				return try hand.exact() ? hand : nil
+			}
+
+			/// Two products of a tile, added, against the whole number of each output: every sum here stays below 2^24. It shows that each value read is the right one.
+			private func exact() throws -> Bool {
+				let probe = MLXFast.metalKernel(
+					name: "qwen4_accel_tail_hand_exact", inputNames: ["x", "w"], outputNames: ["places"], source: Self.operands + reads + #"""
+const device bfloat* x_ = x + uint(a0_[1]) * 512u + uint(a0_[0]);
+const device uchar* c_ = (const device uchar*)(w + uint(b0_[1]) * 64u) + uint(b0_[0]) / 2u;
+TailHalf h0, h1; TAIL_TAKE(h0, x_, c_) TAIL_TAKE(h1, x_ + 32, c_ + 16)
+TAIL_TIMES(h0)
+float first[8];
+for (uint16_t i = 0; i < 8; ++i) first[i] = il[i];
+TAIL_TIMES(h1)
+for (uint16_t i = 0; i < 8; ++i) {
+  const auto to = il.get_multidimensional_index(i);
+  const uint n = uint(to[0]), m = uint(to[1]);
+  uint index = 0xffffffffu;
+  if (il.is_valid_element(i) && n < 16u && m < 16u) {
+    int dot = 0;
+    for (uint j = 0; j < 64u; ++j) dot += int(float(x[m * 512u + j])) * int((w[n * 64u + (j >> 3u)] >> (4u * (j & 7u))) & 15u);
+    if (first[i] + il[i] == float(dot)) index = m * 16u + n;
+  }
+  places[thread_index_in_simdgroup * 8u + i] = index;
+}
+"""#, header: Qwen4ExpAccelFront.header, ensureRowContiguous: true)
+				var x = [Float](repeating: 0, count: 16 * 512), w = [UInt32](repeating: 0, count: 16 * 64)
+				for i in 0 ..< 16 {
+					for j in 0 ..< 64 {
+						let sign: Float = (i + j) % 3 == 0 ? -1 : 1
+						x[i * 512 + j] = sign * (j == i * 4 ? 1_040_384 : Float(1 + (7 * j + 19 * i) % 31))
+						let code: Int = i == 0 ? 15 : ((i * 13 + j * 7) & 15)
+						w[i * 64 + j / 8] |= UInt32(code) << (4 * (j % 8))
+					}
+				}
+				let inputs: [MLXArray] = [MLXArray(x, [16, 512]).asType(.bfloat16), MLXArray(w, [16, 64])]
+				let made = probe(inputs, grid: (32, 1, 1), threadGroup: (32, 1, 1), outputShapes: [[256]], outputDTypes: [.uint32])
+				guard made.count == 1 else { return false }
+				try checkedEval(made)
+				let map: [UInt32] = made[0].asArray(UInt32.self)
+				return map.count == 256 && Set(map).count == 256 && map.allSatisfy { $0 < 256 }
+			}
+		}
+
 		/// The packets of a round of 24 rows, in the shape that is pinned there: R2 S4 NR8, 96 jobs in bands of 16. `ahead`: `aheadEdits`.
 		static func packets(ahead: Bool = false) -> Launch? {
 			let turn: String = ahead ? "\n#define GT_ROTATE 1\n" : "\n#define GT_ROTATE 0\n", edits: Edits = ahead ? packetEdits + aheadEdits : packetEdits
@@ -1074,9 +1293,10 @@ extension Qwen4ExpAccelTail {
 		}
 
 		/// Keep the selected packet order and each layer's checked table.
-		static func localPlan(_ base: Plan, staged: Bool, tickets: Bool) throws -> Plan? {
-			guard let held = base.short, let launch = launch(base, local: true, staged: staged, tickets: tickets),
-				try vectorWidth(local: true) == 4, Qwen4ExpAccelQ8.checkNearest(16, 16, 64, nibbles: true) else { return nil }
+		static func localPlan(_ base: Plan, staged: Bool, tickets: Bool, fixed: Bool = false, hand: Hand? = nil) throws -> Plan? {
+			guard let held = base.short, let launch = launch(base, local: true, staged: staged, tickets: tickets, fixed: fixed, hand: hand),
+				try vectorWidth(local: true, fixed: fixed) == 4, Qwen4ExpAccelQ8.checkNearest(16, 16, 64, nibbles: true),
+				hand == nil || Qwen4ExpAccelQ8.checkNearest(16, 16, 32, nibbles: true, fed: true) else { return nil }
 			var next = base
 			next.short = Served(launch: launch, tables: held.tables)
 			return next

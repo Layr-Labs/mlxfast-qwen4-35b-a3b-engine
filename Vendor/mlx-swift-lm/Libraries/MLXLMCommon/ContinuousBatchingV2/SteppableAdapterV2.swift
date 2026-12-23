@@ -156,6 +156,8 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
 					mayEvaluate: { !pool.writeValidation.isFaulted },
 					ahead: Self.standalonePromptWritesAhead ? { pool.groups.values.map(\.writeFence) } : nil,
 					operations: Self.standalonePromptOperations,
+					firstOperations: Self.standalonePromptFirstOperations,
+					pace: Self.standalonePromptPace,
 					afterFailedSubmission: { Stream.gpu.synchronize() }
 				) {
 					let logits = recurrent.cbv2Forward(
@@ -230,12 +232,23 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
 
 	/// `DARKBLOOM_QWEN4_PREFILL_CB_OPS`: operations a command buffer of such a prompt from its third submission on, the first two
 	/// keep 50. It decides where inside a layer a buffer ends, so the best number belongs to the launches a layer has: measure
-	/// again when one is added or removed. Evaluation order only. From `d1c74287-5120-4238-9659-1276a1e9d8ea` (Meganpark980320). `0` or anything above 50: 50 throughout. Read once.
-	static let standalonePromptOperations: Int? = {
+	/// again when one is added or removed. Evaluation order only. From `d1c74287-5120-4238-9659-1276a1e9d8ea` (Meganpark980320); 26, not 25, from
+	/// `d2cf0b17-9dee-4993-bd03-b0723b1db48a` (patternrecognition9-del): 0.074 ms less a prompt. `0` or anything above 50: 50 throughout. Read once.
+	nonisolated(unsafe) package static var standalonePromptOperations: Int? = {
 		let value = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PREFILL_CB_OPS"]
-			.flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 25
+			.flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 26
 		return (1 ... 50).contains(value) ? value : nil
 	}()
+
+	/// `DARKBLOOM_QWEN4_PREFILL_FIRST_OPS`: the same for the first two submissions, so that the GPU starts while the host still encodes them. Off
+	/// (50) unless the rehearsal chooses it. With the pace from `977dcc56` (Meganpark980320). Read once.
+	nonisolated(unsafe) package static var standalonePromptFirstOperations: Int? =
+		ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PREFILL_FIRST_OPS"].flatMap { Int($0) }.flatMap { $0 > 0 ? $0 : nil }
+
+	/// `DARKBLOOM_QWEN4_PREFILL_PACE`: such a prompt submits every layer by itself and stays that many submissions ahead of the GPU
+	/// (`CBv2LayerSubmission.pace`). Evaluation order only. Off (0) unless the rehearsal chooses it. Read once.
+	nonisolated(unsafe) package static var standalonePromptPace: Int =
+		max(0, ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PREFILL_PACE"].flatMap { Int($0) } ?? 0)
 
 	/// `DARKBLOOM_QWEN4_PREFILL_UNLIMITED_CB_MB`: remove the 50 MB input-byte
 	/// command-buffer cut during qualifying standalone Qwen4 prompt forwards

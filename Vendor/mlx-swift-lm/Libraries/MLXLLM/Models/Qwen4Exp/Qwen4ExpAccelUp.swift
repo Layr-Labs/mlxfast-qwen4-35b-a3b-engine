@@ -179,6 +179,7 @@ enum Qwen4ExpAccelUp {
 		/// A few threadgroups of one tile of `main`, which store nothing (`Qwen4ExpHCFront.Warm`).
 		fileprivate let brief: Launch?
 		fileprivate var near = false  // `shorter`
+		fileprivate var early = false  // `earlier`
 
 		/// `main`'s code brought in. `still`: rest, group sums, row factors, combined and normed streams, all constant; `bank`: the up projection's weight,
 		/// scales and biases.
@@ -189,7 +190,9 @@ enum Qwen4ExpAccelUp {
 		/// `shorter` at 128 rows with a text that serves `brief` too. Same checks.
 		func warmed() -> Plan? {
 			guard near, width == 128, tile.together == 4, let kernel = togetherWarmKernel else { return nil }
-			return makePlan(rows: width, tables: tables, single: true, tile: tile, together: kernel, warm: true)
+			var plan = makePlan(rows: width, tables: tables, single: true, tile: tile, together: kernel, warm: true)
+			plan?.near = true
+			return plan
 		}
 
 		/// Several small tiles a threadgroup. Close the open values two at a time with the same tree for each sum.
@@ -214,6 +217,32 @@ enum Qwen4ExpAccelUp {
 			}
 			var plan = makePlan(rows: width, tables: tables, single: true, tile: tile, together: kernel)
 			plan?.near = true
+			return plan
+		}
+
+		/// `shorter`, or its form with a brief launch, with `bytes` of threadgroup memory in all (`Qwen4ExpHCFront.HeldMemory`). Same checks.
+		func holding(_ bytes: Int) -> Plan? {
+			guard near else { return nil }
+			// `togetherSource`: a gate and a place in the list for each of a tile's outputs.
+			let own: Int = tile.rows * tile.columns * tile.together * 4, warm: Bool = brief != nil
+			guard let text = Qwen4ExpHCFront.HeldMemory.declared(bytes, own: own),
+				let kernel = shortKernel((early ? "_early" : "") + (warm ? "_warm" : "") + "_memory\(bytes)", (early ? earlyEdits : []) + (warm ? warmEdits : []), ahead: text)
+			else { return nil }
+			var plan = makePlan(rows: width, tables: tables, single: true, tile: tile, together: kernel, warm: warm)
+			plan?.near = true
+			plan?.early = early
+			return plan
+		}
+
+		/// `shorter`, or its form with a brief launch, that asks for what a turn needs before it waits for a product (`earlyEdits`). The same reads, products
+		/// and sums. `DARKBLOOM_QWEN4_HC_UP_EARLY=0`: no. `wrong`: a planted fault for the load check, each turn's first half a second time in the next.
+		func earlier(wrong: Bool = false) -> Plan? {
+			guard near, !early, readsEarly else { return nil }
+			let warm: Bool = brief != nil, fault: [(String, String)] = wrong ? [("min(g + 1, K / 64 - 1)", "min(g, K / 64 - 1)")] : []
+			guard let kernel = shortKernel("_early" + (warm ? "_warm" : "") + (wrong ? "_wrong" : ""), earlyEdits + (warm ? warmEdits : []) + fault) else { return nil }
+			var plan = makePlan(rows: width, tables: tables, single: true, tile: tile, together: kernel, warm: warm)
+			plan?.near = true
+			plan?.early = true
 			return plan
 		}
 
@@ -429,14 +458,49 @@ checked[lane] = marker[lane];
 		("if (lane < uint(MT * NT / 16) && m >= from) {", "if (keep && lane < uint(MT * NT / 16) && m >= from) {"),
 		("if (t >= from) injection", "if (keep && t >= from) injection"),
 	]
-	private static func shortKernel(_ name: String, _ more: [(String, String)]) -> MLXFast.MLXFastKernel? {
+	private static func shortKernel(_ name: String, _ more: [(String, String)], ahead: String = "") -> MLXFast.MLXFastKernel? {
 		guard let source = togetherTwoSource.flatMap({ Qwen4ExpWideWindows.edited($0, shortEdits + more) }) else { return nil }
 		return MLXFast.metalKernel(
 			name: "qwen4_accel_up_together_two_near" + name,
 			inputNames: ["rest", "grp", "lim", "codes", "pairs", "caps", "gate", "combined", "normed", "act"],
-			outputNames: ["mixed", "injection"], source: source,
+			outputNames: ["mixed", "injection"], source: ahead + source,
 			header: "using namespace metal;\n" + Qwen4ExpLaneSums.header + own, ensureRowContiguous: true)
 	}
+	private static let readsEarly = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_EARLY")
+	/// On the text behind `shortEdits`. There a turn of 64 columns reads both halves, runs both products and only then asks for scales, biases and the rows'
+	/// group sums, which it needs at once; the next turn waits for its first half. Here they are asked for ahead of the products, and the next turn's first
+	/// half between the two. The last turn reads its own once more, which lies inside the arrays as every turn does.
+	private static let earlyEdits: [(String, String)] = [
+		(#"""
+  _Pragma("clang loop unroll(disable)")
+  for (int g = 0; g < K / 64; ++g) {
+    Half h0, h1; READ(h0, xl + g * 64, cl + g * 64) READ(h1, xl + g * 64 + 32, cl + g * 64 + 32)
+    TIMES(op1, h0) TIMES(op2, h1)
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t c = 0; c < C / 4; ++c) {
+      const device bfloat* k_ = kl + g * 64 + int(c >> 1) * 16;
+      const float4 sv = float4(*(const device bfloat4*)k_), bv = float4(*(const device bfloat4*)(k_ + 32));
+      const float2 gx = gl[g + int(c & 1) * 8 * (K / 64)];
+"""#, #"""
+  Half ahead_; READ(ahead_, xl, cl)
+  _Pragma("clang loop unroll(disable)")
+  for (int g = 0; g < K / 64; ++g) {
+    Half h0 = ahead_, h1; READ(h1, xl + g * 64 + 32, cl + g * 64 + 32)
+    float4 scale_[2], shift_[2]; float2 sums_[2];
+    _Pragma("clang loop unroll(full)")
+    for (int h = 0; h < 2; ++h) {
+      const device bfloat* k_ = kl + g * 64 + h * 16;
+      scale_[h] = float4(*(const device bfloat4*)k_); shift_[h] = float4(*(const device bfloat4*)(k_ + 32)); sums_[h] = gl[g + h * 8 * (K / 64)];
+    }
+    TIMES(op1, h0)
+    { const int then_ = min(g + 1, K / 64 - 1); READ(ahead_, xl + then_ * 64, cl + then_ * 64) }
+    TIMES(op2, h1)
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t c = 0; c < C / 4; ++c) {
+      const float4 sv = scale_[c >> 1], bv = shift_[c >> 1];
+      const float2 gx = sums_[c & 1];
+"""#),
+	]
 	private static let shortEdits: [(String, String)] = [
 		(#"""
 uint count = 0u; bool every = false;

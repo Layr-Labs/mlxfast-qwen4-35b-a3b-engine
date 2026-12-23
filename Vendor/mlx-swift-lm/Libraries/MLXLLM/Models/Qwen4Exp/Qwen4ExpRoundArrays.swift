@@ -32,8 +32,12 @@ final class Qwen4ExpRoundArrays: @unchecked Sendable {
 	static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_ROUND_ARRAYS")
 	/// Set around the layers of a round but the last.
 	@TaskLocal static var open: Qwen4ExpRoundArrays?
-	/// The widths that passed the check at load. Written while a model loads, only read from then on.
-	nonisolated(unsafe) private static var served = Set<Int>()
+	/// The widths that passed the check at load. Written while a model loads (`Qwen4ExpRehearsal` may take one out), only read from then on.
+	nonisolated(unsafe) static var served = Set<Int>()
+	/// Those that passed. 128 is not served by itself: new arrays took 0.056 ms less a decode there and 0.020 more at 104, by the author of submission
+	/// d2cf0b17-9dee-4993-bd03-b0723b1db48a (patternrecognition9-del). `DARKBLOOM_QWEN4_ROUND_ARRAYS_128=1`: served.
+	nonisolated(unsafe) private(set) static var passed = Set<Int>()
+	private static let serves128 = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_ROUND_ARRAYS_128"] == "1"
 
 	/// A set for one round of `rows` rows, still empty.
 	static func round(rows: Int) -> Qwen4ExpRoundArrays? { served.contains(rows) ? .init() : nil }
@@ -84,12 +88,13 @@ final class Qwen4ExpRoundArrays: @unchecked Sendable {
 	/// On all layers but the last: every launch on given rows into arrays that hold another input's results, then all in a chain as in a round, against the
 	/// launches with arrays of their own.
 	static func prepare(_ layers: [Qwen4ExpDecoderLayer]) {
-		served = []
+		(served, passed) = ([], [])
 		guard enabled, layers.count > 2, Device.defaultDevice().deviceType == .gpu else { return }
 		let used = Array(layers.dropLast())
 		for w in CBv2CopiedWide.widths.sorted() where Qwen4ExpHCFront.widths.contains(w) {
-			if agree("W=\(w) mixers' streams, normed copy and sums", "\(2 * used.count) mixers", { try mixersDiffer(used, w) }) { served.insert(w) }
+			if agree("W=\(w) mixers' streams, normed copy and sums", "\(2 * used.count) mixers", { try mixersDiffer(used, w) }) { passed.insert(w) }
 		}
+		served = serves128 ? passed : passed.subtracting([128])
 	}
 
 	/// `differ`: what is wrong, or nil.

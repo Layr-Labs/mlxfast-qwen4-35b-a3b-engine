@@ -3737,12 +3737,12 @@ extension PagedLayerCache {
     /// any state change when ineligible.
     public func qwen4AttendDenseGated(
         queries: MLXArray, keys: MLXArray, values: MLXArray, gate: MLXArray, scale: Float,
-        prework: Qwen4QKPrework? = nil
+        prework: Qwen4QKPrework? = nil, rows: Qwen4DenseRows? = nil
     ) -> (output: MLXArray, gated: Bool)? {
         guard let aheadWindow else {
             return qwen4AttendDenseGatedWindow(
                 queries: queries, keys: keys, values: values, gate: gate, scale: scale,
-                prework: prework)
+                prework: prework, rows: rows)
         }
         // A window computed ahead: the same launch, ordered after this layer's
         // own write in the pass in flight instead of after that pass's last one.
@@ -3758,7 +3758,7 @@ extension PagedLayerCache {
                 queries: queries, keys: keys, values: values, gate: gate, scale: scale,
                 // This window's prepared q/k came from its own cache offsets.
                 // The normal direct launch checks the layout and load verdict.
-                prework: CBv2MTPCopyPrefixScope.adjacent?.started == true ? prework : nil)
+                prework: CBv2MTPCopyPrefixScope.adjacent?.started == true ? prework : nil, rows: rows)
         aheadWindow.fence = group.writeFence
         guard let result, result.gated, !pool.writeValidation.isFaulted else {
             // Never continue on a path that could write outside the view. The
@@ -3977,7 +3977,7 @@ extension PagedLayerCache {
 
     private func qwen4AttendDenseGatedWindow(
         queries: MLXArray, keys: MLXArray, values: MLXArray, gate: MLXArray, scale: Float,
-        prework: Qwen4QKPrework? = nil
+        prework: Qwen4QKPrework? = nil, rows: Qwen4DenseRows? = nil
     ) -> (output: MLXArray, gated: Bool)? {
         guard PagedDirectVectorSDPA.isEnabled else { return nil }
         let groupKey = pool.groupKey(forLayer: layerIndex)
@@ -4084,7 +4084,7 @@ extension PagedLayerCache {
                     queries: queries, keys: keys, values: values, gate: gate,
                     group: group, segment: segment, plan: plan,
                     pages: row.table, offsets: cachedPositionOffsets,
-                    writeSlots: writeSlots, frontier: frontier, scale: scale, prework: prework)
+                    writeSlots: writeSlots, frontier: frontier, scale: scale, prework: prework, rows: rows)
         {
             if l > 1 { PagedCausalVectorVerify.record() }
             lastDirectWrite = (
