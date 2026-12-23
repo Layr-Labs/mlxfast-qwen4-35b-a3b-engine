@@ -55,6 +55,9 @@ enum Qwen4ExpWideGroupFront {
 	static func sharedPlace(rows: Int) -> SharedPlace { sharedPlaceSet ?? (sharedFirstRows.contains(rows) ? .first : .tiles) }
 	/// The replay's front: the settled product behind the routed experts, its rows still beside the route. `DARKBLOOM_QWEN4_REPLAY_SHARED_LAST=0`: before them.
 	private static let replaySharedLast = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_SHARED_LAST")
+	/// The tail's own cut runs beside the one launch of the routed experts, which does not read it, instead of beside the route in front of it.
+	/// From `a120fdd5` (Meganpark980320). `DARKBLOOM_QWEN4_REPLAY_CUT_LATE=0`: beside the route.
+	private static let replayCutLate = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_CUT_LATE")
 	/// `DARKBLOOM_QWEN4_WIDE_SHARED_PLACE_ALL=1`: the same in the fronts without tiles.
 	static let sharedPlaceAll = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_SHARED_PLACE_ALL"] == "1"
 
@@ -784,9 +787,6 @@ const float sc = coeff.x, bi = coeff.y;
 		return ([shared[0], shared[1], yr, ids, scores], tailRouted?.all ?? packets, tail)
 	}
 
-	/// `DARKBLOOM_QWEN4_FRONT_ROWS_BESIDE_ROUTER=0`: the replay's `prep` and the shared expert's rows run beside the route, with the tail's cut.
-	private static let rowsBesideRouter = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FRONT_ROWS_BESIDE_ROUTER")
-
 	/// The front with `Qwen4ExpReplayFront`: router; route, prep and the tail's own cut; the shared expert's product and the one launch of the routed
 	/// experts. Of the present front only what others read stays: the router's ids and scores, the shared expert's two outputs, and the tail's cut with its
 	/// packets. nil: something is missing, and the present front runs.
@@ -798,33 +798,47 @@ const float sc = coeff.x, bi = coeff.y;
 		func after(_ ready: [MLXArray]) -> MLXArray {  // as in `runWithPackets`
 			depends(input: x.reshaped([l.rows, 2048]).reshaped([1, l.rows, 2048]), dependencies: ready)
 		}
-		if rowsBesideRouter, replaySharedLast, let settled = matrix.settled {
-			// Three barriers as below. `prep` and the packing run beside the router's product, the route behind the ids alone, and the tail's cut beside
-			// `tiles`, which does not read it: only the tail's rows do.
-			let scaled = replay.prep([after([a[13]])])
-			guard scaled.count == 3, let ready = settled.prep(after([scaled[0]])), !ready.isEmpty else { return nil }
-			let rs = l.router([depends(input: a[13], dependencies: [ready[0]])])
-			guard rs.count == 2 else { return nil }
-			let route = replay.route([rs[0]])
-			guard route.count == 3,
-				let y = replay.rowsOut(scaled, bank, route[0], route[1], route[2]),
-				let tail = Qwen4ExpAccelFront.routed(l.tailRoute ?? replay.tail, depends(input: rs[0], dependencies: [y])),
-				let output = settled.apply(ready: depends(inputs: ready, dependencies: [tail.place]), a, bound: matrix.settledBound), output.count == 2
-			else { return nil }
-			Qwen4ExpServedLog.note(.front, "replay, one launch", (2048, 1024, l.rows))
-			return ([output[0], output[1], depends(input: y, dependencies: [output[0]]), rs[0], rs[1]], tail.all, tail)
+		// `Qwen4ExpLaunchOrder.router`: what needs `x` alone, `prep` and the shared expert's rows. 0: beside the route; 1: beside the router's choice, behind it;
+		// 2: beside the router's product, behind it; 3: beside the product, no order given.
+		let order = Qwen4ExpLaunchOrder.router
+		let logits = a[13], shape = logits.shape
+		func behindLogits(_ ready: [MLXArray]) -> MLXArray { depends(input: logits.reshaped([-1]).reshaped(shape), dependencies: ready) }
+		var early: (scaled: [MLXArray], packed: [MLXArray])?
+		func makeEarly(_ behind: MLXArray?) -> Bool {
+			guard replaySharedLast, let settled = matrix.settled else { return false }
+			let scaled = replay.prep([behind.map { after([$0]) } ?? x])
+			guard scaled.count == 3, let packed = settled.prep(after([scaled[0]])), !packed.isEmpty else { return false }
+			early = (scaled, packed); return true
 		}
-		let rs = l.router([a[13]])
-		guard rs.count == 2, let tail = Qwen4ExpAccelFront.routed(l.tailRoute ?? replay.tail, rs[0]) else { return nil }
-		let route = replay.route([rs[0]]), scaled = replay.prep([x])
+		var rs: [MLXArray]
+		switch order {
+		case 1:
+			rs = l.router([logits])
+			guard rs.count == 2, makeEarly(rs[0]), let early else { return nil }
+			rs[0] = depends(input: rs[0], dependencies: [early.scaled[0], early.packed[0]])
+		case 2:
+			guard makeEarly(logits), let early else { return nil }
+			rs = l.router([behindLogits([early.scaled[0], early.packed[0]])])
+		case 3:
+			guard makeEarly(nil), let early else { return nil }
+			rs = l.router([behindLogits([early.scaled[0], early.packed[0]])])
+		default:
+			rs = l.router([logits])
+		}
+		guard rs.count == 2 else { return nil }
+		let late = replaySharedLast && matrix.settled != nil, cutLate = replayCutLate && late && early != nil
+		let cutFirst: Qwen4ExpAccelFront.Routed? = cutLate ? nil : Qwen4ExpAccelFront.routed(l.tailRoute ?? replay.tail, rs[0])
+		guard cutLate || cutFirst != nil else { return nil }
+		let route = replay.route([rs[0]]), scaled = early?.scaled ?? replay.prep([x])
 		guard route.count == 3, scaled.count == 3 else { return nil }
 		// One barrier each: route, the tail's cut, prep and the packing of the shared expert's activations side by side; then its product and `tiles`.
 		// MLX places a launch by its longest way to the output, so without the dependency `prep` would come beside the product, and `tiles` behind both.
-		let cut = (depends(input: route[0], dependencies: [tail.place]), route[1], route[2])
+		let ids: MLXArray = cutFirst.map { depends(input: route[0], dependencies: [$0.place]) } ?? route[0]
+		let cut = (ids, route[1], route[2])  // `early`: it stands behind both already
 		var frags = cut.0, ready = [MLXArray](), shared = [MLXArray]()
-		let late = replaySharedLast && matrix.settled != nil, first = !late && sharedPlace(rows: l.rows) == .first
+		let first = !late && sharedPlace(rows: l.rows) == .first
 		if late, let settled = matrix.settled {
-			guard let packed = settled.prep(after([cut.0, scaled[0]])) else { return nil }
+			guard let packed = early?.packed ?? settled.prep(after([cut.0, scaled[0]])) else { return nil }
 			ready = packed
 			frags = depends(input: frags, dependencies: [ready[0]])
 		} else if first {
@@ -843,8 +857,11 @@ const float sc = coeff.x, bi = coeff.y;
 			frags = depends(input: frags, dependencies: [ready[0]])
 		}
 		guard var yr = replay.rowsOut(scaled, bank, frags, cut.1, cut.2) else { return nil }
+		// `cutLate`: the cut stands behind `tiles` in the order and shares its barrier; the shared expert's product comes behind the cut.
+		guard let tail = cutFirst ?? Qwen4ExpAccelFront.routed(l.tailRoute ?? replay.tail, depends(input: rs[0], dependencies: [yr])) else { return nil }
 		if late, let settled = matrix.settled {
-			guard let output = settled.apply(ready: depends(inputs: ready, dependencies: [yr]), a, bound: matrix.settledBound), output.count == 2 else { return nil }
+			let behind: [MLXArray] = cutLate ? [tail.place] : [yr]
+			guard let output = settled.apply(ready: depends(inputs: ready, dependencies: behind), a, bound: matrix.settledBound), output.count == 2 else { return nil }
 			shared = output
 			yr = depends(input: yr, dependencies: [output[0]])
 		} else if !first {
@@ -1211,6 +1228,9 @@ const float sc = coeff.x, bi = coeff.y;
 		report(rows, "packets, words \(words): " + (same ? "bit-exact on \(all.count) layers, serves" : "differs, not used"))
 	}
 
+	/// At 128 rows the front's tiles start at 12 slots instead of 14, from `32cabb39` (akki-rock05). `DARKBLOOM_QWEN4_FRONT_CUT_12=0`: no.
+	private static let lowCut = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FRONT_CUT_12")
+
 	/// The matrix units for the busy experts. Every layer is compared with the front chosen so far, all outputs, bit for
 	/// bit; then the two are raced on routes as uneven as a real window's. Anything else leaves the present front.
 	private static func accelerate(
@@ -1224,7 +1244,14 @@ const float sc = coeff.x, bi = coeff.y;
 		let made = try? withError { fault -> Launches? in
 			if tables == nil { tables = try Qwen4ExpAccelFront.Tables.make(all) }
 			try fault.check()
-			guard let tables, let plan = Qwen4ExpAccelFront.makePlan(rows: rows, tables: tables) else {
+			// Use the lower break-even point only for the full window with
+			// independent routing. Retain the common cut for shared routes.
+			let initial = Qwen4ExpAccelFront.frontCut
+			let canLower = lowCut && rows == 128 && initial.least == 14 && initial.split == 16
+				&& initial != Qwen4ExpAccelFront.tailCut(rows: rows)
+				&& Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_FRONT_TILE_LEAST"] == nil
+			let cut = canLower ? Qwen4ExpAccelFront.Cut(least: 12, split: 16) : initial
+			guard let tables, let plan = Qwen4ExpAccelFront.makePlan(rows: rows, tables: tables, cut: cut) else {
 				note = "no table"; return nil
 			}
 			var candidate = prior
@@ -1263,7 +1290,6 @@ const float sc = coeff.x, bi = coeff.y;
 				return out
 			}
 			try fault.check()
-			let cut = Qwen4ExpAccelFront.frontCut
 			guard won else {
 				note = "cut \(cut.least)/\(cut.split), bit-exact on \(all.count) layers, slower"
 				return nil
@@ -1554,7 +1580,7 @@ const float sc = coeff.x, bi = coeff.y;
 	/// the present and the stock front. Then the race, one run behind the other as in a round. True if it serves. `stock`: the layer's number, x and the
 	/// router's logits.
 	static func serveReplay(
-		_ blocks: [Qwen35SparseMoeBlock], rows: Int, panels: [Qwen4ExpPrefillMoEAhead.Panel?], small asked: Bool? = nil, stream: Bool = Qwen4ExpReplayFront.streamCodes,
+		_ blocks: [Qwen35SparseMoeBlock], rows: Int, panels: [Qwen4ExpPrefillMoEAhead.Panel?], small asked: Bool? = nil,
 		stock: (_ layer: Int, _ x: MLXArray, _ logits: MLXArray) -> [MLXArray]?
 	) -> Bool {
 		let small = asked ?? Qwen4ExpReplayFront.smallWidths.contains(rows)
@@ -1571,15 +1597,14 @@ const float sc = coeff.x, bi = coeff.y;
 		var packets = prior
 		packets.accel = nil
 		packets.tailRoute = nil
-		var note = "a launch failed", streamed = false
+		var note = "a launch failed"
 		let made = try? withError { fault -> Launches? in
 			let known = Qwen4ExpReplayFront.widths.compactMap { served(rows: $0)?.replay }.first { $0.small }?.banks
-			guard let banks = try Qwen4ExpReplayFront.Banks.make(all, panels: panels, tables: tables, small: small, stream: stream, known: known),
+			guard let banks = try Qwen4ExpReplayFront.Banks.make(all, panels: panels, tables: tables, small: small, known: known),
 				let plan = Qwen4ExpReplayFront.makePlan(rows: rows, banks: banks, small: small),
 				let filled = Qwen4ExpReplayFront.makePlan(rows: rows, banks: banks, filled: true, small: small)
 			else { note = "a panel has another layout or differs\(small ? ", or no room for the 20-bit pairs" : "")"; return nil }
 			try fault.check()
-			streamed = banks.streamed
 			func input(_ x: [UInt16]) -> MLXArray { MLXArray(x, [1, rows, 2048]).view(dtype: .bfloat16) }
 			func logits(_ ids: [UInt32]) -> MLXArray {
 				var values = [Float](repeating: 0, count: rows * 256)
@@ -1654,19 +1679,14 @@ const float sc = coeff.x, bi = coeff.y;
 				return out
 			}
 			try fault.check()
-			let table = small ? "20-bit pairs (\((all.count * 256 * Qwen4ExpReplayFront.Small.bytesPerExpert) >> 20) MB, \(kept) experts keep the full ones), " : ""
-			note = "\(table)\(checked), \(won ? "selected" : "slower")"
+			let table = small ? "20-bit pairs (\(all.count * 256 * Qwen4ExpReplayFront.Small.bytesPerExpert >> 20) MB, \(kept) experts keep the full ones)\(banks.held ? " from the prompt's panels" : ""), " : ""
+			let marks = small && banks.streamed && Qwen4ExpReplayFront.localMarks ? "local marks, " : ""
+			let order = small && Qwen4ExpReplayFront.scalesFirst ? "scales first, " : ""
+			note = "\(table)\(marks)\(order)\(checked), \(won ? "selected" : "slower")"
 			return won ? candidate : nil
 		}
 		if let made { lock.withLock { selected[rows] = made } }
 		report(rows, "replay front: \(note)")
-		if small {
-			let active = String(format: "%.1f GB active", Double(Memory.activeMemory) / Double(1 << 30))
-			report(rows, "replay front: stream codes \(!stream ? "off" : !streamed ? "not made, no room or one differs" : made == nil ? "dropped" : "(\(all.count << 8) MB) serve"), \(active)")
-		}
-		if made == nil, small, streamed || (stream && note.hasPrefix("a panel")) {  // once more with the panel's codes
-			return serveReplay(blocks, rows: rows, panels: panels, small: small, stream: false, stock: stock)
-		}
 		if made == nil, small { return serveReplay(blocks, rows: rows, panels: panels, small: false, stock: stock) }
 		return made != nil
 	}

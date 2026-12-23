@@ -69,8 +69,11 @@ enum Qwen4ExpKernelChoice {
 				Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_ROUND_PINS"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
 			)
 			let rounds = roundsOff ? base : base.merging(roundCalibrated) { _, new in new }
+			let loadOff = ["0", "false", "no", "off"].contains(
+				Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_LOAD_PINS"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+			)
 			let all = fragmentsOff ? rounds : rounds.merging(fragmentCalibrated) { _, new in new }
-			return Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_LOAD_PINS") ? all.merging(loadCalibrated) { _, new in new } : all
+			return loadOff ? all : all.merging(loadCalibrated) { _, new in new }
 		}
 		var table = [String: Bool]()
 		for entry in raw.split(separator: ";") {
@@ -466,9 +469,8 @@ enum Qwen4ExpKernelChoice {
 		"wide32 front sep_route_sh4 vs sep_route_sums": true,
 		"wide32 front sep_route_sh4 vs sep_route_shared8": true,
 		"wide32 front sep_route_sh4 vs sep_route_sums_shared8": true,
-		// From 3be1951b (ercumentyildirim): the same front with its codes as small halves. The race's rows are random, so nearly every row has experts of
-		// its own and the launch waits for memory; a copied passage shares them. Its author switched it over 24 prompts in one load: 0.27 ms less each.
-		// In about one load of ten the lane sums in a launch of their own win on such rows; from b804bd2a (akki-rock05): no.
+		// From `b804bd2a` (akki-rock05): the race's rows are random, nearly every one with experts of its own, and the launch waits for memory; a copied
+		// passage shares them. There, over 24 prompts with such a round, switched from prompt to prompt in one load: 0.27 ms less each.
 		"wide32 front sep_route_sums_sh4 vs sep_route_sh4": false,
 		"wide32 front sep_route_sh4_small vs sep_route_sh4": true,
 		"compact grouped vs stock front 24": false,
@@ -481,7 +483,6 @@ enum Qwen4ExpKernelChoice {
 		"gdn paired rows=104": false,
 		"gdn paired rows=24": false,
 		"gdn quad fold 24": true,
-		"gdn rolling rows=104 chunk=4 final=true": true,
 		"gdn rolling rows=104 chunk=8 final=false": false,
 		"gdn rolling rows=104 chunk=8 final=true": false,
 		"gdn rolling rows=128 chunk=8 final=false": false,
@@ -491,12 +492,6 @@ enum Qwen4ExpKernelChoice {
 		"gdn rolling rows=24 chunk=8 final=true": false,
 		"gdn rotated pair rows=104": true,
 		"gdn rotated pair rows=128": false,
-		// Two forms within 1 % of each other: over 94 loads the race took the second one in 11 at 104 rows and in 9 at 128 (the pin at 128: c1812df9).
-		"gdn rotated sg8 pair rows=104": false,
-		"gdn rotated sg8 pair rows=128": false,
-		// Six recurrent layers of recorded rounds: -14 us (1.7) at 104 rows, -6 us (1.9) at 128; +5 us at 24, which is not asked.
-		"gdn shared sums rows=104": true,
-		"gdn shared sums rows=128": true,
 		"plane head wide 104 direct vs chunks": false,
 		"plane head wide 104 scan n32_s4_four vs sg8": true,
 		"plane head wide 104 scan n64_s4_four vs n32_s4_four": false,
@@ -734,30 +729,26 @@ enum Qwen4ExpKernelChoice {
 	]
 
 	/// So that one disturbed race at load can't leave a faster form out for the whole run. Read after the bit comparison, like every pin.
-	/// `DARKBLOOM_QWEN4_LOAD_PINS=0`: the races.
+	/// Kill: `DARKBLOOM_QWEN4_LOAD_PINS=0`.
 	private static let loadCalibrated: [String: Bool] = [
-		// From `63db8c18` (bellum19). Here 319 to 325 loads each, medians 0.815, 0.801, 0.719 and 0.708, none above 0.88. The settled input and query
-		// are only prepared where these serve.
-		"wide Q8 accel104 2048x12352": true,
-		"wide Q8 accel104 2048x8192": true,
-		"wide Q8 accel128 2048x12352": true,
-		"wide Q8 accel128 2048x8192": true,
-		// From `db68308e` (bellum19): the 32-row launches those rest on.
-		"wide Q8 32 4096x2048 vs base": true,
-		"wide Q8 32 2048x12352 vs base": true,
-		"wide Q8 32 2048x8192 vs base": true,
-		// The mixers' up behind the front that makes its rows pass: in 164 loads of 164 and in 157 of 164, else the same tile in twos, 0.3 us away.
-		"mixer up 104 behind the front 16x32s1 x7": true,
-		"mixer up 128 behind the front 16x32s1 x4": true,
-		// From `562ab6d4` (iwantaname21): the head's INT8 screens, the prompt's last layer and its top k. In our loads the same choice every time.
+		// Below 0.90 in every load (35 to 104 each). The settled input and query need the accelerated plans; without its INT8 screen the head scans
+		// with a slower one.
+		"wide Q8 accel104 2048x12352": true, "wide Q8 accel128 2048x12352": true,
+		"wide Q8 accel104 2048x8192": true, "wide Q8 accel128 2048x8192": true,
 		"plane head wide 24 i8 vs fp4": true, "plane head wide 104 i8 vs fp4": true, "plane head wide 128 i8 vs fp4": true,
 		"plane head wide 104 direct i8 vs chunks": true,
 		"plane head pair8 nax vs 2x4": true,
+		"prompt last layer 64 rows": true,
+		"qsa prefill ascending topk vs topk+sort rows=512": true,
+		// Faster in whole decodes, switched from request to request inside one load.
 		"plane head wide 24 i4 vs i8": true,
 		"plane head wide 104 i8 tiles8 vs sg8": true, "plane head wide 128 i8 tiles8 vs sg4": true, "plane head wide 128 i8 tiles8 vs sg8": true,
 		"plane head wide 128 i8 tiles8 unrolled vs tiles8": false,
-		"prompt last layer 64 rows": true,
-		"qsa prefill ascending topk vs topk+sort rows=512": true,
+		// The pair on eight SIMD groups doesn't serve at 128 rows, the form before it stays.
+		"gdn rotated sg8 pair rows=128": false,
+		// One round of 128 rows, not 24 and 104. The race at load gives the head made-up rows, of which its screen leaves far more outputs open than
+		// of a decode's: with columns left out it has read 1.01. A copied span took 47.5 ms in one round and 65.2 in two.
+		"wide round 128 vs split": true,
 	]
 
 	/// The choice `label` has without a race, for a caller that takes its own times.
