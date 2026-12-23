@@ -1573,7 +1573,9 @@ extension Qwen4ExpPairExperts {
 }
 final class Qwen4ExpWideBlock: @unchecked Sendable {
 	private let lock = NSLock()
-	private var compiled: [Int: @Sendable ([MLXArray]) -> [MLXArray]] = [:]
+	/// `kept`: the groups of `Qwen4ExpKept` the trace writes into.
+	private struct Key: Hashable { let windows: Int, sink: Bool, kept: Int }
+	private var compiled: [Key: @Sendable ([MLXArray]) -> [MLXArray]] = [:]
 	/// `sink`: the residual the block's output goes into, where nothing else reads it.
 	func run(_ block: Qwen35SparseMoeBlock, _ x: MLXArray, sink: Qwen4ExpSettledQ8.Sink? = nil) -> [MLXArray]? {
 		let n = x.ndim == 3 ? x.dim(1) / 4 : 0
@@ -1589,18 +1591,18 @@ final class Qwen4ExpWideBlock: @unchecked Sendable {
 	}
 	/// Drops the traces of one width, or of all. The other widths' selections did not change.
 	func reset(windows n: Int? = nil) {
-		lock.withLock { if let n { compiled[n] = nil; compiled[-n] = nil } else { compiled = [:] } }
+		lock.withLock { if let n { compiled = compiled.filter { $0.key.windows != n } } else { compiled = [:] } }
 	}
-	func traced(windows n: Int) -> Bool { lock.withLock { compiled[n] != nil } }
-	/// The trace with a sink has the key `-n`.
+	func traced(windows n: Int) -> Bool { lock.withLock { compiled[Key(windows: n, sink: false, kept: 0)] != nil } }
 	private func trace(_ block: Qwen35SparseMoeBlock, windows n: Int, sink: Bool = false) -> @Sendable ([MLXArray]) -> [MLXArray] {
 		lock.withLock {
-			if let f = compiled[sink ? -n : n] { return f }
+			let key = Key(windows: n, sink: sink, kept: Qwen4ExpKept.open?.groups.rawValue ?? 0)
+			if let f = compiled[key] { return f }
 			let plans = Qwen4ExpPairExperts.plansForTrace(block, rows: 4 * n)
 			nonisolated(unsafe) let body = compile(inputs: [], outputs: []) { [unowned block] (a: [MLXArray]) -> [MLXArray] in
 				Qwen4ExpPairExperts.wideExperts(block, a[0], plans: plans, sink: a.count == 3 ? .init(hyper: a[1], injection: a[2]) : nil) ?? []
 			}
-			let r: @Sendable ([MLXArray]) -> [MLXArray] = { body($0) }; compiled[sink ? -n : n] = r; return r
+			let r: @Sendable ([MLXArray]) -> [MLXArray] = { body($0) }; compiled[key] = r; return r
 		}
 	}
 }

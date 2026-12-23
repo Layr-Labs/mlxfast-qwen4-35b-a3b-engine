@@ -300,17 +300,17 @@ enum Qwen4ExpHCPrefillNax {
 				injectRaw.reshaped([tokens, 4]),
 			]) {
 			(band ?? directUpKernel)(
-			[
-				act.reshaped([tokens, 256]),
-				wBF16,
-				normed.reshaped([tokens, 4 * hidden]),
-				injectRaw.reshaped([tokens, 4]),
-			],
-			template: tpl,
-			grid: (gridX * groups, gridY / groups, 1),
-			threadGroup: (32 * groups, 1, 1),
-			outputShapes: [[1, tokens, hidden], [1, tokens, 4]],
-			outputDTypes: [.bfloat16, .bfloat16])
+				[
+					act.reshaped([tokens, 256]),
+					wBF16,
+					normed.reshaped([tokens, 4 * hidden]),
+					injectRaw.reshaped([tokens, 4]),
+				],
+				template: tpl,
+				grid: (gridX * groups, gridY / groups, 1),
+				threadGroup: (32 * groups, 1, 1),
+				outputShapes: [[1, tokens, hidden], [1, tokens, 4]],
+				outputDTypes: [.bfloat16, .bfloat16])
 		}
 	}
 

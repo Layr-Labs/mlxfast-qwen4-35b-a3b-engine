@@ -472,7 +472,7 @@ if (lane < 8u) {
 		return ok ? got : nil
 	}
 
-	private static func countedSort(_ flat: MLXArray, tileRows: Int, useMasks: Bool) -> Sorted {
+	private static func countedSort(_ flat: MLXArray, tileRows: Int, useMasks: Bool, packed: Bool = false) -> Sorted {
 		let n = flat.size
 		let bound = maxTiles(rows: n, tileRows: tileRows, experts: 256)
 		let kernel = useMasks ? maskSortKernel : sortKernel
@@ -480,14 +480,18 @@ if (lane < 8u) {
 		let sizes: [Int32] = [Int32(n), Int32(bound)], params = MLXArray(sizes)
 		let shapes: [[Int]] = [[n], [n], [n], [bound * 4], [1]]
 		let types: [DType] = [.uint32, .uint32, .uint32, .uint32, .uint32]
+		var args: [(String, any KernelTemplateArg)] = [("BM", tileRows)]
+		if useMasks { args.append(("ONE_SCAN", packed)) }
 		let out: [MLXArray] = kernel(
-			[flat, params], template: [("BM", tileRows)], grid: (threads, 1, 1), threadGroup: (threads, 1, 1),
+			[flat, params], template: args, grid: (threads, 1, 1), threadGroup: (threads, 1, 1),
 			outputShapes: shapes, outputDTypes: types)
 		return Sorted(
 			ids: out[0], inverse: out[1], rowMap: out[2], tiles: out[3], tileCount: out[4],
 			tileRows: tileRows, maxTiles: bound)
 	}
 
+	// akki-rock05 (8c968c8c), same scan also in Truemachinery's eb441089.
+	private static let oneScan: Bool = flag("DARKBLOOM_QWEN4_PFMOE_ONE_SCAN")
 	private static let maskSortEnabled = flag("DARKBLOOM_QWEN4_PFMOE_MASK_SORT")
 	private static let maskSortTokenLimit = 16 * UInt32.bitWidth
 	/// Tiles of 32 rows, 257 to 512 tokens: no race behind the bit check. In 3 of 37 loads a ratio lay over the cutoff of 0.96, and the
@@ -497,19 +501,19 @@ if (lane < 8u) {
 		let tileRows: Int
 		let tokenLimit: Int
 	}
-	nonisolated(unsafe) private static var maskSortWinners: (Device, Set<MaskSortGeometry>)?
+	nonisolated(unsafe) private static var maskSortWinners: (Device, [MaskSortGeometry: Bool])?
 
 	private static func sortWithMasks(_ flat: MLXArray, tileRows: Int) -> Sorted? {
 		let tokens = flat.size / 8
 		guard maskSortEnabled, (128 ... maskSortTokenLimit).contains(tokens),
-			let (device, geometries) = lock.withLock({ maskSortWinners }),
-			Device.defaultDevice() == device
+			let plan: (Device, [MaskSortGeometry: Bool]) = lock.withLock({ maskSortWinners }),
+			Device.defaultDevice() == plan.0
 		else { return nil }
 		let limit = tokens <= 256 ? 256 : maskSortTokenLimit
-		guard geometries.contains(MaskSortGeometry(tileRows: tileRows, tokenLimit: limit)) else {
+		guard let packed: Bool = plan.1[MaskSortGeometry(tileRows: tileRows, tokenLimit: limit)] else {
 			return nil
 		}
-		return countedSort(flat, tileRows: tileRows, useMasks: true)
+		return countedSort(flat, tileRows: tileRows, useMasks: true, packed: packed)
 	}
 
 	// The existing stock comparison still governs admission. Race the alternate
@@ -547,29 +551,38 @@ if (lane < 8u) {
 			[sorted.ids, sorted.inverse, sorted.rowMap, sorted.tiles, sorted.tileCount]
 	}
 
-		var winners = Set<MaskSortGeometry>()
+		var winners = [MaskSortGeometry: Bool]()
 		for tileRows in [32, 64, 128] {
 			for rows in [probes.prefix(3), probes.suffix(3)] {
 				guard let boundary = rows.last?.first else { continue }
 				let limit = boundary.size / 8
-				let won = (try? withError { fault -> Bool in
-					let inputs = rows.flatMap { $0 }
-					try checkedEval(inputs)
-					for flat in inputs {
-						let old = countedSort(flat, tileRows: tileRows, useMasks: false)
-						let new = countedSort(flat, tileRows: tileRows, useMasks: true)
-						try fault.check()
-						try checkedEval(outputs(old) + outputs(new))
-						let count = old.tileCount.item(Int.self)
-						guard count > 0, count <= old.maxTiles, count == new.tileCount.item(Int.self),
-							sameBits(old.ids, new.ids), sameBits(old.inverse, new.inverse),
-							sameBits(old.rowMap, new.rowMap),
-							sameBits(old.tiles[0 ..< (count * 4)], new.tiles[0 ..< (count * 4)])
-						else {
-							logMaskSort("BM=\(tileRows) T=\(flat.size / 8) mismatch")
-							return false
+				// First check the record against counting, then packed against the record.
+				func matches(_ packed: Bool) -> Bool {
+					(try? withError { fault -> Bool in
+						let inputs: [MLXArray] = rows.flatMap { $0 }
+						try checkedEval(inputs)
+						for flat in inputs {
+							let old: Sorted = countedSort(flat, tileRows: tileRows, useMasks: packed)
+							let new: Sorted = countedSort(flat, tileRows: tileRows, useMasks: true, packed: packed)
+							try fault.check()
+							try checkedEval(outputs(old) + outputs(new))
+							let count: Int = old.tileCount.item(Int.self)
+							guard count > 0, count <= old.maxTiles, count == new.tileCount.item(Int.self),
+								sameBits(old.ids, new.ids), sameBits(old.inverse, new.inverse),
+								sameBits(old.rowMap, new.rowMap),
+								sameBits(old.tiles[0 ..< (count * 4)], new.tiles[0 ..< (count * 4)])
+							else {
+								logMaskSort("BM=\(tileRows) T=\(flat.size / 8) mismatch")
+								return false
+							}
 						}
-					}
+						try fault.check()
+						return true
+					}) ?? false
+				}
+				guard matches(false) else { continue }
+				let packed: Bool = oneScan && matches(true)
+				let won: Bool = (try? withError { fault -> Bool in
 					if maskSortPinned, tileRows == 32, limit == maskSortTokenLimit {
 						try fault.check()
 						logMaskSort("BM=32 T=\(limit) same bits, fixed")
@@ -584,7 +597,7 @@ if (lane < 8u) {
 							for i in 0 ..< 12 {
 								let flat = inputs[i % inputs.count]
 								let next = out.last.map { flat + ($0 - $0) } ?? flat
-								out = outputs(countedSort(next, tileRows: tileRows, useMasks: useMasks))
+								out = outputs(countedSort(next, tileRows: tileRows, useMasks: useMasks, packed: packed))
 							}
 							try fault.check()
 							return out
@@ -598,8 +611,8 @@ if (lane < 8u) {
 					return winsAll
 				}) ?? false
 				if won {
-					winners.insert(MaskSortGeometry(tileRows: tileRows, tokenLimit: limit))
-					logMaskSort("selected BM=\(tileRows) through T=\(limit)")
+					winners[MaskSortGeometry(tileRows: tileRows, tokenLimit: limit)] = packed
+					logMaskSort("selected BM=\(tileRows) through T=\(limit), one scan=\(packed)")
 				}
 			}
 		}
@@ -626,7 +639,10 @@ if (lane < 8u) {
 			threadgroup atomic_uint masks[CHUNKS * E];
 			threadgroup ushort bases[CHUNKS * E];
 			threadgroup uint sg_rows[E / 32u];
-			threadgroup uint sg_tiles[E / 32u];
+			threadgroup uint sg_tiles[ONE_SCAN ? 1u : E / 32u];
+			threadgroup ushort row_base[ONE_SCAN ? E : 1u];
+			uint picked[ONE_SCAN ? 8 : 1];
+			uint pick = 0u; // at most 32 tokens x 8 picks per chunk of 32 lanes
 			const uint lid = thread_index_in_threadgroup;
 			const uint sg = simdgroup_index_in_threadgroup;
 			const uint lane = thread_index_in_simdgroup;
@@ -642,6 +658,7 @@ if (lane < 8u) {
 			threadgroup_barrier(mem_flags::mem_threadgroup);
 			for (uint i = start * TOPK + lane; i < end * TOPK; i += 32u) {
 			  const uint e = flat[i];
+			  if constexpr (ONE_SCAN) picked[pick++] = e;
 			  if (e < E) {
 			    const uint bit = 1u << (i / TOPK - start);
 			    atomic_fetch_or_explicit(&masks[sg * E + e], bit, memory_order_relaxed);
@@ -660,21 +677,27 @@ if (lane < 8u) {
 			    count += popcount(mask);
 			  }
 			  ntiles = (count + uint(BM) - 1u) / uint(BM);
-			  first_row = simd_prefix_exclusive_sum(count);
-			  first_tile = simd_prefix_exclusive_sum(ntiles);
+			  // At most 4096 rows and tiles. Neither half can overflow.
+			  const uint joined = ONE_SCAN ? count | (ntiles << 16u) : count;
+			  first_row = simd_prefix_exclusive_sum(joined);
+			  if constexpr (!ONE_SCAN) first_tile = simd_prefix_exclusive_sum(ntiles);
 			  if (lane == 31u) {
-			    sg_rows[sg] = first_row + count;
-			    sg_tiles[sg] = first_tile + ntiles;
+			    sg_rows[sg] = first_row + joined;
+			    if constexpr (!ONE_SCAN) sg_tiles[sg] = first_tile + ntiles;
 			  }
 			}
 			threadgroup_barrier(mem_flags::mem_threadgroup);
 			if (lid < E) {
 			  for (uint s = 0; s < sg; ++s) {
 			    first_row += sg_rows[s];
-			    first_tile += sg_tiles[s];
+			    if constexpr (!ONE_SCAN) first_tile += sg_tiles[s];
 			  }
-			  for (uint c = 0; c < CHUNKS; ++c) {
-			    bases[c * E + lid] += ushort(first_row);
+			  if constexpr (ONE_SCAN) {
+			    first_tile = first_row >> 16u;
+			    first_row &= 65535u;
+			    row_base[lid] = ushort(first_row);
+			  } else {
+			    for (uint c = 0; c < CHUNKS; ++c) bases[c * E + lid] += ushort(first_row);
 			  }
 			  for (uint j = 0; j < ntiles && first_tile + j < max_tiles; ++j) {
 			    const uint r = first_row + j * uint(BM);
@@ -686,14 +709,16 @@ if (lane < 8u) {
 			  }
 			}
 			threadgroup_barrier(mem_flags::mem_threadgroup);
+			pick = 0u;
 			for (uint i = start * TOPK + lane; i < end * TOPK; i += 32u) {
-			  const uint e = flat[i];
+			  const uint e = ONE_SCAN ? picked[pick++] : flat[i];
 			  if (e < E) {
 			    const uint token = i / TOPK;
 			    const uint before = (1u << (token - start)) - 1u;
 			    const uint index = sg * E + e;
 			    const uint mask = atomic_load_explicit(&masks[index], memory_order_relaxed);
-			    const uint pos = uint(bases[index]) + popcount(mask & before);
+			    const uint base = ONE_SCAN ? uint(row_base[e]) : 0u;
+			    const uint pos = base + uint(bases[index]) + popcount(mask & before);
 			    ids[pos] = e;
 			    inv[i] = pos;
 			    rm[pos] = token;

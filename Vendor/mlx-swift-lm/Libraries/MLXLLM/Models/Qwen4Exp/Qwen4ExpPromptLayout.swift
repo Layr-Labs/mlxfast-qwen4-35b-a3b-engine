@@ -64,6 +64,8 @@ enum Qwen4ExpPromptLayout {
 		init() {}
 	}
 	@TaskLocal private static var comparison: Comparison?
+	/// Inside the load check of these launches, which counts the ones of whole mixers.
+	static var inCheck: Bool { comparison != nil }
 	static func checking(_ test: Comparison, _ body: () -> [MLXArray]) -> [MLXArray] {
 		$comparison.withValue(test, operation: body)
 	}
@@ -92,9 +94,9 @@ enum Qwen4ExpPromptLayout {
 	static let attentionUp = Plan("ATTENTION_UP", 40, standard: true) {
 		if !upReads {
 			return k_holdmix.prepare(
-				template: [("T", DType.bfloat16), ("R", 256), ("H", 2048), ("INJECT", true), ("XS", 2), ("YS", 2), ("BAND", 4), ("PAD", 4096)],
-				grid: (16384, 8, 1), threadGroup: (128, 1, 1), outputShapes: [[1, 512, 2048], [1, 512, 4]], outputDTypes: [.bfloat16, .bfloat16])
-		}
+			template: [("T", DType.bfloat16), ("R", 256), ("H", 2048), ("INJECT", true), ("XS", 2), ("YS", 2), ("BAND", 4), ("PAD", 4096)],
+			grid: (16384, 8, 1), threadGroup: (128, 1, 1), outputShapes: [[1, 512, 2048], [1, 512, 4]], outputDTypes: [.bfloat16, .bfloat16])
+	}
 		return k_up24h32.prepare(
 			template: [("T", DType.bfloat16), ("R", 256), ("H", 2048), ("INJECT", true)],
 			grid: (32768, 4, 1), threadGroup: (256, 1, 1), outputShapes: [[1, 512, 2048], [1, 512, 4]], outputDTypes: [.bfloat16, .bfloat16])
@@ -103,9 +105,9 @@ enum Qwen4ExpPromptLayout {
 	static let mlpUp = Plan("MLP_UP", 40, standard: true) {
 		if !upReads {
 			return k_holdmix.prepare(
-				template: [("T", DType.bfloat16), ("R", 256), ("H", 2048), ("INJECT", true), ("XS", 2), ("YS", 2), ("BAND", 4), ("PAD", 4096)],
-				grid: (16384, 8, 1), threadGroup: (128, 1, 1), outputShapes: [[1, 512, 2048], [1, 512, 4]], outputDTypes: [.bfloat16, .bfloat16])
-		}
+			template: [("T", DType.bfloat16), ("R", 256), ("H", 2048), ("INJECT", true), ("XS", 2), ("YS", 2), ("BAND", 4), ("PAD", 4096)],
+			grid: (16384, 8, 1), threadGroup: (128, 1, 1), outputShapes: [[1, 512, 2048], [1, 512, 4]], outputDTypes: [.bfloat16, .bfloat16])
+	}
 		return k_up24h32.prepare(
 			template: [("T", DType.bfloat16), ("R", 256), ("H", 2048), ("INJECT", true)],
 			grid: (32768, 4, 1), threadGroup: (256, 1, 1), outputShapes: [[1, 512, 2048], [1, 512, 4]], outputDTypes: [.bfloat16, .bfloat16])
@@ -939,15 +941,15 @@ enum Qwen4ExpPromptLayoutCheck {
 			plans.contains(where: { $0.requested }) else { return }
 		/// Every layer with all plans or with one: how often each was launched. nil where a launch failed or a bit differs.
 		func counts(only: String? = nil) -> [String: Int]? {
-			let test = Layout.Comparison()
+		let test = Layout.Comparison()
 			test.only = only
-			let exact = (try? withError { error -> Bool in
-				for (i, layer) in layers.enumerated() {
-					try compare(layer, seed: 72100 + UInt64(i * 20), test: test)
-					try error.check()
-				}
-				return !test.invalid
-			}) == true
+		let exact = (try? withError { error -> Bool in
+			for (i, layer) in layers.enumerated() {
+				try compare(layer, seed: 72100 + UInt64(i * 20), test: test)
+				try error.check()
+			}
+			return !test.invalid
+		}) == true
 			return exact ? test.counts : nil
 		}
 		// All at once. If that fails, each by itself: a launch that cannot be made here does not take the others with it.

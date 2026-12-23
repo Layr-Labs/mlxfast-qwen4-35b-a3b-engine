@@ -743,12 +743,12 @@ tile.store(y+m0*N+n0,N);
 	// B takes 8192 QKV, 2048 Z and 64 BA, with A's final 3072 Z before BA.
 	// B's remaining 2048 Z run beside its recurrence and A's output.
 	static let delayZ = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_DELAY_Z")
-	/// How many of B's 4096 Z the middle launch makes; the last one makes the rest. The figures above are for 2048. With 1280, as built, the launches
+	/// How many of B's 4096 Z the middle launch makes; the last one makes the rest. The figures above are for 2048, as built. With 1280 the launches
 	/// have 580, 788 and 176 threadgroups, not 580, 836 and 128. The same tiles in another launch, whole heads in each.
 	/// `DARKBLOOM_QWEN4_GDN_DELAY_Z_BORDER`: that number, a multiple of 128.
 	static let delayedBorder: Int = {
-		let columns = Int(Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_DELAY_Z_BORDER"] ?? "") ?? 1280
-		return columns > 1024 && columns < 4096 && columns % 128 == 0 ? columns : 1280
+		let columns = Int(Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_DELAY_Z_BORDER"] ?? "") ?? 2048
+		return columns > 1024 && columns < 4096 && columns % 128 == 0 ? columns : 2048
 	}()
 	/// How many of A's 4096 Z the first launch makes, which runs beside nothing; the middle one makes the rest beside A's recurrence.
 	/// `DARKBLOOM_QWEN4_GDN_DELAY_Z_FIRST`: that number, a multiple of 32 up to 1024. 704, as built, is from submission
@@ -779,7 +779,8 @@ tile.store(y+m0*N+n0,N);
 		source: delayedColumns(directPanelSource), header: splitHeader, ensureRowContiguous: true)
 
 	// The second launch with threadgroup memory declared, so that a core holds fewer of its threadgroups at a time beside the recurrence.
-	// No result reads that memory. `DARKBLOOM_QWEN4_GDN_DELAY_Z_HOLD`: its bytes, 0 for none.
+	// No result reads that memory. `DARKBLOOM_QWEN4_GDN_DELAY_Z_HOLD`: its bytes, 0 for none. 28,672 with the border at 2048: 0.26 to
+	// 0.32 ms a prompt less inside one load than 22,912; the border at 1280 does not add to it.
 	private static let heldText: String = """
 threadgroup volatile uint held[HELD];
 if (thread_index_in_threadgroup == 0u) { const uint at = threadgroup_position_in_grid.x % uint(HELD); held[at] = threadgroup_position_in_grid.y; (void)held[at]; }
@@ -800,7 +801,7 @@ if (thread_index_in_threadgroup == 0u) { const uint at = threadgroup_position_in
 		/// The bank is in the lane order of `Panel`.
 		let lanes: Bool
 		static let heldBytes: Int = {
-			let bytes = Int(Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_DELAY_Z_HOLD"] ?? "") ?? 22912
+			let bytes = Int(Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_DELAY_Z_HOLD"] ?? "") ?? 28672
 			return bytes >= 16 && bytes <= 32768 && bytes % 16 == 0 ? bytes : 0
 		}()
 		/// Written while the model loads: every layer's product came out the same.

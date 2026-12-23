@@ -1133,7 +1133,8 @@ enum Qwen4ExpWideGroupTail {
 			guard let found = try shortTables(blocks, made: { i, _, _ in panels[i]?.pairs.map { ($0.pairs, $0.keys) } }) else { note = "a table differs"; return nil }
 			if let plan = prior.accel, cut != nil {
 				guard let launch = Qwen4ExpAccelTail.Short.launch(plan) else { note = "not offered"; return nil }
-				candidate.accel?.short = .init(launch: launch, tables: found.tables)
+				let kept: Launch? = plan.kept == nil ? nil : Qwen4ExpAccelTail.Short.launch(plan, own: true)
+				candidate.accel?.short = .init(launch: launch, tables: found.tables, kept: kept)
 			} else {
 				guard rows == 24, prior.accel == nil, prior.pairs == nil, let launch = Qwen4ExpAccelTail.Short.packets() else { note = "not offered"; return nil }
 				candidate.short = .init(launch: launch, tables: found.tables)

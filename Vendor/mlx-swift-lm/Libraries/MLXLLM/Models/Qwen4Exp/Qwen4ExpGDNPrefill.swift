@@ -1257,7 +1257,9 @@ private struct PromptDelta {
 	}
 	// The first recurrence shares the GPU with a much larger projection than the second.
 	// Four rows per lane halve the number of resident SIMD groups needed to cover it.
-	private static let fourFirst = Qwen4ExpPrefillDense.delayZ
+	/// `DARKBLOOM_QWEN4_GDN_PROMPT_FIRST_FOUR=0`: the first half runs the launch of the second, two rows a lane with one sum (`oneSumKernel`), and the
+	/// windows below are compared with both halves on it. Alone, 256 rows took 166 us with that launch and 196 with four rows (M5 Max).
+	private static let fourFirst = Qwen4ExpPrefillDense.delayZ && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_PROMPT_FIRST_FOUR")
 	nonisolated(unsafe) private static var inputHalf: Launch?
 	/// The second half's recurrence closes one sum a lane (`oneSumKernel`), once its rows, its state and the same split windows match.
 	/// `DARKBLOOM_QWEN4_GDN_HALF_ONE_SUM=0`: no.
@@ -1359,7 +1361,7 @@ private struct PromptDelta {
 				lock.withLock { prepared = (device, now) }
 			}
 			let four = lock.withLock { inputHalf != nil }
-			say("one sum a lane: " + (same ? "bit-exact, serves the second half" : "differs, off")
+			say("one sum a lane: " + (same ? "bit-exact, serves \(four ? "the second half" : "both halves")" : "differs, off")
 				+ "; the first half has \(four ? "four" : "two") rows per lane" + (four && shared != nil ? ", shared sums" : ""))
 		} catch { say("load check failed, off") }
 	}

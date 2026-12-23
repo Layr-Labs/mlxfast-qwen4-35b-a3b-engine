@@ -180,7 +180,7 @@ enum Qwen4ExpHCPrefillDown {
 			(stock ? joint : jointBCF)(
 			inputs, template: tpl, grid: ((tiles + groups) * 128, 1, 1), threadGroup: (128, 1, 1),
 			outputShapes: [[4, rows, 256], [rows, 4]], outputDTypes: [.float32, .bfloat16])
-		}
+	}
 	}
 
 	private static func runSumSilu(_ part: MLXArray, rows: Int, vecSilu: Bool) -> [MLXArray] {
