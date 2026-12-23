@@ -151,20 +151,6 @@ final class Qwen4ExpEmbedRows: @unchecked Sendable {
 		let flat = ids.reshaped(tokens).asType(.int32)
 		let key = LaunchKey(
 			vocab: vocab, width: width, groups: groups, groupSize: embed.groupSize, tokens: tokens, streams: streams)
-		// A prompt's rows go into an array of ours, if a set is open (`Qwen4ExpKeptPrompt`).
-		if streams == 4, flat.dtype == .int32, let own = Qwen4ExpKeptPrompt.take(.embedded, [tokens, streams * width]) {
-			let launch = Qwen4ExpKeptPrompt.launch(.embedded) {
-				let template: [(String, any KernelTemplateArg)] = [
-					("VOCAB", vocab), ("T", DType.bfloat16), ("WIDTH", width), ("GROUPS", groups), ("GS", embed.groupSize), ("V", lanes), ("COPIES", streams),
-				]
-				return chunk(own: true).prepare(
-					template: template, grid: (width / lanes, tokens, 1), threadGroup: (min(width / lanes, 256), 1, 1),
-					outputShapes: [[1]], outputDTypes: [.uint32])
-			}
-			let mark: [MLXArray] = launch([flat, bound.weight, bound.scales, bound.biases, own])
-			let rows: [MLXArray] = Qwen4ExpKept.written([own], mark[0])
-			return rows[0].reshaped(ids.dim(0), ids.dim(1), streams * width)
-		}
 		let prepared = launchLock.withLock { () -> MLXFast.MLXFastKernel.Launch in
 			if let cached = launchCache[key] { return cached }
 			var template: [(String, any KernelTemplateArg)] = [
@@ -175,7 +161,7 @@ final class Qwen4ExpEmbedRows: @unchecked Sendable {
 				template.append(("V", lanes))
 				template.append(("COPIES", streams))
 			}
-			let built = (lanes > 1 ? chunk(own: false) : kernel).prepare(
+			let built = (lanes > 1 ? chunk : kernel).prepare(
 				template: template,
 				grid: (width / lanes, tokens, 1),
 				threadGroup: (min(width / lanes, 256), 1, 1),
@@ -211,12 +197,10 @@ final class Qwen4ExpEmbedRows: @unchecked Sendable {
 """,
 		ensureRowContiguous: true)
 
-	private static let chunks: [MLXFast.MLXFastKernel] = [false, true].map { own in
-		let given: [String] = own ? ["out"] : [], results: [String] = own ? ["mark"] : ["out"]
-		return MLXFast.metalKernel(
-		name: own ? "qwen4_embed_rows_streams_kept" : "qwen4_embed_rows_streams",
-		inputNames: ["ids", "w", "scales", "biases"] + given,
-		outputNames: results,
+	private static let chunk = MLXFast.metalKernel(
+		name: "qwen4_embed_rows_streams",
+		inputNames: ["ids", "w", "scales", "biases"],
+		outputNames: ["out"],
 		source: """
     const uint e=thread_position_in_grid.x*V, t=thread_position_in_grid.y;
     int64_t r=int64_t(ids[t]);
@@ -230,8 +214,5 @@ final class Qwen4ExpEmbedRows: @unchecked Sendable {
       _Pragma("clang loop unroll(full)") for(uint z=0;z<COPIES;++z)d[z*WIDTH+j]=f;
     }
 """,
-		ensureRowContiguous: true, mutableInputs: given)
-	}
-	/// `own`: the rows go into an array the launch is given.
-	private static func chunk(own: Bool) -> MLXFast.MLXFastKernel { chunks[own ? 1 : 0] }
+		ensureRowContiguous: true)
 }
