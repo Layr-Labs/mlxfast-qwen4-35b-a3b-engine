@@ -1550,6 +1550,8 @@ package enum CBv2MTPCopyPrefixScope {
         package var prefix: (any CBv2MTPSpeculativeVerifyPrefix)?
         package var views: [PagedLayerCache] = []
         package var extraRoots: [MLXArray] = []
+        /// A wide round's last layer, when it was handed over by itself: once it is there, only the head is left to run.
+        package var lastLayer: MLXArray?
         /// The pair lead behind the paired window this round adopted.
         package var adoptedLead: (any CBv2MTPSpeculativeVerifyPrefix)?
         /// The paired window's last layer, when it is left for the time in which

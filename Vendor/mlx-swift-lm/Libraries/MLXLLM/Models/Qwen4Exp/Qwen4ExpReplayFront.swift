@@ -47,9 +47,13 @@ enum Qwen4ExpReplayFront {
 	typealias Launch = MLXFast.MLXFastKernel.Launch
 
 	static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_FRONT_REPLAY")
-	/// The codes once more in the order in which `tiles` reads them, so that its four SIMD groups read on without gaps: one copy for both widths, 1 GiB for
-	/// four layers, compared with the bank bit by bit at load. Without room for it the panel serves. `DARKBLOOM_QWEN4_REPLAY_STREAM_CODES=0`: the panel.
+	/// From `7427d922` (patternrecognition9-del): the codes once more in the order in which `tiles` reads them, 256 MiB a layer, one copy for both widths, so
+	/// that its four SIMD groups read on without gaps. Only the places differ. Here a copy that fails or has no room leaves the 20-bit pairs and the panel
+	/// as they are, and the load's log names the form. `DARKBLOOM_QWEN4_REPLAY_STREAM_CODES=0`: the prompt's panel.
 	private static let streamCodes = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_STREAM_CODES")
+	/// What stays free behind the copy: 16 GiB for the prompt head's own (`Qwen4ExpPromptTailHead.prepareLanes`, the last to take memory), and as much for
+	/// what the load makes in between. So this one stands down first.
+	private static let streamRoom = 32 << 30
 	static let widths = [104, 128]
 	/// Layers that keep the front beside it. Layer 0's activations span so many powers of two that 6 % of its sums of sixteen fail `prep`'s test (0.05 to
 	/// 0.3 % in the next eleven layers), and the shader forms those itself: its `tiles` took 1.12 ms at 128 rows where the other layers' took 0.36.
@@ -67,7 +71,7 @@ enum Qwen4ExpReplayFront {
 		let panel: MLXArray  // [256][32 stripes of 16 gate and 16 up rows][32 groups of 64 columns][288]
 		let coef: MLXArray  // `Qwen4ExpAccelFront.Table.coef`
 		var small: Small?
-		var stream: MLXArray?
+		var stream: MLXArray?  // u32 [256][32 stripes][16 steps][4 SIMD groups][32 lanes][4], the panel's codes
 	}
 
 	/// A layer's gate and up scales and biases, 20 bits a pair, in the order of use.
@@ -108,9 +112,10 @@ enum Qwen4ExpReplayFront {
 	}
 
 	struct Banks {
-		var streamed: Bool { entries.values.first?.stream != nil }
 		let tables: Qwen4ExpAccelFront.Tables  // holds the sources, so that an identity stays its own
 		private let entries: [Qwen4ExpWideWindow.MatrixBank.Key: Bank]
+		let streamed: Bool  // every layer has `stream`
+		let order: String  // for the log: where `tiles` reads its codes, and why
 
 		func lookup(_ w: MLXArray, _ s: MLXArray, _ b: MLXArray) -> Bank? {
 			guard tables.lookup(w, s, b) != nil, let id = Qwen4ExpWideWindow.MatrixBank.key(w, s, b) else { return nil }
@@ -118,18 +123,21 @@ enum Qwen4ExpReplayFront {
 		}
 
 		/// nil without a panel for every layer in the plain layout, or when one code, scale or bias differs from the layer's own. `small`: also without room
-		/// for the 20-bit pairs; `known`: the other width's banks, whose pairs serve here too.
+		/// for the 20-bit pairs; `known`: the other width's banks, whose pairs and copies serve here too. `stream`: with the codes in the order of the steps
+		/// where `small` has them, all layers or none.
 		static func make(
-			_ banks: [[MLXArray]], panels: [Qwen4ExpPrefillMoEAhead.Panel?], tables: Qwen4ExpAccelFront.Tables, small: Bool = false, known: Banks? = nil
+			_ banks: [[MLXArray]], panels: [Qwen4ExpPrefillMoEAhead.Panel?], tables: Qwen4ExpAccelFront.Tables, small: Bool = false, stream: Bool = false, known: Banks? = nil
 		) throws -> Banks? {
 			guard !banks.isEmpty, banks.count == panels.count else { return nil }
 			let cap = min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory))
 			let room = Memory.activeMemory + (banks.count + 8) * 256 * Small.bytesPerExpert + min(25 << 30, cap / 3) < cap
 			guard !small || known != nil || room else { return nil }
-			let extra = (banks.count + 8) * 256 * Small.bytesPerExpert + (banks.count << 28)
-			let fits = Memory.activeMemory + extra + min(25 << 30, cap / 3) < cap
-			let stream = small && streamCodes && (known?.streamed ?? fits)
-			let check = stream ? streamCheck : bankKernel
+			let copies = banks.count << 28, pairs = known == nil ? (banks.count + 8) * 256 * Small.bytesPerExpert : 0
+			var streamed = small && stream && streamCodes, order = !streamCodes ? "switched off" : !stream ? "a load check with the copy failed" : ""
+			if streamed, known?.streamed != true, known != nil || Memory.activeMemory + pairs + copies + streamRoom >= cap {
+				streamed = false
+				order = known != nil ? "as at the other width" : "no room for a copy of \(copies >> 20) MB beside \(Memory.activeMemory >> 20) MB"
+			}
 			var entries = [Qwen4ExpWideWindow.MatrixBank.Key: Bank]()
 			for (bank, found) in zip(banks, panels) {
 				guard bank.count == 12, let panel = found, panel.gateUp, !panel.bytePairs, !panel.sb20,
@@ -137,10 +145,8 @@ enum Qwen4ExpReplayFront {
 					let table = tables.lookup(bank[9], bank[10], bank[11]),
 					let id = Qwen4ExpWideWindow.MatrixBank.key(bank[9], bank[10], bank[11])
 				else { return nil }
-				let packed = stream ? (known?.lookup(bank[9], bank[10], bank[11])?.stream ?? pack(panel.data)) : nil
-				guard !stream || packed != nil else { return nil }
-				let wrong = check(
-					[bank[9], bank[10], bank[11], packed ?? panel.data, table.coef],
+				let wrong = bankKernel(
+					[bank[9], bank[10], bank[11], panel.data, table.coef],
 					grid: (32, 1024, 256), threadGroup: (32, 1, 1), outputShapes: [[256, 1024]], outputDTypes: [.uint32])
 				guard wrong.count == 1 else { return nil }
 				let count = wrong[0].sum()
@@ -151,9 +157,40 @@ enum Qwen4ExpReplayFront {
 					made = try known?.lookup(bank[9], bank[10], bank[11])?.small ?? Small.make(bank[10], bank[11])
 					guard made != nil else { return nil }
 				}
-				entries[id] = Bank(panel: panel.data, coef: table.coef, small: made, stream: packed)
+				var codes: MLXArray?
+				if streamed {
+					codes = known?.lookup(bank[9], bank[10], bank[11])?.stream ?? inOrder(bank, panel.data, table.coef)
+					if codes == nil {
+						streamed = false
+						order = "layer \(entries.count)'s copy failed"
+					}
+				}
+				entries[id] = Bank(panel: panel.data, coef: table.coef, small: made, stream: codes)
 			}
-			return Banks(tables: tables, entries: entries)
+			guard streamed else {
+				return Banks(
+					tables: tables, entries: entries.mapValues { Bank(panel: $0.panel, coef: $0.coef, small: $0.small) }, streamed: false,
+					order: "codes from the prompt's panel (\(order))")
+			}
+			return Banks(
+				tables: tables, entries: entries, streamed: true,
+				order: "codes in the order of the steps (qwen4_replay_front_stream) on \(entries.count) layers, \(copies >> 20) MB")
+		}
+
+		/// The panel's codes in the order of the steps, compared with the layer's own bit by bit; nil if one differs or a launch fails.
+		private static func inOrder(_ bank: [MLXArray], _ panel: MLXArray, _ coef: MLXArray) -> MLXArray? {
+			let made = try? withError { fault -> MLXArray? in
+				guard let codes = reordered(panel) else { return nil }
+				let wrong = streamCheck(
+					[bank[9], bank[10], bank[11], codes, coef],
+					grid: (32, 1024, 256), threadGroup: (32, 1, 1), outputShapes: [[256, 1024]], outputDTypes: [.uint32])
+				guard wrong.count == 1 else { return nil }
+				let count = wrong[0].sum()
+				try checkedEval([codes, count])
+				try fault.check()
+				return count.item(UInt32.self) == 0 ? codes : nil
+			}
+			return made ?? nil
 		}
 	}
 
@@ -171,12 +208,14 @@ enum Qwen4ExpReplayFront {
 		/// The blocks of `skips`.
 		var without = Set<ObjectIdentifier>()
 
+		var stream: Bool { small && banks.streamed }
+
 		func bank(_ w: MLXArray, _ s: MLXArray, _ b: MLXArray) -> Bank? { bound ?? banks.lookup(w, s, b) }
 
 		/// `scaled`: `prep`'s three outputs.
 		func rowsOut(_ scaled: [MLXArray], _ bank: Bank, _ frags: MLXArray, _ list: MLXArray, _ count: MLXArray) -> MLXArray? {
 			guard small else { return tiles(scaled + [bank.panel, bank.coef, frags, list, count]).first }
-			guard let codes = banks.streamed ? bank.stream : bank.panel else { return nil }
+			guard let codes = stream ? bank.stream : bank.panel else { return nil }
 			return bank.small.flatMap { tiles(scaled + [codes, bank.coef, $0.pairs, $0.keys, frags, list, count]).first }
 		}
 	}
@@ -184,7 +223,7 @@ enum Qwen4ExpReplayFront {
 	/// `filled`, for the comparison at load: every output holds a value of its own before the launch writes, 0 for route and prep and -2^30 for y. What a
 	/// launch leaves out cannot pass as what an earlier one left in the same memory.
 	static func makePlan(rows w: Int, banks: Banks, filled: Bool = false, small: Bool = false) -> Plan? {
-		guard enabled, widths.contains(w), let kernel = small ? (banks.streamed ? streamTiles : smallTilesKernel) : tilesKernel else { return nil }
+		guard enabled, widths.contains(w), let kernel = small ? (banks.streamed ? streamTilesKernel : smallTilesKernel) : tilesKernel else { return nil }
 		let s = 8 * w, frags = mostFragments(w)
 		return Plan(
 			rows: w, small: small,
@@ -195,7 +234,7 @@ enum Qwen4ExpReplayFront {
 				grid: (128, w, 1), threadGroup: (128, 1, 1),
 				outputShapes: [[w, 2048], [w, 128], [w, 4]], outputDTypes: [.bfloat16, .float32, .uint32], initValue: filled ? 0 : nil),
 			tiles: tilesLaunch(kernel, rows: w, filled: filled),
-			tail: Qwen4ExpAccelFront.routeLaunch(rows: w, Qwen4ExpAccelFront.tailCut), banks: banks)
+			tail: Qwen4ExpAccelFront.routeLaunch(rows: w, Qwen4ExpAccelFront.tailCut(rows: w)), banks: banks)
 	}
 
 	/// Fragments of 16 rows, the replay's own cut. An expert's last one may be short: at most one for each expert beyond the full ones.
@@ -241,17 +280,17 @@ const uint base = stripe * 16u + ((l >> 1) & 3u) + ((l >> 2) & 4u);
 #ifdef STREAM_CODES
 const uint step = (kb >> 3u) + (kb & 1u) * 8u, sid = (kb >> 1u) & 3u;
 const device uint* p = panel + (e * 32u + stripe) * 8192u + step * 512u + sid * 128u + 4u * l;
-constexpr uint hop = 2048u;
+constexpr uint HALF = 2048u;   // from a group's first 32 columns to its others: four steps
 #else
 const device uint* p = panel + (e * 1024u + g) * 288u + 32u + 4u * l;
-constexpr uint hop = 128u;
+constexpr uint HALF = 128u;
 #endif
 bool bad = false;
 for (uint r = 0; r < 4u; ++r) {                 // gate, gate + 8, up, up + 8
   const uint n = base + (r & 1u) * 8u + (r >> 1) * 512u, group = (e * 1024u + n) * 32u + kb;
   for (uint i = 0; i < 4u; ++i) {
     const uint want = (w_r[group * 8u + 2u * i + column / 2u] >> (16u * (column & 1u))) & 65535u;
-    const uint got = (p[(i / 2u) * hop + 2u * (i & 1u) + r / 2u] >> (16u * (r & 1u))) & 65535u;
+    const uint got = (p[(i / 2u) * HALF + 2u * (i & 1u) + r / 2u] >> (16u * (r & 1u))) & 65535u;
     bad = bad || want != got;
   }
   const uint at = ((e * 32u + (n >> 5u)) * 32u + kb) * 64u + (n & 31u);
@@ -267,11 +306,9 @@ if (l == 0u) wrong[e * 1024u + g] = any_bad;
 		name: "qwen4_replay_stream_check", inputNames: ["w_r", "s_r", "b_r", "panel", "coef"], outputNames: ["wrong"],
 		source: bankSource, header: plainHeader + "#define STREAM_CODES 1\n", ensureRowContiguous: true)
 
-	// Each step puts four SIMD groups side by side. Group s takes groups 2s and 2s+1
-	// at each of four offsets. The two halves of a group are four steps apart.
+	/// Step j takes, in SIMD group s, the 32 columns j / 4 % 2 of group (j % 4) 8 + 2 s + j / 8: 16 bytes a lane, 2 KB a step, 32 KB a stripe of 32 rows.
 	private static let streamPack = MLXFast.metalKernel(
-		name: "qwen4_replay_stream_pack", inputNames: ["panel"], outputNames: ["codes"],
-		source: """
+		name: "qwen4_replay_stream_pack", inputNames: ["panel"], outputNames: ["codes"], source: """
 const uint s = simdgroup_index_in_threadgroup, l = thread_index_in_simdgroup;
 const uint t = threadgroup_position_in_grid.z * 32u + threadgroup_position_in_grid.y;
 EACH(j, 16) {
@@ -281,10 +318,9 @@ EACH(j, 16) {
 }
 """, header: plainHeader, ensureRowContiguous: true)
 
-	private static func pack(_ panel: MLXArray) -> MLXArray? {
-		let n = panel.dim(0)
-		return streamPack([panel], grid: (128, 32, n), threadGroup: (128, 1, 1),
-			outputShapes: [[n, 32, 8192]], outputDTypes: [.uint32]).first
+	private static func reordered(_ panel: MLXArray) -> MLXArray? {
+		streamPack(
+			[panel], grid: (128, 32, panel.dim(0)), threadGroup: (128, 1, 1), outputShapes: [[panel.dim(0), 32, 8192]], outputDTypes: [.uint32]).first
 	}
 
 	static let routeSource = """
@@ -680,7 +716,7 @@ else replay_tile<2>(xs, sums, marks, panel, coef, list, y, hold, (threadgroup fl
 	}
 	private static let tilesKernel = makeTiles("qwen4_replay_front_tiles", tileHeader)
 	private static let smallTilesKernel = changed(tileHeader, smallChanges).flatMap { makeTiles("qwen4_replay_front_tiles_20", $0, small: true) }
-	private static let streamTiles = changed(tileHeader, smallChanges).flatMap {
+	private static let streamTilesKernel = changed(tileHeader, smallChanges).flatMap {
 		makeTiles("qwen4_replay_front_stream", "#define STREAM_CODES 1\n" + $0, small: true)
 	}
 
@@ -749,8 +785,8 @@ else replay_tile<2>(xs, sums, marks, panel, coef, list, y, hold, (threadgroup fl
 				MLXArray(w, [count, 1024, 256]), MLXArray(s, [count, 1024, 32]).view(dtype: .bfloat16),
 				MLXArray(b, [count, 1024, 32]).view(dtype: .bfloat16),
 			]
-			let p = MLXArray(panel, [count, 1024, 288])
-			replay = Bank(panel: p, coef: MLXArray(coef), small: (try? Small.make(bank[1], bank[2])) ?? nil, stream: streamCodes ? pack(p) : nil)
+			let codes = MLXArray(panel, [count, 1024, 288])
+			replay = Bank(panel: codes, coef: MLXArray(coef), small: (try? Small.make(bank[1], bank[2])) ?? nil, stream: streamCodes ? reordered(codes) : nil)
 		}
 
 		static func weights() -> (w: [UInt32], s: [UInt16], b: [UInt16], panel: [UInt32], coef: [UInt16]) {
@@ -1019,11 +1055,11 @@ value[thread_position_in_grid.y * 65536u + x] = isnan(product) ? 0x7FC00000u : a
 		rows w: Int, plan: Plan, built: Built, packets: (_ x: MLXArray, _ ids: [UInt32]) -> [MLXArray]?,
 		whole: (_ x: MLXArray, _ ids: [UInt32]) -> [MLXArray]?
 	) throws -> String? {
-		let stream = plan.small && plan.banks.streamed
-		let prefix = stream ? "#define STREAM_CODES 1\n" : ""
 		guard let base = Qwen4ExpExpertFront.wideGroupedHeader(), let served = plan.small ? changed(tileHeader, smallChanges) : tileHeader, let text = changed(served, countChanges),
-			let countKernel = makeTiles("qwen4_replay_front_count" + (stream ? "_stream" : plan.small ? "_20" : ""), prefix + countHeader + text, small: plan.small),
-			let panel = stream ? built.replay.stream : built.replay.panel
+			let countKernel = makeTiles(
+				"qwen4_replay_front_count" + (plan.stream ? "_stream" : plan.small ? "_20" : ""), (plan.stream ? "#define STREAM_CODES 1\n" : "") + countHeader + text,
+				small: plan.small),
+			let panel = plan.stream ? built.replay.stream : built.replay.panel
 		else { return "a text is not there" }
 		let coefs = [panel, built.replay.coef] + (plan.small ? built.replay.small.map { [$0.pairs, $0.keys] } ?? [] : [])
 		if plan.small, !(0 < (built.replay.small?.full.count ?? 0) && (built.replay.small?.full.count ?? 0) < Built.experts) { return "the made bank does not have both kinds of experts" }

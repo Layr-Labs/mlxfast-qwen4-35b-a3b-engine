@@ -22,6 +22,9 @@ public final class CBv2OutputStream: @unchecked Sendable {
     private let lock = NSLock()
     private var buffer: [CBv2Event] = []
     private var waiter: CheckedContinuation<CBv2Event?, Never>?
+    /// The reader was parked and is awake again for an event that is about to come (`announce`). Until it takes that event
+    /// the stream counts as if the reader were still parked: the event is a direct handoff and never adds to the load.
+    private var looking = false
     /// Non-consuming engine-ownership acknowledgements. This is deliberately
     /// independent of `finished`: the watchdog may terminate a consumer stream
     /// while a wedged engine row still owns KV. Atomic admission cancellation
@@ -93,7 +96,7 @@ public final class CBv2OutputStream: @unchecked Sendable {
         if firstEmissionArmedNanos != 0, _firstEmissionDelayNanos == 0 {
             self.firstEmissionArmedNanos = firstEmissionArmedNanos
         }
-        if !pausedForBackpressure, !finished, buffer.count + pendingEmissions >= capacity {
+        if !pausedForBackpressure, !finished, load >= capacity {
             pausedForBackpressure = true
             firePause = true
         }
@@ -139,13 +142,54 @@ public final class CBv2OutputStream: @unchecked Sendable {
             waiter.resume(returning: event)
             return
         }
+        if looking, buffer.isEmpty {
+            buffer.append(event)
+            if pausedForBackpressure, pendingEmissions <= lowWatermark {
+                pausedForBackpressure = false
+                fireResume = true
+            }
+            lock.unlock()
+            if fireResume { onBackpressure?(id, false) }
+            return
+        }
         buffer.append(event)
-        if !pausedForBackpressure, !finished, buffer.count + pendingEmissions >= capacity {
+        if !pausedForBackpressure, !finished, load >= capacity {
             pausedForBackpressure = true
             firePause = true
         }
         lock.unlock()
         if firePause { onBackpressure?(id, true) }
+    }
+
+    /// Under the lock: what counts against `capacity`.
+    private var load: Int {
+        buffer.count + pendingEmissions - (looking && !buffer.isEmpty ? 1 : 0)
+    }
+
+    /// An event is about to come: a parked reader returns to its thread now and looks for it there. Without a parked
+    /// reader nothing happens. No event, order or count changes.
+    func announce() {
+        guard CBv2EdgeCuts.wake else { return }
+        lock.lock()
+        let parked = finished ? nil : waiter
+        if parked != nil {
+            waiter = nil
+            looking = true
+        }
+        lock.unlock()
+        parked?.resume(returning: nil)
+    }
+
+    /// `next`, for a reader that can be announced to: it looks for that event for at most 3 ms, then parks again.
+    private func nextOrAnnounced() async -> CBv2Event? {
+        while true {
+            let event = await next()
+            if event != nil || !lock.withLock({ looking }) { return event }
+            let end = DispatchTime.now().uptimeNanoseconds &+ 3_000_000
+            while DispatchTime.now().uptimeNanoseconds < end,
+                lock.withLock({ buffer.isEmpty && !finished && !consumerCancelled })
+            { for _ in 0 ..< 4 { _ = DispatchTime.now() } }
+        }
     }
 
     /// Terminal emit; idempotent (safe from both loop and watchdog).
@@ -232,7 +276,7 @@ public final class CBv2OutputStream: @unchecked Sendable {
     /// `self` never references the returned AsyncStream.
     public func makeStream() -> AsyncStream<CBv2Event> {
         AsyncStream(
-            unfolding: { await self.next() },
+            unfolding: { CBv2EdgeCuts.wake ? await self.nextOrAnnounced() : await self.next() },
             onCancel: {
                 guard !self.isFinished else { return }
                 self.onAbandoned?(self.id)
@@ -247,6 +291,7 @@ public final class CBv2OutputStream: @unchecked Sendable {
                 var fireResume = false
                 var result: CBv2Event??  // .some(event), .some(nil)=done, nil=parked
                 lock.lock()
+                looking = false
                 if terminalDelivered || consumerCancelled {
                     result = .some(nil)
                 } else if !buffer.isEmpty {

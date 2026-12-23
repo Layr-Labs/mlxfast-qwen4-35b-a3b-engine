@@ -6120,6 +6120,35 @@ else {
 				report.append("short down " + (fault.map { "not used, " + $0 } ?? "bit-exact on \(banked.count) mixers, serves"))
 				if fault == nil { chosen?.set.down = down }
 			}
+			// Launches of the front in other shapes, each on top of what serves and only if every mixer gives the same bits.
+			if w == 104 {
+				let shapes: [(name: String, make: (Qwen4ExpHCFront.Plan) -> Qwen4ExpHCFront.Plan?)] = [
+					("tiles 1x2", Qwen4ExpHCFront.columnTiles),
+				]
+				let probeInputs = [samples[0].0] + Qwen4ExpHCFront.probes(w)
+				for shape in shapes {
+					guard let base = chosen?.set, let front = base.front, let next = shape.make(front) else { continue }
+					var set = base
+					set.front = next
+					set.lateOnly = true
+					let fault = frontFault(next, base, mixers: banked, inputs: probeInputs, branch: samples[0].1, inject: samples[0].2)
+						?? (exact(set) == nil ? "the whole mixer differs" : nil)
+					if fault == nil { chosen?.set.front = next }
+					Qwen4ExpHCFront.say("W=\(w): \(shape.name) " + (fault.map { "not used, " + $0 } ?? "bit-exact on \(banked.count) mixers, serves"))
+				}
+			}
+			// The front's forms of `Qwen4ExpSpread`, each alone: on every mixer and every input of the front's own check, then whole mixers.
+			if let base = chosen?.set, let front = base.front, !front.spread.isEmpty {
+				var set = base
+				set.lateOnly = true
+				let probeInputs = [samples[0].0] + Qwen4ExpHCFront.probes(w)
+				for form in front.spread {
+					form.note(w, form.forced {
+						frontFault(front, base, mixers: banked, inputs: probeInputs, branch: samples[0].1, inject: samples[0].2)
+							?? (exact(set) == nil ? "the whole mixer differs" : nil)
+					}, "\(banked.count) mixers")
+				}
+			}
 			launchCacheLock.withLock { wideHCSets[w] = chosen?.set }
 			FileHandle.standardError.write(Data("[qwen4-wide-hc] W=\(w): \(report.joined(separator: ", ")) -> \(chosen.map { "\($0.name) ENABLED" } ?? "off")\n".utf8))
 		}

@@ -609,7 +609,10 @@ final class Qwen4ExpGatedResidual: Module {
 	@ModuleInfo(key: "input_mix_weight_up") var inputMixWeightUp: Linear
 	@ModuleInfo(key: "block_inject_weight") var blockInjectWeight: Linear?
 
-	init(_ args: Qwen4ExpTextConfiguration, useCombine: Bool = true) {
+	private let mlpMixer: Bool
+
+	init(_ args: Qwen4ExpTextConfiguration, useCombine: Bool = true, mlpMixer: Bool = false) {
+		self.mlpMixer = mlpMixer
 		self.hcCount = args.hcCount
 		self.hiddenSize = args.hiddenSize
 		self.hcLowrank = args.hcLowrank
@@ -1006,7 +1009,7 @@ final class Qwen4ExpGatedResidual: Module {
 			// MLX's NAX up projection and the tail in one launch, same bits.
 			let (mixed, injection) = Qwen4ExpHCPrefillNax.upTail(
 				mix, up: upBank, normed: normed, injectRaw: projected.injectRaw,
-				hidden: hiddenSize)
+				hidden: hiddenSize, mlpMixer: mlpMixer)
 			Qwen4ExpHCFusedInvocation.recordPrefill()
 			return (mixed, injection)
 		}
@@ -2967,7 +2970,7 @@ final class Qwen4ExpDecoderLayer: Module {
 				args, layerIndex: layerIdx, pleIndex: pleIndex, mmap: mmapPLE)
 		}
 		_attnHyperConnection.wrappedValue = Qwen4ExpGatedResidual(args)
-		_mlpHyperConnection.wrappedValue = Qwen4ExpGatedResidual(args)
+		_mlpHyperConnection.wrappedValue = Qwen4ExpGatedResidual(args, mlpMixer: true)
 		super.init()
 	}
 
@@ -4021,8 +4024,20 @@ final class Qwen4ExpTextModelInner: Module {
 		{
 			// Prompt head start: submit layer 0's DeltaNet output before building
 			// layer 0's MoE so the GPU starts work immediately on timed prefill.
+			// Behind it the per-layer embedding's part that reads the tokens only: the
+			// GPU is done with layer 0 before the host is (`Qwen4ExpPLEHeadStart`).
+			func startPLE() {
+				guard let ple = layers.first(where: { $0.ple != nil })?.ple,
+					let roots = ple.startWindow(inputs, evaluation: recurrentState[0])
+				else { return }
+				CBv2LayerSubmission.modelBoundary(roots)
+			}
+			let startsPLE = recurrentState.count == 1 ? Qwen4ExpPLEHeadStart.promptOrder : 0
+			if startsPLE == 1 { startPLE() }
 			submitFirstMixer = { branch in
-				CBv2LayerSubmission.modelBoundary([branch])
+				let joined = startsPLE == 3 ? layers.first(where: { $0.ple != nil })?.ple?.startWindow(inputs, evaluation: recurrentState[0]) : nil
+				CBv2LayerSubmission.modelBoundary([branch] + (joined ?? []))
+				if startsPLE == 2 { startPLE() }
 			}
 		}
 		for modelLayerIndex in startLayer ..< layers.count {
@@ -5845,9 +5860,11 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
 	/// banks and one attention layer's o_proj cover every layer's shapes, plus
 	/// the target head's), so serving never syncs on a first-use check.
 	public func prepare() throws {
+		Qwen4ExpPromptLayoutCheck.reset()
 		for layer in model.layers {
 			layer.ple?.prepareResidentGather()
 		}
+		FileHandle.standardError.write(Data("[qwen4-ple] a prompt's embedding for layer 1 starts \(Qwen4ExpPLEHeadStart.promptPlace)\n".utf8))
 		Qwen4ExpDenseIndexKeyOnly.warmKeyOnlySlices(in: model.layers)
 		Qwen4ExpMoEPrefillCombine.preCheck()
 		if let inject = model.layers.first?.attnHyperConnection.blockInjectWeight {
@@ -5919,6 +5936,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
 		Qwen4ExpHCFused.preCheckQuadUpmix(model.layers.prefix(3).map(\.attnHyperConnection))
 		Qwen4ExpHCFused.preCheckPairUpmix8(
 			model.layers.prefix(3).flatMap { [$0.attnHyperConnection, $0.mlpHyperConnection] })
+		Qwen4ExpSpread.install()
 		Qwen4ExpHCFused.prepareWideHC(
 			model.layers, hcWindow: hcWindow, finalMixer: model.hyperConnectionMixer)
 		Qwen4ExpWideWindow.prepareWideQ8(model.layers)
@@ -6007,8 +6025,10 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
 				}
 			}
 		}
+		Qwen4ExpSpread.finish()
 		// The last to take memory: it stands down first.
 		Qwen4ExpPromptTailHead.prepareLanes()
+		Qwen4ExpPromptLayoutCheck.prepare(model.layers)
 	}
 
 	/// The fast paged verify attention's self-check (`Qwen4PagedVerifySDPA`;

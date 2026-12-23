@@ -1509,7 +1509,18 @@ final class Qwen4ExpNGramEmbedding: Module {
 /// before the first layer of a wide copied round: 0.31 ms at 128 rows in which the host builds the first layer's experts, and for
 /// which the GPU otherwise waits. The same launches with the same inputs, only earlier.
 /// `DARKBLOOM_QWEN4_WIDE_FIRST_PLE=1`: ahead of the first layer; 2 (default): right behind its DeltaNet; 0: in its layer.
+/// A prompt window's first pass has the same wait: `DARKBLOOM_QWEN4_PROMPT_FIRST_PLE`, the same three values, here 1 as built, and 3: in
+/// the command buffer of the first layer's DeltaNet, without one of its own. It starts inside that pass, from that pass's own tokens.
 final class Qwen4ExpPLEHeadStart {
+	static let promptOrder = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PROMPT_FIRST_PLE"].flatMap { Int($0) } ?? 1
+	static var promptPlace: String {
+		switch promptOrder {
+		case 1: "ahead of layer 0"
+		case 2: "behind layer 0's DeltaNet"
+		case 3: "with layer 0's DeltaNet"
+		default: "in its layer"
+		}
+	}
     static let order = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_FIRST_PLE"].flatMap { Int($0) } ?? 2
 
     struct Held {
@@ -1653,6 +1664,8 @@ final class Qwen4ExpPLELayer: Module {
         precondition(recurrentState.count == batch, "Qwen4 PLE CBv2 row count mismatch")
         let width = inputIds.dim(1)
         let fused = decode && chainsChecked && Qwen4ExpPLEFusedChains.applies(hidden, width: width)
+        let started = headStart.take(inputIds, recurrentState)
+        let held = !decode && batch == 1 && hidden.dtype == .bfloat16 && hidden.dim(1) == width ? started : nil
         let tokens = inputIds.asType(.int64)
         let pleIndex = Qwen4ExpNGramGeometry.recurrentLayerIndex(modelLayerIndex)
         var previousRows: [MLXArray] = []
@@ -1669,9 +1682,11 @@ final class Qwen4ExpPLELayer: Module {
         }
         let previous =
             previousRows.count == 1 ? previousRows[0] : concatenated(previousRows, axis: 0)
-        let history = concatenated([previous, tokens], axis: 1)
+        let history = held?.history ?? concatenated([previous, tokens], axis: 1)
         let embeddings: MLXArray
-        if width == 1, Qwen4ExpPLEDeferred.isEnabled(),
+        if let held {
+            embeddings = held.embeddings
+        } else if width == 1, Qwen4ExpPLEDeferred.isEnabled(),
             let scope = CBv2DeferredHostFill.current,
             let deferred = pleEmbedding.deferredGather(tokenRows: batch)
         {
@@ -1713,7 +1728,8 @@ final class Qwen4ExpPLELayer: Module {
             return g + shortConv(n, state: state)
         }
         let (gated, normed) = mix(
-            hidden: pleInput, embeddings: embeddings, mask: nil, fused: fused)
+            hidden: pleInput, embeddings: embeddings, mask: nil, fused: fused,
+            projected: held.map { ($0.rawKeys, $0.values) })
         let convState = convRows.count == 1 ? convRows[0] : concatenated(convRows, axis: 0)
         Qwen4ExpDecodeProfile.dumpTensor("ple.convState", layer: modelLayerIndex, convState)
         Qwen4ExpDecodeProfile.dumpTensor("ple.gated", layer: modelLayerIndex, gated)

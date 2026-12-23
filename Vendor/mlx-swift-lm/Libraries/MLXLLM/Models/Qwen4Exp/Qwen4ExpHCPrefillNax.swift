@@ -283,7 +283,7 @@ enum Qwen4ExpHCPrefillNax {
 
 	private static func runDirectUp(
 		_ act: MLXArray, wBF16: MLXArray, normed: MLXArray, injectRaw: MLXArray,
-		tokens: Int, hidden: Int
+		tokens: Int, hidden: Int, mlpMixer: Bool = false
 	) -> [MLXArray] {
 		// Four 16-row tiles per group of four SIMD groups at 512 rows (`residentBanded`).
 		let band = tokens == 512 ? (upSquares ? residentSquares ?? residentBanded : residentBanded) : nil
@@ -293,18 +293,25 @@ enum Qwen4ExpHCPrefillNax {
 		let tpl: [(String, any KernelTemplateArg)] = [
 			("T", DType.bfloat16), ("R", 256), ("H", hidden), ("INJECT", true),
 		]
-		return (band ?? directUpKernel)(
-			[
+		return Qwen4ExpPromptLayout.apply(tokens == 512 && hidden == 2048 ? (mlpMixer ? Qwen4ExpPromptLayout.mlpUp : Qwen4ExpPromptLayout.attentionUp) : nil, [
 				act.reshaped([tokens, 256]),
 				wBF16,
 				normed.reshaped([tokens, 4 * hidden]),
 				injectRaw.reshaped([tokens, 4]),
-			],
-			template: tpl,
-			grid: (gridX * groups, gridY / groups, 1),
-			threadGroup: (32 * groups, 1, 1),
-			outputShapes: [[1, tokens, hidden], [1, tokens, 4]],
-			outputDTypes: [.bfloat16, .bfloat16])
+			]) {
+			(band ?? directUpKernel)(
+				[
+					act.reshaped([tokens, 256]),
+					wBF16,
+					normed.reshaped([tokens, 4 * hidden]),
+					injectRaw.reshaped([tokens, 4]),
+				],
+				template: tpl,
+				grid: (gridX * groups, gridY / groups, 1),
+				threadGroup: (32 * groups, 1, 1),
+				outputShapes: [[1, tokens, hidden], [1, tokens, 4]],
+				outputDTypes: [.bfloat16, .bfloat16])
+		}
 	}
 
 	/// Load-time pre-decode, 0-ULP bit check on every accepted row count
@@ -694,10 +701,10 @@ enum Qwen4ExpHCPrefillNax {
 	/// normed streams `[1, T, hc*H]` and the raw inject rows `[1, T, hc]`
 	/// (nil: ones, the final mixer's).
 	static func upTail(
-		_ act: MLXArray, up: QuantizedLinear, normed: MLXArray, injectRaw: MLXArray?, hidden: Int
+		_ act: MLXArray, up: QuantizedLinear, normed: MLXArray, injectRaw: MLXArray?, hidden: Int, mlpMixer: Bool = false
 	) -> (MLXArray, MLXArray) {
 		let outputs = upTailOutputs(
-			act, up: up, normed: normed, injectRaw: injectRaw, hidden: hidden)
+			act, up: up, normed: normed, injectRaw: injectRaw, hidden: hidden, mlpMixer: mlpMixer)
 		Qwen4ExpHCPrefillNaxInvocation.record()
 		let injection =
 			injectRaw == nil ? MLXArray.ones([1, act.dim(1), 4], dtype: act.dtype) : outputs[1]
@@ -707,7 +714,7 @@ enum Qwen4ExpHCPrefillNax {
 	private static func upTailOutputs(
 		_ act: MLXArray, up: QuantizedLinear, normed: MLXArray, injectRaw: MLXArray?, hidden: Int,
 		stagedMode probe: Int? = nil, late lateProbe: Bool? = nil,
-		bankOverride: (MLXArray, MLXArray, MLXArray)? = nil
+		bankOverride: (MLXArray, MLXArray, MLXArray)? = nil, mlpMixer: Bool = false
 	) -> [MLXArray] {
 		let tokens = act.dim(1)
 		let rows = act.dim(2)
@@ -719,7 +726,7 @@ enum Qwen4ExpHCPrefillNax {
 			let wBF16 = residentUpWeight(for: up), let raw = injectRaw
 		{
 			return runDirectUp(
-				act, wBF16: wBF16, normed: normed, injectRaw: raw, tokens: tokens, hidden: hidden)
+				act, wBF16: wBF16, normed: normed, injectRaw: raw, tokens: tokens, hidden: hidden, mlpMixer: mlpMixer)
 		}
 		let eligible = stagedEnabled && rows == 256 && hidden == 2048 && up.bits == 8
 			&& up.groupSize == 64 && tokens >= 64 && tokens.isMultiple(of: 64)
