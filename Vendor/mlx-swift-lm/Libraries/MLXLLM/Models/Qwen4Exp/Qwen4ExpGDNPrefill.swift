@@ -99,7 +99,7 @@ enum Qwen4ExpGDNPrefill {
 	static func recurrent(
 		_ gdn: Qwen35GatedDeltaNet, _ inputs: MLXArray, states: [CBv2RecurrentLayerState?],
 		tieStates: Bool = false, receiveHalves: ((OutputHalves) -> Void)? = nil,
-		projected: Qwen35GatedDeltaNet.PairedProjection? = nil, beside: Qwen4ExpPLELayer.PromptStart? = nil
+		projected: Qwen35GatedDeltaNet.PairedProjection? = nil
 	) -> (output: MLXArray, states: [CBv2RecurrentLayerState])? {
 		guard applies(gdn, inputs), states.count == 1 else { return nil }
 		typealias P = Qwen4ExpDecodeProfile
@@ -108,7 +108,7 @@ enum Qwen4ExpGDNPrefill {
 		if splitOverride ?? (splitRows && splitVerified),
 			let split = splitRecurrent(
 				gdn, inputs, states: states, tieStates: tieStates,
-				receiveHalves: receiveHalves, projected: projected, beside: beside)
+				receiveHalves: receiveHalves, projected: projected)
 		{
 			return split
 		}
@@ -225,7 +225,7 @@ enum Qwen4ExpGDNPrefill {
 	private static func splitRecurrent(
 		_ gdn: Qwen35GatedDeltaNet, _ inputs: MLXArray, states: [CBv2RecurrentLayerState?],
 		tieStates: Bool, trial: Schedule? = nil, receiveHalves: ((OutputHalves) -> Void)? = nil,
-		projected: Qwen35GatedDeltaNet.PairedProjection? = nil, beside: Qwen4ExpPLELayer.PromptStart? = nil
+		projected: Qwen35GatedDeltaNet.PairedProjection? = nil
 	) -> (output: MLXArray, states: [CBv2RecurrentLayerState])? {
 		let S = inputs.dim(1)
 		let h = S / 2
@@ -279,27 +279,27 @@ enum Qwen4ExpGDNPrefill {
 			case .sigmoid = gdn.norm.gateActivation,
 			let plan = Qwen4ExpPrefillDense.delayedZ(gdn), let half = Qwen4ExpGDNHalfOut.supports(gdn.outProj)
 		{
-			let a = plan.project(inputs, 0), n0 = plan.cut.widths[0], n1 = plan.cut.widths[1]
+			let a = plan.project(inputs, 0), early = Qwen4ExpPrefillDense.delayedWidths[0] - 64
 			let qa = a[0..., 0..., ..<8192]
 			guard let preA = prework(convState, qa),
-				let recA = recur((preA.q, preA.k, preA.v), a: a[0..., 0..., (n0 - 32)...],
-					b: a[0..., 0..., (n0 - 64) ..< (n0 - 32)], state: ssmState, besideInput: true)
+				let recA = recur((preA.q, preA.k, preA.v), a: a[0..., 0..., (early + 32)...],
+					b: a[0..., 0..., early..<early + 32], state: ssmState, besideInput: true)
 			else { return nil }
-			let b = plan.project(depends(input: inputs, dependencies: [recA.0]), 1)
+			let b = plan.project(depends(input: inputs, dependencies: [recA.0]), 1), gates = Qwen4ExpPrefillDense.delayedWidths[1] - 64
 			let qb = b[0..., 0..., ..<8192]
 			let convB = preA.convState ?? contiguous(qa[0..., (h - nKeep)..., 0...])
 			guard let preB = prework(convB, qb),
 				let normA = Qwen4ExpGDNGatedNorm.delayedZ(
-					out: depends(input: recA.0, dependencies: [preB.q]), early: a, late: b, first: true, cut: plan.cut,
+					out: depends(input: recA.0, dependencies: [preB.q]), early: a, late: b, first: true,
 					weight: gdn.norm.weight, eps: gdn.norm.eps),
 				let recB = recur((depends(input: preB.q, dependencies: [normA]), preB.k, preB.v),
-					a: b[0..., 0..., (n1 - 32)...], b: b[0..., 0..., (n1 - 64) ..< (n1 - 32)], state: recA.1)
+					a: b[0..., 0..., (gates + 32)...], b: b[0..., 0..., gates..<gates + 32], state: recA.1)
 			else { return nil }
 			let outA = Qwen4ExpGDNHalfOut.launch(
 				depends(input: normA.reshaped([h, -1]), dependencies: [recB.0]), half, besideRecurrence: true)
 			let c = plan.project(depends(input: inputs, dependencies: [outA]), 2)
 			guard let normB = Qwen4ExpGDNGatedNorm.delayedZ(
-				out: depends(input: recB.0, dependencies: [outA, c]), early: b, late: c, first: false, cut: plan.cut,
+				out: depends(input: recB.0, dependencies: [outA, c]), early: b, late: c, first: false,
 				weight: gdn.norm.weight, eps: gdn.norm.eps)
 			else { return nil }
 			let outB = Qwen4ExpGDNHalfOut.launch(normB.reshaped([h, -1]), half)
@@ -364,13 +364,10 @@ enum Qwen4ExpGDNPrefill {
 				p.b[0..., range, 0...], p.a[0..., range, 0...])
 		}
 		let a0 = rows(0 ..< h) ?? gdn.projectInputs(inputs[0..., ..<h, 0...], B: 1, S: h)
-		// With a looked-up input the recurrences run alone: `filler` uses the matrix units (`Qwen4ExpPLELayer.promptBeside`).
-		let filler = projected != nil && S == 512 && fullForm ? beside : nil
 		guard let preA = prework(convState, a0.qkv),
 			let recA = recur((preA.q, preA.k, preA.v), a: a0.a, b: a0.b, state: ssmState,
-				besideInput: S == 512 && (projected == nil || filler != nil))
+				besideInput: projected == nil && S == 512)
 		else { return nil }
-		let keys = filler?.keys(after: recA.0)
 		// Encode in(B) after rec(A): an order-only dependency, no shared buffer.
 		// Full form: A's gate rows are made contiguous here (the copy the gated
 		// norm makes anyway), so norm(A) needs no barrier of its own later.
@@ -385,7 +382,7 @@ enum Qwen4ExpGDNPrefill {
 			Qwen4ExpGDNPrefillPrework.reuseConvEnabled
 			? (preA.convState ?? contiguous(a0.qkv[0..., (h - nKeep)..., 0...]))
 			: contiguous(a0.qkv[0..., (h - nKeep)..., 0...])
-		guard let preB = prework(keys.map { depends(input: convB, dependencies: [$0]) } ?? convB, b0.qkv)
+		guard let preB = prework(convB, b0.qkv)
 		else { return nil }
 		let output: MLXArray
 		var outputHalves: OutputHalves?
@@ -399,8 +396,7 @@ enum Qwen4ExpGDNPrefill {
 				case let outA = Qwen4ExpGDNHalfOut.launch(
 					depends(input: normA.reshaped([h, -1]), dependencies: [rB.0]), half,
 					besideRecurrence: S == 512),
-				case let values = filler?.values(after: outA),
-				let normB = norm(depends(input: rB.0, dependencies: [outA] + (values.map { [$0] } ?? [])), b0.z)
+				let normB = norm(depends(input: rB.0, dependencies: [outA]), b0.z)
 			else { return nil }
 			recB = rB
 			let outB = Qwen4ExpGDNHalfOut.launch(normB.reshaped([h, -1]), half)

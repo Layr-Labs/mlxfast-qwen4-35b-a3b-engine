@@ -621,12 +621,13 @@ if (false) {
 				: [.bfloat16, .bfloat16, .bfloat16, .uint32, .bfloat16])
 	}
 
+	/// `pairs`: the scales and biases in 20 bits, unpacked once a SIMD group in front of its loop (`pairsHelper`); two more inputs, `pairs` and `keys`.
 	/// Routed-only tiles of `wideWindowsLaunch(routeFirst: true)` for `W=32`
 	/// when the shared expert runs separately via `gf_shared_four`.
 	/// `small`: the codes are read as small halves, with no conversion (`pair_qdot_small4`). An activation of 2^104 and more makes every output it
 	/// reaches infinite or NaN there; a SIMD group with such an output forms its own again with the operands from before.
 	static func wideRoutedOnlyLaunch(
-		rows: Int, precomputedSums: Bool = false, small: Bool = false
+		rows: Int, precomputedSums: Bool = false, small: Bool = false, pairs: Bool = false
 	) -> MLXFast.MLXFastKernel.Launch? {
 		let baseSrc = oneGroupKernelSpec.source
 		let routeSource = "const uint expert = ids[slot];"
@@ -683,20 +684,98 @@ const int t = int(n_tile);
 						}
 						""")
 		}
-		let suffix: String = (precomputedSums ? "_routed_sums" : "_routed") + (small ? "_small" : "")
-		let inputNames = ["x", "w_r", "s_r", "b_r", "ids"] + (precomputedSums ? ["sums"] : [])
+		if pairs {
+			guard small, frontVecEnabled else { return nil }
+		}
+		if pairs {
+			guard let text = Qwen4ExpAccelTail.Short.edited(served, pairsEdits) else { return nil }
+			served = text
+		}
+		let suffix: String = (precomputedSums ? "_routed_sums" : "_routed") + (small ? "_small" : "") + (pairs ? "_pairs_20" : "")
+		let inputNames = ["x", "w_r", "s_r", "b_r", "ids"] + (precomputedSums ? ["sums"] : []) + (pairs ? ["pairs", "keys"] : [])
 		let kernel = MLXFast.metalKernel(
 			name: (tall ? "qwen4_moe_front_wide_windows_r4" : "qwen4_moe_front_wide_windows") + suffix,
 			inputNames: inputNames,
 			outputNames: ["yr"],
 			source: served,
-			header: oneGroupKernelSpec.header, ensureRowContiguous: true)
+			header: oneGroupKernelSpec.header + (pairs ? pairsHelper : ""), ensureRowContiguous: true)
 		return kernel.prepare(
 			template: [("T", DType.bfloat16), ("BAND", pairBand)],
 			grid: (32, rows, 8 * tiles), threadGroup: (32, 1, 1),
 			outputShapes: [[8 * rows, 512]],
 			outputDTypes: [.bfloat16])
 	}
+
+	private static let pairsHelper = #"""
+
+// Gate and up of four outputs: each lane unpacks one of the 32 groups of 64 columns, four pairs of gate and four of up (`Qwen4ExpReplayFront.Small`), into
+// threadgroup memory: held[2 group] and held[2 group + 1], scale | bias << 16. An expert with a pair that does not fit is read from `se`, `be`.
+template <typename T>
+__attribute__((always_inline)) inline void front_pairs(const device uint* pairs, const device uint* keys, const device T* se, const device T* be, uint e, uint n, uint lane, threadgroup uint4* held) {
+  uint4 mine[2];
+  if (((keys[32u + (e >> 5u)] >> (e & 31u)) & 1u) == 0u) {
+    const uint unit = ((e * 32u + (n >> 4u)) * 4u + ((lane & 7u) >> 1u)) * 160u, q = ((n >> 2u) & 3u) | ((lane >> 3u) << 2u) | ((lane & 1u) << 4u);
+    const uint4 low = *(const device uint4*)(pairs + unit + q * 4u); const uint high = pairs[unit + 128u + q];
+    _Pragma("clang loop unroll(full)")
+    for (uint g = 0; g < 2u; ++g) {
+      const uint4 f = uint4(as_type<ushort4>(g == 0u ? low.xy : low.zw)), t = (uint4(high >> (16u * g)) >> uint4(0u, 4u, 8u, 12u)) & 15u;
+      const uint4 key = (f >> 14u) | ((t & 7u) << 2u), sign = (t >> 3u) << 15u;
+      mine[g] = (uint4(keys[key.x], keys[key.y], keys[key.z], keys[key.w]) | (f & 127u) | ((f & 0x3f80u) << 9u)) ^ (sign | (sign << 16u));
+    }
+  } else {
+    _Pragma("clang loop unroll(full)")
+    for (uint g = 0; g < 2u; ++g) _Pragma("clang loop unroll(full)") for (uint r = 0; r < 4u; ++r) {
+      const uint at = (n + r + g * 512u) * 32u + lane;
+      mine[g][r] = uint(as_type<ushort>(se[at])) | (uint(as_type<ushort>(be[at])) << 16u);
+    }
+  }
+  held[2u * lane] = mine[0]; held[2u * lane + 1u] = mine[1];
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+}
+// `pair_rows_small` for codes of four bits, two words a lane, four rows, with its pairs from `held`
+template <typename T>
+inline void pair_rows_held(const device T* x_row, const device uint* wg, const device uint* wu, int out_row, uint lane, const threadgroup uint4* held, thread float* gate, thread float* up) {
+  const uint at = uint(out_row) * 256u + lane * 2u;
+  for (uint b = 0; b < 4u; ++b) {
+    uint2 gw[4], uw[4];
+    _Pragma("clang loop unroll(full)")
+    for (uint r = 0; r < 4u; ++r) {
+      gw[r] = uint2(*(const device packed_uint2*)(wg + at + r * 256u + b * 64u));
+      uw[r] = uint2(*(const device packed_uint2*)(wu + at + r * 256u + b * 64u));
+    }
+    const uint g = 2u * (b * 8u + (lane >> 2u));
+    const uint4 pg = held[g], pu = held[g + 1u];
+    float xv[16];
+    const float sum = pair_load_small4<T>(x_row + lane * 16u + b * 512u, xv);
+    _Pragma("clang loop unroll(full)")
+    for (uint r = 0; r < 4u; ++r) {
+      const ushort2 a = as_type<ushort2>(pg[r]), c = as_type<ushort2>(pu[r]);
+      gate[r] += pair_qdot_small4(gw[r], xv, float(as_type<T>(a.x)), float(as_type<T>(a.y)), sum);
+      up[r] += pair_qdot_small4(uw[r], xv, float(as_type<T>(c.x)), float(as_type<T>(c.y)), sum);
+    }
+  }
+}
+
+"""#
+	private static let pairsEdits: Qwen4ExpAccelTail.Short.Edits = [
+			(#"""
+pair_rows_small<T, BITS_R, GS_R, 2, K_SIZE, QR>(x_row, we, se, be,
+      we + size_t(I_SIZE) * 256, se + size_t(I_SIZE) * 32, be + size_t(I_SIZE) * 32, out_row, lane, gate, up);
+"""#,
+#"""
+front_pairs<T>(pairs, keys, se, be, expert, uint(out_row), lane, held);
+  pair_rows_held<T>(x_row, we, we + size_t(I_SIZE) * 256, out_row, lane, held, gate, up);
+"""#, 1),
+			(#"""
+constexpr int QR = 4;
+
+"""#,
+#"""
+threadgroup uint4 held[64];
+constexpr int QR = 4;
+
+"""#, 1),
+	]
 
 	/// The shared-expert and router tiles of the wide front only (the routed
 	/// tiles are served by `Qwen4ExpWideGroupFront`).

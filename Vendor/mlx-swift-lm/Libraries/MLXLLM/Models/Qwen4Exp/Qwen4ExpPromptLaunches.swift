@@ -343,6 +343,14 @@ enum Qwen4ExpPrefillShared {
             Qwen4ExpAffineQMM.matchesGeometry(
                 tokens: rows, inputDim: inputs, outputDim: outputs, bits: 8, groupSize: 128)
         { return nil }
+        if rows == 512, outputs == 512, tileRows == 32, Qwen4ExpPromptLayout.sharedUp.requested {
+            let args: [MLXArray] = [x.reshaped([rows, inputs]), gate.weight, gate.scales, gate.biases, up.weight, up.scales, up.biases]
+            let act: [MLXArray] = Qwen4ExpPromptLayout.apply(Qwen4ExpPromptLayout.sharedUp, args) {
+                [CBv2Qwen4SharedGateUp.launch(
+                    x: args[0], gate: gate, up: up, groupSize: 128, partitions: 4, tileRows: tileRows)].compactMap { $0 }
+            }
+            return act.first?.reshaped([1, rows, outputs])
+        }
         return CBv2Qwen4SharedGateUp.launch(
             x: x.reshaped([rows, inputs]), gate: gate, up: up, groupSize: 128,
             partitions: CBv2Qwen4SharedGateUp.partitions(

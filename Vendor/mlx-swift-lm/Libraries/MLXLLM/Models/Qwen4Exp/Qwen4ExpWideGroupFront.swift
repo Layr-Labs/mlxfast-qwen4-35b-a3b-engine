@@ -798,6 +798,20 @@ const float sc = coeff.x, bi = coeff.y;
 		func after(_ ready: [MLXArray]) -> MLXArray {  // as in `runWithPackets`
 			depends(input: x.reshaped([l.rows, 2048]).reshaped([1, l.rows, 2048]), dependencies: ready)
 		}
+		if Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FRONT_ROWS_BESIDE_ROUTER"), replaySharedLast, let settled = matrix.settled {
+			let scaled = replay.prep([after([a[13]])])
+			guard scaled.count == 3, let ready = settled.prep(after([scaled[0]])), !ready.isEmpty else { return nil }
+			let rs = l.router([depends(input: a[13], dependencies: [ready[0]])])
+			guard rs.count == 2 else { return nil }
+			let route = replay.route([rs[0]])
+			guard route.count == 3,
+				let y = replay.rowsOut(scaled, bank, route[0], route[1], route[2]),
+				let tail = Qwen4ExpAccelFront.routed(l.tailRoute ?? replay.tail, depends(input: rs[0], dependencies: [y])),
+				let output = settled.apply(ready: depends(inputs: ready, dependencies: [tail.place]), a, bound: matrix.settledBound), output.count == 2
+			else { return nil }
+			Qwen4ExpServedLog.note(.front, "replay, one launch", (2048, 1024, l.rows))
+			return ([output[0], output[1], depends(input: y, dependencies: [output[0]]), rs[0], rs[1]], tail.all, tail)
+		}
 		// `Qwen4ExpLaunchOrder.router`: what needs `x` alone, `prep` and the shared expert's rows. 0: beside the route; 1: beside the router's choice, behind it;
 		// 2: beside the router's product, behind it; 3: beside the product, no order given.
 		let order = Qwen4ExpLaunchOrder.router
@@ -1248,7 +1262,7 @@ const float sc = coeff.x, bi = coeff.y;
 			// independent routing. Retain the common cut for shared routes.
 			let initial = Qwen4ExpAccelFront.frontCut
 			let canLower = lowCut && rows == 128 && initial.least == 14 && initial.split == 16
-				&& initial != Qwen4ExpAccelFront.tailCut
+				&& initial != Qwen4ExpAccelFront.tailCut(rows: rows)
 				&& Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_FRONT_TILE_LEAST"] == nil
 			let cut = canLower ? Qwen4ExpAccelFront.Cut(least: 12, split: 16) : initial
 			guard let tables, let plan = Qwen4ExpAccelFront.makePlan(rows: rows, tables: tables, cut: cut) else {
@@ -1679,8 +1693,9 @@ const float sc = coeff.x, bi = coeff.y;
 				return out
 			}
 			try fault.check()
-			let table = small ? "20-bit pairs (\(all.count * 256 * Qwen4ExpReplayFront.Small.bytesPerExpert >> 20) MB, \(kept) experts keep the full ones), " : ""
-			note = "\(table)\(checked), \(won ? "selected" : "slower")"
+			let table = small ? "20-bit pairs (\(all.count * 256 * Qwen4ExpReplayFront.Small.bytesPerExpert >> 20) MB, \(kept) experts keep the full ones)\(banks.held ? " from the prompt's panels" : ""), " : ""
+			let marks = small && banks.streamed && Qwen4ExpReplayFront.localMarks ? (Qwen4ExpReplayFront.holdPairs ? "local marks, pairs in registers, " : "local marks, ") : ""
+			note = "\(table)\(marks)\(checked), \(won ? "selected" : "slower")"
 			return won ? candidate : nil
 		}
 		if let made { lock.withLock { selected[rows] = made } }

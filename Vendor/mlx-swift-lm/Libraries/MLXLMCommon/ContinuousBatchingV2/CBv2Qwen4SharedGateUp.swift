@@ -204,6 +204,9 @@ for (int j = 0; j < 4; ++j) {
 		header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header + "\n",
 		ensureRowContiguous: true)
 
+	/// The header of the direct launch, for other texts of the same product.
+	package static let fullHeader = MiMoV26NAXMetalSources.mlxHeader + "\n" + header + "\n"
+
 	private static let header = #"""
 using namespace metal;
 using namespace mlx::steel;
