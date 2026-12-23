@@ -110,23 +110,26 @@ enum Qwen4ExpAccelTail {
 
 	// The partial sums on this grid must preserve even the low bits of the
 	// integer dot. Check the tail descriptor independently from the front.
-	private static func vectorWidth() throws -> Int? {
+	private static func vectorWidth(local: Bool = false) throws -> Int? {
+		let columns = local ? 16 : 64, groups = local ? "1" : "TAIL_PROBE_SG"
+		let weights = local ? "w + simdgroup_index_in_threadgroup * 16u * 64u" : "w"
+		let offset = local ? "simdgroup_index_in_threadgroup * 16u + " : ""
 		let probe = MLXFast.metalKernel(
-			name: interleave ? "qwen4_accel_tail_layout_4" : "qwen4_accel_tail_layout", inputNames: ["x", "w"], outputNames: ["places"],
+			name: local ? "qwen4_accel_tail_local_layout" : interleave ? "qwen4_accel_tail_layout_4" : "qwen4_accel_tail_layout", inputNames: ["x", "w"], outputNames: ["places"],
 			source: """
 tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> X(const_cast<device bfloat*>(x), dextents<int32_t, 2>(512, 16));
-tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> Y((device uchar*)const_cast<device uint*>(w), dextents<int32_t, 2>(512, 64));
-constexpr auto a = matmul2d_descriptor(16, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply);
-matmul2d<a, execution_simdgroups<TAIL_PROBE_SG>> op;
-auto u = X.template slice<64, 16>(0, 0); auto v = Y.template slice<64, 64>(0, 0);
+tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> Y((device uchar*)const_cast<device uint*>(\(weights)), dextents<int32_t, 2>(512, \(columns)));
+constexpr auto a = matmul2d_descriptor(16, \(columns), 64, false, true, false, matmul2d_descriptor::mode::multiply);
+matmul2d<a, execution_simdgroups<\(groups)>> op;
+auto u = X.template slice<64, 16>(0, 0); auto v = Y.template slice<64, \(columns)>(0, 0);
 auto y = op.template get_destination_cooperative_tensor<decltype(u), decltype(v), float>();
 op.run(u, v, y);
 for (uint16_t i = 0; i < 32 / TAIL_PROBE_SG; ++i) {
   uint index = 0xffffffffu;
   if (uint(y.get_capacity()) == 32u / TAIL_PROBE_SG && y.is_valid_element(i)) {
     const auto dest = y.get_multidimensional_index(i);
-    const uint n = uint(dest[0]), m = uint(dest[1]);
-    if (n < 64u && m < 16u) {
+    const uint n = \(offset)uint(dest[0]), m = uint(dest[1]);
+    if (\(local ? "uint(dest[0])" : "n") < \(columns)u && m < 16u) {
       int dot = 0;
       for (uint j = 0; j < 64u; ++j) {
         const uint word = w[n * 64u + (j >> 3u)];
@@ -210,8 +213,8 @@ for (uint16_t i = 0; i < 32 / TAIL_PROBE_SG; ++i) {
 			prep: form.rows.prepare(
 				grid: (32 * s, 1, 1), threadGroup: (128, 1, 1),
 				outputShapes: [[s + 32, 512], [s + 32, 8, 4], [s]], outputDTypes: [.bfloat16, .float32, .uint32]),
-			// One threadgroup for each piece of work: at most (S + 3 * 256) / 4 packets of 16 pieces, and a tile has no more
-			// than the packets of its rows would.
+		// One threadgroup for each piece of work: at most (S + 3 * 256) / 4 packets of 16 pieces, and a tile has no more
+		// than the packets of its rows would.
 			main: mainKernel.prepare(
 				template: [("VEC", tables.columnsPerLane), ("TILES_FIRST", tilesFirst ? 1 : 0), ("RUN", run)],
 				grid: (threads * 4 * (s + 768), 1, 1), threadGroup: (threads, 1, 1),
@@ -816,8 +819,8 @@ const bool is_pkt = at < P;
 const uint tat = at - P;
 #else
 const uint P = count2[0] * 16u, wide = 2u * tile_count[0], TILES = (wide + tile_count[1]) * 32u, ALL = P + TILES;
-// One threadgroup an item. 4 (8 W + 768) threadgroups cover every route: 256 experts of up to R - 1 <= 15 slots beside the tiles make at most
-// (8 W + 3 * 256) / 4 packets, and a tile has no more items than the packets of its rows.
+// One threadgroup an item. 4 (8 W + 768) threadgroups cover every route: tiles and packets together, an expert with c slots takes at most
+// 4 c + 12 items in either form of the packets, with tiles from 8 slots or more; over 256 experts and 8 W slots that is the grid.
 const uint raw_at = threadgroup_position_in_grid.x;
 if (raw_at >= ALL) return;
 const bool is_pkt = (TILES_FIRST != 0) ? (raw_at >= TILES) : (raw_at < P);
@@ -939,14 +942,33 @@ extension Qwen4ExpAccelTail {
 		}
 
 		/// Packets and tiles as `plan` launches them.
-		static func launch(_ plan: Plan) -> Launch? {
-			guard plan.tables.brief, plan.count > 0, interleave, let header, let head = edited(header, packetEdits + tileEdits),
-				let body = edited(mainSource, callEdits + bodyEdits) else { return nil }
+		static func launch(_ plan: Plan, local: Bool = false, staged: Bool = false, tickets: Bool = false) -> Launch? {
+			guard plan.tables.brief, plan.count > 0, interleave, let header, var head = edited(header, packetEdits + tileEdits),
+				var body = edited(mainSource, callEdits + bodyEdits) else { return nil }
 			let w = plan.rows, s = 8 * w, lists = (w == 104 || retryLists128) && retryLists
+			if local {
+				guard w == 104 || w == 128, lists, plan.count == 2, plan.tables.columnsPerLane == 4,
+					let text = localHeader(head) else { return nil }
+				head = text
+			}
+			if staged {
+				guard local, let changed = edited(head, [(packetLoop, stagedLoop, 1)]),
+					let larger = edited(body, [
+						("threadgroup uint4 store[256];", "threadgroup uint4 store[512];", 1),
+						("store + sid * 64u, scores, sl", "store + sid * 128u, scores, sl", 16),
+					]) else { return nil }
+				head = changed
+				body = larger
+			}
+			if tickets {
+				guard local, let changed = edited(head, ticketEdits) else { return nil }
+				head = changed
+			}
 			let run: Int = shortRuns ? (w == 128 ? 4 : 2) : 32
 			let defines: String = (lists ? "#define TAIL_RETRY_LISTS 1\n" : "") + briefly(true) + "#define COUNTED \(plan.count)\n" + "#define PAIRS_LEAST 1\n#define PAIRS_MOST 4\n"
+			let label = staged ? "_staged" : tickets ? "" : local ? "_local" : lists ? "_lists" : ""
 			return MLXFast.metalKernel(
-				name: "qwen4_accel_tail_pairs_20" + (lists ? "_lists" : "") + names[plan.count],
+				name: "qwen4_accel_tail_pairs_20" + label + (tickets ? "_tickets" : "") + names[plan.count],
 				inputNames: [
 					"rounded", "grp", "unsafeSlot", "w_r", "sb_r", "scores", "xr", "slots", "jobs2", "slots2", "count2", "tiles32", "tiles16", "tile_count", "pairs", "keys",
 				],
@@ -956,18 +978,108 @@ extension Qwen4ExpAccelTail {
 				grid: (128 * 4 * (s + 768), 1, 1), threadGroup: (128, 1, 1), outputShapes: [[s, 2048]], outputDTypes: [.bfloat16])
 		}
 
-		/// The packets of a round of 24 rows, in the shape that is pinned there: R2 S4 NR8, 96 jobs in bands of 16.
-		static func packets() -> Launch? {
+		/// Lane r holds slot r and its score in the low and high halves of one word. A retry takes
+		/// both from that lane. In counted mode the row pass copies all 512 inputs to their sorted
+		/// row without rounding, so the retry can read it before the slot and score arrive.
+		private static let ticketEdits: Edits = [
+			("  store += sid * 32u;", #"""
+  store += sid * 32u;
+  const uint listed = lane < own ? uint(slot[lane]) : 0u;
+  const uint ticket = listed | (uint(as_type<ushort>(scores[listed])) << 16u);
+"""#, 1),
+			("    const uint r = mi[c], n = ni[c];", #"""
+    const uint r = mi[c], n = ni[c];
+    const uint chosen = simd_shuffle(ticket, ushort(r & 15u));
+"""#, 1),
+			("    const float score = float(scores[slot[r]]);", "    const float score = float(as_type<bfloat>(ushort(chosen >> 16u)));", 1),
+			("    device bfloat* dest = yp + uint(slot[r]) * 2048u + n0 + n;", "    device bfloat* dest = yp + (chosen & 65535u) * 2048u + n0 + n;", 1),
+			(#"""
+      const uint at = min(k + i, total - 1u), id = every ? at : uint(open[at]), sl = slot[id / uint(NT)], n = n0 + id % uint(NT);
+      to[i] = sl * 2048u + n; score[i] = float(scores[sl]);
+      const device bfloat4* src = (const device bfloat4*)(xr + sl * 512u + lane * 16u);
+"""#, #"""
+      const uint at = min(k + i, total - 1u), id = every ? at : uint(open[at]), item = simd_broadcast(ticket, ushort(id / uint(NT))), sl = item & 65535u, n = n0 + id % uint(NT);
+      to[i] = sl * 2048u + n; score[i] = float(as_type<bfloat>(ushort(item >> 16u)));
+      const device bfloat4* src = (const device bfloat4*)(rounded + (p0 + id / uint(NT)) * 512u + lane * 16u);
+"""#, 1),
+		]
+
+		/// One 16 × 16 product per SIMD group. Its lanes unpack all 8 × 16 pairs and gather at most 256 retries.
+		/// The counted allowance covers any order of addition. Each retry still uses the packets' lane sum.
+		private static func localHeader(_ header: String) -> String? {
+			guard let tile = header.range(of: "inline void tail_tile(") else { return nil }
+			let body = String(header[tile.lowerBound...])
+			guard let shape = body.range(of: "#ifdef QWEN4_TAIL_INTERLEAVE"),
+				let tensors = body.range(of: "  tensor<device bfloat,"),
+				let reset = body.range(of: "  if (sid == 0u && lane == 0u) atomic_store_explicit"),
+				let mark = body.range(of: "  if (!placed) atomic_fetch_or_explicit(tally, 1u << 31, memory_order_relaxed);"),
+				let collect = body.range(of: "  #ifdef TAIL_RETRY_LISTS\n  // One addition a lane"),
+				let retry = body.range(of: "    float acc[4]; uint to[4]; float score[4];"),
+				shape.upperBound < tensors.lowerBound, tensors.upperBound < reset.lowerBound,
+				reset.upperBound < mark.lowerBound, mark.upperBound < collect.lowerBound, collect.upperBound < retry.lowerBound
+			else { return nil }
+			let edits: Edits = [
+				(String(body[shape.lowerBound ..< tensors.lowerBound]), #"""
+  constexpr int MT = 16, NT = 16; constexpr uint C = 8u;
+  n0 += sid * 16u;
+  open += sid * 256u;
+  store += sid * 32u;
+  const uint row0 = e * 2048u + n0;
+  const threadgroup uint* held = (const threadgroup uint*)store;
+  store[lane] = tail_pairs4(pairs, keys, sb_r, row0 + (lane & 3u) * 4u, lane >> 2u, 0u);
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+
+"""#, 1),
+				("execution_simdgroups<4>", "execution_simdgroups<1>", 1),
+				("held + uint(g) * 64u", "held + uint(g) * 16u", 1),
+				("held[(lane >> 2) * 64u", "held[(lane >> 2) * 16u", 1),
+				(String(body[reset.lowerBound ..< mark.upperBound]), "  placed = simd_all(placed);\n  uint waiting = 0u;", 1),
+				(String(body[collect.lowerBound ..< retry.upperBound]), #"""
+  const bool every = !placed;
+  const uint count = popcount(waiting), total = every ? own * uint(NT) : simd_sum(count);
+  if (total == 0u) return;
+  uint start = simd_prefix_exclusive_sum(count);
+  for (; waiting; waiting &= waiting - 1u) {
+    const uint j = ctz(waiting), c = j / uint(VEC);
+    open[start++] = ushort(mi[c] * uint(NT) + ni[c] + j % uint(VEC));
+  }
+  // Another lane may have stored the tentative result.
+  simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  _Pragma("clang loop unroll(disable)")
+  for (uint k = 0u; k < total; ++k) {
+    float acc[1]; uint to[1]; float score[1];
+"""#, 1),
+				("for (uint i = 0; i < 4u; ++i)", "for (uint i = 0; i < 1u; ++i)", 1),
+				("qwen4_lane_sum<4>", "qwen4_lane_sum<1>", 1),
+				("lane < 4u && k + lane < total", "lane == 0u", 1),
+			]
+			guard let result = edited(body, edits) else { return nil }
+			return (String(header[..<tile.lowerBound]) + result).replacingOccurrences(of: "\ninline ", with: "\n[[clang::always_inline]] inline ")
+		}
+
+		/// The packets of a round of 24 rows, in the shape that is pinned there: R2 S4 NR8, 96 jobs in bands of 16. `ahead`: `aheadEdits`.
+		static func packets(ahead: Bool = false) -> Launch? {
+			let turn: String = ahead ? "\n#define GT_ROTATE 1\n" : "\n#define GT_ROTATE 0\n", edits: Edits = ahead ? packetEdits + aheadEdits : packetEdits
 			guard let base = Qwen4ExpExpertTail.wideGroupedHeader(sb20i: false),
-				let head = edited(base + "\n#define GT_FORM 1\n" + Qwen4ExpWideGroupTail.groupHeader + "\n#define GT_ROTATE 0\n" + Qwen4ExpWideGroupTail.splitPacketHeader, packetEdits),
+				let head = edited(base + "\n#define GT_FORM 1\n" + Qwen4ExpWideGroupTail.groupHeader + turn + Qwen4ExpWideGroupTail.splitPacketHeader, edits),
 				let body = edited(Qwen4ExpWideGroupTail.splitRoutedSource, narrowEdits) else { return nil }
+			let own: String = ahead ? head.replacingOccurrences(of: "\ninline ", with: "\n[[clang::always_inline]] inline ") : head
 			return MLXFast.metalKernel(
-				name: "qwen4_wide_group_tail_routed_pkt_pairs_20",
+				name: "qwen4_wide_group_tail_routed_pkt_pairs_20" + (ahead ? "_ahead" : ""),
 				inputNames: ["xr", "w_r", "sb_r", "scores", "jobs", "slots", "job_count", "pairs", "keys"], outputNames: ["yp"], source: body,
-				header: "#define PAIRS_LEAST 1\n#define PAIRS_MOST 4\n" + head, ensureRowContiguous: true
+				header: "#define PAIRS_LEAST 1\n#define PAIRS_MOST 4\n" + own, ensureRowContiguous: true
 			).prepare(
 				template: [("T", DType.bfloat16), ("N", 2048), ("R", 2), ("S", 4), ("NR", 8), ("TALL", 0), ("JG", 96), ("BAND", 16)],
 				grid: (32, 4, 32 * 96), threadGroup: (32, 4, 1), outputShapes: [[192, 2048]], outputDTypes: [.bfloat16])
+		}
+
+		/// Keep the selected packet order and each layer's checked table.
+		static func localPlan(_ base: Plan, staged: Bool, tickets: Bool) throws -> Plan? {
+			guard let held = base.short, let launch = launch(base, local: true, staged: staged, tickets: tickets),
+				try vectorWidth(local: true) == 4, Qwen4ExpAccelQ8.checkNearest(16, 16, 64, nibbles: true) else { return nil }
+			var next = base
+			next.short = Served(launch: launch, tables: held.tables)
+			return next
 		}
 
 		/// Every pair as the launches unpack it against `sb_r`: 0 where they agree.
@@ -1004,6 +1116,49 @@ __attribute__((always_inline)) inline uint4 tail_pairs4(const device uint* pairs
 }
 
 """#
+		private static let packetLoop = #"""
+  constexpr bool SHORT = R == 2 && C >= PAIRS_LEAST && C <= PAIRS_MOST;
+  // Eight steps' pairs a turn, two turns' room: group after group, in each the 16 steps. The barrier in between keeps a write behind the reads of the turn before the last.
+  threadgroup uint4* const share = room + (lane >> 2u) * 8u + (lane & 3u);
+  const threadgroup uint2* const held = (const threadgroup uint2*)(room + (lane >> 2u) * 8u);
+  #pragma clang loop unroll(disable)
+  for (int i = 0; i < NR; ++i) {
+    #if !defined(GT_PLACES)
+    const uint n0 = nb + uint(i) * uint(R), first = ebase + n0;
+    #endif
+    uint2 both = uint2(0u);
+    if (SHORT) {
+      if ((i & 7) == 0) {
+        share[(i & 8) >> 1] = tail_pairs4(pairs, keys, sb_r, ebase + nb + uint(i) * 2u + (lane & 3u) * 4u, lane >> 2u, 0u);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+      }
+      both = held[i & 15];
+    }
+
+"""#
+
+		/// All 64 outputs of a wide packet, with eight scale and bias pairs per output.
+		/// Each SIMD group fills 128 uint4 values once. Four neighbours publish 16 outputs
+		/// per turn for their column group. Step i reads outputs 2i and 2i + 1.
+		private static let stagedLoop = #"""
+  constexpr bool SHORT = R == 2 && C >= PAIRS_LEAST && C <= PAIRS_MOST;
+  static_assert(SHORT && NR == 32, "wide packets hold 32 steps of two outputs");
+  threadgroup uint4* const share = room + (lane >> 2u) * 16u + (lane & 3u);
+  const threadgroup uint2* const held = (const threadgroup uint2*)(room + ((lane >> 2u) * 16u));
+  #pragma clang loop unroll(disable)
+  for (uint part = 0; part < 4u; ++part) {
+    share[part * 4u] = tail_pairs4(pairs, keys, sb_r, ebase + nb + part * 16u + (lane & 3u) * 4u, lane >> 2u, 0u);
+  }
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  #pragma clang loop unroll(disable)
+  for (int i = 0; i < NR; ++i) {
+    const uint2 both = held[i];
+    #if !defined(GT_PLACES)
+    const uint n0 = nb + uint(i) * uint(R), first = ebase + n0;
+    #endif
+
+"""#
+
 		private static let packetEdits: Edits = [
 			(#"""
 template <typename T, int C, int R, int NR, bool FRACTION>
@@ -1039,26 +1194,7 @@ __attribute__((always_inline)) inline void gt_routed_packet(
     #endif
 
 """#,
-#"""
-  constexpr bool SHORT = R == 2 && C >= PAIRS_LEAST && C <= PAIRS_MOST;
-  // Eight steps' pairs a turn, two turns' room: group after group, in each the 16 steps. The barrier in between keeps a write behind the reads of the turn before the last.
-  threadgroup uint4* const share = room + (lane >> 2u) * 8u + (lane & 3u);
-  const threadgroup uint2* const held = (const threadgroup uint2*)(room + (lane >> 2u) * 8u);
-  #pragma clang loop unroll(disable)
-  for (int i = 0; i < NR; ++i) {
-    #if !defined(GT_PLACES)
-    const uint n0 = nb + uint(i) * uint(R), first = ebase + n0;
-    #endif
-    uint2 both = uint2(0u);
-    if (SHORT) {
-      if ((i & 7) == 0) {
-        share[(i & 8) >> 1] = tail_pairs4(pairs, keys, sb_r, ebase + nb + uint(i) * 2u + (lane & 3u) * 4u, lane >> 2u, 0u);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-      }
-      both = held[i & 15];
-    }
-
-"""#, 1),
+			packetLoop, 1),
 			(#"""
       const ushort2 pr = as_type<ushort2>(meta[r][i * R * 8]);
 
@@ -1073,6 +1209,72 @@ __attribute__((always_inline)) inline void gt_routed_packet(
 """#,
 #"""
       const ushort2 pr = as_type<ushort2>(SHORT ? both[(r ^ rowMask) & 1u] : sb_r[(first + (r ^ rowMask)) * 8u + (lane >> 2)]);
+
+"""#, 1),
+		]
+		/// The 24-row packets behind `packetEdits`: a step's codes asked for one step ahead, those of the first before the loop, the last step for its own
+		/// once more; codes unpacked where they lie, with the lanes rotated. Both from submission `cb73d714-09bb-44fd-a247-c022137e1db1`
+		/// (patternrecognition9-del). The eight steps' pairs before the loop. Same arithmetic.
+		private static let aheadEdits: Edits = [
+			(#"""
+  #pragma clang loop unroll(disable)
+  for (int i = 0; i < NR; ++i) {
+    #if !defined(GT_PLACES)
+
+"""#,
+#"""
+  static_assert(SHORT && NR <= 8, "one turn of pairs");
+  *share = tail_pairs4(pairs, keys, sb_r, ebase + nb + (lane & 3u) * 4u, lane >> 2u, 0u);
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  uint2 next[R];
+  _Pragma("clang loop unroll(full)")
+  for (uint r = 0; r < uint(R); ++r) next[r] = uint2(codes[r][0]);
+  #pragma clang loop unroll(disable)
+  for (int i = 0; i < NR; ++i) {
+    uint2 now[R];
+    _Pragma("clang loop unroll(full)")
+    for (uint r = 0; r < uint(R); ++r) now[r] = next[r];
+    const int then = min(i + 1, NR - 1) * R * 32;
+    _Pragma("clang loop unroll(full)")
+    for (uint r = 0; r < uint(R); ++r) next[r] = uint2(codes[r][then]);
+    #if !defined(GT_PLACES)
+
+"""#, 1),
+			(#"""
+      if ((i & 7) == 0) {
+        share[(i & 8) >> 1] = tail_pairs4(pairs, keys, sb_r, ebase + nb + uint(i) * 2u + (lane & 3u) * 4u, lane >> 2u, 0u);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+      }
+
+"""#, "", 1),
+			(#"""
+      const uint2 pw = uint2(codes[r][i * R * 32]);
+
+"""#,
+#"""
+      const uint2 pw = now[r];
+
+"""#, 1),
+			(#"""
+        // A nibble in the low bits of a half represents code * 2^-24.
+        // Restore its exponent once per scale, keeping dot order intact.
+        const half2 da = FRACTION ? as_type<half2>(w & 0x000F000Fu)
+            : as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+        const half2 db = FRACTION ? as_type<half2>((w >> 4u) & 0x000F000Fu)
+            : as_type<half2>(((w >> 4) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+        const half2 dc = FRACTION ? as_type<half2>((w >> 8u) & 0x000F000Fu)
+            : as_type<half2>(((w >> 8) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+        const half2 dd = FRACTION ? as_type<half2>((w >> 12u) & 0x000F000Fu)
+            : as_type<half2>(((w >> 12) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+
+"""#,
+#"""
+        // In a half, 1024 + c has unit spacing; at 64 the spacing is 1/16, so an upper code masked in place adds exactly itself.
+        const uint hi = w >> 8u;
+        const half2 da = as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+        const half2 db = as_type<half2>((w & 0x00F000F0u) | 0x54005400u) - half2(64.0h);
+        const half2 dc = as_type<half2>((hi & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+        const half2 dd = as_type<half2>((hi & 0x00F000F0u) | 0x54005400u) - half2(64.0h);
 
 """#, 1),
 		]

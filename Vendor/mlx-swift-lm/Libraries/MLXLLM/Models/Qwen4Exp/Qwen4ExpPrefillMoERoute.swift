@@ -490,7 +490,7 @@ if (lane < 8u) {
 
 	private static let maskSortEnabled = flag("DARKBLOOM_QWEN4_PFMOE_MASK_SORT")
 	private static let maskSortTokenLimit = 16 * UInt32.bitWidth
-	/// Tiles of 32 rows, 257 to 512 tokens: no race behind the bit check. In 3 of 37 loads on one M5 Max a ratio lay over the cutoff of 0.96, and the
+	/// Tiles of 32 rows, 257 to 512 tokens: no race behind the bit check. In 3 of 37 loads a ratio lay over the cutoff of 0.96, and the
 	/// slower sort served; inside one load the masks save 0.161 ms +- 0.036 of the prompt pass. `DARKBLOOM_QWEN4_PFMOE_MASK_SORT_PIN=0`: the race.
 	private static let maskSortPinned = flag("DARKBLOOM_QWEN4_PFMOE_MASK_SORT_PIN")
 	private struct MaskSortGeometry: Hashable {
@@ -532,20 +532,20 @@ if (lane < 8u) {
 						// of every full chunk. This exercises the longest runs.
 						return (0 ..< 8).map { (k: Int) -> UInt32 in UInt32((token + k) % 8) }
 					}
-					var row = [UInt32]()
-					while row.count < 8 {
+				var row = [UInt32]()
+				while row.count < 8 {
 						let e = randomExpert()
 						let id: UInt32 = (family == 1 && row.count < 4) ? e % 16 : e
-						if !row.contains(id) { row.append(id) }
-					}
-					return row
+					if !row.contains(id) { row.append(id) }
 				}
-				return MLXArray(ids)
+					return row
 			}
+			return MLXArray(ids)
+		}
 		}
 		func outputs(_ sorted: Sorted) -> [MLXArray] {
 			[sorted.ids, sorted.inverse, sorted.rowMap, sorted.tiles, sorted.tileCount]
-		}
+	}
 
 		var winners = Set<MaskSortGeometry>()
 		for tileRows in [32, 64, 128] {

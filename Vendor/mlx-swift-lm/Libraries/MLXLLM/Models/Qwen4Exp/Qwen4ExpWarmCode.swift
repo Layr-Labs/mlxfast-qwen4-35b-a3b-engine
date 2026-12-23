@@ -1,11 +1,18 @@
 import Foundation
 import MLX
+import MLXLMCommon
 
 /// A layer of a wide round runs some 25 other pipelines before it comes back to one, whose code is out of the GPU's instruction caches by then.
 /// A launch of a few threadgroups of the same pipeline beside the work ahead of it brings the code in. It reads constant arrays and the weights,
 /// long loops run once (`few`), and nobody reads what it writes. `DARKBLOOM_QWEN4_WARM_CODE=0`: none.
 enum Qwen4ExpWarmCode {
 	static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WARM_CODE")
+	/// The widths whose mixers ask for their code ahead. `DARKBLOOM_QWEN4_WARM_MIXERS=0`: none, `=128`: that one. The switch by width is after
+	/// `d50fd3ae` (Meganpark980320), whose rounds of 104 rows took longer with it.
+	static let mixers: Set<Int> = {
+		let asked: String = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WARM_MIXERS"] ?? "128"
+		return enabled ? Set(asked.split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }) : []
+	}()
 	/// Threadgroups of such a launch, one for every other core. The body has to run: a launch that returns at once brings nothing in.
 	static let groups = 20
 	/// Metal: `few` in such a launch, whose threadgroups are one SIMD group, for a kernel that serves with more of them. This signal costs the
