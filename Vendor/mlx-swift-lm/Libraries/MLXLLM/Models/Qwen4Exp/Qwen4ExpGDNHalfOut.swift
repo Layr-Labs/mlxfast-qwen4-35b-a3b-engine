@@ -28,10 +28,10 @@ enum Qwen4ExpGDNHalfOut {
 	}
 
 	/// `x` `[M, K]` bf16 -> `[M, N]`.
-	static func launch(_ x: MLXArray, _ q: QuantizedLinear, besideRecurrence: Bool = false) -> MLXArray {
+	static func launch(_ x: MLXArray, _ q: QuantizedLinear, besideRecurrence: Bool = false, secondHalf: Bool = false) -> MLXArray {
 		// Launch order (`Qwen4ExpPrefillDense`).
 		if Qwen4ExpPrefillDense.active,
-			let y = Qwen4ExpPrefillDense.applyGDNOut(x, q, besideRecurrence: besideRecurrence)
+			let y = Qwen4ExpPrefillDense.applyGDNOut(x, q, besideRecurrence: besideRecurrence, secondHalf: secondHalf)
 		{ return y }
 		let n = q.weight.dim(0)
 		let k = q.weight.dim(1) * 4

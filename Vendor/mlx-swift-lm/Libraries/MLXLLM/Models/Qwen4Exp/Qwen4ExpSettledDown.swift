@@ -120,8 +120,48 @@ enum Qwen4ExpSettledDown {
 			note = wrong ?? "the engine's values lie within their ends on \(banks.count) layers"
 			return wrong == nil ? plan : nil
 		}
+		if let plan, let fixed = fixedReads(plan, banks) {
+			say(note + ", fixed reads bit-exact")
+			return fixed
+		}
 		say(note)
 		return plan
+	}
+
+	/// Read rows and weights at fixed offsets, keeping the sums in registers. A threadgroup takes one tile at 104 rows and two at 128.
+	/// DARKBLOOM_QWEN4_SETTLED_TEXT_DOWN=0 keeps the ordinary reads.
+	private static let textDown = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_TEXT_DOWN")
+
+	/// Same lower ends, marks and upper ends as the checked product. A closed output has no upper end to compare.
+	private static func fixedReads(_ plan: Plan, _ banks: [Source]) -> Plan? {
+		let rows = plan.rows
+		guard textDown, Qwen4ExpSettledQ8.supportsRegisterReads(shape) else { return nil }
+		return try? withError { fault -> Plan? in
+			let form = Qwen4ExpSettledQ8.Form(local: rows == 104 ? 1 : 2, steps: Qwen4ExpSettledQ8.roundingSteps(both: true), near: true)
+			let made = Qwen4ExpSettledQ8.makePlan(shape, w: rows, form: form, ends: true)
+			let direct = Plan(rows: rows, bank: plan.bank, made: made)
+			let bits = MLXArray((0 ..< 32).map { UInt32(1) << UInt32($0) })
+			let inputs = probes(rows: rows)
+			let packed = inputs.compactMap { plan.pack($0) }
+			guard packed.count == inputs.count else { return nil }
+			try checkedEval(packed.flatMap { $0 })
+			for b in banks {
+				guard let table = plan.table(b.0, b.1, b.2) else { return nil }
+				var equal = [MLXArray]()
+				for rowsIn in packed {
+					guard let old = plan(rowsIn, table), let new = direct(rowsIn, table) else { return nil }
+					let open = (bitwiseAnd(expandedDimensions(old[1], axis: 2), bits) .!= 0).reshaped([rows, shape.n])
+					let upper = old[2].view(dtype: .uint16) .== new[2].view(dtype: .uint16)
+					equal.append((old[0].view(dtype: .uint16) .== new[0].view(dtype: .uint16)).all())
+					equal.append((old[1] .== new[1]).all())
+					equal.append((.!open .|| upper).all())
+				}
+				try checkedEval(equal)
+				try fault.check()
+				guard equal.allSatisfy({ $0.item(Bool.self) }) else { return nil }
+			}
+			return direct
+		}
 	}
 
 	/// The same against the shared down that `matrix` serves on the same layers.
