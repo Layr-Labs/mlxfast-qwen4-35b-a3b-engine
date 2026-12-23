@@ -26,12 +26,11 @@ import MLXNN
 enum Qwen4ExpSettledRouter {
 	private typealias Launch = MLXFast.MLXFastKernel.Launch
 	private static let k = 2048, n = 256
-	/// Off by default: no gain shown inside one load (`=1`: on).
-	private static let oneWriter: Bool = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SETTLED_ROUTER_ONE_WRITER"] == "1"
+	private static let oneWriter = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_ROUTER_ONE_WRITER")
 	/// The open scores of a tile go round to its eight SIMD groups, where the four that found them had to form them alone, and a turn of the tile's
 	/// loop starts two products before it reads the first. The same sums in the same order, the open ones written by another lane, behind a barrier.
-	/// Off by default: no gain shown inside one load (`=1`: on).
-	private static let deal: Bool = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SETTLED_ROUTER_DEAL"] == "1"
+	/// `DARKBLOOM_QWEN4_SETTLED_ROUTER_DEAL=0`: as before.
+	private static let deal = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_ROUTER_DEAL")
 	private struct Site {
 		let linear: Linear  // held, so that its identity stays its own
 		let caps: MLXArray

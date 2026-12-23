@@ -149,6 +149,8 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
                     mayEvaluate: { !pool.writeValidation.isFaulted },
                     ahead: Self.standalonePromptWritesAhead ? { pool.groups.values.map(\.writeFence) } : nil,
                     operations: Self.standalonePromptOperations,
+                    firstOperations: Self.standalonePromptFirstOperations,
+                    pace: Self.standalonePromptPace,
                     afterFailedSubmission: { Stream.gpu.synchronize() }
                 ) {
                     let logits = recurrent.cbv2Forward(
@@ -204,6 +206,21 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let value: Int = raw.flatMap { Int($0) } ?? 26
         return value > 0 ? value : nil
+    }()
+
+    /// `DARKBLOOM_QWEN4_PREFILL_FIRST_OPS`: operations a command buffer of a prompt's first two submissions (default 8; 0: caller's limit).
+    static let standalonePromptFirstOperations: Int? = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PREFILL_FIRST_OPS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let value: Int = raw.flatMap { Int($0) } ?? 8
+        return value > 0 ? value : nil
+    }()
+
+    /// `DARKBLOOM_QWEN4_PREFILL_PACE`: submit every prompt layer and stay this many submissions ahead of the GPU (default 2; 0: off).
+    static let standalonePromptPace: Int = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PREFILL_PACE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return max(0, raw.flatMap { Int($0) } ?? 2)
     }()
 
     static let standalonePromptSubmissionEnabled: Bool = {

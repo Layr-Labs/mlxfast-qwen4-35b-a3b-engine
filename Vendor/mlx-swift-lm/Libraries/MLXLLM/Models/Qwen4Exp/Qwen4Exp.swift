@@ -3988,7 +3988,7 @@ final class Qwen4ExpTextModelInner: Module {
 			layerSubmission == nil && inputs.dim(0) == 1
 				&& inputs.dim(1) >= Qwen4ExpGDNPrefill.minimumTokens
 				&& inputEmbeddings == nil && positionIds == nil && !captureRecurrentWindow
-			? Qwen4ExpPrefillLayerSubmit.earlyLayers : 0
+			? (CBv2LayerSubmission.isPaced ? layers.count : Qwen4ExpPrefillLayerSubmit.earlyLayers) : 0
 		var submitFirstMixer: ((MLXArray) -> Void)?
 		var promptPLE: Qwen4ExpPLELayer?
 		if startLayer == 0, verifyLayers > 4, let plan = layerSubmission, plan.batchSize == 1,

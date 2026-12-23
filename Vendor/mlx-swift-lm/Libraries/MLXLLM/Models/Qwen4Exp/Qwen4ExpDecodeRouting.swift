@@ -574,7 +574,7 @@ struct RouterFold<1, STEP> {
 		source: makeMultiTokenSource(unrollCount: 4, grouped: true),
 		ensureRowContiguous: true)
 	private static func shortRouter(_ gates: [Linear], than old: MLXFast.MLXFastKernel.Launch) -> MLXFast.MLXFastKernel.Launch? {
-		guard Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_ROUTER_SHORT"] == "1" else { return nil }
+		guard Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_ROUTER_SHORT") else { return nil }
 		let rows = 24
 		let next = shortKernel.prepare(
 			template: [("T", DType.bfloat16), ("K", 2048), ("N", 256), ("R", 4)],
