@@ -626,6 +626,8 @@ final class CBv2InFlightStep {
     /// A copied opening whose next window could not be named before its bonus
     /// is read: finalize builds that window's lead from the bonus it reads.
     var lateOpening: CBv2LateOpeningLead?
+    /// `CBv2MTPCopyPrefixScope.Adjacent.lastLayer`.
+    var lastLayer: MLXArray?
     /// Ordinary decode rows feeding persistent MTP history at finalize. Not
     /// an MTP round: the step still permits a chained successor.
     var mtpOrdinaryHistory: CBv2MTPOrdinaryDecodeHistory?

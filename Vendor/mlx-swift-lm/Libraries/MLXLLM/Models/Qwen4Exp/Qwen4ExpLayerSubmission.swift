@@ -85,16 +85,29 @@ enum Qwen4ExpLayerSubmission {
             Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_FIRST_FOUR"].flatMap { Int($0) } ?? 2
         private var shortSubmissions = 0
 
-        /// How many layers a round of 24, 104 or 128 rows stays ahead of the GPU. Each layer is handed over by itself, and the host goes on
-        /// once the layer that many before it has ended, so that the next one gets the memory of a finished one, up to the last layer. The launches, their order and all values stay. After `ad6fb563` (Meganpark980320), which takes 3.
-        /// `DARKBLOOM_QWEN4_WIDE_PACE=<layers>` (default 2, `=0`: no pace, up to three layers together).
-        static let widePace =
-            Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_PACE"].flatMap { Int($0) } ?? 2
-        /// The layers at the end that run on without a wait. `DARKBLOOM_QWEN4_WIDE_PACE_FREE=<layers>` (default 0; 4 as in `ad6fb563`).
-        static let freeLayers =
-            Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_PACE_FREE"].flatMap { Int($0) } ?? 0
-        private let pace: Int
-        private var ahead = [MLXArray]()
+        // Rounds of 104 and 128 rows: a buffer is free again only once its command buffer is done, and the host runs far ahead of the GPU. So it can
+        // hand over every layer by itself and wait for the one this many before it: the next layers then get the memory of finished ones. The
+        // launches and their order stay.
+        // From submission d1c74287-5120-4238-9659-1276a1e9d8ea (Meganpark980320). Two layers; `DARKBLOOM_QWEN4_WIDE_PACE=1...8`: that many, `=0`: no wait.
+        private static let pace: Int = {
+            let set = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_PACE"] ?? "on"
+            if set == "on" { return 2 }
+            return Int(set).flatMap { (1 ... 8).contains($0) ? $0 : nil } ?? 0
+        }()
+        /// The layers at the end that run on without a wait, by the rows of the round. 0 as in submission cb73d714 (patternrecognition9-del): the last
+        /// layer waits too, and `pace` layers still run then. `DARKBLOOM_QWEN4_WIDE_PACE_FREE=<layers>`: that many at every width;
+        /// `DARKBLOOM_QWEN4_WIDE_PACE_FREE_24`, `_104`, `_128`: at that one.
+        private static let freeLayers: [Int: Int] = {
+            func given(_ name: String) -> Int? { Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_PACE_FREE" + name].flatMap { Int($0) } }
+            var free = [Int: Int]()
+            for rows in [24, 104, 128] { free[rows] = given("_\(rows)") ?? given("") ?? 0 }
+            return free
+        }()
+        /// Rounds of 24 rows wait the same way. `DARKBLOOM_QWEN4_WIDE_PACE_24=0`: they do not.
+        private static let narrow = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_PACE_24"] != "0"
+        private var ahead: [MLXArray] = []
+        private let paced: Bool
+        private let free: Int
         private var failed = false
         private var verifyLayersLeft: Int
         private var recent: (MLXArray?, MLXArray?, MLXArray?, MLXArray?) = (nil, nil, nil, nil)
@@ -109,9 +122,8 @@ enum Qwen4ExpLayerSubmission {
             self.caches = caches
             self.every = max(1, every)
             self.verifyLayersLeft = verifyLayers
-            let paced = verifyLayers > 4 && batchSize == 1
-                && (sequenceWidth == 24 || sequenceWidth == 104 || sequenceWidth == 128)
-            self.pace = paced ? max(0, Self.widePace) : 0
+            free = Self.freeLayers[sequenceWidth] ?? 0
+            paced = Self.pace > 0 && verifyLayers > 0 && (sequenceWidth == 104 || sequenceWidth == 128 || sequenceWidth == 24 && Self.narrow)
             // Pool identity is fixed. Each pool shares a single write-fault latch.
             if verifyLayers > 0, let first = caches.first,
                 caches.allSatisfy({ $0.poolIdentity == first.poolIdentity })
@@ -127,6 +139,13 @@ enum Qwen4ExpLayerSubmission {
             return caches.allSatisfy { !$0.qwen4HasWriteFault }
         }
 
+        /// MLX reports an error once, so with the pace the final checked evaluation would no longer see it.
+        /// The engine reads this flag right after the forward, before any token.
+        private func gaveUp(_ error: any Error) {
+            failed = true
+            if paced { _ = caches.first?.qwen4RefuseWindow("a layer of a wide round failed: \(error)") }
+        }
+
         /// Enqueue the current valid layer or let the next one consume it. The
         /// engine continues to own final evaluation roots, recurrent commit,
         /// page fences and retirement.
@@ -135,13 +154,15 @@ enum Qwen4ExpLayerSubmission {
             guard !failed else { return false }
             layersSinceSubmit += 1
             guard layersSinceSubmit >= every else { return false }
+            var isLast = false
             if verifyLayersLeft > 0 {
                 verifyLayersLeft -= 1
+                isLast = verifyLayersLeft == 0
                 // Keep the first four submissions and the final one. If even
                 // the oldest of four submitted branches is unfinished, three
                 // newer submissions are queued behind it. Check once per
                 // boundary, never wait. A ready branch or probe error submits.
-                if pace == 0, verifyLayersLeft > 0, layersSinceSubmit < 3, let oldest = recent.0 {
+                if verifyLayersLeft > 0, layersSinceSubmit < 3, !paced, let oldest = recent.0 {
                     var ready = false
                     if _mlx_array_is_available(&ready, oldest.ctx) == 0 && !ready { return false }
                 }
@@ -174,23 +195,31 @@ enum Qwen4ExpLayerSubmission {
                         asyncEval([hidden])
                     }
                     try error.check()
-                    if pace > 0 {
-                        ahead.append(hidden)
-                        if ahead.count > pace {
-                            let ended = ahead.removeFirst()
-                            if verifyLayersLeft >= Self.freeLayers { withExtendedLifetime(ended) { _ = _mlx_array_wait(ended.ctx) } }
-                            try error.check()
-                        }
-                    }
+                }
+                if isLast, paired == nil, sequenceWidth >= 24, CBv2EdgeCuts.wake {
+                    CBv2MTPCopyPrefixScope.adjacent?.lastLayer = hidden
                 }
             } catch {
                 // Stop early submissions on this plan. The engine retains the
                 // original roots for its final checked evaluation.
-                failed = true
+                gaveUp(error)
                 return false
             }
             if verifyLayersLeft > 0 {
                 recent = (recent.1, recent.2, recent.3, hidden)
+            }
+            if paced {
+                ahead.append(hidden)
+                // Submitted already, so this only waits.
+                if ahead.count > Self.pace, verifyLayersLeft >= free {
+                    let done = ahead.removeFirst()
+                    do {
+                        try withError { error in
+                            eval(done)
+                            try error.check()
+                        }
+                    } catch { gaveUp(error) }
+                }
             }
             Qwen4ExpLayerSubmissionInvocation.record(width: sequenceWidth)
             return true

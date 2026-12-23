@@ -65,8 +65,6 @@ public final class CBv2LayerSubmission {
     private let mayEvaluate: () -> Bool
     /// Arrays that every layer boundary but the first submits ahead of its own, in an evaluation of their own.
     private let ahead: (() -> [MLXArray])?
-    /// Operations a command buffer from the scope's third submission on; nil: the caller's limit.
-    private let operations: Int?
     private var layers = 0
     private var lastLayer: Int?
     /// Partial submissions issued in this scope.
@@ -77,11 +75,16 @@ public final class CBv2LayerSubmission {
     /// step's own evaluation reports the error where it did before.
     private(set) var failed = false
 
-    private init(stride: Int, mayEvaluate: @escaping () -> Bool, ahead: (() -> [MLXArray])?, operations: Int?) {
-        self.operations = operations
+    /// Operations a command buffer from the scope's third submission on, nil: the caller's limit.
+    private let operations: Int?
+
+    private init(
+        stride: Int, mayEvaluate: @escaping () -> Bool, ahead: (() -> [MLXArray])?, operations: Int?
+    ) {
         self.stride = stride
         self.mayEvaluate = mayEvaluate
         self.ahead = ahead
+        self.operations = operations
     }
 
     /// Runs `body` with a scope open on this thread. Without a positive
@@ -91,13 +94,13 @@ public final class CBv2LayerSubmission {
     /// attempted partial submission, before the error propagates.
     static func withScope<R>(
         stride: Int, mayEvaluate: @escaping () -> Bool,
-        ahead: (() -> [MLXArray])? = nil,
-        operations: Int? = nil,
+        ahead: (() -> [MLXArray])? = nil, operations: Int? = nil,
         afterFailedSubmission: () -> Void,
         _ body: () throws -> R
     ) rethrows -> R {
         guard stride > 0, current == nil else { return try body() }
-        let scope = CBv2LayerSubmission(stride: stride, mayEvaluate: mayEvaluate, ahead: ahead, operations: operations)
+        let scope = CBv2LayerSubmission(
+            stride: stride, mayEvaluate: mayEvaluate, ahead: ahead, operations: operations)
         Thread.current.threadDictionary[threadKey] = scope
         lock.withLock { openScopes += 1 }
         defer {
