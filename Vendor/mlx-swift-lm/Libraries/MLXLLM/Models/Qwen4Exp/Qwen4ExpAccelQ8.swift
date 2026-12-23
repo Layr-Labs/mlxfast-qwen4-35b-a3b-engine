@@ -80,7 +80,7 @@ enum Qwen4ExpAccelQ8 {
 		let originalBytes: MLXArray
 		let codes: MLXArray  // [N, K] int8: the codes less 128
 		let pairs: MLXArray  // [N / 32][K / 64][32 scales, 32 biases] bf16
-		let singleCaps: MLXArray  // The second block holds abs(scale) only for code norms above 480.
+		let singleCaps: MLXArray  // Block two holds abs(scale) for code norms above 480, or for every group with HC_UP_COVER.
 		let caps: MLXArray  // [N][K / block norms of s q + b, K / 64 norms of s (q - 128), K / 64 |b|, K / 64 |b + 128 s|] bf16, rounded up
 	}
 
@@ -886,7 +886,8 @@ for (uint16_t j = 0; j < C; ++j) {
 	/// What the rows pass of the mixers' up projection charges for each loss: half a spacing, or a whole one where the units fail the check
 	/// or with `DARKBLOOM_QWEN4_HC_UP_HALF_LOSS=0`. `upLoss`: the same for Metal.
 	static let halfUpLoss = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_HALF_LOSS") && nearest64
-	static let upLoss = "#define UP_LOSS \(halfUpLoss ? "0.5f" : "1.0f")\n"
+	static let coverHeader = block == 64 && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_COVER") ? "\n#define HC_UP_COVER 1\n" : ""
+	static let upLoss = "#define UP_LOSS \(halfUpLoss ? "0.5f" : "1.0f")\n" + coverHeader
 
 	/// Half of the tiles have rows of two inputs other than 0. Those leave one rounding in any order, so the result must be the exact sum
 	/// rounded to nearest; cutting off would give another number in half of the cases. The others have one large input and many at or beside half
@@ -1214,11 +1215,21 @@ if (K == 2048 || K == 4096 || K == 256) {
     for (uint h = 0; h < uint(64 / BLK); ++h)
         d[g * uint(64 / BLK) + h] = c[g * uint(64 / BLK) + h];
     d[uint(K / BLK) + g] = whole > 480 * 480 ? bfloat(metal::abs(s)) : bfloat(0.0f);
+#ifdef HC_UP_COVER
+    if (K == 256) {
+        // The first row factor is at least 4 ||x_g||. For each output, 5 |t_g| and four
+        // through one prefixes cost (9-g) ||x_g|| ||w_g||, in units of 2^-24. Charge
+        // 9.04-g extra here. The second factor now covers the whole dot-product loss.
+        const float norm = float(c[g]) * (3.26f - float(g) * 0.25f);
+        d[g] = as_type<bfloat>(ushort((as_type<uint>(norm) + 0xffffu) >> 16));
+        d[uint(K / BLK) + g] = bfloat(metal::abs(s));
+    }
+#endif
     d[uint(K / BLK + K / 64) + g] = c[uint(K / BLK + K / 64) + g];
     d[uint(K / BLK + K / 32) + g] = c[uint(K / BLK + K / 32) + g];
 } else if (n == 0u && g == 0u) alternate[0] = bfloat(0.0f);
 """,
-		header: "using namespace metal;\n#define BLK \(block)\n", ensureRowContiguous: true)
+		header: "using namespace metal;\n#define BLK \(block)\n" + coverHeader, ensureRowContiguous: true)
 
 	/// x as bytes, each group's sum and unit, and the row half of the allowance.
 	private static let rowsSource = """
@@ -1379,7 +1390,10 @@ for (uint kk = 0; kk < uint(max(K / 2048, 1)); ++kk) {
 #if DIRECT
 #if SINGLE
   const float least = FENCE == 0 ? loss.x : fine_cost;
-  const float left = FENCE == 1 ? 0.0f : max(0.0f, loss.y - least) * 0x1p24f;
+  float left = FENCE == 1 ? 0.0f : max(0.0f, loss.y - least) * 0x1p24f;
+#ifdef HC_UP_COVER
+  if (K == 256 && FENCE == 0) left = max(loss.y, loss.x) * 0x1p24f;
+#endif
   const float scaled = loss.x * (0x1p24f * grow);
 #else
   // The direct loss multiplies abs(scale) inside the product. No extra column table.

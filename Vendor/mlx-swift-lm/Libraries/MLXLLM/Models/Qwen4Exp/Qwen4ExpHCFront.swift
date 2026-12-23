@@ -39,6 +39,13 @@
 //   and the sizes of the sums formed: 3 times the running sum after every group (the largest of four neighbouring outputs), each sum that joins
 //   the runs, each node once, the next level twice and the output three times, for S, for V and for the rounding of V - D and V + D.
 // The factors are rounded up to bf16 and D is raised by 2^-6. Rows with a value outside 2^-93 ... 2^60 other than 0 have infinite factors.
+// `Detail.wideBounds` takes one factor of each kind for 256 columns, a SIMD group of the norm, where the above has four: a tenth of the
+// norm's arithmetic for them is gone with a third of the time, against 1 to 3 more open outputs a row. None is smaller than what it stands for:
+//   |w|   the root of the squares' sum over all 256 columns, on both sides (Cauchy once more), and the last term counted as one more size
+//   |s|   7 times the octet's sum of sizes, if that rounds with its smallest value's exponent for a unit: the unit is then no larger and the
+//         sum no smaller than for any prefix. A column counts twice as soon as it is small enough for the lowest unit its bits can have.
+//   |b|   the same with the larger column factor of the four groups; |t| of the octets of a group is no less than |sum x| of its half.
+// The load check compares it with the factors above on every mixer and input (`Plan.covered`), and has to notice the form without an allowance.
 // Measured, not proved, as above: the units' FP32 roundings and places; `Plan.placed` runs the serving product on whole numbers. Half a
 // spacing a loss needs roundings to nearest: `Qwen4ExpAccelQ8.nearest32` measures them at load, and without them form `pieces` is left.
 //
@@ -55,7 +62,8 @@ enum Qwen4ExpLaunchOrder {
 	}
 	/// `DARKBLOOM_QWEN4_ORDER_ROUTER=1...3`: what the routed front needs of `x` alone runs beside the router, not beside the route.
 	/// 2 inside one load against 0: 0.072 +- 0.025 ms less with 24 and 104 rows, no change at 128; 1 loses.
-	static let router = read("ROUTER", 2)
+	/// 0: `DARKBLOOM_QWEN4_FRONT_ROWS_BESIDE_ROUTER` (a120fdd5) serves the same order and more. Read only with that switch off.
+	static let router = read("ROUTER", 0)
 	/// `DARKBLOOM_QWEN4_ORDER_INJECT=1, 2`: the mixer's injection beside its product, not beside its closing.
 	/// Both lose: 0.11 to 0.18 ms.
 	static let inject = read("INJECT", 0)
@@ -94,11 +102,15 @@ enum Qwen4ExpHCFront {
 		case injectFour
 		/// Spread the open down outputs over twelve SIMD groups per row.
 		case closeTwelve
+		/// Form `runs` with the paired norm: the allowance's factors by 256 columns, not 64, and the octets' sums formed in the closing, where a
+		/// few of them are read, not written by the norm. `DARKBLOOM_QWEN4_HC_FRONT_WIDE_BOUNDS=0`: no.
+		case wideBounds
 		var enabled: Bool { Detail.on.contains(self) }
 		private static let on = Set([
 			Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_CLOSE_HALVES") ? Detail.halves : nil,
 			Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_INJECT_FOUR") && Qwen4ExpHCFront.splitInject ? Detail.injectFour : nil,
 			Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_CLOSE_TWELVE") ? Detail.closeTwelve : nil,
+			Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_WIDE_BOUNDS") ? Detail.wideBounds : nil,
 		].compactMap { $0 })
 	}
 
@@ -139,6 +151,8 @@ enum Qwen4ExpHCFront {
 	static let pairedNorm = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_RUNS_PAIRED_NORM")
 	/// Form `runs`: runs of a node's steps, factors a group.
 	private static let runs = 2, sets = 3
+	/// `Detail.wideBounds`: factors a row or an output, three for each 256 columns.
+	private static let wideFactors = 3 * k / 256
 
 	static func say(_ text: String) {
 		FileHandle.standardError.write(Data("[qwen4-hc-front] \(k)x\(n) \(text)\n".utf8))
@@ -173,12 +187,17 @@ enum Qwen4ExpHCFront {
 						q.scales.dtype == .bfloat16, b.dtype == .bfloat16, m.hcNorm.weight.dtype == gains, m.hcNorm.weight.size == k,
 						let key = Bank.key(q.weight, q.scales, b)
 					else { say("a mixer has another shape"); return nil }
-					let table = (form == .pieces ? columns : runsColumns)(
+					var table = (form == .pieces ? columns : runsColumns)(
 						[q.weight, q.scales, b], template: [("K", k), ("LIM", form == .pieces ? factors : sets * groups)], grid: (groups, n, 1),
 						threadGroup: (groups, 1, 1), outputShapes: [[n, k], [n / 32, groups, 64], [n, form == .pieces ? factors : sets * groups]],
 						outputDTypes: [.int8, .bfloat16, .bfloat16])
 					let inside = [within(q.scales), within(b)]
 					guard table.count == 3 else { return nil }
+					if form == .runs, Detail.wideBounds.enabled {
+						table += wideColumns(
+							[q.weight, q.scales, b], template: [("K", k)], grid: (k / 256, n, 1), threadGroup: (k / 256, 1, 1),
+							outputShapes: [[n, wideFactors]], outputDTypes: [.bfloat16])
+					}
 					try checkedEval(table + inside)
 					try fault.check()
 					guard inside.allSatisfy({ $0.item(Bool.self) }) else { say("a mixer is outside the checked range"); return nil }
@@ -198,12 +217,25 @@ enum Qwen4ExpHCFront {
 		fileprivate let product: Launch, probe: Launch?, inject: Launch, close: Launch
 		fileprivate let tables: Tables
 		fileprivate let pairedNorm: Bool, details: Set<Detail>
+		fileprivate let before: (norm: Launch, product: Launch)?  // `Detail.wideBounds`: the launches with the narrow factors, for the load check
+		private var wide: Bool { before != nil }
+
+		/// Codes, scales with biases, and the column factors this plan reads.
+		private func served(_ table: [MLXArray]) -> [MLXArray]? {
+			guard wide else { return Array(table.prefix(3)) }
+			return table.count == 4 ? [table[0], table[1], table[3]] : nil
+		}
 		var form: Form { tables.form }
 
 		/// The same plan with one more of the forms below, nil where it has no place.
 		func refined(_ detail: Detail) -> Plan? {
 			guard detail.enabled, detail != .closeTwelve || form == .runs else { return nil }
+			guard detail != .wideBounds || (form == .runs && pairedNorm) else { return nil }
 			return makePlan(rows: width, tables: tables, group: group, pairedNorm: pairedNorm, details: details.union([detail]))
+		}
+		/// Load only: this plan with next to no allowance in the closing, which the comparison with the present launches has to notice.
+		func blinded() -> Plan? {
+			makePlan(rows: width, tables: tables, group: group, pairedNorm: pairedNorm, details: details, blind: true)
 		}
 		var label: String {
 			form == .pieces ? "\(group.label) in \(form.name)"
@@ -216,10 +248,11 @@ enum Qwen4ExpHCFront {
 			-> (hidden: MLXArray, normed: MLXArray, combined: MLXArray, rows: [MLXArray])?
 		{
 			guard a.count == 6, a[0].shape == [1, width, k], a[0].dtype == .bfloat16, a[3].dtype == tables.gains, a[3].size == k,
-				down.count == 3, injection.count == 3, let key = Bank.key(down[0], down[1], down[2]), let t = tables.entries[key]?.table
+				down.count == 3, injection.count == 3, let key = Bank.key(down[0], down[1], down[2]), let table = tables.entries[key]?.table,
+				let t = served(table)
 			else { return nil }
-			let x = (residual ? norm : plain)(a)  // hidden, normed, group sums and losses, row factors, octet sums
-			guard x.count == 5 else { return nil }
+			let x = (residual ? norm : plain)(a)  // hidden, normed, group sums and losses, row factors, octet sums (not with wide factors)
+			guard x.count == (wide ? 4 : 5) else { return nil }
 			// `Qwen4ExpLaunchOrder.inject`: the injection's launch. 0: beside the closing; 1: beside the product, behind it; 2: beside the product, before it.
 			let order = Qwen4ExpLaunchOrder.inject
 			let ahead = order == 2 ? inject([x[1]] + injection) : []
@@ -227,15 +260,51 @@ enum Qwen4ExpHCFront {
 			let i = ahead.isEmpty ? inject([order == 1 ? depends(input: x[1], dependencies: [p[0]]) : x[1]] + injection) : ahead
 			guard p.count == (form == .pieces ? 1 : 3), i.count == 1 else { return nil }
 			if order == 1 { p = depends(inputs: p, dependencies: i) }
-			let r = close([x[1], form == .pieces ? t[0] : down[0], down[1], down[2]] + p + [x[4]])
+			let octets: [MLXArray] = wide ? [] : [x[4]]
+			let codes: MLXArray = form == .pieces ? t[0] : down[0]
+			let given: [MLXArray] = [x[1], codes, down[1], down[2]] + p + octets
+			let r = close(given)
 			guard r.count == 4 else { return nil }
 			Qwen4ExpServedLog.note(.hcDown, "matrix units \(label), closed by rows", (k, n, width))
 			return (x[0], x[1], i[0], r)
 		}
 
+		/// Load only. Whether each factor for 256 columns pays for the four narrow ones it stands for, by row or output and step, but for the 1 / 64
+		/// that rounding them up can make: |w| the root of their squares' sum; |s| and |b| their sum for a row, the largest for an output.
+		/// NaN leaves everything open. `wide`: [blocks, places, factors, steps]; `narrow`: [blocks, 4, places, factors, steps].
+		private func factorsCover(_ wide: MLXArray, _ narrow: MLXArray, places: Int, largest: Bool) -> MLXArray {
+			let steps = k / 256
+			let new: MLXArray = wide.asType(.float32).reshaped([-1, places, sets, steps])
+			let old: MLXArray = narrow.asType(.float32).reshaped([-1, 4, places, sets, steps])
+			let sizes: MLXArray = old[0..., 0..., 0..., 0 ..< 1, 0...]
+			let others: MLXArray = old[0..., 0..., 0..., 1..., 0...]
+			let squares: MLXArray = (sizes * sizes).sum(axis: 1)
+			let root: MLXArray = squares.sqrt()
+			let rest: MLXArray = largest ? others.max(axis: 1) : others.sum(axis: 1)
+			let least: MLXArray = concatenated([root, rest], axis: 2) * Float(1 - 0x1p-6)
+			let enough: MLXArray = new .>= least
+			return (enough .|| isNaN(new)).all()
+		}
+
+		/// Load only. With wide factors: whether each of them covers the narrow ones (`factorsCover`), and whether no output's allowance is below the
+		/// narrow factors' one by more than the same 1 / 64. The totals alone would hide most mistakes. nil for a plan without them.
+		func covered(_ a: [MLXArray], down: [MLXArray]) -> MLXArray? {
+			guard let before, let key = Bank.key(down[0], down[1], down[2]), let table = tables.entries[key]?.table, let t = served(table) else { return nil }
+			let x = plain(a), y = before.norm(a)
+			guard x.count == 4, y.count == 5 else { return nil }
+			let new = product([x[1], x[2], x[3]] + t), old = before.product([y[1], y[2], y[3]] + Array(table.prefix(3)))
+			guard new.count == 3, old.count == 3 else { return nil }
+			let least: MLXArray = old[2] * Float(1 - 0x1p-6)
+			let enough: MLXArray = new[2] .>= least, none: MLXArray = isNaN(new[2])
+			let totals: MLXArray = (enough .|| none).all()
+			let rows: MLXArray = factorsCover(x[3], y[3], places: tile.rows, largest: false)
+			let columns: MLXArray = factorsCover(t[2], table[2], places: tile.columns, largest: true)
+			return stacked([totals, rows, columns]).all()
+		}
+
 		/// Load only. Whether the product places its sums and the allowance alike, and stores every output once: each result carries its place.
 		func placed() throws -> Bool {
-			guard let t = tables.entries.values.first?.table else { return false }
+			guard let t = tables.entries.values.first?.table.prefix(3) else { return false }
 			guard form == .pieces, let probe else { return try placedNumbers() }
 			let zeros = [
 				MLXArray.zeros([1, width, k], dtype: .bfloat16), MLXArray.zeros([width, groups, 4], dtype: .float32),
@@ -270,15 +339,16 @@ enum Qwen4ExpHCFront {
 			}
 			for o in 0 ..< n { for c in 0 ..< k { codes[(o / 32 * groups + c / 64) * 2048 + c % 64 / 32 * 1024 + o % 32 * 32 + c % 32] = Int8(code(o, c)) } }
 			let pair = concatenated([MLXArray.ones([n / 32, groups, 32], dtype: .bfloat16), full([n / 32, groups, 32], values: Float(-128)).asType(.bfloat16)], axis: 2)
+			let factors = wide ? wideFactors : sets * groups
 			let y = product([
 				MLXArray(x, [1, w, k]).asType(.bfloat16), MLXArray.zeros([blocks * tile.rows, groups], dtype: .float32),
-				MLXArray.ones([blocks * tile.rows, sets * groups], dtype: .bfloat16), MLXArray(codes, [n, k]), contiguous(pair),
-				MLXArray.ones([n, sets * groups], dtype: .bfloat16),
+				MLXArray.ones([blocks * tile.rows, factors], dtype: .bfloat16), MLXArray(codes, [n, k]), contiguous(pair),
+				MLXArray.ones([n, factors], dtype: .bfloat16),
 			])
 			guard y.count == 3 else { return false }
 			try checkedEval(y)
 			let v = y[0].asArray(Float.self), size = y[1].asArray(Float.self), bound = y[2].asArray(Float.self)
-			guard v.count == w * tasks * n, size.count == v.count / 4, bound.count == w * n, bound.allSatisfy({ $0 == Float(sets * groups) }) else { return false }
+			guard v.count == w * tasks * n, size.count == v.count / 4, bound.count == w * n, bound.allSatisfy({ $0 == Float(factors) }) else { return false }
 			for m in 0 ..< w {
 				let g = half(m) / 2, own = g % 4 + 4 * (g / 4 / (groups / tasks))
 				for task in 0 ..< tasks { for o in 0 ..< n {
@@ -294,7 +364,7 @@ enum Qwen4ExpHCFront {
 	}
 
 	/// `group`: the tiles a threadgroup, of `candidateGroups` for form `pieces` and of `runsGroups` for form `runs`.
-	static func makePlan(rows w: Int, tables: Tables, group: TileGroup = TileGroup(tm: 1, tn: 1), pairedNorm: Bool = false, details: Set<Detail> = []) -> Plan? {
+	static func makePlan(rows w: Int, tables: Tables, group: TileGroup = TileGroup(tm: 1, tn: 1), pairedNorm: Bool = false, details: Set<Detail> = [], blind: Bool = false) -> Plan? {
 		guard enabled, widths.contains(w), group.tm >= 1, group.tn >= 1, (n / tile.columns) % group.tn == 0,
 			let text = Qwen4ExpHCFused.frontNormSource else { return nil }
 		let split = tables.form == .pieces, blocks = (w + tile.rows - 1) / tile.rows, suffix = split ? "" : "_runs", sgs = group.sgs
@@ -302,12 +372,31 @@ enum Qwen4ExpHCFront {
 		let ordinary = split && closeFour && w == 128 ? 4 : (halves && w == 104 ? 6 : 8)
 		let strips = details.contains(.closeTwelve) ? 12 : ordinary
 		let one = pairedNorm && !split, threads = one ? 256 : 512
+		let wide: Bool = one && details.contains(.wideBounds)
+		let wideName: String = wide ? "_wide" : ""
+		let wideMark: String = wide ? "#define HC_WIDE_FACTORS 1\n" : ""
+		// Typed one by one: the judge's compiler gives up on long expressions.
+		let normPair: String = one ? "_pair" : ""
+		let normName: String = "qwen4_hc_front_norm" + suffix + normPair + wideName
+		let octetNames: [String] = wide ? [] : ["octets"]
+		let normOutputs: [String] = ["hidden", "normed", "grp", "lim"] + octetNames
+		let normHead: String = one ? pairedNormSource : text
+		let normRows: String = split ? rowsSource : runsRowsSource
+		let normSource: String = normHead + normRows
+		let pairMark: String = one ? "#define HC_PAIR_RUNS 1\n" : ""
+		let normHeader: String = "using namespace metal;\n#define HC_WIDE_SUMS 1\n" + pairMark + wideMark + layout
 		let normKernel = MLXFast.metalKernel(
-			name: "qwen4_hc_front_norm" + suffix + (one ? "_pair" : ""), inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv"],
-			outputNames: ["hidden", "normed", "grp", "lim", "octets"], source: (one ? pairedNormSource : text) + (split ? rowsSource : runsRowsSource),
-			header: "using namespace metal;\n#define HC_WIDE_SUMS 1\n" + (one ? "#define HC_PAIR_RUNS 1\n" : "") + layout, ensureRowContiguous: true)
+			name: normName, inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv"],
+			outputNames: normOutputs, source: normSource, header: normHeader, ensureRowContiguous: true)
 		func norm(_ residual: Bool) -> Launch {
-			normKernel.prepare(
+			if wide {
+				return normKernel.prepare(
+					template: [("T", DType.bfloat16), ("WT", tables.gains), ("H", 2048), ("RESIDUAL", residual), ("K", k), ("W", w)],
+					grid: (threads, 4, w), threadGroup: (threads, 1, 1),
+					outputShapes: [[1, w, k], [1, w, k], [blocks * tile.rows, groups], [blocks * tile.rows, wideFactors]],
+					outputDTypes: [.bfloat16, .bfloat16, .float32, .bfloat16])
+			}
+			return normKernel.prepare(
 				template: [("T", DType.bfloat16), ("WT", tables.gains), ("H", 2048), ("RESIDUAL", residual), ("K", k)]
 					+ (split ? [("LIM", factors)] : [("W", w)]),
 				grid: (threads, 4, w), threadGroup: (threads, 1, 1),
@@ -318,8 +407,8 @@ enum Qwen4ExpHCFront {
 		func product(probe: Bool) -> Launch {
 			guard split else {
 				return MLXFast.metalKernel(
-					name: "qwen4_hc_front_product_runs", inputNames: ["x", "grp", "lim", "codes", "co", "cl"], outputNames: ["sums", "sizes", "bounds"],
-					source: runsProductSource, header: matrixHeader, ensureRowContiguous: true
+					name: "qwen4_hc_front_product_runs" + wideName, inputNames: ["x", "grp", "lim", "codes", "co", "cl"], outputNames: ["sums", "sizes", "bounds"],
+					source: runsProductSource, header: matrixHeader + wideMark, ensureRowContiguous: true
 				).prepare(
 					template: [("K", k), ("N", n), ("W", w), ("RUNS", runs), ("TOGETHER", group.tm), ("BESIDE", group.tn), ("BLOCKS", blocks)],
 					// With tiles beside each other every threadgroup is whole, and the SIMD groups below the last tile return at once.
@@ -354,17 +443,31 @@ enum Qwen4ExpHCFront {
 		).prepare(
 			template: [("T", DType.bfloat16)], grid: (injectLanes, four ? w / 4 : w, 1), threadGroup: (injectLanes, 1, 1),
 			outputShapes: [[1, w, 260]], outputDTypes: [.bfloat16])
+		let closeHalves: String = halves ? "_halves" : ""
+		let closeBlind: String = blind ? "_blind" : ""
+		let closeName: String = "qwen4_hc_front_close" + suffix + closeHalves + wideName + closeBlind
+		let closeParts: [String] = split ? ["parts"] : ["sums", "sizes", "bounds"]
+		let closeInputs: [String] = ["x", "w", "sc", "bi"] + closeParts + octetNames
+		let halvesMark: String = halves ? "#define LIST_HALVES 1\n" : ""
+		let runsMark: String = split ? "" : "#define HC_FRONT_RUNS \(runs)\n"
+		let blindMark: String = blind ? "#define HC_BLIND 1\n" : ""
+		let closeMarks: String = halvesMark + runsMark + wideMark + blindMark
+		let closeHeader: String = "using namespace metal;\n" + Qwen4ExpAccelQ8.upLoss + closeMarks + layout + qwen4HCActHeader
 		let close = MLXFast.metalKernel(
-			name: "qwen4_hc_front_close" + suffix + (halves ? "_halves" : ""), inputNames: ["x", "w", "sc", "bi"] + (split ? ["parts"] : ["sums", "sizes", "bounds"]) + ["octets"],
-			outputNames: ["rest", "up_grp", "up_lim", "up_oct"], source: closeSource,
-			header: "using namespace metal;\n" + Qwen4ExpAccelQ8.upLoss + (halves ? "#define LIST_HALVES 1\n" : "") + (split ? "" : "#define HC_FRONT_RUNS \(runs)\n") + layout + qwen4HCActHeader,
+			name: closeName, inputNames: closeInputs,
+			outputNames: ["rest", "up_grp", "up_lim", "up_oct"], source: closeSource, header: closeHeader,
 			ensureRowContiguous: true
 		).prepare(
 			template: [("K", k), ("N", n), ("W", w), ("STRIPS", strips)], grid: (32 * strips * w, 1, 1), threadGroup: (32 * strips, 1, 1),
 			outputShapes: [[1, w, n], [w, 4, 2], [w, 16], [w, 36]], outputDTypes: [.bfloat16, .float32, .bfloat16, .float32])
+		var before: (norm: Launch, product: Launch)?
+		if wide {
+			guard let old = makePlan(rows: w, tables: tables, group: group, pairedNorm: true, details: details.subtracting([.wideBounds])) else { return nil }
+			before = (norm: old.plain, product: old.product)
+		}
 		return Plan(
 			width: w, group: group, norm: norm(true), plain: norm(false), product: product(probe: false), probe: split ? product(probe: true) : nil,
-			inject: inject, close: close, tables: tables, pairedNorm: one, details: details)
+			inject: inject, close: close, tables: tables, pairedNorm: one, details: details, before: before)
 	}
 
 	// MARK: Inputs for the checks and the race, at load
@@ -584,6 +687,23 @@ device bfloat* to = caps + (((n >> 5u) * 4u + (g & 3u)) * 32u + j) * LS + (g >> 
 to[0] = UP16(sqrt(square) * grow); to[G / 4u] = UP16(abs(s) * grow); to[G / 2u] = UP16(max(abs(b), abs(fma(s, 128.0f, b))) * grow);
 """, header: "using namespace metal;\n" + layout, ensureRowContiguous: true)
 
+	/// `Detail.wideBounds`: caps bf16 [N, 3 K / 256], what `runsColumns` has for 64 columns.
+	private static let wideColumns = MLXFast.metalKernel(
+		name: "qwen4_hc_front_columns_wide", inputNames: ["w", "sc", "bi"], outputNames: ["caps"], source: """
+constexpr uint STEPS = uint(K / 256);
+const uint step = thread_position_in_grid.x, n = thread_position_in_grid.y;
+float square = 0.0f, scale = 0.0f, bias = 0.0f;
+for (uint g = step * 4u; g < step * 4u + 4u; ++g) {
+  const device uchar* c = (const device uchar*)w + n * uint(K) + g * 64u;
+  const float s = float(sc[n * uint(K / 64) + g]), b = float(bi[n * uint(K / 64) + g]);
+  for (uint i = 0; i < 64u; ++i) { const float v = fma(s, float(c[i]), b); square = fma(v, v, square); }
+  scale = max(scale, abs(s)); bias = max(bias, max(abs(b), abs(fma(s, 128.0f, b))));
+}
+constexpr float grow = 1.0f + 0x1p-10f;
+device bfloat* to = caps + n * 3u * STEPS + step;
+to[0] = UP16(sqrt(square) * grow); to[STEPS] = UP16(scale * grow); to[2u * STEPS] = UP16(bias * grow);
+""", header: "using namespace metal;\n" + layout, ensureRowContiguous: true)
+
 	/// One physical SIMD group computes two of frontNormSource's groups.
 	/// Each reduction has the same 32 inputs, lane order and final 16 partials.
 	/// The two quartets per lane are live together only through the norm.
@@ -668,6 +788,46 @@ for (uint q = 0u; q < 2u; ++q) {
   // The engine's sum of the octet.
   const float4 a = float4(as_type<bfloat4>(raw.xy)), b = float4(as_type<bfloat4>(raw.zw));
   const float s2 = a.x + a.y, s3 = s2 + a.z, s4 = s3 + a.w, s5 = s4 + b.x, s6 = s5 + b.y, s7 = s6 + b.z, s = s7 + b.w;
+  // 255 * 65793 = 2^24 - 1. A sum of x that reads 2^24 units may be a rounded one, so it counts as not fitting.
+  #define UNIT(c) as_type<float>(((c) - 7u) << 23u)
+  #define LOSES(side, unit) ((side) > 65793.0f * UNIT(unit) ? (side) : 0.0f)
+  #define LOSET(side, unit) ((side) >= 16777216.0f * UNIT(unit) ? (side) : 0.0f)
+  #ifdef HC_WIDE_FACTORS
+  // The smallest value other than 0, as bits less one (0 turns into the largest number), and the sum of the sizes.
+  const ushort4 low = min(ushort4((ushort4(raw) & ushort4(0x7fff)) - ushort4(1)), ushort4((ushort4(raw >> 16u) & ushort4(0x7fff)) - ushort4(1)));
+  const ushort least = min(min(low.x, low.y), min(low.z, low.w));
+  const float4 za = abs(a), zb = abs(b);
+  const float size = ((za.x + za.y) + (za.z + za.w)) + ((zb.x + zb.y) + (zb.z + zb.w));
+  const bool inside = least >= ushort((34u << 7u) - 1u) && size < 0x1p60f;   // zeros, or 2^-93 and more
+  // Its exponent: no value has a set bit below 2^(low8 - 134). All seven prefixes, or none.
+  const uint low8 = min((uint(least) + 1u) >> 7u, 200u);
+  const float pre = 7.0f * LOSES(size, low8), walk = 7.0f * LOSET(size, low8), along = abs(s), square = dot(a, a) + dot(b, b);
+  // Over the eight octets of a group: sizes and sums, the sizes of the first half of it on the way.
+  float2 both = float2(size, s);
+  both += simd_shuffle_xor(both, 2); both += simd_shuffle_xor(both, 4);
+  const float half_mass = both.x;
+  both += simd_shuffle_xor(both, 8);
+  const float total = both.y;
+  uint fine = low8;
+  fine = min(fine, simd_shuffle_xor(fine, 2)); fine = min(fine, simd_shuffle_xor(fine, 4)); fine = min(fine, simd_shuffle_xor(fine, 8));
+  const bool whole = both.x < 16777216.0f * UNIT(fine);
+  // As below; a value under 2^(eh - 143) can have both of the bits that count.
+  const uint eh = as_type<uint>(half_mass * (128.0f + 0x1p-3f)) >> 23u;
+  const float under = as_type<float>((max(eh, 17u) - 16u) << 23u);
+  const float4 off = select(float4(0.0f), float4(2.0f), za < under) + select(float4(0.0f), float4(2.0f), zb < under);
+  const float cost = ((off.x + off.y) + (off.z + off.w)) * as_type<float>(eh << 23u);
+  const float bias = (whole ? 2.0f : 5.0f) * along + (whole ? 1.0f : 2.0f) * walk + 0x1p-18f * size + (o == 0u ? 2.0f * abs(total) : 0.0f);
+  const float3 all3 = simd_sum(float3(inside ? square : INFINITY, 255.0f * pre + cost, bias));
+  if (lane == 0u) {
+    constexpr uint STEPS = uint(K / 256);
+    constexpr float grow = 1.0f + 0x1p-10f;
+    device bfloat* to = lim + (tile * 16u + t) * 3u * STEPS + step;
+    to[0] = UP16((sqrt(all3.x) + 0x1p-57f) * (float(STEPS - max(step, 1u)) + 4.0f) * grow);   // against |w|
+    to[STEPS] = UP16(all3.y * grow);   // against |s|
+    to[2u * STEPS] = UP16(all3.z * grow);   // against max(|b|, |b + 128 s|)
+  }
+  if (o == 0u) grp[(tile * G + g) * 16u + t] = total;
+  #else
   // Sizes as bits: x0 x2 x4 x6 | x1 x3 x5 x7.
   const uint4 u = raw & 0x7fffu, v = (raw >> 16u) & 0x7fffu;
   const uint4 top = max(u, v), low = min(select(u, uint4(0x7fffu), u == 0u), select(v, uint4(0x7fffu), v == 0u));
@@ -681,10 +841,6 @@ for (uint q = 0u; q < 2u; ++q) {
   const float p2 = pa.x + pa.y, n2 = na.x + na.y, p3 = p2 + pa.z, n3 = n2 + na.z, p4 = p3 + pa.w, n4 = n3 + na.w, p5 = p4 + pb.x, n5 = n4 + nb.x;
   const float p6 = p5 + pb.y, n6 = n5 + nb.y, p7 = p6 + pb.z, n7 = n6 + nb.z, p8 = p7 + pb.w, n8 = n7 + nb.w;
   // A prefix of the octet's sum of x c (pre), or of x alone (walk), rounds only where its columns do not fit 24 bits.
-  // 255 * 65793 = 2^24 - 1. A sum of x that reads 2^24 units may be a rounded one, so it counts as not fitting.
-  #define UNIT(c) as_type<float>(((c) - 7u) << 23u)
-  #define LOSES(side, unit) ((side) > 65793.0f * UNIT(unit) ? (side) : 0.0f)
-  #define LOSET(side, unit) ((side) >= 16777216.0f * UNIT(unit) ? (side) : 0.0f)
   float pre = LOSES(max(p2, n2), u2) + LOSES(max(p3, n3), u3) + LOSES(max(p4, n4), u4) + LOSES(max(p5, n5), u5)
     + LOSES(max(p6, n6), u6) + LOSES(max(p7, n7), u7) + LOSES(max(p8, n8), u8);
   float walk = LOSET(max(p2, n2), u2) + LOSET(max(p3, n3), u3) + LOSET(max(p4, n4), u4) + LOSET(max(p5, n5), u5)
@@ -730,6 +886,7 @@ for (uint q = 0u; q < 2u; ++q) {
     octets[m * (uint(K / 8) + G) + j] = s;
     if (o == 0u) octets[m * (uint(K / 8) + G) + uint(K / 8) + g] = odd ? 0.0f : 1.0f;   // read as the smallest size is
   }
+  #endif
 }
 """
 
@@ -760,12 +917,19 @@ if (task == TASKS) {
   auto d = op.template get_destination_cooperative_tensor<LT, ZT, float>();
   PLACES(d)
   float4 all[C]; EACH all[c] = 0.0f;
+  #ifdef HC_WIDE_FACTORS
+  LT rows(const_cast<device bfloat*>(lim) + tile * 16u * LS, extents<int32_t, int(LS), 16>());
+  ZT columns(const_cast<device bfloat*>(cl) + nt * 32u * LS, extents<int32_t, int(LS), 32>());
+  op.run(rows, columns, d);
+  EACH all[c] = FOUR(d);
+  #else
   for (uint p = 0; p < 4u; ++p) {
     LT rows(const_cast<device bfloat*>(lim) + (tile * 4u + p) * 16u * LS, extents<int32_t, int(LS), 16>());
     ZT columns(const_cast<device bfloat*>(cl) + (nt * 4u + p) * 32u * LS, extents<int32_t, int(LS), 32>());
     op.run(rows, columns, d);
     EACH all[c] += FOUR(d);
   }
+  #endif
   EACH { const uint m = m0 + mi[c]; if (m >= first) *(device float4*)(bounds + m * uint(N) + nt * 32u + ni[c]) = all[c] + (alike ? 0.0f : INFINITY); }
   return;
 }
@@ -813,7 +977,23 @@ constexpr uint P = uint(K / 256), SGS = uint(STRIPS), FOURS = uint(N) / 4u, G = 
 static_assert(FOURS <= SGS * 32u && KP % 4u == 0u, "layout");
 threadgroup bfloat4 acts[N / 4]; threadgroup ushort list[N]; threadgroup uint counts[SGS];
 const device uint4* xr = (const device uint4*)(x + m * uint(K));
+#ifdef HC_WIDE_FACTORS
+// The octets' sums of the row, as the norm's launch forms them, and whether all its values are 0 or in 2^-93 ... 2^60.
+threadgroup float octet[K / 8]; threadgroup bool within[SGS];
+bool sound = true;
+_Pragma("clang loop unroll(full)")
+for (uint i = me; i < uint(K / 8); i += SGS * 32u) {
+  const uint4 raw = xr[i], u = raw & 0x7fffu, v = (raw >> 16u) & 0x7fffu;
+  const float4 a = float4(as_type<bfloat4>(raw.xy)), b = float4(as_type<bfloat4>(raw.zw));
+  float s = a.x + a.y; s += a.z; s += a.w; s += b.x; s += b.y; s += b.z; s += b.w;
+  octet[i] = s;
+  sound = sound && all(max(u, v) < (187u << 7u)) && all(min(u - 1u, v - 1u) >= (34u << 7u) - 1u);
+}
+sound = simd_all(sound);
+if (lane == 0u) within[sid] = sound;
+#else
 const device float* octet = octets + m * uint(K / 8 + K / 64);
+#endif
 #ifdef HC_FRONT_RUNS
 #define CODES(at) *(const device uint2*)((const device uchar*)w + (at))
 #else
@@ -837,7 +1017,11 @@ if (me < FOURS) {
   // The engine's last two levels, in both orders, and once more the output for V - d and V + d.
   const float4 a = node[0] + node[1], b = node[2] + node[3], tot = a + b;
   size += 2.0f * (abs(a) + abs(b)) + ((const device float4*)(bounds + m * uint(N)))[me];
+  #ifdef HC_BLIND
+  const float4 d = (size + 3.0f * abs(tot)) * 6e-12f;
+  #else
   const float4 d = (size + 3.0f * abs(tot)) * (0x1p-24f * (1.0f + 0x1p-6f));
+  #endif
   const bool4 same = as_type<ushort4>(bfloat4(tot - d)) == as_type<ushort4>(bfloat4(tot + d)) && d > 0x1p-100f && d < INFINITY;
   own = (same.x ? 0u : 1u) | (same.y ? 0u : 2u) | (same.z ? 0u : 4u) | (same.w ? 0u : 8u);
   acts[me] = bfloat4(tot);
@@ -884,9 +1068,15 @@ if (total != 0u) {
   #ifndef LIST_HALVES
   for (uint at = base + before; own != 0u; own &= own - 1u) list[at++] = ushort(me * 4u + ctz(own));
   #endif
+  #ifdef HC_WIDE_FACTORS
+  bool fits = true;
+  _Pragma("clang loop unroll(full)")
+  for (uint i = 0; i < SGS; ++i) fits = fits && within[i];
+  #else
   bool allowed = true;
   for (uint i = lane; i < G; i += 32u) allowed = allowed && octet[uint(K / 8) + i] >= 0x1p-93f;
   const bool fits = simd_all(allowed);
+  #endif
   #ifndef LIST_HALVES
   threadgroup_barrier(mem_flags::mem_threadgroup);
   #endif
@@ -987,7 +1177,11 @@ if ((lane & 7u) == 0u) {
   up_oct[m * 36u + 32u + g] = usable ? low : 0.0f;
   ((device float2*)up_grp)[m * 4u + g] = float2(usable ? sum8 : NAN, usable ? loss.x * (0x1p24f * grow) : INFINITY);
   up_lim[at] = UP16(usable ? sqrt(ao) * grow : 0.0f);
+#ifdef HC_UP_COVER
+  up_lim[at + 4u] = UP16(usable ? (max(loss.y, loss.x) * 0x1p24f) * grow : 0.0f);
+#else
   up_lim[at + 4u] = UP16(usable ? (max(0.0f, loss.y - loss.x) * 0x1p24f) * grow : 0.0f);
+#endif
   up_lim[at + 8u] = UP16(usable ? (2.0f * along + walkP + walkT) * grow : 0.0f);
   up_lim[at + 12u] = UP16(usable ? (3.0f * abs(sum8) + (whole ? 0.0f : abs(sum8) + 2.0f * along + walkT)) * grow : 0.0f);
 }
