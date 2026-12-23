@@ -146,6 +146,7 @@ enum Qwen4ExpPrefillDense {
 		if let expanded {
 			if let panel {
 				let wide = besideRecurrence && eightBesideRecurrence && kind == .gdnOut && rows == 256 && panel == .rows64
+				if wide, case let bytes = lock.withLock({ besideHeld }), bytes > 0 { return projectBeside(x, expanded, held: bytes) }
 				return project(panel, kind, x, expanded, groups: wide ? 8 : panel.sg)
 			}
 			let sm = 32
@@ -281,6 +282,7 @@ enum Qwen4ExpPrefillDense {
 		lock.withLock { table = next }
 		preparePhases(inputs, banks: next)
 		if delayZ { prepareDelayedZ(inputs, banks: next) }
+		offerBesideHold(Array(next.values))
 		let cached = next.values.filter { $0.expanded != nil }.count
 		FileHandle.standardError.write(Data("[qwen4-prefill-dense] resident BF16 \(cached)/\(next.count)\n".utf8))
 		let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
@@ -762,6 +764,45 @@ tile.store(y+m0*N+n0,N);
 		name: "qwen4_prompt_dense_panel", inputNames: ["x", "w"], outputNames: ["y"],
 		source: directPanelSource, header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n",
 		ensureRowContiguous: true)
+
+	/// The first output beside the second half's recurrence, with threadgroup memory declared that no result reads: a core then holds fewer of
+	/// its threadgroups. In bytes; 0 serves unless the rehearsal chooses another one.
+	nonisolated(unsafe) private static var besideHeld = 0
+	private static func projectBeside(_ x: MLXArray, _ w: MLXArray, held: Int) -> MLXArray {
+		besidePanel(
+			[x, w], template: [
+				("T", x.dtype), ("K", 4096), ("N", 2048), ("SM", 32), ("SN", 32), ("SG", 8), ("BAND", 0), ("HELD", held / 4),
+			], grid: (256 * 64, 1, 1), threadGroup: (256, 1, 1),
+			outputShapes: [[256, 2048]], outputDTypes: [x.dtype])[0]
+	}
+	private static let besidePanel = MLXFast.metalKernel(
+		name: "qwen4_prompt_dense_panel_beside_held", inputNames: ["x", "w"], outputNames: ["y"],
+		source: heldText + directPanelSource, header: heldHeader, ensureRowContiguous: true)
+
+	/// Offers the sizes that give the same bits on every bank to the rehearsal.
+	private static func offerBesideHold(_ banks: [Bank]) {
+		lock.withLock { besideHeld = 0 }
+		let list = banks.filter { $0.kind == .gdnOut && $0.expanded != nil && $0.panel == .rows64 }
+		guard Qwen4ExpRehearsal.enabled, eightBesideRecurrence, !list.isEmpty,
+			list.count == banks.filter({ $0.kind == .gdnOut }).count
+		else { return }
+		let sizes = [0] + [16384, 24576, 31744].filter { bytes in
+			let same = try? withError { fault -> Bool in
+				for (i, bank) in list.enumerated() {
+					let x = MLXRandom.normal([256, Kind.gdnOut.k], key: MLXRandom.key(UInt64(9900 + i))).asType(.bfloat16)
+					let want = project(.rows64, .gdnOut, x, bank.expanded!, groups: 8)
+					guard try Qwen4ExpGDNPrefill.sameBits([projectBeside(x, bank.expanded!, held: bytes)], [want]) else { return false }
+				}
+				try fault.check()
+				return true
+			}
+			return same == true
+		}
+		FileHandle.standardError.write(Data("[qwen4-prefill-dense] first output with memory held: \(sizes.dropFirst()) bytes bit-identical on \(list.count) banks\n".utf8))
+		Qwen4ExpRehearsal.offer("first output beside the recurrence, threadgroup memory", on: .prompt, sizes.map { $0 == 0 ? "none" : "\($0 / 1024) KB" }) { i in
+			lock.withLock { besideHeld = sizes[i] }
+		}
+	}
 
 	/// Only the second output runs alone. Keep 240 tiles whole and give the last 16 to two
 	/// groups each. Their 16-row fragments have the same K loop and the same final store.

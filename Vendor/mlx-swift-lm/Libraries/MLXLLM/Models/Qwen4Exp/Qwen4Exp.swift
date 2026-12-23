@@ -1597,13 +1597,16 @@ final class Qwen4ExpAttention: Module {
 		{
 			prepared = preparedQK
 		} else {
+			// The arrays the query and the keys are parts of, for a kernel that knows their distances.
+			let keyRow: MLXArray? = L < 24 ? folded?[1] : joinedKeys.flatMap { Qwen4ExpSettledQ8.takeKeys($0[0]) }
+			let rows: Qwen4ExpQSAQKLanes.Rows? = queryFree || B > 1 ? nil : keyRow.map { Qwen4ExpQSAQKLanes.Rows(q: q, k: $0) }
 			prepared =
 				(B == 1 || rowFolds) && positionIds == nil && qsaType == x.dtype && rope is RoPE
 				? Qwen4ExpQSAQKKernel.apply(
 					q: queryFree ? keyProjection : qSplit[0], k: keyProjection,
 					qWeight: queryFree ? kNorm.weight : qNorm.weight, kWeight: kNorm.weight,
 					eps: qNorm.eps, offsets: cache.positionOffsets, rotaryDim: ropeDims,
-					base: ropeBase)
+					base: ropeBase, rows: rows)
 				: nil
 		}
 		if queryFree, prepared != nil { Qwen4ExpPrimeQueryFree.record() }
@@ -1662,6 +1665,9 @@ final class Qwen4ExpAttention: Module {
 			} else if let fusedGate, let steps = wideOutputs?.gateSteps {
 				lateGate = CBv2LateGate(gate: fusedGate, steps: steps)
 			}
+			// A narrow window's gate and values as their projections made them, for its scores.
+			let narrow: Bool = (2 ... 4).contains(L) && fusedGate != nil && wideOutputs == nil && valueProjection.dtype == qsaType
+			let denseRows: Qwen4DenseRows? = narrow ? Qwen4DenseRows(gate: q, values: valueProjection) : nil
 			output = CBv2LateGate.$current.withValue(lateGate) { attendProjectedImpl(
 				x, queries: queries, keys: keys, values: values,
 				cache: cache, positionIds: positionIds,
@@ -1677,6 +1683,7 @@ final class Qwen4ExpAttention: Module {
 						rawQueries: qSplit[0], rawKeys: keyProjection, queryNorm: qNorm.weight,
 						keyNorm: kNorm.weight, eps: qNorm.eps, logBase: log2(ropeBase),
 						rotaryDim: ropeDims) : nil,
+				denseRows: denseRows,
 				alreadyGated: &alreadyGated,
 				tailQueryRows: tailQueryRows,
 				tailAttendedRows: &tailAttendedRows) }
@@ -2049,7 +2056,7 @@ final class Qwen4ExpAttention: Module {
 		positionIds: MLXArray?, indexProjection: MLXArray? = nil,
 		rawIndexKeys: MLXArray? = nil, skipIndexQueries: Bool = false,
 		batchedRow: Bool = false, roped: Bool = false,
-		fusedGate: MLXArray? = nil, prework: Qwen4QKPrework? = nil,
+		fusedGate: MLXArray? = nil, prework: Qwen4QKPrework? = nil, denseRows: Qwen4DenseRows? = nil,
 		alreadyGated: inout Bool,
 		tailQueryRows: Int = 0, tailAttendedRows: inout Int
 	) -> MLXArray {
@@ -2365,7 +2372,7 @@ final class Qwen4ExpAttention: Module {
 				{ () -> (output: MLXArray, gated: Bool) in
 					if let res = paged.qwen4AttendDenseGated(
 						queries: queries, keys: keys, values: values, gate: fusedGate, scale: scale,
-						prework: roped && positionIds == nil ? prework : nil)
+						prework: roped && positionIds == nil ? prework : nil, rows: denseRows)
 					{
 						if res.gated {
 							return (res.output.asType(x.dtype), true)
@@ -3995,7 +4002,7 @@ final class Qwen4ExpTextModelInner: Module {
 			layerSubmission == nil && inputs.dim(0) == 1
 				&& inputs.dim(1) >= Qwen4ExpGDNPrefill.minimumTokens
 				&& inputEmbeddings == nil && positionIds == nil && !captureRecurrentWindow
-			? Qwen4ExpPrefillLayerSubmit.earlyLayers : 0
+			? (CBv2LayerSubmission.isPaced ? layers.count : Qwen4ExpPrefillLayerSubmit.earlyLayers) : 0
 		var submitFirstMixer: ((MLXArray) -> Void)?
 		let led = startLayer == 1 && adoptedLead == nil && adjacent == nil && CBv2CopiedWide.widths.contains(inputs.dim(1))
 			? Self.ledWideFirst : 0
@@ -5902,6 +5909,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
 	public func prepare() throws {
 		Qwen4ExpPromptLayoutCheck.reset()
 		Qwen4ExpHCFused.resetMixerHalves()
+		Qwen4ExpRehearsal.reset()
 		for layer in model.layers {
 			layer.ple?.prepareResidentGather()
 		}
@@ -6073,6 +6081,8 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
 		Qwen4ExpPromptLayoutCheck.prepare(model.layers)
 		// Behind the check above, whose launch it uses.
 		Qwen4ExpHCFused.preCheckMixerHalves(model.layers.filter { $0.linearAttn != nil }.map(\.mlpHyperConnection))
+		// After every check: whole prompts and rounds choose among what passed.
+		if configuration.modelType.hasPrefix("qwen4_moe") { Qwen4ExpRehearsal.run(self) }
 	}
 
 	/// The fast paged verify attention's self-check (`Qwen4PagedVerifySDPA`;
