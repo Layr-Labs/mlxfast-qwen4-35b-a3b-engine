@@ -26,6 +26,11 @@ enum Qwen4ExpLayerSubmission {
 	/// evaluation order only, never the arithmetic.
 	static let everyFlag = "DARKBLOOM_QWEN4_LAYER_ASYNC_EVERY"
 
+	/// What a decided round drops is kept until the next one is handed over (`CBv2MTPGapReorder`), so the next one made its states anew although blocks of
+	/// their size lay there: those the decided round had started from. A round that waits for the GPU frees them at its first wait.
+	/// From submission 9fea0fb0 (iwantaname21). `DARKBLOOM_QWEN4_FREE_EARLY=1`; without it: behind the round, as before.
+	static let freesEarly = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_FREE_EARLY"] == "1"
+
 	static func every(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Int {
 		guard let raw = environment[everyFlag]?.trimmingCharacters(in: .whitespacesAndNewlines),
 			let value = Int(raw), value >= 1
@@ -114,6 +119,8 @@ enum Qwen4ExpLayerSubmission {
 		/// Rounds of 24 rows wait the same way. `DARKBLOOM_QWEN4_WIDE_PACE_24=0`: they do not.
 		private static let narrow = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_PACE_24"] != "0"
 		private var ahead: [MLXArray] = []
+		/// Runs once, in front of the first wait: the host has time there.
+		var beforeFirstWait: (() -> Void)?
 		private let paced: Bool
 		private let free: Int
 		private var failed = false
@@ -220,6 +227,10 @@ enum Qwen4ExpLayerSubmission {
 				ahead.append(hidden)
 				// Submitted already, so this only waits.
 				if ahead.count > Self.pace, verifyLayersLeft >= free {
+					if let run = beforeFirstWait {
+						beforeFirstWait = nil
+						run()
+					}
 					let done = ahead.removeFirst()
 					do {
 						try withError { error in

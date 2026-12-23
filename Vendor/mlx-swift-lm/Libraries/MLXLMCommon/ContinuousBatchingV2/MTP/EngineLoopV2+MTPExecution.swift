@@ -267,10 +267,12 @@ enum CBv2WidePrewarm {
 
 /// The first layer of a copied opening runs behind the prompt's last step, while the host reads the first
 /// token and builds the rest of the round. `DARKBLOOM_QWEN4_MTP_PROMPT_LEAD=0`: it waits for that token.
-enum CBv2PromptLead {
+package enum CBv2PromptLead {
 	static let enabled =
 		ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_PROMPT_LEAD"]?
 		.trimmingCharacters(in: .whitespacesAndNewlines) != "0"
+	/// While that layer is built: `Qwen4ExpFetchAhead` adds no launch to it.
+	@TaskLocal package static var building = false
 }
 
 struct CBv2MTPRowWork {

@@ -209,6 +209,11 @@ enum Qwen4ExpSettledQ8 {
 	/// And for z's product at 104 and 128 rows. `DARKBLOOM_QWEN4_SETTLED_NEAR_Z=0`: by the tensors' own reads; `=128`: there alone.
 	private static let nearZ = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_NEAR_Z")
 	private static let nearZ104 = nearZ && Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SETTLED_NEAR_Z"]?.trimmingCharacters(in: .whitespacesAndNewlines) != "128"
+	/// The products of the input and of the absorbing output read x itself, and their rows pass makes no copy of it (`flatReads`). From submission
+	/// 9fea0fb0-8292-4cf3-badf-86c8b6eb2980 (iwantaname21). Each serves after the same check. `DARKBLOOM_QWEN4_SETTLED_FLAT_OUT=0`,
+	/// `DARKBLOOM_QWEN4_SETTLED_FLAT_IN=0`: the copy.
+	private static let flatOutput = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_FLAT_OUT")
+	private static let flatInput = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_FLAT_IN")
 	/// And for the two products of the attention's query and gate, as in `b96c38af`. `DARKBLOOM_QWEN4_SETTLED_NEAR_QUERY=0`, `DARKBLOOM_QWEN4_SETTLED_NEAR_GATE=0`.
 	private static let nearQuery = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_NEAR_QUERY")
 	private static let nearGate = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_NEAR_GATE")
@@ -235,6 +240,8 @@ enum Qwen4ExpSettledQ8 {
 	/// Where a branch goes next, and nowhere else: `hyper + branch * injection`, a residual of four streams.
 	struct Sink: @unchecked Sendable {
 		let hyper: MLXArray, injection: MLXArray
+		/// A branch and its factors that `hyper` still lacks (`Qwen4ExpLateResidual`). For the experts' closing sum alone.
+		var before: (branch: MLXArray, inject: MLXArray)? = nil
 		func fits(_ w: Int) -> Bool {
 			hyper.shape == [1, w, 4 * output.n] && injection.shape == [1, w, 4] && hyper.dtype == .bfloat16 && injection.dtype == .bfloat16
 		}
@@ -279,6 +286,9 @@ enum Qwen4ExpSettledQ8 {
 		/// `rows` at 24 rows with threadgroups behind those of the rows, for cores that have none: they read what the product's first threadgroups
 		/// read from the codes and keep nothing.
 		fileprivate var ahead: Launch? = nil
+		/// `Form.flat`: `rows` returns no copy of x, and x stands in its place.
+		fileprivate var flat = false
+		private func packed(_ x: MLXArray) -> [MLXArray] { flat ? [x] + rows([x]) : rows([x]) }
 		private func led(_ x: MLXArray, _ tables: [MLXArray]) -> [MLXArray] { ahead.map { $0([x, tables[0]]) } ?? rows([x]) }
 		/// The same launches with their large output in an array of `Qwen4ExpKept`.
 		fileprivate var owned: Owned? = nil
@@ -306,7 +316,7 @@ enum Qwen4ExpSettledQ8 {
 			_ x: MLXArray, _ bank: [MLXArray], _ tables: [MLXArray], _ beside: Beside? = nil, sink: Sink? = nil, keys: Keys? = nil
 		) -> (read: [MLXArray], beside: [MLXArray], rows: [MLXArray])? {
 			guard absorbing == (sink != nil), sink?.fits(w) ?? true, x.dtype == .bfloat16, x.shape == [1, w, shape.k], bank.count == 3, tables.count == 3 else { return nil }
-			var r = rows([x])  // blocks, group sums, row factors, octet sums, rows out of range
+			var r = packed(x)  // blocks, group sums, row factors, octet sums, rows out of range
 			guard r.count == 5 else { return nil }
 			let first = keys == nil ? beside?.first(x) ?? [] : []
 			if !first.isEmpty { r = depends(inputs: r, dependencies: first) }
@@ -428,7 +438,7 @@ enum Qwen4ExpSettledQ8 {
 			guard !absorbing, x.dtype == .bfloat16, x.shape == [1, w, shape.k], bank.count == 3, tables.count == 3 else { return nil }
 			let memory: Qwen4ExpKept.Recurrence? = self.memory
 			let warm: Warm? = memory == nil ? self.warm : owned?.warm
-			let r = rows([warm?.input(x, tables) ?? x])
+			let r = packed(warm?.input(x, tables) ?? x)
 			guard r.count == 5 else { return nil }
 			let made = Array(r[..<3]), read = [r[4], r[3]], p = product(made + tables), mode = Qwen4ExpSettledQ8.zProduct
 			guard p.count == 2 else { return nil }
@@ -510,6 +520,10 @@ enum Qwen4ExpSettledQ8 {
 		var listed = false
 		/// The list of the second of two passes as `wholeListSource`.
 		var wholeLater = false
+		/// The list of the input's first pass as `gatesFirstList`.
+		var gatesFirst = false
+		/// Rows from x itself, for products with operands taken by hand alone: `flatReads`.
+		var flat = false
 	}
 
 	/// Launches of `Qwen4ExpWarmCode` for an input in parts, on the pipelines that serve, and the constant arrays they read in place of x and of
@@ -584,6 +598,14 @@ enum Qwen4ExpSettledQ8 {
 	/// written out. The same operations on the same values in the same order. `DARKBLOOM_QWEN4_SETTLED_LIST_Z_WHOLE=0`: as before.
 	/// From `261d9e02` (iwantaname21).
 	private static let listZWhole = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_LIST_Z_WHOLE")
+	/// The lists of the input's first pass at 128 rows, spans of 1,024 outputs, in the order 4 5 6 7 0 1 2 3 8: the gates' and v's have more open outputs than
+	/// q's and k's, and the heavier threadgroups do not belong at the end. Same lists, each value formed as before. From submission 9fea0fb0.
+	/// `DARKBLOOM_QWEN4_SETTLED_LIST_GATES_FIRST=0`: in turn.
+	private static let listGatesFirst = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_LIST_GATES_FIRST")
+	private static let gatesFirstList: String? = Qwen4ExpWideWindows.edited(againListSource, [
+		("const uint m = threadgroup_position_in_grid.x % uint(W), first = threadgroup_position_in_grid.x / uint(W) * uint(SPAN);",
+			"const uint m = threadgroup_position_in_grid.x % uint(W), span_ = threadgroup_position_in_grid.x / uint(W), first = (span_ < 8u ? span_ ^ 4u : span_) * uint(SPAN);"),
+	])
 	private static let wholeListSource: String? = Qwen4ExpWideWindows.edited(againListSource, [
 		("// BATCH outputs: 32 lanes, K / 256 fused octets each.", #"""
 // Places from here on are signed or pointers: a sum of 32-bit indices can wrap, so the compiler would have to form each one again.
@@ -725,10 +747,10 @@ const device uint4* const pair0 = (const device uint4*)co + uint(N) * uint(K / 2
 			let text = productSource(inner, short: short, helped: helped)
 			let near: String? = (after ? made.nearLater : made.near) ? nearProduct(text, short: short, helped: helped) : nil
 			return MLXFast.metalKernel(
-				name: "qwen4_settled_product\(helped.map { "_helped\($0.tiles)" } ?? (across == nil ? "" : "_across"))" + form + (split && gates ? "_half" : "") + (inner ? "_registers" : "") + (after ? "_after" : "") + ending + (near == nil ? "" : "_near"),
+				name: "qwen4_settled_product\(helped.map { "_helped\($0.tiles)" } ?? (across == nil ? "" : "_across"))" + form + (split && gates ? "_half" : "") + (inner ? "_registers" : "") + (after ? "_after" : "") + ending + (near == nil ? "" : "_near") + (made.flat ? "_flat" : ""),
 				inputNames: ["xp", "gx", "lim", "cs", "co", "caps"] + more,
 				outputNames: results,
-				source: near ?? text,
+				source: made.flat ? flatReads(near) ?? noText : near ?? text,
 				header: matrixHeader + absorbed + tests + layout, ensureRowContiguous: true, mutableInputs: place
 			).prepare(
 				template: template + bound + [("TILES", size), ("NT0", part.lowerBound), ("NY", 32 * part.count)] + (light.map { [("FROM", $0.from), ("LAST", $0.tiles)] } ?? []),
@@ -758,15 +780,16 @@ const device uint4* const pair0 = (const device uint4*)co + uint(N) * uint(K / 2
 			let two = shape.name == embedding.name, sizes = two ? [embeddingKeys, n - embeddingKeys] : [words.count * 32]
 			let arrays = two ? "#define KEYS \(embeddingKeys)\n" : ""
 			let whole: String? = listed && made.wholeLater && words.lowerBound > 0 ? wholeListSource : nil
+			let turned: String? = listed && made.gatesFirst && words.lowerBound == 0 ? gatesFirstList : nil
 			let lines = plain + columns + "#define TURNS \(turns ? 1 : 0)\n#define BATCH \(made.batch)\n" + (listed && counts ? "#define LISTS \(how)\n" : "") + (paired ? "#define PAIRS 1\n" : "") + (listed && made.direct ? "#define DIRECT 1\n" : "") + (place ? "#define PLACE 1\n" : "")
 			let given: [String] = kept ? ["codes", "y"] : ["codes"], mark: Bool = place || kept
 			let results: [String] = mark ? ["made"] : (two ? ["keys", "values"] : ["y"])
 			let written: [String] = place ? ["y1"] : (kept ? ["y"] : [])
 			let shapes: [[Int]] = mark ? [[1]] : sizes.map { [1, w, $0] }
 			return MLXFast.metalKernel(
-				name: "qwen4_settled_again\(made.batch == 4 ? "" : "_by\(made.batch)")" + (listed ? "_list" : "") + shape.label + (listed && counts ? "_counts\(how)" : "") + (paired ? "_pairs" : "") + (listed && made.direct ? "_direct" : "") + (whole == nil ? "" : "_whole") + (place ? "_place" : kept ? "_kept" : ""),
+				name: "qwen4_settled_again\(made.batch == 4 ? "" : "_by\(made.batch)")" + (listed ? "_list" : "") + shape.label + (listed && counts ? "_counts\(how)" : "") + (paired ? "_pairs" : "") + (listed && made.direct ? "_direct" : "") + (whole == nil ? "" : "_whole") + (turned == nil ? "" : "_turned") + (place ? "_place" : kept ? "_kept" : ""),
 				inputNames: ["y1", "open", "wild", "sp", "x"] + (paired ? ["co"] : ["sc", "bi"]) + given, outputNames: results,
-				source: whole ?? (listed ? againListSource : againSource), header: arrays + lines, ensureRowContiguous: true, mutableInputs: written
+				source: whole ?? turned ?? (listed ? againListSource : againSource), header: arrays + lines, ensureRowContiguous: true, mutableInputs: written
 			).prepare(
 				template: listed ? part + [("SPAN", span)] : part,
 				grid: listed ? (128 * w * ((words.count * 32 + span - 1) / span), 1, 1) : (16 * words.count, w, 1),
@@ -775,21 +798,30 @@ const device uint4* const pair0 = (const device uint4*)co + uint(N) * uint(K / 2
 		}
 		/// `ahead`: with so many threadgroups more, which read the first bytes of the codes.
 		func rowsPass(_ count: Int, ahead: Int = 0) -> Launch {
-			MLXFast.metalKernel(
+			let sums: [[Int]] = [[rows * groups], [rows * shape.factors], [w, k / 8], [rows, k / 256]]
+			let types: [DType] = [.float32, .bfloat16, .float32, .uint8]
+			if made.flat {
+				return MLXFast.metalKernel(
+					name: "qwen4_settled_rows_flat", inputNames: ["x"], outputNames: ["gx", "lim", "sp", "wild"], source: flatRowsSource ?? noText,
+					header: plain, ensureRowContiguous: true
+				).prepare(
+					template: [("K", k), ("W", w), ("R", block), ("STEPS", made.steps)] + bound, grid: (k / 8, count, 1), threadGroup: (256, 1, 1),
+					outputShapes: sums, outputDTypes: types)
+			}
+			return MLXFast.metalKernel(
 				name: ahead == 0 ? "qwen4_settled_rows" : "qwen4_settled_rows_ahead", inputNames: ["x"] + (ahead == 0 ? [] : ["codes"]),
 				outputNames: ["xp", "gx", "lim", "sp", "wild"], source: (ahead == 0 ? "" : aheadSource) + rowsSource,
 				header: plain, ensureRowContiguous: true
 			).prepare(
 				template: [("K", k), ("W", w), ("R", block), ("STEPS", made.steps)] + bound + (ahead == 0 ? [] : [("ROWS", count), ("MORE", ahead)]),
 				grid: (k / 8, count + ahead * 256 / (k / 8), 1), threadGroup: (256, 1, 1),
-				outputShapes: [[rows * k], [rows * groups], [rows * shape.factors], [w, k / 8], [rows, k / 256]],
-				outputDTypes: [.bfloat16, .float32, .bfloat16, .float32, .uint8])
+				outputShapes: [[rows * k]] + sums, outputDTypes: [.bfloat16] + types)
 		}
 		var warm: Warm?
 		if made.warm, split {
 			let marks: MLXArray = MLXArray.zeros([w, words[0].count], dtype: .uint32), x: MLXArray = MLXArray.zeros([1, w, k], dtype: .bfloat16)
 			let read: [MLXArray] = [
-				MLXArray.zeros([rows * k], dtype: .bfloat16), MLXArray.zeros([rows * groups], dtype: .float32), MLXArray.zeros([rows * shape.factors], dtype: .bfloat16),
+				made.flat ? x : MLXArray.zeros([rows * k], dtype: .bfloat16), MLXArray.zeros([rows * groups], dtype: .float32), MLXArray.zeros([rows * shape.factors], dtype: .bfloat16),
 			]
 			eval([marks, x] + read)
 			warm = Warm(
@@ -809,7 +841,7 @@ const device uint4* const pair0 = (const device uint4*)co + uint(N) * uint(K / 2
 			let inPlace: Bool = made.placeLast && counts && lists[1] > 0  // as `placed` below
 			owned = Plan.Owned(z: z(few: false), closed: inPlace ? nil : list(words, lists[1], kept: true), warm: ahead)
 		}
-		return Plan(
+		var plan = Plan(
 			shape: shape, w: w, absorbing: absorb != nil, gates: gates,
 			rows: rowsPass(rows),
 			product: one ? whole(0 ..< n / 32) : product(words[0]),
@@ -822,6 +854,8 @@ const device uint4* const pair0 = (const device uint4*)co + uint(N) * uint(K / 2
 			}, later: split ? product(shape.passes[1], after: true) : nil,
 			cut: one && shape.name == input.name && absorb == nil ? shape.passes.map { whole($0) } : [], warm: warm,
 			ahead: made.ahead && one && k == 2048 ? rowsPass(rows, ahead: 28) : nil, owned: owned)
+		plan.flat = made.flat
+		return plan
 	}
 
 	// MARK: Tables, once a layer
@@ -861,6 +895,15 @@ const device uint4* const pair0 = (const device uint4*)co + uint(N) * uint(K / 2
 	nonisolated(unsafe) private static var keySets = [Int: [ObjectIdentifier: Keys]]()  // by width and query
 
 	static func reset() { lock.withLock { states.removeAll(); keySets.removeAll() } }
+	/// The codes that this projection's settled product reads at `w` rows; nil where none serves.
+	static func codes(_ linear: Linear, rows w: Int) -> MLXArray? {
+		lock.withLock {
+			for state in states.values where (state.plans[w] ?? state.absorbing[w] ?? state.gates[w]) != nil {
+				if let layer = state.layers[ObjectIdentifier(linear)] { return layer.tables.first }
+			}
+			return nil
+		}
+	}
 	private static func keySet(_ q: QuantizedLinear, _ w: Int) -> Keys? { lock.withLock { keySets[w]?[ObjectIdentifier(q)] } }
 
 	private static func find(
@@ -1218,9 +1261,11 @@ const device uint4* const pair0 = (const device uint4*)co + uint(N) * uint(K / 2
 				("open outputs into the product's array", listed && (shape.name == input.name ? placeIn : shape.name == query.name ? placeQuery : placeOut), { $0.place = true }),
 				("z's open outputs into its product's array", listed && placeZ && Qwen4ExpAccelQ8.lateEnabled && shape.name == input.name, { $0.placeLast = true }),
 				("z's list with its loop written out", listZWhole && listed && shape.name == input.name && wholeListSource != nil, { $0.wholeLater = true }),
+				("the first list's heavier spans first", listGatesFirst && listed && w == 128 && shape.name == input.name && gatesFirstList != nil, { $0.gatesFirst = $0.counts && $0.long }),
 				("code a phase ahead", Qwen4ExpWarmCode.enabled && apart && zProduct == "2" && shape.name == input.name, { $0.warm = true }),
 				("the first product's operands taken by hand", nearIn && apart && w != small && shape.name == input.name, { $0.near = true }),
 				("z's operands taken by hand", (w == 128 ? nearZ : w == 104 && nearZ104) && apart && shape.name == input.name, { $0.nearLater = true }),
+				("rows from x itself", flatInput && apart && w != small && shape.name == input.name, { $0.flat = true }),
 				("a bound's open outputs read at fixed distances", fixedSmall && w == small, { $0.fixed = true }),
 				("a bound's open outputs from a list", listSmall && w == small && smallListed(wholeSource) != nil, { $0.listed = true }),
 				("the one launch's operands taken by hand", w == small && (shape.name == input.name ? nearSmallIn : nearSmall), { $0.near = true }),
@@ -1235,6 +1280,10 @@ const device uint4* const pair0 = (const device uint4*)co + uint(N) * uint(K / 2
 				change(&other)
 				guard !name.hasSuffix("by hand") || (w == small ? smallFits : form.split && nearFits(shape, other)) else {
 					say("W=\(w), \(name): not used, other places or another text")
+					continue
+				}
+				guard !other.flat || other.near && other.nearLater else {
+					say("W=\(w), \(name): not used, a product reads by the tensors")
 					continue
 				}
 				let next = makePlan(shape, w: w, form: other)
@@ -1311,11 +1360,12 @@ const device uint4* const pair0 = (const device uint4*)co + uint(N) * uint(K / 2
 				("two a turn", (w == 128 ? absorbTwos : w == 104 && absorbTwos104) && turns && form.counts, { $0.batch = 2 }),
 				("open outputs into the product's array", placeOut && form.counts, { $0.place = true }),
 				("operands taken by hand", nearOut && residual.local == nil, { $0.near = true }),
+				("rows from x itself", flatOutput && residual.local == nil, { $0.flat = true }),
 			]
 			for (name, wanted, change) in more where wanted && absorbing[w] != nil {
 				var other = residual
 				change(&other)
-				guard !other.near || nearFits(shape, other) else {
+				guard other.near ? nearFits(shape, other) : !other.flat else {
 					say("W=\(w), absorbing, \(name): not used, other places or another text")
 					continue
 				}
@@ -2022,6 +2072,25 @@ if (!alike) {
 		}
 		return Qwen4ExpWideWindows.edited(text, edits)
 	}
+
+	/// `nearProduct` with its rows where x has them (from submission 9fea0fb0-8292-4cf3-badf-86c8b6eb2980, iwantaname21). A lane takes four neighbouring
+	/// values at a time, so the copy in blocks of 32 columns brings it nothing: only the distances change. At 104 rows the last tile has eight rows more
+	/// than x: its lanes read the eight above once more, and nothing of theirs is stored.
+	private static func flatReads(_ text: String?) -> String? {
+		text.flatMap { Qwen4ExpWideWindows.edited($0, [
+			(" xp + mt * G * 1024u + uint(a0_[1]) * 32u + uint(a0_[0]);",
+				" xp + (mt * 16u + uint(a0_[1])) * uint(K) + uint(a0_[0]); const int down_ = uint(W) % 16u == 0u || mt * 16u + 8u < uint(W) ? 8 * int(K) : 0;"),
+			("x_ = xl + int(g_) * 1024;", "x_ = xl + int(g_) * 64;"),
+			("const int at_ = (c & 1) * 256 + (c >> 1) * 16; to.h0.a[c]", "const int at_ = (c & 1) * down_ + (c >> 1) * 16; to.h0.a[c]"),
+			("(x_ + 512 + at_); } \\\n", "(x_ + 32 + at_); } \\\n"),
+		]) }
+	}
+	/// `rowsSource` without the copy.
+	private static let flatRowsSource: String? = Qwen4ExpWideWindows.edited(rowsSource, [
+		("*(device uint4*)(xp + (block * G + g) * uint(64 * R) + (o / 4u) * uint(32 * R) + t * 32u + (o % 4u) * 8u) = raw;\n", ""),
+	])
+	/// In the place of a text whose edits did not fit: it does not compile, and the plan without them stays.
+	private static let noText = "#error another text\n"
 
 	/// The same for one launch of a tile of 24 rows x 16 outputs: `wholeSource` here, and the shared gate's and up's product. The products,
 	/// their order, every sum and the bound are as they were. The fixed distances need the places of `smallLayout`.

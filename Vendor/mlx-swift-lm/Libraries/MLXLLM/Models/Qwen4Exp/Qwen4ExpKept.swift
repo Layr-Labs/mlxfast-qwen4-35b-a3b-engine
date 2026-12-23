@@ -118,10 +118,13 @@ final class Qwen4ExpKept: @unchecked Sendable {
 		return [normed, sums, rounded, products, scores, weights] + rows + other
 	}
 
-	/// nil for another width. Each call takes the other one of the two streams.
-	func mixer(rows w: Int) -> Mixer? {
-		guard w == rows, groups.contains(.mixers) else { return nil }
-		turn ^= 1
+	func holdsMixers(rows w: Int) -> Bool { w == rows && groups.contains(.mixers) }
+
+	/// nil for another width. Each call takes the other one of the two streams, but for a mixer that leaves its own out (`Qwen4ExpLateResidual`): the
+	/// next one still reads the stream before it.
+	func mixer(rows w: Int, leaves: Bool = false) -> Mixer? {
+		guard holdsMixers(rows: w) else { return nil }
+		if !leaves { turn ^= 1 }
 		writes += 1
 		return Mixer(hidden: streams[turn], normed: normed, sums: sums)
 	}
@@ -265,10 +268,11 @@ final class Qwen4ExpKept: @unchecked Sendable {
 			return same == true ? nil : text
 		}
 		/// All layers in one evaluation, each on the outputs of the one before, as a round chains them.
-		func chain() -> [MLXArray]? {
+		func chain(late: Bool = false) -> [MLXArray]? {
 			var x = start, all = [MLXArray]()
 			for i in 0 ..< 2 * layers {
-				guard let y = run(i, x) else { return nil }
+				let leaves: Bool = late && i % 2 == 1 && i + 1 < 2 * layers
+				guard let y = Qwen4ExpLateResidual.$leaves.withValue(leaves, operation: { run(i, x) }) else { return nil }
 				x = y
 				if i % 2 == 0, own.groups.contains(.recurrence), recurrent.contains(i / 2) {
 					guard let made = recurrence(i / 2, y) else { return nil }
@@ -281,6 +285,31 @@ final class Qwen4ExpKept: @unchecked Sendable {
 				all += [x.mixed, x.factors]
 			}
 			return all + [x.hidden]
+		}
+		/// Each layer's closing sum for a residual that lacks the branch before, against the one with it formed. The branch in question about as large
+		/// as the residual, or half a step of it.
+		func lateSums() -> String? {
+			var text = "a launch failed"
+			let same: Bool? = try? withError { error -> Bool in
+				for i in 0 ..< layers {
+					guard let plain = experts(i, start) else { return false }
+					let size: MLXArray = sqrt(plain.asType(.float32).square().mean()) * Float(i % 2 == 0 ? 1 : 181)
+					let hyper: MLXArray = contiguous((start.hidden.asType(.float32) * size).asType(.bfloat16))
+					let before: MLXArray = contiguous((normal([1, w, 2048], 4 + i % 8).asType(.float32) * size).asType(.bfloat16))
+					let gates: MLXArray = contiguous(start.factors[0..., .stride(by: -1), 0...])
+					let formed: MLXArray = Qwen4ExpLateResidual.formed(hyper, before, gates)
+					try checkedEval([hyper, before, gates, formed])
+					let left: MLXArray = Qwen4ExpLateResidual.hold(hyper, before, gates)
+					guard let old = experts(i, (hidden: formed, mixed: start.mixed, factors: start.factors)),
+						let new = experts(i, (hidden: left, mixed: start.mixed, factors: start.factors)), let bits = equal([old], [new])
+					else { return false }
+					try checkedEval([bits])
+					try error.check()
+					guard bits.item(Bool.self) else { text = "the closing sum of layer \(i) differs"; return false }
+				}
+				return true
+			}
+			return same == true ? nil : text
 		}
 		let first: [MLXArray] = own.memory + own.views + [start.hidden, start.mixed, start.factors]
 		let room: Bool? = try? withError { error -> Bool in
@@ -315,6 +344,12 @@ final class Qwen4ExpKept: @unchecked Sendable {
 		own.groups = good
 		guard !good.isEmpty else { return }
 		if good != .attention, let wrong = fault(1, "the chain of layers", { _ in chain() }) { say("W=\(w): not used, \(wrong)"); return }
+		if good.contains(.mixers), Qwen4ExpLateResidual.enabled {
+			let since: Int = Qwen4ExpLateResidual.taken
+			var wrong: String? = lateSums()
+			if wrong == nil { wrong = fault(1, "the chain", { _ in chain(late: true) }) }
+			Qwen4ExpLateResidual.decide(rows: w, wrong, since: since, count: layers - 1)
+		}
 		lock.withLock { served[w] = own }
 		let size: Int = own.memory.reduce(0) { $0 + $1.nbytes }
 		for name in names { say("W=\(w): \(name), serves") }

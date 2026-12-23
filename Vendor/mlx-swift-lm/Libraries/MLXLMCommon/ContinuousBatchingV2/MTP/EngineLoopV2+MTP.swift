@@ -492,15 +492,17 @@ extension EngineLoopV2 {
 				let detachedEvaluation = recurrentState.makeDetachedEvaluationBehindLatest(
 					layerIndices: targetProvider.cbv2MTPWideLeadStateIndices),
 				(try? requireNativeWork()) != nil,
-				let prefix = targetProvider.cbv2BuildMTPWideLead(
-					requestID: id,
-					tokens: window,
-					expectedPosition: Self.positionOffset(kvState),
-					detachedEvaluation: detachedEvaluation,
-					sortMinimumAssignments: CBv2CopiedWide.sortMinimumAssignments(
-						rows: 1, width: window.count,
-						drafter: mtp.drafter.verifySortMinimumAssignments),
-					after: first)
+				let prefix = CBv2PromptLead.$building.withValue(true, operation: {
+					targetProvider.cbv2BuildMTPWideLead(
+						requestID: id,
+						tokens: window,
+						expectedPosition: Self.positionOffset(kvState),
+						detachedEvaluation: detachedEvaluation,
+						sortMinimumAssignments: CBv2CopiedWide.sortMinimumAssignments(
+							rows: 1, width: window.count,
+							drafter: mtp.drafter.verifySortMinimumAssignments),
+						after: first)
+				})
 			{
 				if let handle = retainNativeWork(prefix.evaluationRoots, owners: [prefix]) {
 					step.nativeRootIDs.append(handle)

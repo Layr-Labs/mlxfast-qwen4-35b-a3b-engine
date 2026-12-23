@@ -326,16 +326,6 @@ extension PagedKVPool {
 		return !["0", "false", "no", "off"].contains(raw ?? "")
 	}()
 
-	/// The first segment of such a pool when its first page is asked for, not when the prompt's forward begins. Making it present costs the host
-	/// 0.7 ms for 32 MB, and nothing reads it before the first attention layer: until then the GPU waited for that. By that layer the host is ahead
-	/// of the GPU. It lies on pages the kernel hands over zeroed (`cbv2ZeroFilledPages`), so no fill has to run and none is waited for.
-	/// `DARKBLOOM_CBV2_STEPPER_SEGMENT_LATE=0`: filled at the first row bind.
-	static let lateStepperSegment: Bool = {
-		let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_STEPPER_SEGMENT_LATE"]?
-			.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-		return !["0", "false", "no", "off"].contains(raw ?? "")
-	}()
-
 	func flushLazyStepperPrefill() {
 		guard lazyStepperPrefillPending else { return }
 		lazyStepperPrefillPending = false
@@ -362,7 +352,7 @@ extension PagedKVPool {
 		}
 		let prepared = try g.prepareGrowth(
 			plan, evaluate: slabEval, admission: memoryAdmission,
-			hostZeroed: config.hostZeroedSegments || Self.lateStepperSegment)
+			hostZeroed: config.hostZeroedSegments)
 		let actual = otherPhysical + prepared.segments.values.reduce(0) { $0 + $1.allocatedBytes }
 		let accepted = segmentGrant.publish(
 			expected: grant, physicalBytes: actual, existingPhysicalBytes: bytesMaterialized
