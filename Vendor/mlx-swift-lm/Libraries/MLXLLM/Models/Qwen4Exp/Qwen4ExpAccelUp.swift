@@ -66,10 +66,19 @@ enum Qwen4ExpAccelUp {
 	private static let togetherMode =
 		(Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_UP_TOGETHER"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 	static let togetherForced = togetherMode == "force"
+	private static let pairedTiles = !togetherForced && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_GRID")
+
+	// Two neighboring column tiles per group. The 128-row grid walks columns first.
+	private static func togetherGrid(_ w: Int, _ tile: Tile) -> (Int, Int, Int) {
+		if pairedTiles && w == 128 && tile.together == 4 { return (32 * 4 * (n / 64), 4, 1) }
+		if pairedTiles && w == 104 && tile.together == 8 { return (32 * 8 * 2, n / 64, 1) }
+		return (32 * ((w + tile.rows - 1) / tile.rows), n / tile.columns, 1)
+	}
+
 	/// Its choice for `w` rows first.
 	static func togetherTiles(_ w: Int) -> [Tile] {
 		guard !["0", "false", "off", "no"].contains(togetherMode) else { return [] }
-		return ([104: [7, 2], 128: [4, 2]][w] ?? []).map { Tile(rows: 16, columns: 32, groups: 1, together: $0) }
+		return ([104: [pairedTiles ? 8 : 7, 2], 128: [4, 2]][w] ?? []).map { Tile(rows: 16, columns: 32, groups: 1, together: $0) }
 	}
 
 	/// Seven small tiles at 104 rows and four at 128 serve once they passed the checks, whichever form the short races put first: the best of
@@ -269,7 +278,7 @@ enum Qwen4ExpAccelUp {
 			if several {
 				return (together ?? togetherKernel).prepare(
 					template: [("K", k), ("W", w), ("MT", tile.rows), ("NT", tile.columns), ("TOGETHER", tile.together), ("PROBE", probe), ("ALL", all)],
-					grid: (32 * ((w + tile.rows - 1) / tile.rows), n / tile.columns, 1), threadGroup: (32 * tile.together, 1, 1),
+					grid: togetherGrid(w, tile), threadGroup: (32 * tile.together, 1, 1),
 					outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16])
 			}
 			return (single ? singleKernel : mainKernel).prepare(
@@ -330,7 +339,15 @@ inline bfloat4 up_gates(bfloat4 x, const device bfloat* gate) { const ushort4 u 
 	private static let togetherSource = """
 const uint lane = thread_index_in_simdgroup, own_tile = simdgroup_index_in_threadgroup;
 // 104 rows are no whole number of tiles: the last one starts eight rows early and leaves the rows before `from` to its neighbour.
-const uint from = (threadgroup_position_in_grid.x * uint(TOGETHER) + own_tile) * uint(MT), m0 = min(from, uint(W - MT)), n0 = threadgroup_position_in_grid.y * uint(NT);
+constexpr bool swap_axes = \(pairedTiles ? "true" : "false") && W == 128 && TOGETHER == 4;
+constexpr bool beside = swap_axes || (\(pairedTiles ? "true" : "false") && W == 104 && TOGETHER == 8);
+constexpr uint tall = beside ? uint(TOGETHER / 2) : uint(TOGETHER);
+const uint bx = swap_axes ? threadgroup_position_in_grid.y : threadgroup_position_in_grid.x;
+const uint by = swap_axes ? threadgroup_position_in_grid.x : threadgroup_position_in_grid.y;
+const uint from = (bx * tall + own_tile % tall) * uint(MT), m0 = min(from, uint(W - MT));
+const uint n0 = (by * (beside ? 2u : 1u) + own_tile / tall) * uint(NT);
+// At 104 rows only seven of the eight row tiles contribute. All barriers here are local to one SIMD group.
+if (from >= uint(W)) return;
 threadgroup bfloat gates_[MT * NT * TOGETHER];
 threadgroup ushort open_[MT * NT * TOGETHER];
 threadgroup bfloat* gates = gates_ + own_tile * uint(MT * NT);
