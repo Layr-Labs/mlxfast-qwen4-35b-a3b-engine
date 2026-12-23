@@ -1652,6 +1652,8 @@ final class Qwen4ExpAttention: Module {
 			var lateGate: CBv2LateGate?
 			if let fusedGate, let late = wideOutputs?.lateGate {
 				lateGate = CBv2LateGate(gate: fusedGate) { late($0)?.reshaped(fusedGate.shape) }
+			} else if let fusedGate, let steps = wideOutputs?.gateSteps {
+				lateGate = CBv2LateGate(gate: fusedGate, steps: steps)
 			}
 			output = CBv2LateGate.$current.withValue(lateGate) { attendProjectedImpl(
 				x, queries: queries, keys: keys, values: values,

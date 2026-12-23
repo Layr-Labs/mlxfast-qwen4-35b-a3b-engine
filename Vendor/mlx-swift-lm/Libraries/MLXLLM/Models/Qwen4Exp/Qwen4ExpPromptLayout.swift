@@ -80,6 +80,12 @@ enum Qwen4ExpPromptLayout {
 		}
 		return result
 	}
+	static let query = Plan("QUERY", 10, standard: true) {
+		k_holdquery.prepare(
+			template: [("T", DType.bfloat16), ("K", 2048), ("N", 8192), ("SM", 32), ("SN", 32), ("SG", 4), ("BAND", 0), ("PAD", 4096)],
+			grid: (32768, 4, 1), threadGroup: (128, 1, 1), outputShapes: [[512, 8192]], outputDTypes: [.bfloat16])
+	}
+
 	static let attentionUp = Plan("ATTENTION_UP", 40, standard: true) {
 		k_holdmix.prepare(
 			template: [("T", DType.bfloat16), ("R", 256), ("H", 2048), ("INJECT", true), ("XS", 2), ("YS", 2), ("BAND", 4), ("PAD", 4096)],
@@ -92,9 +98,62 @@ enum Qwen4ExpPromptLayout {
 			grid: (16384, 8, 1), threadGroup: (128, 1, 1), outputShapes: [[1, 512, 2048], [1, 512, 4]], outputDTypes: [.bfloat16, .bfloat16])
 	}
 
+	private static let k_holdquery = MLXFast.metalKernel(
+		name: "pt_holdquery", inputNames: ["x", "w"], outputNames: ["y"],
+		source: source0, header: Qwen4ExpPrefillDense.heldHeader, ensureRowContiguous: true, mathMode: .safe)
+
 	private static let k_holdmix = MLXFast.metalKernel(
 		name: "pt_holdmix", inputNames: ["act", "w", "xn", "raw"], outputNames: ["mixed", "inj"],
 		source: source2, header: source3, ensureRowContiguous: true, mathMode: .safe)
+
+	private static let source0 = #"""
+threadgroup volatile uint occupancy[PAD];
+if (thread_index_in_threadgroup == 0u) {
+  const uint slot = threadgroup_position_in_grid.x % uint(PAD);
+  occupancy[slot] = threadgroup_position_in_grid.y;
+  (void)occupancy[slot];
+}
+using Frag=typename BaseNAXFrag::template dtype_frag_t<T>;
+constexpr int BM=SM*SG;
+uint gx=threadgroup_position_in_grid.x, gy=threadgroup_position_in_grid.y;
+if constexpr (BAND > 0) {
+  const uint nx=threadgroups_per_grid.x, ny=threadgroups_per_grid.y;
+  const uint idx=gy*nx+gx;
+  const uint first=idx/(uint(BAND)*ny)*uint(BAND);
+  const uint width=min(uint(BAND), nx-first);
+  const uint rem=idx-first*ny;
+  gx=first+rem%width;
+  gy=rem/width;
+}
+const uint m0 = gy * BM + simdgroup_index_in_threadgroup * SM;
+const uint n0 = gx * SN;
+const short2 co = BaseNAXFrag::get_coord();
+NAXTile<float, SM / 16, SN / 16> tile;
+tile.clear();
+#pragma clang loop unroll_count(4)
+for (uint off=0; off<uint(K); off+=16u) {
+  Frag a[SM/16];
+  _Pragma("clang loop unroll(full)") for(int i=0;i<SM/16;i++) {
+    _Pragma("clang loop unroll(full)") for(int v=0;v<2;v++){
+      const uint base=(m0 + i*16u+uint(co.y)+v*8u)*K+off+uint(co.x);
+      const vec<T,4> av=*(const device vec<T,4>*)(x+base);
+      for(int t=0;t<4;t++)a[i][4*v+t]=av[t];
+    }
+  }
+  _Pragma("clang loop unroll(full)") for(int j=0;j<SN/16;j+=2) {
+    Frag b[2];
+    const uint lane = thread_index_in_simdgroup;
+    _Pragma("clang loop unroll(full)") for (int l=0; l<2; ++l) {
+      const uint base=(n0+(j+l)*16u)*K+off*16u+lane*8u;
+      const vec<T,8> bv=*(const device vec<T,8>*)(w+base);
+      for (int t=0; t<8; ++t) b[l][t]=bv[t];
+    }
+    _Pragma("clang loop unroll(full)") for(int i=0;i<SM/16;i++)
+      BaseNAXFrag::mma(tile.frag_at(i,j),tile.frag_at(i,j+1),a[i], metal::bool_constant<false>{},b[0],b[1],metal::bool_constant<true>{});
+  }
+}
+tile.store(y+m0*N+n0,N);
+"""#
 
 	private static let source2 = #"""
 threadgroup volatile uint occupancy[PAD];
@@ -405,6 +464,7 @@ template <typename T>
 enum Qwen4ExpPromptLayoutCheck {
 	typealias Layout = Qwen4ExpPromptLayout
 	private static let plans: [Layout.Plan] = [
+		Layout.query,
 		Layout.attentionUp,
 		Layout.mlpUp,
 	]

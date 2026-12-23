@@ -574,13 +574,15 @@ if constexpr (BAND > 0) {
 		let m = x.dim(0)
 		let sg: Int = groups ?? panel.sg
 		let bm = panel.sm * sg
-		return directPanel(
-			[x, w], template: [
-				("T", x.dtype), ("K", kind.k), ("N", kind.n),
-				("SM", panel.sm), ("SN", panel.sn), ("SG", sg), ("BAND", panel.band),
-			], grid: (32 * sg * (kind.n / panel.sn), m / bm, 1),
-			threadGroup: (32 * sg, 1, 1), outputShapes: [[m, kind.n]],
-			outputDTypes: [x.dtype])[0]
+		return Qwen4ExpPromptLayout.apply(m == 512 && kind == .qsaQ ? Qwen4ExpPromptLayout.query : nil, [x, w]) {
+			directPanel(
+				[x, w], template: [
+					("T", x.dtype), ("K", kind.k), ("N", kind.n),
+					("SM", panel.sm), ("SN", panel.sn), ("SG", sg), ("BAND", panel.band),
+				], grid: (32 * sg * (kind.n / panel.sn), m / bm, 1),
+				threadGroup: (32 * sg, 1, 1), outputShapes: [[m, kind.n]],
+				outputDTypes: [x.dtype])
+		}[0]
 	}
 
 	private static func agrees(
@@ -741,13 +743,22 @@ tile.store(y+m0*N+n0,N);
 	// B takes 8192 QKV, 2048 Z and 64 BA, with A's final 3072 Z before BA.
 	// B's remaining 2048 Z run beside its recurrence and A's output.
 	static let delayZ = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_DELAY_Z")
+	/// How many of B's 4096 Z the middle launch makes; the last one makes the rest. The figures above are for 2048. With 1280, as built, the launches
+	/// have 580, 788 and 176 threadgroups, not 580, 836 and 128. The same tiles in another launch, whole heads in each.
+	/// `DARKBLOOM_QWEN4_GDN_DELAY_Z_BORDER`: that number, a multiple of 128.
+	static let delayedBorder: Int = {
+		let columns = Int(Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_DELAY_Z_BORDER"] ?? "") ?? 1280
+		return columns > 1024 && columns < 4096 && columns % 128 == 0 ? columns : 1280
+	}()
+	/// The columns of the three launches.
+	static let delayedWidths: [Int] = [9280, 11328 + delayedBorder, 4096 - delayedBorder]
 	// The columns of all three launches begin at a multiple of 32, and the lane order moves values within 16 of them only.
 	private static func delayedColumns(_ source: String) -> String {
 		var text: String = source.replacingOccurrences(of: "const uint n0 = gx * SN;", with: """
 			const uint col = gx * SN;
-			const bool az = PHASE == 1 && col >= 10240u && col < 13312u;
-			const uint n0 = PHASE == 2 ? col + 10240u
-				: col >= N - 64u ? col + 12352u - N : az ? col - 1024u : col;
+			const bool az = PHASE == 1 && col >= \(8192 + delayedBorder)u && col < \(11264 + delayedBorder)u;
+			const uint n0 = PHASE == 2 ? col + \(8192 + delayedBorder)u
+				: col >= N - 64u ? col + 12352u - N : az ? col - \(delayedBorder - 1024)u : col;
 			const uint offx = PHASE == 0 || az ? 0u : 256u * K;
 			""")
 		text = text.replacingOccurrences(of: "(x+base)", with: "(x+offx+base)")
@@ -760,27 +771,57 @@ tile.store(y+m0*N+n0,N);
 		name: "qwen4_gdn_delayed_z_lanes", inputNames: ["x", "w"], outputNames: ["y"],
 		source: delayedColumns(directPanelSource), header: splitHeader, ensureRowContiguous: true)
 
+	// The second launch with threadgroup memory declared, so that a core holds fewer of its threadgroups at a time beside the recurrence.
+	// No result reads that memory. `DARKBLOOM_QWEN4_GDN_DELAY_Z_HOLD`: its bytes, 0 for none.
+	private static let heldText: String = """
+threadgroup volatile uint held[HELD];
+if (thread_index_in_threadgroup == 0u) { const uint at = threadgroup_position_in_grid.x % uint(HELD); held[at] = threadgroup_position_in_grid.y; (void)held[at]; }
+
+"""
+	// The library's text with its loop over a tile's parts inlined, so that no function call stays in the launches that hold memory.
+	static let heldHeader: String = splitHeader.replacingOccurrences(
+		of: "constexpr void const_for_loop(F f) {", with: "[[clang::always_inline]] constexpr void const_for_loop(F f) {")
+	private static let heldKernel = MLXFast.metalKernel(
+		name: "qwen4_gdn_delayed_z_held", inputNames: ["x", "w"], outputNames: ["y"],
+		source: heldText + delayedColumns(directSource), header: heldHeader, ensureRowContiguous: true)
+	private static let heldLaneKernel = MLXFast.metalKernel(
+		name: "qwen4_gdn_delayed_z_lanes_held", inputNames: ["x", "w"], outputNames: ["y"],
+		source: heldText + delayedColumns(directPanelSource), header: heldHeader, ensureRowContiguous: true)
+
 	struct DelayedZ {
 		let w: MLXArray
 		/// The bank is in the lane order of `Panel`.
 		let lanes: Bool
-		private static func prepared(_ kernel: MLXFast.MLXFastKernel) -> [MLXFast.MLXFastKernel.Launch] {
-			let widths: [Int] = [9280, 13376, 2048]
-			return widths.enumerated().map { phase, n -> MLXFast.MLXFastKernel.Launch in
-				kernel.prepare(
-					template: [
-						("T", DType.bfloat16), ("K", 2048), ("N", n), ("PHASE", phase),
-						("SM", 32), ("SN", 32), ("SG", 4), ("BAND", 0),
-					], grid: (4 * n, 2, 1), threadGroup: (128, 1, 1),
-					outputShapes: [[1, 256, n]], outputDTypes: [.bfloat16])
-			}
+		static let heldBytes: Int = {
+			let bytes = Int(Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_DELAY_Z_HOLD"] ?? "") ?? 22912
+			return bytes >= 16 && bytes <= 32768 && bytes % 16 == 0 ? bytes : 0
+		}()
+		/// Written while the model loads: every layer's product came out the same.
+		nonisolated(unsafe) fileprivate(set) static var heldServes = false
+		private static func launch(_ kernel: MLXFast.MLXFastKernel, _ phase: Int, held: Int = 0) -> MLXFast.MLXFastKernel.Launch {
+			let n: Int = delayedWidths[phase]
+			let more: [(String, any KernelTemplateArg)] = held == 0 ? [] : [("HELD", held / 4)]
+			return kernel.prepare(
+				template: [
+					("T", DType.bfloat16), ("K", 2048), ("N", n), ("PHASE", phase),
+					("SM", 32), ("SN", 32), ("SG", 4), ("BAND", 0),
+				] + more, grid: (4 * n, 2, 1), threadGroup: (128, 1, 1),
+				outputShapes: [[1, 256, n]], outputDTypes: [.bfloat16])
 		}
-		nonisolated(unsafe) private static let plain: [MLXFast.MLXFastKernel.Launch] = prepared(delayedKernel)
-		nonisolated(unsafe) private static let laned: [MLXFast.MLXFastKernel.Launch] = prepared(delayedLaneKernel)
+		nonisolated(unsafe) private static let plain: [MLXFast.MLXFastKernel.Launch] = (0 ..< 3).map { launch(delayedKernel, $0) }
+		nonisolated(unsafe) private static let laned: [MLXFast.MLXFastKernel.Launch] = (0 ..< 3).map { launch(delayedLaneKernel, $0) }
+		nonisolated(unsafe) private static let plainHeld: MLXFast.MLXFastKernel.Launch = launch(heldKernel, 1, held: heldBytes)
+		nonisolated(unsafe) private static let lanedHeld: MLXFast.MLXFastKernel.Launch = launch(heldLaneKernel, 1, held: heldBytes)
 
 		func project(_ x: MLXArray, _ phase: Int) -> MLXArray {
+			if phase == 1, Self.heldServes { return held(x) }
 			let calls: [MLXFast.MLXFastKernel.Launch] = lanes ? Self.laned : Self.plain
 			return calls[phase]([x, w])[0]
+		}
+		/// The second launch in its other form.
+		func held(_ x: MLXArray) -> MLXArray {
+			let call: MLXFast.MLXFastKernel.Launch = lanes ? Self.lanedHeld : Self.plainHeld
+			return call([x, w])[0]
 		}
 	}
 
@@ -793,6 +834,8 @@ tile.store(y+m0*N+n0,N);
 	private static func prepareDelayedZ(_ inputs: [(Qwen35GatedDeltaNet, Linear)], banks: [ObjectIdentifier: Bank]) {
 		var ready = [ObjectIdentifier: (Qwen35GatedDeltaNet, DelayedZ)]()
 		defer { lock.withLock { delayedBanks = ready } }
+		DelayedZ.heldServes = false
+		var equal = 0
 		for (i, pair) in inputs.enumerated() {
 			let (layer, linear) = pair
 			guard layer.keyDim == 2048, layer.valueDim == 4096, layer.numVHeads == 32, layer.headVDim == 128,
@@ -805,19 +848,26 @@ tile.store(y+m0*N+n0,N);
 				let want = layer.projectInputs(x, B: 1, S: 512)
 				let a = plan.project(x, 0), b = plan.project(x, 1), c = plan.project(x, 2)
 				let qkv = concatenated([a[0..., 0..., ..<8192], b[0..., 0..., ..<8192]], axis: 1)
-				let za = concatenated([a[0..., 0..., 8192..<9216], b[0..., 0..., 10240..<13312]], axis: 2)
-				let zb = concatenated([b[0..., 0..., 8192..<10240], c], axis: 2)
+				let end = 8192 + delayedBorder, gates = 11264 + delayedBorder
+				let za = concatenated([a[0..., 0..., 8192..<9216], b[0..., 0..., end..<gates]], axis: 2)
+				let zb = concatenated([b[0..., 0..., 8192..<end], c], axis: 2)
 				let z = concatenated([za, zb], axis: 1).reshaped(1, 512, 32, 128)
-				let ba = concatenated([a[0..., 0..., 9216...], b[0..., 0..., 13312...]], axis: 1)
+				let ba = concatenated([a[0..., 0..., 9216...], b[0..., 0..., gates...]], axis: 1)
 				let got = [qkv, z, ba[0..., 0..., ..<32], ba[0..., 0..., 32...]]
 				let ref = [want.qkv, want.z, want.b, want.a]
 				guard try Qwen4ExpGDNPrefill.sameBits(got, ref) else { return false }
+				if DelayedZ.heldBytes > 0, try Qwen4ExpGDNPrefill.sameBits([plan.held(x)], [b]) { equal += 1 }
 				try fault.check()
 				return true
 			}
 			if ok == true { ready[ObjectIdentifier(layer)] = (layer, plan) }
 		}
-		FileHandle.standardError.write(Data("[qwen4-gdn-delay-z] projections \(ready.count)/\(inputs.count)\n".utf8))
+		if DelayedZ.heldBytes > 0 {
+			DelayedZ.heldServes = !inputs.isEmpty && equal == inputs.count && ready.count == inputs.count
+			let verdict: String = DelayedZ.heldServes ? "same bits in \(equal) layers, served" : "same bits in \(equal) of \(inputs.count) layers, off"
+			FileHandle.standardError.write(Data("[qwen4-gdn-delay-z] the second launch with \(DelayedZ.heldBytes) bytes held: \(verdict)\n".utf8))
+		}
+		FileHandle.standardError.write(Data("[qwen4-gdn-delay-z] projections \(ready.count)/\(inputs.count), \(delayedWidths) columns\n".utf8))
 	}
 
 	// The input product of half a prompt in two launches: q k v with both gates, and z. The delayed z is from #818.

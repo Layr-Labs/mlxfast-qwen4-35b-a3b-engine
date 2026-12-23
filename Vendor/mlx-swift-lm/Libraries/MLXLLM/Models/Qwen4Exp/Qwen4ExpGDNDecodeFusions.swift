@@ -387,9 +387,10 @@ enum Qwen4ExpGDNGatedNorm {
 	static func delayedZ(out: MLXArray, early: MLXArray, late: MLXArray, first: Bool,
 		weight: MLXArray, eps: Float
 	) -> MLXArray? {
+		let widths: [Int] = Qwen4ExpPrefillDense.delayedWidths
 		guard promptEnabled, Qwen4ExpFusions.isEnabled,
 			out.shape == [1, 256, 32, 128], out.dtype == .bfloat16,
-			early.shape == [1, 256, first ? 9280 : 13376], late.shape == [1, 256, first ? 13376 : 2048],
+			early.shape == [1, 256, widths[first ? 0 : 1]], late.shape == [1, 256, widths[first ? 1 : 2]],
 			weight.shape == [128], weight.dtype == .bfloat16
 		else { return nil }
 		let epsilon = ResidualRMSNorm.Constants.shared.epsilon(eps)
@@ -407,10 +408,10 @@ enum Qwen4ExpGDNGatedNorm {
 			of: "const device T* gr = gate + size_t(row) * D + lane * N_READS;",
 			with: """
 				const uint c = (row % 32u) * 128u + lane * N_READS, t = row / 32u;
-				constexpr uint cut = FIRST ? 1024u : 2048u;
+				constexpr uint cut = FIRST ? 1024u : \(Qwen4ExpPrefillDense.delayedBorder)u;
 				const device T* gr = c < cut
-					? gate + t * (FIRST ? 9280u : 13376u) + 8192u + c
-					: later + t * (FIRST ? 13376u : 2048u) + (FIRST ? 10240u : 0u) + (c - cut);
+					? gate + t * (FIRST ? 9280u : \(Qwen4ExpPrefillDense.delayedWidths[1])u) + 8192u + c
+					: later + t * (FIRST ? \(Qwen4ExpPrefillDense.delayedWidths[1])u : \(Qwen4ExpPrefillDense.delayedWidths[2])u) + (FIRST ? \(8192 + Qwen4ExpPrefillDense.delayedBorder)u : 0u) + (c - cut);
 				"""),
 		header: header, ensureRowContiguous: true)
 

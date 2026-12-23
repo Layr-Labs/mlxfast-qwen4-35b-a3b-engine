@@ -39,16 +39,13 @@
 //   and the sizes of the sums formed: 3 times the running sum after every group (the largest of four neighbouring outputs), each sum that joins
 //   the runs, each node once, the next level twice and the output three times, for S, for V and for the rounding of V - D and V + D.
 // The factors are rounded up to bf16 and D is raised by 2^-6. Rows with a value outside 2^-93 ... 2^60 other than 0 have infinite factors.
-// `Detail.wideBounds`, from submission 9205c16e-1ec7-4b6f-a90b-f0d4d4ef6936 (Meganpark980320), takes one factor of each kind for 256 columns, a
-// SIMD group of the norm, where the above has four: less arithmetic in the norm, against some more open outputs. None is smaller than
-// what it stands for. With g the four groups of 64 columns:
-//   |w|   sum |x_g| |w_g| <= |x| |w| over all 256 columns (Cauchy once more). |x| of the first 32 columns is at most |x| of the group, which
-//         makes the count of the octets' terms one larger, 36 - max(step, 1).
-//   |s|   a prefix's size is at most the octet's, and its unit no finer than the exponent of the octet's smallest value: 7 times the octet's
-//         size where that does not fit. An input off the grid of h or h / 2 lies below 2^7 h and counts twice, as every input there does.
-//   |b|   the terms of the four groups added, |t| of the octets for |sum x| of the first 32 columns; both times the largest |s| and |b| of the four.
-// The load check compares each of them with the four above on every mixer and input (`Plan.covered`), and has to notice the form without an
-// allowance. The closing forms the octets' sums it reads itself, statement for statement as the norm's launch did.
+// `Detail.wideBounds` takes one factor of each kind for 256 columns, a SIMD group of the norm, where the above has four: a tenth of the
+// norm's arithmetic for them is gone with a third of the time, against 1 to 3 more open outputs a row. None is smaller than what it stands for:
+//   |w|   the root of the squares' sum over all 256 columns, on both sides (Cauchy once more), and the last term counted as one more size
+//   |s|   7 times the octet's sum of sizes, if that rounds with its smallest value's exponent for a unit: the unit is then no larger and the
+//         sum no smaller than for any prefix. A column counts twice as soon as it is small enough for the lowest unit its bits can have.
+//   |b|   the same with the larger column factor of the four groups; |t| of the octets of a group is no less than |sum x| of its half.
+// The load check compares it with the factors above on every mixer and input (`Plan.covered`), and has to notice the form without an allowance.
 // Measured, not proved, as above: the units' FP32 roundings and places; `Plan.placed` runs the serving product on whole numbers. Half a
 // spacing a loss needs roundings to nearest: `Qwen4ExpAccelQ8.nearest32` measures them at load, and without them form `pieces` is left.
 //
@@ -105,8 +102,7 @@ enum Qwen4ExpHCFront {
 		/// Spread the open down outputs over twelve SIMD groups per row, at 104 rows. At 128 rows a row has eight, and twelve save nothing.
 		case closeTwelve
 		/// Form `runs` with the paired norm: the allowance's factors by 256 columns, not 64, and the octets' sums formed in the closing, where a
-		/// few of them are read, not written by the norm. At 128 rows. From submission 9205c16e-1ec7-4b6f-a90b-f0d4d4ef6936 (Meganpark980320).
-		/// `DARKBLOOM_QWEN4_HC_FRONT_WIDE_BOUNDS=0`: no.
+		/// few of them are read, not written by the norm. `DARKBLOOM_QWEN4_HC_FRONT_WIDE_BOUNDS=0`: no.
 		case wideBounds
 		var enabled: Bool { Detail.on.contains(self) }
 		private static let on = Set([
@@ -156,10 +152,6 @@ enum Qwen4ExpHCFront {
 	private static let runs = 2, sets = 3
 	/// `Detail.wideBounds`: factors a row or an output, three for each 256 columns.
 	private static let wideFactors = 3 * k / 256
-	private static let wideWidths: Set<Int> = [128]  // at 104 rows, beside a round of 24, no gain was read
-	private static let wideMark = "#define HC_WIDE_FACTORS 1\n"
-	/// The activation's helpers for the closing with wide factors, always inlined.
-	private static let wideActHeader = qwen4HCActHeader.replacingOccurrences(of: "\ninline T ", with: "\n[[clang::always_inline]] inline T ")
 
 	static func say(_ text: String) {
 		FileHandle.standardError.write(Data("[qwen4-hc-front] \(k)x\(n) \(text)\n".utf8))
@@ -240,9 +232,9 @@ enum Qwen4ExpHCFront {
 
 		/// The same plan with one more of the forms below, nil where it has no place.
 		func refined(_ detail: Detail) -> Plan? {
-			guard detail.enabled, detail != .closeTwelve || (form == .runs && width == 104),
-				detail != .wideBounds || (form == .runs && pairedNorm && wideWidths.contains(width))
-			else { return nil }
+			guard detail.enabled, detail != .closeTwelve || (form == .runs && width == 104) else { return nil }
+			// At 104 rows, beside a round of 24, the wide factors gave no gain, and `columnTiles` takes the narrow ones.
+			guard detail != .wideBounds || (form == .runs && pairedNorm && width == 128) else { return nil }
 			return makePlan(rows: width, tables: tables, group: group, pairedNorm: pairedNorm, details: details.union([detail]))
 		}
 		/// Load only: this plan with next to no allowance in the closing, which the comparison with the present launches has to notice.
@@ -273,7 +265,9 @@ enum Qwen4ExpHCFront {
 			guard p.count == (form == .pieces ? 1 : 3), i.count == 1 else { return nil }
 			if order == 1 { p = depends(inputs: p, dependencies: i) }
 			let octets: [MLXArray] = wide ? [] : [x[4]]
-			let r = close([x[1], form == .pieces ? t[0] : down[0], down[1], down[2]] + p + octets)
+			let codes: MLXArray = form == .pieces ? t[0] : down[0]
+			let given: [MLXArray] = [x[1], codes, down[1], down[2]] + p + octets
+			let r = close(given)
 			guard r.count == 4 else { return nil }
 			Qwen4ExpServedLog.note(.hcDown, "matrix units \(label), closed by rows", (k, n, width))
 			return (x[0], x[1], i[0], r)
@@ -382,11 +376,22 @@ enum Qwen4ExpHCFront {
 		let ordinary = split && closeFour && w == 128 ? 4 : (halves && w == 104 ? 6 : 8)
 		let strips = details.contains(.closeTwelve) ? 12 : ordinary
 		let one = pairedNorm && !split, threads = one ? 256 : 512
-		let wide = one && details.contains(.wideBounds), wideName = wide ? "_wide" : "", mark = wide ? wideMark : ""
+		let wide: Bool = one && details.contains(.wideBounds)
+		let wideName: String = wide ? "_wide" : ""
+		let wideMark: String = wide ? "#define HC_WIDE_FACTORS 1\n" : ""
+		// Typed one by one: the judge's compiler gives up on long expressions.
+		let normPair: String = one ? "_pair" : ""
+		let normName: String = "qwen4_hc_front_norm" + suffix + normPair + wideName
+		let octetNames: [String] = wide ? [] : ["octets"]
+		let normOutputs: [String] = ["hidden", "normed", "grp", "lim"] + octetNames
+		let normHead: String = one ? pairedNormSource : text
+		let normRows: String = split ? rowsSource : runsRowsSource
+		let normSource: String = normHead + normRows
+		let pairMark: String = one ? "#define HC_PAIR_RUNS 1\n" : ""
+		let normHeader: String = "using namespace metal;\n#define HC_WIDE_SUMS 1\n" + pairMark + wideMark + layout
 		let normKernel = MLXFast.metalKernel(
-			name: "qwen4_hc_front_norm" + suffix + (one ? "_pair" : "") + wideName, inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv"],
-			outputNames: ["hidden", "normed", "grp", "lim"] + (wide ? [] : ["octets"]), source: (one ? pairedNormSource : text) + (split ? rowsSource : runsRowsSource),
-			header: "using namespace metal;\n#define HC_WIDE_SUMS 1\n" + (one ? "#define HC_PAIR_RUNS 1\n" : "") + mark + layout, ensureRowContiguous: true)
+			name: normName, inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv"],
+			outputNames: normOutputs, source: normSource, header: normHeader, ensureRowContiguous: true)
 		func norm(_ residual: Bool) -> Launch {
 			if wide {
 				return normKernel.prepare(
@@ -407,7 +412,7 @@ enum Qwen4ExpHCFront {
 			guard split else {
 				return MLXFast.metalKernel(
 					name: "qwen4_hc_front_product_runs" + wideName, inputNames: ["x", "grp", "lim", "codes", "co", "cl"], outputNames: ["sums", "sizes", "bounds"],
-					source: runsProductSource, header: matrixHeader + mark, ensureRowContiguous: true
+					source: runsProductSource, header: matrixHeader + wideMark, ensureRowContiguous: true
 				).prepare(
 					template: [("K", k), ("N", n), ("W", w), ("RUNS", runs), ("TOGETHER", group.tm), ("BESIDE", group.tn), ("BLOCKS", blocks)],
 					// With tiles beside each other every threadgroup is whole, and the SIMD groups below the last tile return at once.
@@ -442,23 +447,28 @@ enum Qwen4ExpHCFront {
 		).prepare(
 			template: [("T", DType.bfloat16)], grid: (injectLanes, four ? w / 4 : w, 1), threadGroup: (injectLanes, 1, 1),
 			outputShapes: [[1, w, 260]], outputDTypes: [.bfloat16])
-		let closeHeader: String = "using namespace metal;\n" + Qwen4ExpAccelQ8.upLoss + (halves ? "#define LIST_HALVES 1\n" : "") + (split ? "" : "#define HC_FRONT_RUNS \(runs)\n")
-		let closeMarks: String = mark + (blind ? "#define HC_BLIND 1\n" : "")
+		let closeHalves: String = halves ? "_halves" : ""
+		let closeBlind: String = blind ? "_blind" : ""
+		let closeName: String = "qwen4_hc_front_close" + suffix + closeHalves + wideName + closeBlind
+		let closeParts: [String] = split ? ["parts"] : ["sums", "sizes", "bounds"]
+		let closeInputs: [String] = ["x", "w", "sc", "bi"] + closeParts + octetNames
+		let halvesMark: String = halves ? "#define LIST_HALVES 1\n" : ""
+		let runsMark: String = split ? "" : "#define HC_FRONT_RUNS \(runs)\n"
+		let blindMark: String = blind ? "#define HC_BLIND 1\n" : ""
+		let closeMarks: String = halvesMark + runsMark + wideMark + blindMark
+		let closeHeader: String = "using namespace metal;\n" + Qwen4ExpAccelQ8.upLoss + closeMarks + layout + qwen4HCActHeader
 		let close = MLXFast.metalKernel(
-			name: "qwen4_hc_front_close" + suffix + (halves ? "_halves" : "") + wideName + (blind ? "_blind" : ""),
-			inputNames: ["x", "w", "sc", "bi"] + (split ? ["parts"] : ["sums", "sizes", "bounds"]) + (wide ? [] : ["octets"]),
-			outputNames: ["rest", "up_grp", "up_lim", "up_oct"], source: closeSource,
-			header: closeHeader + closeMarks + layout + (wide ? wideActHeader : qwen4HCActHeader),
+			name: closeName, inputNames: closeInputs,
+			outputNames: ["rest", "up_grp", "up_lim", "up_oct"], source: closeSource, header: closeHeader,
 			ensureRowContiguous: true
 		).prepare(
 			template: [("K", k), ("N", n), ("W", w), ("STRIPS", strips)], grid: (32 * strips * w, 1, 1), threadGroup: (32 * strips, 1, 1),
 			outputShapes: [[1, w, n], [w, 4, 2], [w, 16], [w, 36]], outputDTypes: [.bfloat16, .float32, .bfloat16, .float32])
 		// Eight SIMD groups for each half of the outputs.
-		let closeTwo = Qwen4ExpSpread.Twin(close, closeInTwo, width: w, other: split || !halves || blind ? nil : closeTwoSource.map {
+		let closeTwo = Qwen4ExpSpread.Twin(close, closeInTwo, width: w, other: split || !halves || blind || wide ? nil : closeTwoSource.map {
 			MLXFast.metalKernel(
-				name: "qwen4_hc_front_close_two" + wideName, inputNames: ["x", "w", "sc", "bi", "sums", "sizes", "bounds"] + (wide ? [] : ["octets"]),
-				outputNames: ["rest", "up_grp", "up_lim", "up_oct"], source: $0,
-				header: closeHeader + mark + layout + (wide ? wideActHeader : qwen4HCActHeader), ensureRowContiguous: true
+				name: "qwen4_hc_front_close_two", inputNames: closeInputs, outputNames: ["rest", "up_grp", "up_lim", "up_oct"], source: $0, header: closeHeader,
+				ensureRowContiguous: true
 			).prepare(
 				template: [("K", k), ("N", n), ("W", w), ("STRIPS", 8)], grid: (32 * 8 * 2 * w, 1, 1), threadGroup: (32 * 8, 1, 1),
 				outputShapes: [[1, w, n], [w, 4, 2], [w, 16], [w, 36]], outputDTypes: [.bfloat16, .float32, .bfloat16, .float32])
@@ -1233,7 +1243,7 @@ if ((lane & 7u) == 0u) {
   ((device float2*)up_grp)[m * 4u + g] = float2(usable ? sum8 : NAN, usable ? loss.x * (0x1p24f * grow) : INFINITY);
   up_lim[at] = UP16(usable ? sqrt(ao) * grow : 0.0f);
 #ifdef HC_UP_COVER
-  up_lim[at + 4u] = UP16(usable ? (max(loss.x, loss.y) * 0x1p24f) * grow : 0.0f);
+  up_lim[at + 4u] = UP16(usable ? (max(loss.y, loss.x) * 0x1p24f) * grow : 0.0f);
 #else
   up_lim[at + 4u] = UP16(usable ? (max(0.0f, loss.y - loss.x) * 0x1p24f) * grow : 0.0f);
 #endif

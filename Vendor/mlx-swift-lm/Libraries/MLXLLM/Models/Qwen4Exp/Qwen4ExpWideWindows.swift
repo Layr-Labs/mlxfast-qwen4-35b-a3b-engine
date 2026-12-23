@@ -452,6 +452,10 @@ enum Qwen4ExpGDNWideSplit {
 		let values: Launch?
 	}
 
+	/// The reader with the last sums for y shared by the steps of a block (`sharedSums`). Off for good when a check of `prepareVariant` fails with it.
+	/// `DARKBLOOM_QWEN4_GDN_SHARED_SUMS=0`: no.
+	nonisolated(unsafe) private static var shared = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_SHARED_SUMS")
+
 	private static func compact(_ w: Int, _ producer: Produce, _ final: Bool, _ tag: String) -> (Launch, Launch)? {
 		guard let source = Qwen4ExpWideWindows.edited(rollingSource, [
 				("  if (which == 2) *(device V*)(tape + ((s * 3 + 2) * HV + (stream - 2 * HK)) * D + 4 * lane) = x;", "  *(device V*)(tape + (s * 64u + stream) * D + 4 * lane) = x;"),
@@ -486,11 +490,12 @@ enum Qwen4ExpGDNWideSplit {
 			outputShapes: [[1, final ? 3 : w + 2, 8192], [1, w, 64, 128], [1, w, 32, 2]],
 			outputDTypes: [.bfloat16, .bfloat16, .float32])
 		let next = MLXFast.metalKernel(
-			name: "qwen4_gdn_read_single_qk_\(tag)", inputNames: ["state_in", "tape", "tape_gb"], outputNames: ["y", "state_final"],
-			source: update, header: header + "\n#define QWEN4_GDN_PAIR_ROTATED 1\n" + (w == 128 ? "#define QWEN4_PAIR_STORE 1\n" : ""),
+			name: "qwen4_gdn_read_single_qk_\(tag)\(shared ? "_shared" : "")", inputNames: ["state_in", "tape", "tape_gb"], outputNames: ["y", "state_final"],
+			source: shared ? sharedSums : update, header: header + "\n#define QWEN4_GDN_PAIR_ROTATED 1\n" + (w == 128 ? "#define QWEN4_PAIR_STORE 1\n" : ""),
 			ensureRowContiguous: true
 		).prepare(
-			template: template, grid: (64, heads ? 32 : 16, heads ? 16 : 32), threadGroup: (64, 1, 1),
+			template: shared ? template + [("HEADS", heads), ("TAPE", 2), ("BLOCK", 4)] : template,
+			grid: (64, heads ? 32 : 16, heads ? 16 : 32), threadGroup: (64, 1, 1),
 			outputShapes: [[1, w, 32, 128], [1, 32, 128, 128]], outputDTypes: [.bfloat16, .float32])
 		return (produce, next)
 	}
@@ -543,6 +548,11 @@ enum Qwen4ExpGDNWideSplit {
 			}
 			return true
 		}) ?? false
+		if !same, thin, shared {
+			shared = false
+			Qwen4ExpWideWindows.report("gdn \(tag)", "shared sums: MISMATCH, off")
+			return prepareVariant(layers, w, key: key, thin: thin, history: history, bare: bare)
+		}
 		if same { lock.withLock { launches[w]?.0.choices[key] = trial } }
 		Qwen4ExpWideWindows.report("gdn \(tag)", same ? "bit-exact, \(layers.count) layers, all prefixes, \((ContinuousClock.now - began) / .milliseconds(1)) ms" : "MISMATCH, off")
 		return same
@@ -1305,6 +1315,73 @@ for (int s = 0; s < S; ++s) {
 device float* so = state_final + (hv * D + row) * D;
 for (int r = 0; r < 4; ++r) *(device float4*)(so + r * D + 4 * lane) = state[r];
 """
+	// `pairSource`, rotated, in blocks of BLOCK steps. The sums for y go over 16 lanes; the last levels gave eight lanes the same sum. Here the lanes share
+	// the steps of a block, each keeps one step's sum on the way and writes one value a block. Same terms, same tree, an addition's sides may change
+	// places. HEADS: heads on y; TAPE 2: q and k once each. A lane and four steps: 525 operations for 543, one store for four.
+	private static let sharedSums = """
+constexpr int HV = 32, D = 128;
+using V = metal::vec<T, 4>;
+static_assert(S % BLOCK == 0 && (BLOCK == 4 || BLOCK == 8), "whole blocks");
+const uint lane = thread_index_in_simdgroup, hv = HEADS ? threadgroup_position_in_grid.y : threadgroup_position_in_grid.z, cl = lane & 15u, loc = cl & 1u;
+const uint row = ((HEADS ? threadgroup_position_in_grid.z : threadgroup_position_in_grid.y) * 2u + simdgroup_index_in_threadgroup) * 4u + (lane / 16u) * 2u;
+const bool two = (cl & 2u) != 0u, four = (cl & 4u) != 0u, eight = (cl & 8u) != 0u;
+// Registers 0 and 1 hold the row whose correction this lane forms, 2 and 3 its neighbour's.
+float4 state[4];
+_Pragma("clang loop unroll(full)")
+for (uint r = 0; r < 4u; ++r) state[r] = *(const device float4*)(state_in + ((hv * 128u + row) + ((r / 2u) ^ loc)) * 128u + 4u * (cl * 2u + r % 2u));
+constexpr int STEP = TAPE * 4096;
+const device T* qp = tape + (TAPE == 2 ? hv / 2u : hv) * 128u + 8u * cl; const device T* kp = qp + (TAPE - 1) * 2048;
+const device T* vp = tape + (uint(TAPE - 1) * 32u + hv) * 128u + row + loc;
+const device float2* gp = (const device float2*)tape_gb + hv;
+device T* yp = y + hv * 128u + row + loc + ((cl >> 1u) & uint(BLOCK - 1)) * 4096u;
+_Pragma("clang loop unroll(disable)")
+for (int b = 0; b < S / BLOCK; ++b) {
+  float e[BLOCK];
+  _Pragma("clang loop unroll(full)")
+  for (int t = 0; t < BLOCK; ++t) {
+    const uint4 rk = *(const device uint4*)(kp + t * STEP), rq = *(const device uint4*)(qp + t * STEP); const float2 now = gp[t * 32]; const float vv = float(vp[t * STEP]);
+    float4 kv[2], qv[2];
+    kv[0] = float4(as_type<V>(rk.xy)); kv[1] = float4(as_type<V>(rk.zw)); qv[0] = float4(as_type<V>(rq.xy)); qv[1] = float4(as_type<V>(rq.zw));
+    float mem[4], o[4];
+    _Pragma("clang loop unroll(full)")
+    for (int r = 0; r < 4; ++r) {
+#pragma clang fp reassociate(off)
+#pragma clang fp contract(off)
+      state[r] *= now.x;
+      const float s0 = fma(state[r][0], kv[r % 2][0], 0.0f);
+      const float3 prod3 = state[r].yzw * kv[r % 2].yzw;
+      const float c1 = prod3.x, s1 = s0 + c1, e1 = (s1 - s0) - c1, c2 = prod3.y - e1, s2 = s1 + c2, e2 = (s2 - s1) - c2;
+      mem[r] = s2 + (prod3.z - e2);
+    }
+    const float even = mem[0] + mem[1], odd = mem[2] + mem[3];
+    float z = even + simd_shuffle_xor(odd, ushort(1));
+    z += simd_shuffle_xor(z, ushort(2)); z += simd_shuffle_xor(z, ushort(4)); z += simd_shuffle_xor(z, ushort(8));
+    const float own = (vv - z) * now.y, peer = simd_shuffle_xor(own, ushort(1));
+    _Pragma("clang loop unroll(full)")
+    for (int r = 0; r < 4; ++r) state[r] += kv[r % 2] * (r < 2 ? own : peer);
+    _Pragma("clang loop unroll(full)")
+    for (int r = 0; r < 4; ++r) {
+      float v = 0.0f;
+      _Pragma("clang loop unroll(full)")
+      for (int i = 0; i < 4; ++i) v += state[r][i] * qv[r % 2][i];
+      o[r] = v;
+    }
+    e[t] = (o[0] + o[1]) + simd_shuffle_xor(o[2] + o[3], ushort(1));
+  }
+  // The last levels of the sums of BLOCK steps at once: a lane keeps one step's and passes the other on.
+  _Pragma("clang loop unroll(full)")
+  for (int i = 0; i < BLOCK / 2; ++i) e[i] = (two ? e[2 * i + 1] : e[2 * i]) + simd_shuffle_xor(two ? e[2 * i] : e[2 * i + 1], ushort(2));
+  _Pragma("clang loop unroll(full)")
+  for (int i = 0; i < BLOCK / 4; ++i) e[i] = (four ? e[2 * i + 1] : e[2 * i]) + simd_shuffle_xor(four ? e[2 * i] : e[2 * i + 1], ushort(4));
+  if (BLOCK == 8) *yp = T((eight ? e[1] : e[0]) + simd_shuffle_xor(eight ? e[0] : e[1], ushort(8)));
+  else { const float whole = e[0] + simd_shuffle_xor(e[0], ushort(8)); if (!eight) *yp = T(whole); }
+  kp += BLOCK * STEP; qp += BLOCK * STEP; vp += BLOCK * STEP; gp += BLOCK * 32;
+  yp += BLOCK * 4096;
+}
+_Pragma("clang loop unroll(full)")
+for (uint r = 0; r < 4u; ++r) *(device float4*)(state_final + ((hv * 128u + row) + ((r / 2u) ^ loc)) * 128u + 4u * (cl * 2u + r % 2u)) = state[r];
+"""
+
 	private static let pairSource = """
 // Each half of the SIMD group owns two rows. A lane keeps
 // consecutive four-column blocks of each row, in pairs.

@@ -151,6 +151,11 @@ enum Qwen4ExpSettledQ8 {
 		name: "query", k: 2048, n: 8192, label: "_query", join: 4, tiles: [104: 7, 128: 2],
 		column: "(((o) & 4095u) * 2u - ((o) & 255u) + ((o) >> 12u) * 256u)", passes: [0 ..< 256], together: 1, lists: [shared ? (turns ? 256 : 1024) : 0],
 		enabled: Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_QUERY"))
+	/// The same with a product and a pass for each half, the query, then the gate, which neither the attention's keys nor its scores read; at 104 rows
+	/// in smaller threadgroups, for the scores' launch to find room between them.
+	private static let queryHalves = Shape(
+		name: query.name, k: query.k, n: query.n, label: query.label, join: query.join, tiles: [104: 4, 128: 2], column: query.column,
+		passes: [0 ..< 128, 128 ..< 256], together: query.together, lists: query.lists + query.lists, enabled: query.enabled)
 	/// The attention's keys, values and index keys (512, 512 and 128 outputs, in that order) behind the query's rows pass. From `3519697f`
 	/// (joshuaswarren), there with a race; here they serve once every layer has the bits of the key fragments, which `DARKBLOOM_QWEN4_SETTLED_KVI=0` keeps.
 	static let attentionKeys = Shape(
@@ -169,6 +174,8 @@ enum Qwen4ExpSettledQ8 {
 	// From `5cb72574` (akki-rock05), there with a race; here it serves once every layer's residuals have the engine's bits.
 	private static let absorbEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_OUT_ABSORB")
 	private static let smallAbsorbEnabled = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_OUT_ABSORB_24"] == "1"
+	/// Lists of 256 that read the row in place for the 128-row residual too, as at 104 rows. `DARKBLOOM_QWEN4_OUT_DIRECT_128=0`: lists of 512 and a copy.
+	private static let directOutput = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_OUT_DIRECT_128")
 	/// How many outputs share a list when most of the open ones are absorbed (`DARKBLOOM_QWEN4_OUT_ABSORB_SPAN=256`: twice as many lists).
 	private static let absorbSpan = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_OUT_ABSORB_SPAN"] == "256" ? 256 : 512
 
@@ -181,9 +188,6 @@ enum Qwen4ExpSettledQ8 {
 	private static let absorbTwos = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_OUT_ABSORB_TWOS")
 	/// The same at 104 rows. `DARKBLOOM_QWEN4_OUT_ABSORB_TWOS_104=0`: four.
 	private static let absorbTwos104 = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_OUT_ABSORB_TWOS_104")
-	/// From `7427d922` (patternrecognition9-del): its lists at 128 rows of 256 outputs, not 512, and the row read where it is, not copied into each
-	/// threadgroup, as at 104 rows. Serves after the same check. `DARKBLOOM_QWEN4_OUT_DIRECT_128=0`: lists of 512 with a copy.
-	private static let absorbDirect128 = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_OUT_DIRECT_128")
 
 	/// Where a branch goes next, and nowhere else: `hyper + branch * injection`, a residual of four streams.
 	struct Sink: @unchecked Sendable {
@@ -201,6 +205,10 @@ enum Qwen4ExpSettledQ8 {
 	// MARK: What the output gate absorbs
 
 	private static let gateEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GATE_ABSORB")
+	/// The gate at 104 and 128 rows from a product and lists of its own (`queryHalves`), the product beside the scores' launch and the lists beside the
+	/// weights. From submission e24118ec-e67f-4ea0-ba95-066baee5d6e8 (Meganpark980320). Serves after the same check.
+	/// `DARKBLOOM_QWEN4_GATE_LATER=0`: with the query.
+	private static let gateLater = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GATE_LATER")
 	/// Set by a decoder layer around its attention: the gate half of the query is read through a sigmoid and in no other way.
 	@TaskLocal static var gateOnly = false
 
@@ -228,7 +236,7 @@ enum Qwen4ExpSettledQ8 {
 		/// What the passes read: v and the open outputs, rows out of range, octet sums. `beside`: as in `Qwen4ExpAccelQ8.Plan.together`.
 		private func start(
 			_ x: MLXArray, _ bank: [MLXArray], _ tables: [MLXArray], _ beside: Beside? = nil, sink: Sink? = nil, keys: Keys? = nil
-		) -> (read: [MLXArray], beside: [MLXArray])? {
+		) -> (read: [MLXArray], beside: [MLXArray], rows: [MLXArray])? {
 			guard absorbing == (sink != nil), sink?.fits(w) ?? true, x.dtype == .bfloat16, x.shape == [1, w, shape.k], bank.count == 3, tables.count == 3 else { return nil }
 			var r = rows([x])  // blocks, group sums, row factors, octet sums, rows out of range
 			guard r.count == 5 else { return nil }
@@ -250,7 +258,7 @@ enum Qwen4ExpSettledQ8 {
 				guard !second.isEmpty else { return nil }
 				p = depends(inputs: p, dependencies: second)
 			}
-			return ([p[0], p[1], r[4], r[3]], second)
+			return ([p[0], p[1], r[4], r[3]], second, Array(r[..<3]))
 		}
 		/// `copy`: into an array of its own in any case.
 		fileprivate func pass(_ i: Int, _ p: [MLXArray], _ x: MLXArray, _ bank: [MLXArray], _ tables: [MLXArray], copy: Bool = false) -> MLXArray? {
@@ -308,8 +316,24 @@ enum Qwen4ExpSettledQ8 {
 
 		/// The attention query, its gate, then what `beside` makes, or `keys` in its place.
 		func query(_ x: MLXArray, _ bank: [MLXArray], _ tables: [MLXArray], _ beside: Beside, _ keys: Keys? = nil) -> [MLXArray]? {
+			if again.count == 2 { return halves(x, bank, tables, beside, keys)?.parts }
 			guard again.count == 1, let p = start(x, bank, tables, beside, keys: keys), let y = pass(0, p.read, x, bank, tables) else { return nil }
 			return [y[0..., 0..., 0 ..< shape.n / 2], y[0..., 0..., (shape.n / 2)...]] + p.beside
+		}
+
+		/// The same from `queryHalves`. `steps`: the gate again, its product behind the given launches, the first of which it reads, its pass behind others.
+		func halves(
+			_ x: MLXArray, _ bank: [MLXArray], _ tables: [MLXArray], _ beside: Beside, _ keys: Keys?
+		) -> (parts: [MLXArray], steps: CBv2LateGate.Steps)? {
+			guard again.count == 2, let later, let p = start(x, bank, tables, beside, keys: keys), let y = pass(0, p.read, x, bank, tables) else { return nil }
+			let read = Array(p.read[2...]), made = p.rows, own = later(depends(inputs: made, dependencies: [y]) + tables + [p.read[1]])
+			guard own.count == 2, let gate = pass(1, own + read, x, bank, tables) else { return nil }
+			// As in `apart`: `depends` runs on the stream of its first input's maker.
+			func behind(_ launches: [MLXArray], _ z: [MLXArray]) -> [MLXArray] { Array(depends(inputs: launches + z, dependencies: [y])[launches.count...]) }
+			let steps = CBv2LateGate.Steps(
+				product: { launches in launches.first.map { later(behind(launches, made) + tables + [$0]) } ?? [] },
+				pass: { product, launches in launches.isEmpty ? nil : pass(1, behind(launches, product) + read, x, bank, tables) })
+			return ([y, gate] + p.beside, steps)
 		}
 
 		/// The input projection as [q, k, gates], [v], [z]. `late`: z again, its pass right behind the launches that made the given arrays.
@@ -436,6 +460,7 @@ enum Qwen4ExpSettledQ8 {
 		let (k, n, groups) = (shape.k, shape.n, shape.groups), bound = [("JOIN", shape.join)], tiles = local ?? shape.tiles[w] ?? 2
 		var lists = absorb.map { [$0] } ?? (last ? shape.lists.map { $0 > 0 ? $0 : 512 } : shape.lists)
 		if made.long, absorb == nil, lists[0] > 0 { lists[0] = 1024 }
+		if shape.name == query.name { lists = lists.map { _ in lists[0] } }
 		let one = w == small, block = one ? w : 16, blocks = (w + block - 1) / block, rows = blocks * block
 		let plain = "using namespace metal;\n", columns = "#define COLUMN(o) \(shape.column)\n"
 		let template = [("K", k), ("N", n), ("W", w)], how = k == 4096 && w == 104 ? 1 : 2  // `LISTS` in `againListSource`
@@ -447,9 +472,11 @@ enum Qwen4ExpSettledQ8 {
 			let light = split ? (after ? made.later : made.light) : nil, across = local == nil && light == nil ? made.across : nil
 			let plain = after ? made.laterTiles ?? tiles : tiles, size = across ?? (light == nil ? plain : 4), rows = 32 * blocks, columns = 32 * part.count
 			let layout = across != nil ? "#define ACROSS 1\n" : (light == nil ? "" : "#define LIGHT 1\n")
-			let absorbed = across == nil ? test : test.replacingOccurrences(of: "inline bool4", with: "[[clang::always_inline]] inline bool4")
+			let inlined = "[[clang::always_inline]] inline "
+			let absorbed = across != nil ? test.replacingOccurrences(of: "inline bool4", with: inlined + "bool4")
+				: split && gates ? test.replacingOccurrences(of: "\ninline ", with: "\n" + inlined) : test
 			return MLXFast.metalKernel(
-				name: "qwen4_settled_product\(across == nil ? "" : "_across")" + form + (local == nil ? "" : "_registers") + (after ? "_after" : "") + (light == nil ? "" : "_light"),
+				name: "qwen4_settled_product\(across == nil ? "" : "_across")" + form + (split && gates ? "_half" : "") + (local == nil ? "" : "_registers") + (after ? "_after" : "") + (light == nil ? "" : "_light"),
 				inputNames: ["xp", "gx", "lim", "cs", "co", "caps"] + (after ? ["after"] : []) + (absorb == nil ? [] : ["hyper", "inject"]),
 				outputNames: ["y", "opened"] + (ends ? ["high"] : []),
 				source: productSource(local != nil), header: matrixHeader + absorbed + tests + layout, ensureRowContiguous: true
@@ -613,11 +640,16 @@ enum Qwen4ExpSettledQ8 {
 	/// The attention query and its gate, with the launches beside them, or nil: `Qwen4ExpAccelQ8.queryApart` serves its own.
 	static func queryApart(
 		_ q: QuantizedLinear, _ biases: MLXArray, _ x: MLXArray, beside: Beside
-	) -> (parts: [MLXArray], beside: [MLXArray])? {
-		guard let (layer, plan) = findQuery(q, biases, x.dim(1)),
-			let y = plan.query(x, [q.weight, q.scales, biases], layer.tables, beside, keySet(q, x.dim(1))) else { return nil }
+	) -> (parts: [MLXArray], beside: [MLXArray], steps: CBv2LateGate.Steps?)? {
+		guard let (layer, plan) = findQuery(q, biases, x.dim(1)) else { return nil }
+		if plan.inParts {
+			guard let y = plan.halves(x, [q.weight, q.scales, biases], layer.tables, beside, keySet(q, x.dim(1))) else { return nil }
+			Qwen4ExpServedLog.note(.q8, "settled, query, the gate behind it", (query.k, query.n, x.dim(1)))
+			return (Array(y.parts[..<2]), Array(y.parts[2...]), y.steps)
+		}
+		guard let y = plan.query(x, [q.weight, q.scales, biases], layer.tables, beside, keySet(q, x.dim(1))) else { return nil }
 		Qwen4ExpServedLog.note(.q8, plan.gates ? "settled, query and gate, gates absorbed" : "settled, query and gate", (query.k, query.n, x.dim(1)))
-		return (Array(y[..<2]), Array(y[2...]))
+		return (Array(y[..<2]), Array(y[2...]), nil)
 	}
 
 	/// Keys and values of the per-layer embedding, or nil: `Qwen4ExpVerifyFold8.projectPair` goes on. In a round's window alone, whose kernels
@@ -893,24 +925,33 @@ enum Qwen4ExpSettledQ8 {
 					if wrong == "" { gates[w] = next }
 					say("W=\(w), absorbing gates\(into ? ", open outputs into the product's array" : ""): " + (wrong == "" ? "query and sigmoid of the gate bit-exact on \(layers.count) layers, serves" : wrong ?? "a launch failed"))
 				}
+				if gates[w] != nil, gateLater, w != small {
+					for into in place ? [false, true] : [false] where !into || gates[w]?.inParts == true {
+						var other = form
+						(other.split, other.place, other.placeLast) = (true, into, into)
+						let halves = makePlan(queryHalves, w: w, form: other, gates: true), wrong = attempt { try gatesDiffer(halves, plan, layers) ?? "" }
+						if wrong == "" { gates[w] = halves }
+						say("W=\(w), the gate by itself\(into ? ", open outputs into the product's array" : ""): " + (wrong == "" ? "query and sigmoid of the gate bit-exact on \(layers.count) layers, serves" : wrong ?? "a launch failed"))
+					}
+				}
 			}
 			guard faster == true, shape.name == output.name, absorbEnabled, shape.lists[0] > 0 else { continue }
-			func span(_ form: Form) -> Int { form.direct ? 256 : absorbSpan }
-			let next = makePlan(shape, w: w, form: form, absorb: span(form)), wrong = attempt { try residualDiffers(next, plan, layers) ?? "" }
+			var residual = form
+			if directOutput && w == 128 && form.counts { residual.direct = true }
+			let span = residual.direct ? 256 : absorbSpan, next = makePlan(shape, w: w, form: residual, absorb: span), wrong = attempt { try residualDiffers(next, plan, layers) ?? "" }
 			if wrong == "" { absorbing[w] = next }
-			say("W=\(w), absorbing in lists of \(span(form)): " + (wrong == "" ? "residuals bit-exact on \(layers.count) layers, serves" : wrong ?? "a launch failed"))
+			say("W=\(w), absorbing in lists of \(span): " + (wrong == "" ? "residuals bit-exact on \(layers.count) layers, serves" : wrong ?? "a launch failed"))
 			// Forms of these launches alone, each on top of those that held.
 			let more: [(name: String, wanted: Bool, change: (inout Form) -> Void)] = [
-				("rows read in place in lists of 256", absorbDirect128 && w == 128 && form.counts && !form.direct, { $0.direct = true }),
 				("eight tiles across", absorbAcross && w == 128, { $0.across = 8 }),
 				("two a turn", (w == 128 ? absorbTwos : w == 104 && absorbTwos104) && turns && form.counts, { $0.batch = 2 }),
 				("open outputs into the product's array", placeOut && form.counts, { $0.place = true }),
 			]
 			for (name, wanted, change) in more where wanted && absorbing[w] != nil {
-				var other = form
+				var other = residual
 				change(&other)
-				let next = makePlan(shape, w: w, form: other, absorb: span(other)), wrong = attempt { try residualDiffers(next, plan, layers) ?? "" }
-				if wrong == "" { (absorbing[w], form) = (next, other) }
+				let next = makePlan(shape, w: w, form: other, absorb: span), wrong = attempt { try residualDiffers(next, plan, layers) ?? "" }
+				if wrong == "" { (absorbing[w], residual) = (next, other) }
 				say("W=\(w), absorbing, \(name): " + (wrong == "" ? "residuals bit-exact on \(layers.count) layers, serves" : wrong ?? "a launch failed"))
 			}
 		}

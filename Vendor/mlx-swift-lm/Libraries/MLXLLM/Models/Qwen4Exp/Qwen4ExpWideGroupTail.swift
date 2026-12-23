@@ -52,6 +52,8 @@ enum Qwen4ExpWideGroupTail {
 		var pairsUnshifted: Launch? = nil
 		/// The routed projection with tiles on the matrix units; needs the front's cut.
 		var accel: Qwen4ExpAccelTail.Plan? = nil
+		/// `proj` with the scales and biases in 20 bits.
+		var short: Qwen4ExpAccelTail.Short.Served? = nil
 		/// In the place of `sharedProj` at 24 rows: the settled product, and a layer's tables.
 		var whole: (plan: Qwen4ExpSettledDown.Whole, bound: [MLXArray]?)? = nil
 	}
@@ -375,6 +377,8 @@ enum Qwen4ExpWideGroupTail {
 				let launch = l.pairsUnshifted.map { pairs.bank.shiftable(a[6], metadata) ? pairs.projection : $0 }
 					?? pairs.projection
 				yp = launch([xr, bank[0], bank[1], a[7 + routedCount], r[0], r[1], r[2]])
+			} else if let short = l.short, routedCount == 1 {
+				yp = short([xr, a[6]] + metadata + [a[7 + routedCount], r[0], r[1], r[2]], a[6]).map { [$0] } ?? []
 			} else {
 				yp = l.proj(
 					[xr, a[6]] + metadata
@@ -1073,6 +1077,73 @@ enum Qwen4ExpWideGroupTail {
 		return skipped ? nil : "nothing absorbed"
 	}
 
+	/// What differs between the routed down of `l` and of `prior`, on every layer: the routes and sizes of `accelerate`, then one slot of a token alone, made to
+	/// round and ordinary. nil: nothing. `cut`: the tiles' own; nil at 24 rows.
+	static func tailDiffers(_ l: Launches, _ prior: Launches, _ banks: [[MLXArray]], rows: Int, cut: Launch?) throws -> String? {
+		let kinds: [(Route, Float)] = [(.uneven, 0.25), (.uneven, 4), (.same, 1), (.mixed, 0.05), (.copy, 1), (.singles, 1)]
+		let hard = Qwen4ExpAccelTail.Counted.hardRows(rows * 8)
+		for (i, bank) in banks.enumerated() {
+			for j in 0 ..< kinds.count + 2 {
+				let (route, scale): (Route, Float) = j < kinds.count ? kinds[j] : (.uneven, 0.25)
+				var a = tailInputs(bank, rows: rows, route: route, seed: 0x4754_6A00 + 16 * i + j, scale: scale)
+				if j >= kinds.count {
+					let one = MLXArray((0 ..< rows * 8).map { ($0 / 8 + i) % 8 == $0 % 8 ? Float(1) : 0 }, [rows, 8]).asType(.bfloat16)
+					(a[0], a[4], a[8]) = (MLXArray.zeros(like: a[0]), j == kinds.count ? hard : a[4], one)
+				}
+				let r = cut.flatMap { Qwen4ExpAccelFront.routed($0, a[5]) }
+				if cut != nil, r == nil { return "no cut" }
+				guard let want = run(prior, a, packets: r?.all, routed: r), let got = run(l, a, packets: r?.all, routed: r) else { return "no launch" }
+				guard try Qwen4ExpExpertFront.matches([want], [got]) else { return "layer \(i) input \(j) differs" }
+			}
+		}
+		return nil
+	}
+
+	/// Each layer's table by its weights, after every pair of it has been compared with `sb_r` as the launches unpack it. nil: a layer has none or differs.
+	static func shortTables(_ blocks: [Qwen35SparseMoeBlock], made: (_ layer: Int, _ s: MLXArray, _ b: MLXArray) throws -> (pairs: MLXArray, keys: MLXArray)?) throws
+		-> (banks: [[MLXArray]], tables: [ObjectIdentifier: Qwen4ExpAccelTail.Short.Served.Table])?
+	{
+		var banks = [[MLXArray]](), tables = [ObjectIdentifier: Qwen4ExpAccelTail.Short.Served.Table]()
+		for (i, block) in blocks.enumerated() {
+			guard let bank = bankInputs(block, form: 1), let dense = bankInputs(block, form: 0), bank[3] === dense[3], bank[4].shape == [256, 2048, 8],
+				let table = try made(i, dense[4], dense[5]), let wrong = Qwen4ExpAccelTail.Short.wrong(bank[4], table.pairs, table.keys)
+			else { return nil }
+			try checkedEval([wrong])
+			guard wrong.item(UInt32.self) == 0 else { return nil }
+			banks.append(bank)
+			tables[ObjectIdentifier(bank[3])] = .init(w: bank[3], pairs: table.pairs, keys: table.keys)
+		}
+		return tables.count == blocks.count ? (banks, tables) : nil
+	}
+
+	/// `DARKBLOOM_QWEN4_TAIL_PAIRS_20`: the widths whose routed down reads 20 bits a pair, "104,128" by default; "0": none.
+	static let pairs20 = Set((Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_TAIL_PAIRS_20"] ?? "104,128").split(separator: ",")
+		.compactMap { Int($0.trimmingCharacters(in: .whitespaces)) })
+
+	/// Behind everything else that chooses this width's routed down: the same launch on 20-bit pairs, from the tables of the prompt's down panels. It serves
+	/// once every layer has the present launch's bits; no race.
+	static func shorten(_ blocks: [Qwen35SparseMoeBlock], rows: Int, cut: Launch?, panels: [Qwen4ExpPrefillMoEAhead.Panel?]) {
+		guard pairs20.contains(rows), let prior = served(rows: rows), prior.form == 1, prior.sharedProj != nil, panels.count == blocks.count, panels.allSatisfy({ $0?.pairs != nil }) else { return }
+		var note = "a launch failed"
+		let made = try? withError { fault -> Launches? in
+			var candidate = prior
+			guard let found = try shortTables(blocks, made: { i, _, _ in panels[i]?.pairs.map { ($0.pairs, $0.keys) } }) else { note = "a table differs"; return nil }
+			if let plan = prior.accel, cut != nil {
+				guard let launch = Qwen4ExpAccelTail.Short.launch(plan) else { note = "not offered"; return nil }
+				candidate.accel?.short = .init(launch: launch, tables: found.tables)
+			} else {
+				guard rows == 24, prior.accel == nil, prior.pairs == nil, let launch = Qwen4ExpAccelTail.Short.packets() else { note = "not offered"; return nil }
+				candidate.short = .init(launch: launch, tables: found.tables)
+			}
+			let wrong = try tailDiffers(candidate, prior, found.banks, rows: rows, cut: candidate.accel == nil ? nil : cut)
+			try fault.check()
+			note = wrong ?? "bit-exact on \(blocks.count) layers, serves"
+			return wrong == nil ? candidate : nil
+		}
+		if let made { lock.withLock { selected[rows] = made } }
+		report(rows, "routed down on 20-bit pairs: \(note)")
+	}
+
 	/// The shared expert's down at 24 rows as `Qwen4ExpSettledDown.Whole`, which checks it on every layer. True if it serves now.
 	static func settleWhole(_ blocks: [Qwen35SparseMoeBlock], rows: Int) -> Bool {
 		guard Qwen4ExpSettledDown.few, let prior = served(rows: rows), let present = prior.sharedProj, prior.matrix == nil, prior.sharedReduce == nil
@@ -1714,7 +1785,9 @@ for (uint i = 0; i < uint(NR); ++i) {
 
 	// Split 0-spill shared down + packet-specialized routed down (C=1/2/3/4, compact BF16 xraw).
 	// Bit-identical to `tail_load_vector` + `gt_decode4/8` + `gt_qdot4/8` across all GT_FORM modes.
-	static let splitPacketHeader = """
+	/// `DARKBLOOM_QWEN4_TAIL_PACKET_STEPS=0`: every place in the packets' loop as a sum of unsigned numbers again, and each sum from a 0 of its own.
+	private static let packetSteps = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_TAIL_PACKET_STEPS")
+	static let splitPacketHeader = (packetSteps ? "" : "#define GT_PLAIN 1\n") + """
 template <typename T>
 __attribute__((always_inline)) inline float gt_load_bf16(
     const device T* x, thread ushort4* xraw) {
@@ -1769,9 +1842,22 @@ __attribute__((always_inline)) inline void gt_routed_packet(
   const uint owner = min(lane / uint(R), uint(C-1));
   const uint slot = sl[owner];
   const float gate = float(scores[slot]);
+  #if GT_FORM == 1 && !defined(GT_ROW_PAIRS) && !defined(GT_PLAIN)
+  // Where the reads and the write start; a step adds one constant to each. Sums of unsigned places would be formed again for every read.
+  const device packed_uint2* codes[R]; const device uint* meta[R];
+  _Pragma("clang loop unroll(full)")
+  for (uint r = 0; r < uint(R); ++r) {
+    const uint row = ebase + nb + (r ^ rowMask);
+    codes[r] = (const device packed_uint2*)(w_r + row * 64u + lane * 2u); meta[r] = sb_r + row * 8u + (lane >> 2);
+  }
+  device T* const out = yp + slot * 2048u + nb + lane % uint(R);
+  #define GT_PLACES 1
+  #endif
   #pragma clang loop unroll(disable)
-  for (uint i = 0; i < uint(NR); ++i) {
-    const uint n0 = nb + i * uint(R), first = ebase + n0;
+  for (int i = 0; i < NR; ++i) {
+    #if !defined(GT_PLACES)
+    const uint n0 = nb + uint(i) * uint(R), first = ebase + n0;
+    #endif
 #if GT_FORM == 2
     const uint pw0 = lane < uint(R * 5) ? pk_r[(first + lane / 5u) * 5u + (lane % 5u)] : 0u;
 #endif
@@ -1788,7 +1874,11 @@ __attribute__((always_inline)) inline void gt_routed_packet(
       #if defined(GT_ROW_PAIRS)
       const uint2 pw = (r ^ rowMask) == 0u ? weights.xy : weights.zw;
       #else
+      #if defined(GT_PLACES)
+      const uint2 pw = uint2(codes[r][i * R * 32]);
+      #else
       const uint2 pw = uint2(*(const device packed_uint2*)(w_r + (first + (r ^ rowMask)) * 64u + lane * 2u));
+      #endif
       #endif
 #if GT_FORM == 0
       const uint g = (first + (r ^ rowMask)) * 8u + (lane >> 2);
@@ -1797,7 +1887,11 @@ __attribute__((always_inline)) inline void gt_routed_packet(
       #if defined(GT_ROW_PAIRS)
       const ushort2 pr = as_type<ushort2>(meta[r ^ rowMask]);
       #else
+      #if defined(GT_PLACES)
+      const ushort2 pr = as_type<ushort2>(meta[r][i * R * 8]);
+      #else
       const ushort2 pr = as_type<ushort2>(sb_r[(first + (r ^ rowMask)) * 8u + (lane >> 2)]);
+      #endif
       #endif
       const float sc = float(as_type<T>(pr.x)), bi = float(as_type<T>(pr.y));
 #else
@@ -1824,6 +1918,11 @@ __attribute__((always_inline)) inline void gt_routed_packet(
         for (uint j = 0; j < uint(C); ++j) {
           const float4 vx0 = xfloat[j][2u * widx];
           const float4 vx1 = xfloat[j][2u * widx + 1u];
+          #if !defined(GT_PLAIN)
+          // Fractions: no product here is subnormal, and x + 0 is x but for -0. So the 0 that the sum starts from goes into the first product.
+          if (FRACTION && widx == 0u) q[j] = fma(float(vx0[3]), wd0.w, fma(float(vx0[2]), wd0.z, fma(float(vx0[1]), wd0.y, fma(float(vx0[0]), wd0.x, 0.0f))));
+          else
+          #endif
           q[j] += (float(vx0[0]) * wd0.x + float(vx0[1]) * wd0.y + float(vx0[2]) * wd0.z + float(vx0[3]) * wd0.w);
           q[j] += (float(vx1[0]) * wd1.x + float(vx1[1]) * wd1.y + float(vx1[2]) * wd1.z + float(vx1[3]) * wd1.w);
         }
@@ -1838,7 +1937,11 @@ __attribute__((always_inline)) inline void gt_routed_packet(
     const uint reduceLane = lane ^ (slotMask * uint(R) + rowMask);
     const T value = T(qwen4_lane_sum<(C == 3 ? 4 : C) * R>(acc, reduceLane));
     if (lane < uint(C * R)) {
+      #if defined(GT_PLACES)
+      out[i * R] = T(float(value) * gate);
+      #else
       yp[slot * 2048u + n0 + lane % uint(R)] = T(float(value) * gate);
+      #endif
     }
   }
 }
