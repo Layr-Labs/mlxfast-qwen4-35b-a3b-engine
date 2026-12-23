@@ -210,9 +210,12 @@ enum Qwen4ExpGDNDeferred {
 		let projected: MLXArray
 		/// The channels behind `projected`'s where they have an array of their own (v; `Qwen4ExpAccelQ8.Plan.apart`).
 		var rest: MLXArray? = nil
+		/// Where the projection was not kept exact (`Qwen4ExpGDNWideSplit.Channels.exact`): `projected` is its input, and this projects rows of it.
+		var again: ((MLXArray) -> MLXArray)? = nil
 		var roots: [MLXArray] { [previous, projected] + (rest.map { [$0] } ?? []) }
 
 		private func rows(_ range: Range<Int>) -> MLXArray {
+			if let again { return again(projected[0..., range]) }
 			guard let rest else { return projected[0..., range] }
 			return concatenated([projected[0..., range], rest[0..., range]], axis: 2)
 		}
@@ -1844,8 +1847,8 @@ extension Qwen35GatedDeltaNet {
 		let convRoots = replayConv?.roots ?? []
 		// Charge the projection's entire backing row, including z and both
 		// gate scalars per head. The input is normally a slice of this row.
-		// With an array of its own z is not kept.
-		let backing = replayConv == nil ? 0 : S * (numVHeads * ((replayConv?.rest == nil ? headVDim : 0) + 2)) * 2
+		// With an array of its own z is not kept. The input of a projection to be made again is an array of its own.
+		let backing = replayConv == nil || replayConv?.again != nil ? 0 : S * (numVHeads * ((replayConv?.rest == nil ? headVDim : 0) + 2)) * 2
 		let materialized = (deferSSM ? kept : [fused.stateFinal] + kept).reduce(
 			convRoots.reduce(backing) { $0 + $1.nbytes }
 		) {

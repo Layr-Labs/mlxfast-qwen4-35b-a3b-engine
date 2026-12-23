@@ -67,7 +67,7 @@ enum Qwen4ExpSettledGateUp {
 	}
 
 	/// `tile`: its rows.
-	static func makePlan(w: Int, tables: Table, tile: Int = 16, steps: Int = Qwen4ExpSettledQ8.roundingSteps()) -> Plan? {
+	static func makePlan(w: Int, tables: Table, tile: Int = 16, steps: Int = Qwen4ExpSettledQ8.roundingSteps(), relaxed: Bool = false) -> Plan? {
 		guard w % 8 == 0, tile == 16 || tile == 24, let base = Qwen4ExpExpertFront.wideGroupedHeader() else { return nil }
 		let across = (w + tile - 1) / tile, padded = across * tile, packs = Qwen4ExpAffineQMV.packsPerThread(inputDim: k, outputDim: 1, bits: 8)
 		return Plan(
@@ -80,11 +80,11 @@ enum Qwen4ExpSettledGateUp {
 				outputShapes: [[padded * k], [padded * 32], [padded * 128], [padded * 256], [padded * 8]],
 				outputDTypes: [.bfloat16, .float32, .bfloat16, .float32, .uint8]),
 			product: MLXFast.metalKernel(
-				name: "qwen4_settled_gate_up_whole",
+				name: relaxed ? "qwen4_settled_gate_up_whole_relaxed" : "qwen4_settled_gate_up_whole",
 				inputNames: ["xp0", "gx0", "lim0", "cs", "co", "caps", "sp0", "wild0", "x", "w_l", "s_l", "b_l"], outputNames: ["act", "yl"],
 				source: productSource,
 				header: base + "\n#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
-					+ "using namespace metal;\nusing namespace mpp::tensor_ops;\n",
+					+ "using namespace metal;\nusing namespace mpp::tensor_ops;\n#define RELAXED \(relaxed ? "true" : "false")\n",
 				ensureRowContiguous: true
 			).prepare(
 				template: [("K", k), ("N", n), ("W", tile), ("ROWS", w), ("PACKS", packs)],
@@ -158,6 +158,30 @@ enum Qwen4ExpSettledGateUp {
 				let equal = zip(now, next).map { same($0, $1) }
 				try checkedEval(equal)
 				guard equal.allSatisfy({ $0.item(Bool.self) }) else { return nil }
+			}
+		}
+		if Qwen4ExpAccelQ8.nearestRelaxed, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_GATE_UP_RELAXED"),
+			let rlx = makePlan(w: w, tables: tables, tile: tile, relaxed: true)
+		{
+			var ok = true
+			for bank in fronts where ok {
+				for x in kinds {
+					let a = [x] + bank
+					guard let baseOut = plan.apply(x, a), let rlxOut = rlx.apply(x, a), baseOut.count == 2, rlxOut.count == 2 else { ok = false; break }
+					let eq = zip(baseOut, rlxOut).map { same($0, $1) }
+					try checkedEval(eq)
+					if !eq.allSatisfy({ $0.item(Bool.self) }) { ok = false; break }
+				}
+			}
+			if ok {
+				let won = (try? Qwen4ExpKernelChoice.preferAlternative(
+					"settled gate_up relaxed W=\(w)", outputs: 2, trials: 16, cutoff: 0.98
+				) { alt, i in
+					let bank = fronts[i % fronts.count], x = kinds[0]
+					return (alt ? rlx : plan).apply(x, [x] + bank) ?? []
+				}) ?? false
+				say("W=\(w) relaxed: bit-exact, \(won ? "selected" : "kept precise")")
+				if won { return rlx }
 			}
 		}
 		return plan
@@ -326,7 +350,7 @@ auto wild=wild0+r0*8u;
 const uint lane = thread_index_in_simdgroup, p = simdgroup_index_in_threadgroup, nt = threadgroup_position_in_grid.y;
 constexpr uint C = uint(W) / 8u, G = uint(K / 64), LS = G, P = uint(K / 256), Words = uint(W) / 2u;
 const uint block = nt >> 1u, j0 = (nt & 1u) * 16u;
-constexpr auto desc = matmul2d_descriptor(W, 16, 32, false, true, false, matmul2d_descriptor::mode::multiply);
+constexpr auto desc = matmul2d_descriptor(W, 16, 32, false, true, RELAXED, matmul2d_descriptor::mode::multiply);
 matmul2d<desc, execution_simdgroup> op;
 using AT = tensor<device bfloat, extents<int32_t, 32, W>, tensor_inline>;
 using YT = tensor<device int8_t, extents<int32_t, 32, 16>, tensor_inline>;
@@ -374,7 +398,7 @@ for (uint i = 0; i < G / 4u; ++i) {
   using ZT = tensor<device bfloat, extents<int32_t, int(LS), 16>, tensor_inline>;
   LT l0(const_cast<device bfloat*>(lim) + p * uint(W) * LS, extents<int32_t, int(LS), W>());
   ZT z0(const_cast<device bfloat*>(caps) + (block * 4u + p) * 32u * LS + j0 * LS, extents<int32_t, int(LS), 16>());
-  constexpr auto small = matmul2d_descriptor(W, 16, int(LS), false, true, false, matmul2d_descriptor::mode::multiply);
+  constexpr auto small = matmul2d_descriptor(W, 16, int(LS), false, true, RELAXED, matmul2d_descriptor::mode::multiply);
   matmul2d<small, execution_simdgroup> bop;
   auto e = bop.template get_destination_cooperative_tensor<LT, ZT, float>();
   bop.run(l0, z0, e);

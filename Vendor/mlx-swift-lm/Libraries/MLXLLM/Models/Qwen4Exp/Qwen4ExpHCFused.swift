@@ -5450,6 +5450,24 @@ else {
 		return same == true ? nil : fault
 	}
 
+	/// Load only: what is wrong with the raw sums of `next`, whose product runs in the relaxed mode, beside those of `now`; nil: nothing.
+	private static func relaxedFault(_ next: Qwen4ExpHCFront.Plan, _ now: Qwen4ExpHCFront.Plan, mixers: [Qwen4ExpGatedResidual], inputs: [MLXArray]) -> String? {
+		var fault = "a launch failed"
+		let fine = try? withError { error -> Bool in
+			for (i, m) in mixers.enumerated() {
+				guard let q = m.inputMixWeightDown as? QuantizedLinear, let b = q.biases else { return false }
+				let (inv, eps) = decodeConstants(hidden: 2048, eps: m.hcNorm.eps, short: false)
+				let near = inputs.compactMap { next.near(now, [$0, $0, $0, m.hcNorm.weight, eps, inv], down: [q.weight, q.scales, b]) }
+				guard near.count == inputs.count else { return false }
+				try checkedEval(near)
+				try error.check()
+				if let j = near.firstIndex(where: { !$0.item(Bool.self) }) { fault = "mixer \(i) input \(j): the relaxed sums stray"; return false }
+			}
+			return true
+		}
+		return fine == true ? nil : fault
+	}
+
 	/// `DARKBLOOM_QWEN4_WIDE_HC_CHAINED=0`: the down launch stays with the set that won the race of whole sets.
 	static let wideHCChained = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_HC_CHAINED")
 
@@ -6039,6 +6057,23 @@ else {
 						for detail in Qwen4ExpHCFront.Detail.allCases {
 							guard let next = winner.front.refined(detail) else { continue }
 							var fault = frontFault(next, base.set, mixers: banked, inputs: probeInputs, branch: samples[0].1, inject: samples[0].2)
+							if fault == nil, detail == .sameActivation {
+								var whole = winner.set
+								whole.front = next
+								if exact(whole) == nil { fault = "the whole mixer differs" }
+							}
+							if fault == nil, detail == .relaxedMode {
+								// Not on the word of equal bits alone: the raw sums too, and it has to pay.
+								fault = relaxedFault(next, winner.front, mixers: banked, inputs: probeInputs)
+								var whole = winner.set, now = winner.set
+								(whole.front, whole.lateOnly, now.lateOnly) = (next, true, true)
+								if fault == nil, exact(whole) == nil { fault = "the whole mixer differs" }
+								for _ in 0 ..< 2 where fault == nil {
+									let ts = streams.count == cold.count ? chainedTimes([now, whole], mixers: cold, inputs: streams) : nil
+									if let ts, ts[1] < 0.98 * ts[0] { continue }
+									fault = ts.map { String(format: "%.1f us beside %.1f", $0[1], $0[0]) } ?? "not timed"
+								}
+							}
 							if fault == nil, detail == .wideBounds {
 								let caught = next.blinded().flatMap {
 									frontFault($0, base.set, mixers: quickMixers, inputs: probeInputs, branch: samples[0].1, inject: samples[0].2)
@@ -6119,6 +6154,23 @@ else {
 				if !down.agrees(banked, inputs: samples.map { $0.0 }, using: base.proj) { fault = "a value differs" } else if exact(set) == nil { fault = "the whole mixer differs" }
 				report.append("short down " + (fault.map { "not used, " + $0 } ?? "bit-exact on \(banked.count) mixers, serves"))
 				if fault == nil { chosen?.set.down = down }
+			}
+			// Launches of the front in other shapes, each on top of what serves and only if every mixer gives the same bits.
+			if w == 104 {
+				let shapes: [(name: String, make: (Qwen4ExpHCFront.Plan) -> Qwen4ExpHCFront.Plan?)] = [
+					("tiles 1x2", Qwen4ExpHCFront.columnTiles),
+				]
+				let probeInputs = [samples[0].0] + Qwen4ExpHCFront.probes(w)
+				for shape in shapes {
+					guard let base = chosen?.set, let front = base.front, let next = shape.make(front) else { continue }
+					var set = base
+					set.front = next
+					set.lateOnly = true
+					let fault = frontFault(next, base, mixers: banked, inputs: probeInputs, branch: samples[0].1, inject: samples[0].2)
+						?? (exact(set) == nil ? "the whole mixer differs" : nil)
+					if fault == nil { chosen?.set.front = next }
+					Qwen4ExpHCFront.say("W=\(w): \(shape.name) " + (fault.map { "not used, " + $0 } ?? "bit-exact on \(banked.count) mixers, serves"))
+				}
 			}
 			launchCacheLock.withLock { wideHCSets[w] = chosen?.set }
 			FileHandle.standardError.write(Data("[qwen4-wide-hc] W=\(w): \(report.joined(separator: ", ")) -> \(chosen.map { "\($0.name) ENABLED" } ?? "off")\n".utf8))

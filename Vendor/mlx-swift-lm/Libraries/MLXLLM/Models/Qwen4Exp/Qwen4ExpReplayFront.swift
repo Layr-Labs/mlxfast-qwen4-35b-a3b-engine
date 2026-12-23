@@ -183,8 +183,19 @@ enum Qwen4ExpReplayFront {
 
 	/// `filled`, for the comparison at load: every output holds a value of its own before the launch writes, 0 for route and prep and -2^30 for y. What a
 	/// launch leaves out cannot pass as what an earlier one left in the same memory.
-	static func makePlan(rows w: Int, banks: Banks, filled: Bool = false, small: Bool = false) -> Plan? {
-		guard enabled, widths.contains(w), let kernel = small ? (banks.streamed ? streamTiles : smallTilesKernel) : tilesKernel else { return nil }
+	static func makePlan(rows w: Int, banks: Banks, filled: Bool = false, small: Bool = false, relaxed: Bool = false) -> Plan? {
+		guard enabled, widths.contains(w) else { return nil }
+		let chosenKernel: MLXFast.MLXFastKernel?
+		if small {
+			if banks.streamed {
+				chosenKernel = relaxed ? streamTilesRelaxed : streamTiles
+			} else {
+				chosenKernel = relaxed ? smallTilesRelaxed : smallTilesKernel
+			}
+		} else {
+			chosenKernel = relaxed ? tilesRelaxed : tilesKernel
+		}
+		guard let kernel = chosenKernel else { return nil }
 		let s = 8 * w, frags = mostFragments(w)
 		return Plan(
 			rows: w, small: small,
@@ -476,7 +487,7 @@ inline void replay_tile(
     evs |= own_marks[r];
   }
   evs = simd_or(evs);
-  constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply);
+  constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, RELAXED, matmul2d_descriptor::mode::multiply);
   matmul2d<desc, execution_simdgroup> op;
   auto ca = op.template get_left_input_cooperative_tensor<bfloat, half, float>();
   auto cw = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
@@ -678,10 +689,15 @@ else replay_tile<2>(xs, sums, marks, panel, coef, list, y, hold, (threadgroup fl
 			name: label, inputNames: ["xs", "sums", "marks", "panel", "coef"] + (small ? ["pairs", "keys"] : []) + ["frags", "list", "frag_count"], outputNames: ["y"],
 			source: body, header: head, ensureRowContiguous: true)
 	}
-	private static let tilesKernel = makeTiles("qwen4_replay_front_tiles", tileHeader)
-	private static let smallTilesKernel = changed(tileHeader, smallChanges).flatMap { makeTiles("qwen4_replay_front_tiles_20", $0, small: true) }
+	private static let tilesKernel = makeTiles("qwen4_replay_front_tiles", "#define RELAXED false\n" + tileHeader)
+	private static let smallTilesKernel = changed(tileHeader, smallChanges).flatMap { makeTiles("qwen4_replay_front_tiles_20", "#define RELAXED false\n" + $0, small: true) }
 	private static let streamTiles = changed(tileHeader, smallChanges).flatMap {
-		makeTiles("qwen4_replay_front_stream", "#define STREAM_CODES 1\n" + $0, small: true)
+		makeTiles("qwen4_replay_front_stream", "#define RELAXED false\n#define STREAM_CODES 1\n" + $0, small: true)
+	}
+	private static let tilesRelaxed = makeTiles("qwen4_replay_front_tiles_rlx", "#define RELAXED true\n" + tileHeader)
+	private static let smallTilesRelaxed = changed(tileHeader, smallChanges).flatMap { makeTiles("qwen4_replay_front_tiles_20_rlx", "#define RELAXED true\n" + $0, small: true) }
+	private static let streamTilesRelaxed = changed(tileHeader, smallChanges).flatMap {
+		makeTiles("qwen4_replay_front_stream_rlx", "#define RELAXED true\n#define STREAM_CODES 1\n" + $0, small: true)
 	}
 
 	private static let smallSource: [(from: String, to: String)] = [
