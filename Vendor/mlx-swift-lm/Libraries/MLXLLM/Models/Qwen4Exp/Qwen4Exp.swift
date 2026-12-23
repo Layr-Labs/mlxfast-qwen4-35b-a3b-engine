@@ -1619,8 +1619,11 @@ final class Qwen4ExpAttention: Module {
 		let copied = deferCopyQuery && assistantRow != nil && denseIndexKeyOnly
 			&& prepared != nil && folded != nil && (denseFoldKeyLinear != nil || localDenseFold != nil)
 			? copyCache.project(self, x, offsets: cache.positionOffsets) : nil
+		// A wide window's scores read the rotated query and keys in words of their own, which the rotation writes (`Qwen4ExpPackedRope`).
+		let words = wideOutputs != nil && prepared != nil && preparedQK == nil && copied == nil
+			? Qwen4ExpPackedRope.make(self, qSplit[0], keyProjection, offsets: cache.positionOffsets) : nil
 		let keys =
-			copied?.keys ?? prepared?.keys ?? kNorm(keyProjection).transposed(0, 2, 1, 3).asType(qsaType)
+			copied?.keys ?? words?.keys ?? prepared?.keys ?? kNorm(keyProjection).transposed(0, 2, 1, 3).asType(qsaType)
 		let valueProjection = copied?.values ?? folded?[2] ?? joinedKeys?[1] ?? qwen4Linear(vProj, x)
 		let values = valueProjection.reshaped(B, L, kvHeads, -1)
 			.transposed(0, 2, 1, 3)
@@ -1670,7 +1673,7 @@ final class Qwen4ExpAttention: Module {
 			// A narrow window's gate and values as their projections made them, for its scores.
 			let narrow: Bool = (2 ... 4).contains(L) && fusedGate != nil && wideOutputs == nil && valueProjection.dtype == qsaType
 			let denseRows: Qwen4DenseRows? = narrow ? Qwen4DenseRows(gate: q, values: valueProjection) : nil
-			output = CBv2LateGate.$current.withValue(lateGate) { attendProjectedImpl(
+			output = CBv2PackedQuery.$current.withValue(words.map { .init(query: queries, words: $0.packed) }) { CBv2LateGate.$current.withValue(lateGate) { attendProjectedImpl(
 				x, queries: queries, keys: keys, values: values,
 				cache: cache, positionIds: positionIds,
 				indexProjection: indexProjectionArg,
@@ -1688,7 +1691,7 @@ final class Qwen4ExpAttention: Module {
 				denseRows: denseRows,
 				alreadyGated: &alreadyGated,
 				tailQueryRows: tailQueryRows,
-				tailAttendedRows: &tailAttendedRows) }
+				tailAttendedRows: &tailAttendedRows) } }
 		} else {
 			guard let rowProvider = cache as? any CBv2Qwen4BatchScopeProviding else {
 				preconditionFailure("Qwen4 batched QSA requires request-owned sparse cache views")
@@ -3565,10 +3568,15 @@ final class Qwen4ExpDecoderLayer: Module {
 						branch: $0, hyper: effectiveAttnHyper, injection: hcAttnInject
 					).1
 				}
+				let ordinary: Bool = captureRecurrentWindow && selectOutputRow == nil && moeTailRows == 0 && !promptTail && mixerHold == nil
+				let watched: Bool = P.evaluatingHooksArmed || P.dumpDirectory != nil || Qwen4ExpStageRepeat.spec != nil
+				let late: Bool = ordinary && !watched && Qwen4ExpLateResidual.may(modelLayerIndex, rows: hcBranch.dim(1))
 				(mlpHyper, mlpMixed, mlpInject) = P.stage3("attn_residual+mlp_hc") {
-					mlpHyperConnection.injectThenProject(
-						branch: hcBranch, hyper: effectiveAttnHyper, injection: hcAttnInject,
-						onFusedUpmix: { fusedMixerUp = $0.weight })
+					Qwen4ExpLateResidual.$leaves.withValue(late) {
+						mlpHyperConnection.injectThenProject(
+							branch: hcBranch, hyper: effectiveAttnHyper, injection: hcAttnInject,
+							onFusedUpmix: { fusedMixerUp = $0.weight })
+					}
 				}
 				hiddenStates = mlpHyper
 				P.dumpStage("attn_residual", layer: modelLayerIndex, hiddenStates)
@@ -3611,7 +3619,7 @@ final class Qwen4ExpDecoderLayer: Module {
 				let wide = Qwen4ExpWideWindow.experts(
 					self, mlpInput,
 					sink: captureRecurrentWindow && selectOutputRow == nil && !promptTail && !P.evaluatingHooksArmed
-						&& Qwen4ExpWideGroupTail.absorbs(mlpInput.dim(1)) ? .init(hyper: mlpHyper, injection: mlpInject) : nil)
+						&& Qwen4ExpWideGroupTail.absorbs(mlpInput.dim(1)) ? Qwen4ExpLateResidual.sink(hyper: mlpHyper, injection: mlpInject) : nil)
 			{
 				return wide
 			}
@@ -6038,6 +6046,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
 				pleLayer: model.layers.first(where: { $0.ple != nil }))
 		}
 		prepareVerifySDPASelfCheck()
+		Qwen4ExpPackedRope.prepare(model.layers.compactMap(\.selfAttn))
 		if configuration.modelType.hasPrefix("qwen4_moe") {
 			// Last: it compares with the four-row launches selected above.
 			Qwen4ExpPairExperts.prepare(model)
@@ -6045,6 +6054,9 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
 				model, planeHead: planeHead, lmHead: lmHead,
 				validLimit: Qwen4ExpReservedTokenMask.reservedIDs.lowerBound,
 				hcWindow: hcWindow, verifyTile8: verifyTile8)
+			// A round has the kept arrays up to the last layer but one, and a per-layer embedding reads the residual itself.
+			let leaving: [Int] = model.layers.indices.dropLast(2).filter { !model.layers[$0 + 1].hasPLE && model.layers[$0 + 1].ple == nil }
+			Qwen4ExpLateResidual.install(Set(leaving))
 			for rows in CBv2CopiedWide.widths where rows >= 104 {
 				let layers = model.layers, mixers = layers.flatMap { [$0.attnHyperConnection, $0.mlpHyperConnection] }
 				let recurrent: [Int] = layers.indices.filter { layers[$0].linearAttn != nil }
@@ -6054,7 +6066,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
 				} recurrence: { i, x in
 					layers[i].linearAttn.flatMap { Qwen4ExpGDNDeferred.wideBranch($0, x.mixed) }
 				} experts: { i, x in
-					layers[i].wideExperts.run(layers[i].mlp, x.mixed, sink: .init(hyper: x.hidden, injection: x.factors))?.first
+					layers[i].wideExperts.run(layers[i].mlp, x.mixed, sink: Qwen4ExpLateResidual.sink(hyper: x.hidden, injection: x.factors))?.first
 				}
 			}
 			// After every selection: the first decode's own pipelines.
@@ -7148,9 +7160,8 @@ enum Qwen4ExpPrefillHeadStart {
 			.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 		return !["0", "false", "no", "off"].contains(raw ?? "")
 	}()
-	/// The one-element launch in `newCacheV2`. The GPU needs about 1.1 ms from a first command to its start, and the prompt's first launch is ready sooner
-	/// than that now (`PagedKVPool.lateStepperSegment`). `DARKBLOOM_QWEN4_PREFILL_WAKE=0`: none, as in `cf37b8d0` (Meganpark980320), 0.05 ms of the host's time less.
-	static let wakes = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PREFILL_WAKE"] != "0"
+	/// `DARKBLOOM_QWEN4_PREFILL_WAKE=1`: the one-element launch in `newCacheV2` again. It cost the prompt 0.05 ms of the host's time.
+	static let wakes = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PREFILL_WAKE"] == "1"
 }
 
 /// Kill switch (`DARKBLOOM_QWEN4_MTP_COPY_PREFIX=0`) for speculatively

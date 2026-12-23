@@ -1316,6 +1316,19 @@ for (uint16_t i = 0; i < 8; ++i) {
 			}
 		}
 
+		/// These packets declare 13.5 KB more threadgroup memory than they use, and no result reads it: a core then starts fewer of their threadgroups at
+		/// a time, as in the up of the wide rounds (`Qwen4ExpAccelUp.heldText`). On an M5 Max 12.5 to 14.5 KB took 2 us off a launch, 12 and 15 KB less than 1.
+		/// `DARKBLOOM_QWEN4_TAIL_HELD_24=0`: only what they use.
+		private static let heldText: String = !Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_TAIL_HELD_24") ? "" : """
+constexpr uint Held = 3456u;
+threadgroup volatile uint held_[Held];
+if (thread_index_in_simdgroup == 0u && simdgroup_index_in_threadgroup == 0u) {
+  const uint at_ = threadgroup_position_in_grid.x % Held;
+  held_[at_] = threadgroup_position_in_grid.y;
+  (void)held_[at_];
+}
+
+"""
 		/// The packets of a round of 24 rows, in the shape that is pinned there: R2 S4 NR8, 96 jobs in bands of 16. `ahead`: `aheadEdits`.
 		static func packets(ahead: Bool = false) -> Launch? {
 			let turn: String = ahead ? "\n#define GT_ROTATE 1\n" : "\n#define GT_ROTATE 0\n", edits: Edits = ahead ? packetEdits + aheadEdits : packetEdits
@@ -1323,9 +1336,10 @@ for (uint16_t i = 0; i < 8; ++i) {
 				let head = edited(base + "\n#define GT_FORM 1\n" + Qwen4ExpWideGroupTail.groupHeader + turn + Qwen4ExpWideGroupTail.splitPacketHeader, edits),
 				let body = edited(Qwen4ExpWideGroupTail.splitRoutedSource, narrowEdits) else { return nil }
 			let own: String = ahead ? head.replacingOccurrences(of: "\ninline ", with: "\n[[clang::always_inline]] inline ") : head
+			let held: String = heldText.isEmpty ? "" : "_held"
 			return MLXFast.metalKernel(
-				name: "qwen4_wide_group_tail_routed_pkt_pairs_20" + (ahead ? "_ahead" : ""),
-				inputNames: ["xr", "w_r", "sb_r", "scores", "jobs", "slots", "job_count", "pairs", "keys"], outputNames: ["yp"], source: body,
+				name: "qwen4_wide_group_tail_routed_pkt_pairs_20" + (ahead ? "_ahead" : "") + held,
+				inputNames: ["xr", "w_r", "sb_r", "scores", "jobs", "slots", "job_count", "pairs", "keys"], outputNames: ["yp"], source: heldText + body,
 				header: "#define PAIRS_LEAST 1\n#define PAIRS_MOST 4\n" + own, ensureRowContiguous: true
 			).prepare(
 				template: [("T", DType.bfloat16), ("N", 2048), ("R", 2), ("S", 4), ("NR", 8), ("TALL", 0), ("JG", 96), ("BAND", 16)],

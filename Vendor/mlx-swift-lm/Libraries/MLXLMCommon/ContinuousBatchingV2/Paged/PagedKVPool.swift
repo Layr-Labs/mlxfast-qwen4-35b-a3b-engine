@@ -941,9 +941,7 @@ public final class PagedKVPool {
 
 	/// `hint`: the page the same row layer allocated last, if any.
 	func allocatePage(group key: PagedKVGroupKey, after hint: Int32? = nil) -> Int32 {
-		if lazyStepperPrefillPending {
-			if Self.lateStepperSegment { lazyStepperPrefillPending = false } else { flushLazyStepperPrefill() }
-		}
+		if lazyStepperPrefillPending { flushLazyStepperPrefill() }
 		let g = group(key)
 		if lazyStepperSegments, !g.hasFreePage, g.segmentLayout != nil,
 			g.committedUsablePages < g.pagesReserved

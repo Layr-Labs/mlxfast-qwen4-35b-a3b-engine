@@ -5429,14 +5429,20 @@ else {
 		else { return nil }
 		let res = pending != nil
 		let (inv, eps) = decodeConstants(hidden: 2048, eps: mixer.hcNorm.eps, short: false)
+		// The mixer before may have left its residual to this one, or this one leaves its own to the next (`Qwen4ExpLateResidual`).
+		let late: Bool = override == nil && res && set.front?.leavesResidual == true && Qwen4ExpKept.open?.holdsMixers(rows: w) == true
+		let early: Qwen4ExpLateResidual.Parts? = late ? Qwen4ExpLateResidual.take(hyper) : nil
+		let leaves: Bool = late && early == nil && Qwen4ExpLateResidual.leaves
+		let first: [MLXArray] = early.map { [$0.branch, $0.inject] } ?? []
 		if let front = set.front, let tiles = set.tiles,
 			let f = front(
-				[hyper, pending?.branch ?? hyper, pending?.inject ?? hyper, mixer.hcNorm.weight, eps, inv], residual: res,
-				down: [downW.weight, downW.scales, db], injection: [injW.weight, injW.scales, ib]),
+				[early?.hyper ?? hyper, pending?.branch ?? hyper, pending?.inject ?? hyper, mixer.hcNorm.weight, eps, inv], residual: res,
+				down: [downW.weight, downW.scales, db], injection: [injW.weight, injW.scales, ib], first: first, leaves: leaves),
 			let u = tiles.late(
 				[f.combined, plan.up.weight, plan.up.scales, ub, f.normed],
 				rows: front.warmed(f.rows, f.combined) { tiles.warm($0, [plan.up.weight, plan.up.scales, ub]) })
 		{
+			if leaves, let pending { return (Qwen4ExpLateResidual.hold(hyper, pending.branch, pending.inject), u[0], u[1]) }
 			return (res ? f.hidden : hyper, u[0], u[1])
 		}
 		if set.lateOnly, set.front != nil { return nil }
@@ -6264,6 +6270,7 @@ else {
 					("joined runs", 128, Qwen4ExpHCFront.joinedRuns),
 					("short turns", 104, Qwen4ExpHCFront.shortTurns),
 					("short turns", 128, Qwen4ExpHCFront.shortTurns),
+					("allowances within the products", 128, Qwen4ExpHCFront.boundsWithin),
 				]
 				let probeInputs = [samples[0].0] + Qwen4ExpHCFront.probes(w)
 				for shape in shapes where shape.rows == w {
@@ -6276,6 +6283,21 @@ else {
 					if fault == nil { chosen?.set.front = next }
 					Qwen4ExpHCFront.say("W=\(w): \(shape.name) " + (fault.map { "not used, " + $0 } ?? "bit-exact on \(banked.count) mixers, serves"))
 				}
+			}
+			// The front's closing with fixed reads (`fixedCloses`) on top of what serves: a planted fault has to show, then the bits of every mixer.
+			if let base = chosen?.set, let front = base.front, let next = Qwen4ExpHCFront.fixedCloses(front), let bad = Qwen4ExpHCFront.fixedCloses(front, wrong: true) {
+				var set = base
+				set.front = next
+				set.lateOnly = true
+				let probeInputs = [samples[0].0] + Qwen4ExpHCFront.probes(w)
+				let seen: String? = frontFault(bad, base, mixers: Array(banked.prefix(1)), inputs: probeInputs, branch: samples[0].1, inject: samples[0].2)
+				var fault: String? = "a planted fault went unnoticed"
+				if seen?.hasSuffix("differs") == true {
+					fault = frontFault(next, base, mixers: banked, inputs: probeInputs, branch: samples[0].1, inject: samples[0].2)
+						?? (exact(set) == nil ? "the whole mixer differs" : nil)
+				}
+				if fault == nil { chosen?.set.front = next }
+				Qwen4ExpHCFront.say("W=\(w): closing with fixed reads " + (fault.map { "not used, " + $0 } ?? "bit-exact on \(banked.count) mixers, serves"))
 			}
 			// The front's forms of `Qwen4ExpSpread`, each alone: on every mixer and every input of the front's own check, then whole mixers.
 			if let base = chosen?.set, let front = base.front, !front.spread.isEmpty {
@@ -6303,6 +6325,20 @@ else {
 				let wrong: String? = fault() ?? Qwen4ExpSpread.Form.settled(next.spread, at: w) { fault() }
 				if wrong == nil { chosen?.set.front = next }
 				Qwen4ExpHCFront.say("W=\(w): code a phase ahead " + (wrong.map { "not used, " + $0 } ?? "bit-exact on \(banked.count) mixers, serves"))
+			}
+			// The front of 128 rows at 104 rows, on top of what serves: every mixer's bits, as the forms above.
+			if w == 104, let base = chosen?.set, let front = base.front, let next = Qwen4ExpHCFront.joined104(front) {
+				var set = base
+				set.front = next
+				set.lateOnly = true
+				let probeInputs = [samples[0].0] + Qwen4ExpHCFront.probes(w)
+				func fault() -> String? {
+					frontFault(next, base, mixers: banked, inputs: probeInputs, branch: samples[0].1, inject: samples[0].2)
+						?? (exact(set) == nil ? "the whole mixer differs" : nil)
+				}
+				let wrong: String? = fault() ?? Qwen4ExpSpread.Form.settled(next.spread, at: w) { fault() }
+				if wrong == nil { chosen?.set.front = next }
+				Qwen4ExpHCFront.say("W=\(w): joined runs with wide factors " + (wrong.map { "not used, " + $0 } ?? "bit-exact on \(banked.count) mixers, serves"))
 			}
 			launchCacheLock.withLock { wideHCSets[w] = chosen?.set }
 			FileHandle.standardError.write(Data("[qwen4-wide-hc] W=\(w): \(report.joined(separator: ", ")) -> \(chosen.map { "\($0.name) ENABLED" } ?? "off")\n".utf8))

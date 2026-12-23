@@ -109,6 +109,20 @@ public struct Qwen4DenseRows {
 	}
 }
 
+/// The query of the window whose attention is being built, with the words that its scores read (`cbv2_sdpa_fragment_pack`) where the launch that rotates it
+/// has written them. Set only while that one graph is built, on the thread that builds it, and used for that very array.
+package struct CBv2PackedQuery: @unchecked Sendable {
+	@TaskLocal package static var current: CBv2PackedQuery?
+	let query: MLXArray, words: MLXArray
+	package init(query: MLXArray, words: MLXArray) { (self.query, self.words) = (query, words) }
+
+	/// Whether the plan that serves this width reads such words.
+	package static func serves(rows: Int) -> Bool { PagedDirectVectorSDPA.readsWords(rows) }
+	/// The words from the rotated query [1, 16, W, 256] and keys [1, 2, W, 256], as they are made otherwise.
+	package static func pack(_ query: MLXArray, _ keys: MLXArray, scale: MLXArray) -> MLXArray? { PagedDirectVectorSDPA.words(query, keys, scale) }
+	static func words(of query: MLXArray) -> MLXArray? { current.flatMap { $0.query === query ? $0.words : nil } }
+}
+
 enum PagedDirectVectorSDPA {
 	static let environmentKey = "DARKBLOOM_QWEN4_DIRECT_PAGED_SDPA"
 	static let headDim = 256
@@ -1653,6 +1667,13 @@ inline float qk_probe_w(uint v, uint h, uint j) {
 		}) ?? false
 	}
 
+	fileprivate static func readsWords(_ rows: Int) -> Bool {
+		cacheLock.withLock { wideSelected[WideKey(dtype: .bfloat16, width: rows)] }?.launch.pack != nil
+	}
+	fileprivate static func words(_ q: MLXArray, _ k: MLXArray, _ scale: MLXArray) -> MLXArray? {
+		cacheLock.withLock { wideSelected[WideKey(dtype: .bfloat16, width: q.dim(2))] }?.launch.pack.flatMap { $0([q, k, scale]).first }
+	}
+
 	private struct WidePlan {
 		typealias Launch = MLXFast.MLXFastKernel.Launch
 		let finish: Launch
@@ -1673,7 +1694,8 @@ inline float qk_probe_w(uint v, uint h, uint j) {
 		func callAsFunction(_ a: [MLXArray]) -> [MLXArray] {
 			guard let pack, let dot else { return finish(a) }
 			// Keep the previous page write as an explicit dependency of the first page read.
-			guard a.count == 11, let p = pack([a[0], a[1], a[10]]).first else { return [] }
+			// The words of the query and the keys, unless the launch that rotated them wrote them.
+			guard a.count == 11, let p = CBv2PackedQuery.words(of: a[0]) ?? pack([a[0], a[1], a[10]]).first else { return [] }
 			var inputs = a
 			let given: CBv2KeptAttention? = memory ?? CBv2LateGate.current.flatMap { $0.gate === a[3] ? $0.memory : nil }
 			let own: CBv2KeptAttention? = keptDot != nil && given?.rows == a[0].dim(2) ? given : nil
@@ -1681,6 +1703,16 @@ inline float qk_probe_w(uint v, uint h, uint j) {
 				guard let keptDot, let own else { return dot(x).first }
 				guard let mark = keptDot(x + [own.scores]).first else { return nil }
 				return CBv2KeptAttention.written([own.scores], mark).first
+			}
+			// The values' turn and the page write read nothing of `pack`: beside `dot` they do not hold it up. The scores read no key that the write touches.
+			if turnsBeside, a[0].dim(2) >= 104, let late = CBv2LateGate.current, late.gate === a[3], let steps = late.steps, let settled = values, settled.size(a) != nil {
+				let made = steps.product([p])
+				guard made.count == 2 else { return [] }
+				let behind = depends(inputs: made + [a[2], a[1]], dependencies: made)
+				var later = a
+				(later[2], later[1]) = (behind[2], behind[3])
+				guard let ready = settled.start(later), let s = scored([depends(input: p, dependencies: made + ready.turned + ready.stored), a[4], a[5], a[7], a[9]]) else { return [] }
+				return settled.finish(a, scores: s, ready, own) { steps.pass(made, $0)?.reshaped(a[3].shape) }
 			}
 			// The gate's product beside `dot`, which does not read it, and its pass beside the weights, encoded behind them.
 			if let late = CBv2LateGate.current, late.gate === a[3], let steps = late.steps, let settled = values, let ready = settled.start(a) {
@@ -1718,8 +1750,16 @@ inline float qk_probe_w(uint v, uint h, uint j) {
 	// units add in FP32 and round to nearest, which `unitsRoundToNearest` measures at load: without it none of this serves. t - e and
 	// t + e are FP32 numbers around the original sum over S >= 1, so its rounded quotient lies between them, and rounding to bf16 is
 	// monotone. A value of 2^64 or more leaves what it reaches open, so neither chain can overflow unseen.
+	/// The turn of the values and the page write behind the gate's product, beside the scores. From `9fea0fb0` (iwantaname21).
+	/// `DARKBLOOM_QWEN4_SDPA_TURN_BESIDE=0`: ahead of both.
+	nonisolated(unsafe) private static var turnsBeside =
+		!["0", "false", "off", "no"].contains(ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_SDPA_TURN_BESIDE"] ?? "")
+
 	private struct SettledValues {
-		struct Size { let steps: Int, turn, weights, product, finish: MLXFast.MLXFastKernel.Launch, keptWeights: MLXFast.MLXFastKernel.Launch? }
+		struct Size { let steps: Int, turn, weights, product, finish: MLXFast.MLXFastKernel.Launch, keptWeights: MLXFast.MLXFastKernel.Launch?
+			/// `finish` in the product's own array (`settledPlaced`).
+			var placed: MLXFast.MLXFastKernel.Launch? = nil
+		}
 		let store: MLXFast.MLXFastKernel.Launch
 		let sizes: [Size]
 
@@ -1729,10 +1769,13 @@ inline float qk_probe_w(uint v, uint h, uint j) {
 		}
 
 		typealias Ready = (size: Size, turned: [MLXArray], stored: [MLXArray])
+		func size(_ a: [MLXArray]) -> Size? {
+			let steps = (a[5].size * pageSize + 31) / 32
+			return sizes.first { $0.steps >= steps }
+		}
 		/// Neither launch reads the scores: they run beside `dot`, and the weights come behind all of them.
 		func start(_ a: [MLXArray]) -> Ready? {
-			let steps = (a[5].size * pageSize + 31) / 32
-			guard let z = sizes.first(where: { $0.steps >= steps }) else { return nil }
+			guard let z = size(a) else { return nil }
 			return (z, z.turn([a[2], a[4], a[5], a[7], a[8], a[9]]), store([a[1], a[2], a[4], a[5], a[7], a[8], a[9]]))
 		}
 
@@ -1752,6 +1795,11 @@ inline float qk_probe_w(uint v, uint h, uint j) {
 			guard w.count == 3, let gate = late == nil ? a[3] : late?([w[0]]) else { return [] }
 			let first = z.product([w[0], w[1]] + turned + [a[7], gate])
 			guard first.count == 2 else { return [] }
+			if let placed = z.placed {
+				// `first` itself, for readers behind this launch, which alone reads and writes it.
+				let made = placed([first[1], scores, w[2], turned[0], a[7], gate, stored[0], a[6], first[0]])
+				return made.count == 2 ? [depends(input: first[0], dependencies: made)] + made : []
+			}
 			return z.finish(first + [scores, w[2], turned[0], a[7], gate, stored[0], a[6]])
 		}
 	}
@@ -1847,7 +1895,7 @@ using namespace mpp::tensor_ops;
 	}) ?? false
 
 	/// `allOpen`, for the load check: the last launch makes every output.
-	private static func settledPlan(width: Int, allOpen: Bool = false) -> WidePlan {
+	private static func settledPlan(width: Int, allOpen: Bool = false, placed: Bool = false) -> WidePlan {
 		let plan = fragmentPlan(width: width), rows = 16 * width
 		let store = settledStore.prepare(
 			template: [("T", DType.bfloat16)], grid: (64 * width, 1, 1), threadGroup: (64, 1, 1),
@@ -1857,7 +1905,7 @@ using namespace mpp::tensor_ops;
 			let kept: MLXFast.MLXFastKernel.Launch? = steps != CBv2KeptAttention.steps ? nil : settledWeightsKept.prepare(
 				template: common, grid: (32 * width, 16, 1), threadGroup: (128, 1, 1),
 				outputShapes: [[rows, 4 * steps], [rows]], outputDTypes: [.bfloat16, .float32])
-			return SettledValues.Size(
+			var size = SettledValues.Size(
 				steps: steps,
 				turn: settledTurn.prepare(
 					template: [("T", DType.bfloat16)] + common, grid: (keys, 8, 2), threadGroup: (32, 1, 1),
@@ -1873,6 +1921,8 @@ using namespace mpp::tensor_ops;
 					template: [("T", DType.bfloat16)] + common, grid: (128 * width, 16, 1), threadGroup: (128, 1, 1),
 					outputShapes: [[1, width, 16 * headDim], [1], [1]], outputDTypes: [.bfloat16, .int32, .int32]),
 				keptWeights: kept)
+			if placed, let shape = placedShapes[width] { size.placed = placedFinish(width: width, steps: steps, groups: shape.groups, take: shape.take) }
+			return size
 		}
 		let keptDot = fragmentDotKept.prepare(
 			template: [("T", DType.bfloat16), ("W", width)], grid: (4096, width, 2), threadGroup: (128, 1, 1),
@@ -2124,6 +2174,106 @@ for (uint i = 0; i < 4u; ++i) {
   }
 }
 """, header: "using namespace metal;\n" + kernelHeader, ensureRowContiguous: false)
+
+	/// `settledPlaced` by width: SIMD groups a threadgroup, which has one token and head, and open outputs a turn. `DARKBLOOM_QWEN4_SDPA_FINISH_IN_PLACE=0`: none.
+	private static let placedShapes: [Int: (groups: Int, take: Int)] =
+		["0", "false", "off", "no"].contains(ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_SDPA_FINISH_IN_PLACE"] ?? "")
+		? [:] : [104: (groups: 2, take: 2), 128: (groups: 2, take: 2)]
+	private static func placedFinish(width: Int, steps: Int, groups: Int, take: Int) -> MLXFast.MLXFastKernel.Launch {
+		return settledPlaced.prepare(
+			template: [("T", DType.bfloat16), ("W", width), ("ST", steps), ("SGS", groups), ("TAKE", take)], grid: (32 * groups * width, 16, 1),
+			threadGroup: (32 * groups, 1, 1), outputShapes: [[1], [1]], outputDTypes: [.int32, .int32])
+	}
+	private static let placedInputs = ["open", "scores", "sums", "vt", "meta", "gate", "stored", "offsets", "first"]
+	/// From `9fea0fb0` (iwantaname21). `settledFinish` in the product's own array: the closed outputs stand there, and nothing copies them. The open ones of a token and head go into one
+	/// list, which one or two SIMD groups share, several outputs a turn, so that the factors are formed from the scores once or twice, not four
+	/// times. Each output has the same chain, the same tree and the same quotient.
+	private static let settledPlaced = MLXFast.metalKernel(
+		name: "cbv2_sdpa_settled_finish_placed", inputNames: placedInputs, outputNames: ["fence", "next_offsets"], source: """
+// The open outputs alone, in the product's own array.
+const uint g = thread_index_in_simdgroup, tok = threadgroup_position_in_grid.x, head = threadgroup_position_in_grid.y;
+const uint base = (tok * 16u + head) * 256u, kvh = head / 8u, sid = simdgroup_index_in_threadgroup;
+if (all(thread_position_in_grid == 0)) {
+  fence[0] = stored[0];
+  next_offsets[0] = offsets[0] + W;
+}
+// Two bytes a lane, 4 bits in a byte for each four outputs.
+threadgroup uchar list[256];
+uint own = 0u, total = 0u;
+{
+  const uint two = ((const device ushort*)(open + base / 4u))[g];
+  own = (two & 15u) | ((two >> 4u) & 0xf0u);
+  uint at = simd_prefix_exclusive_sum(popcount(own));
+  total = simd_sum(popcount(own));
+  if (sid == 0u) for (; own != 0u; own &= own - 1u) list[at++] = uchar(g * 8u + ctz(own));
+}
+if (SGS == 1) simdgroup_barrier(mem_flags::mem_threadgroup); else threadgroup_barrier(mem_flags::mem_threadgroup);
+if (total == 0u) return;
+const uint n = (uint(meta[1]) + tok + 32u - g) / 32u;
+const device float* sr = scores + ((head / 2u) * uint(W) + tok) * 2048u + (head & 1u) + 2u * g;
+float ms = -metal::numeric_limits<float>::max(), f[ST], sc[ST];
+_Pragma("clang loop unroll(full)")
+for (uint j = 0; j < uint(ST); ++j) sc[j] = sr[64u * j];
+_Pragma("clang loop unroll(full)")
+for (uint j = 0; j < uint(ST); ++j) {
+  const float x = metal::fast::exp(-metal::abs(ms - sc[j]));
+  f[j] = select(x, -x, sc[j] > ms);
+  ms = select(ms, max(ms, sc[j]), j < n);
+}
+const float fac = metal::fast::exp(ms - simd_max(ms)), total_sum = sums[kvh * uint(W * 8) + tok * 8u + (head & 7u)];
+_Pragma("clang loop unroll(disable)")
+for (uint k = sid * uint(TAKE); k < total; k += uint(SGS * TAKE)) {
+  uint to[TAKE]; const device T* vp[TAKE]; float o[TAKE];
+  _Pragma("clang loop unroll(full)")
+  for (uint r = 0; r < uint(TAKE); ++r) {
+    const uint d = list[k + r < total ? k + r : k];
+    to[r] = d; vp[r] = vt + (kvh * 8u + (d >> 5u)) * uint(ST) * 1024u + (d & 31u) * 32u + g; o[r] = 0.0f;
+  }
+  _Pragma("clang loop unroll(full)")
+  for (int j = 0; j < int(ST); ++j) {
+    T v[TAKE];
+    _Pragma("clang loop unroll(full)")
+    for (uint r = 0; r < uint(TAKE); ++r) v[r] = vp[r][1024 * j];
+    _Pragma("clang loop unroll(full)")
+    for (uint r = 0; r < uint(TAKE); ++r) {
+      const float x = float(v[r]), over = o[r] * metal::abs(f[j]) + x;
+      float under;
+      {
+        #pragma clang fp contract(off)
+        under = o[r] + f[j] * x;
+      }
+      o[r] = select(o[r], select(under, over, signbit(f[j])), uint(j) < n);
+    }
+  }
+  float acc[TAKE];
+  _Pragma("clang loop unroll(full)")
+  for (uint r = 0; r < uint(TAKE); ++r) {
+    #pragma clang fp contract(off)
+    acc[r] = fac * o[r];
+  }
+  // The closing tree for the outputs of a turn at once: the lanes of each four or each pair keep one.
+  float sum = acc[0];
+  if (TAKE > 1) {
+    const bool odd = (g & 1u) != 0u;
+    const float a = (odd ? acc[1 % TAKE] : acc[0]) + simd_shuffle_xor(odd ? acc[0] : acc[1 % TAKE], ushort(1));
+    sum = a;
+    if (TAKE > 2) {
+      const bool upper = (g & 2u) != 0u;
+      const float b = (odd ? acc[3 % TAKE] : acc[2 % TAKE]) + simd_shuffle_xor(odd ? acc[2 % TAKE] : acc[3 % TAKE], ushort(1));
+      sum = (upper ? b : a) + simd_shuffle_xor(upper ? a : b, ushort(2));
+    }
+  }
+  _Pragma("clang loop unroll(full)")
+  for (ushort bit = TAKE; bit < 32; bit *= 2) sum += simd_shuffle_xor(sum, bit);
+  if (g < uint(TAKE) && k + g < total) {
+    const float val = total_sum == 0.0f ? sum : metal::precise::divide(sum, total_sum);
+    const uint d = to[g];
+    PagedDirectSigmoid sig;
+    first[base + d] = static_cast<T>(val)
+        * sig(gate[int64_t(tok) * gate_strides[1] + int64_t(head) * gate_strides[2] + int64_t(d) * gate_strides[3]]);
+  }
+}
+""", header: "using namespace metal;\n" + kernelHeader, ensureRowContiguous: false, mutableInputs: ["first"])
 
 	private static let fragmentPack = MLXFast.metalKernel(
 		name: "cbv2_sdpa_fragment_pack", inputNames: ["q", "k", "scale"], outputNames: ["packed"],
@@ -4407,7 +4557,7 @@ for (int h = 0; h < HPT; ++h) {
 	}
 
 	private static func checkWide(
-		dtype: DType, width: Int, frontier: Int, seed: UInt64, magnitude: Float, vast: Bool = false,
+		dtype: DType, width: Int, frontier: Int, seed: UInt64, magnitude: Float, vast: Bool = false, beside: Bool = false,
 		candLaunch: WidePlan
 	) -> Bool {
 		let kvH = 2, qH = 16
@@ -4465,7 +4615,9 @@ for (int h = 0; h < HPT; ++h) {
 				refOuts.append(ref[0]); fence = ref[1]; offsets = ref[2]
 			}
 			let meta = MLXArray([Int32(frontier + width), Int32(frontier), Int32(width), Int32(bound0)])
-			let cand = candLaunch([q, k, v, gate, segCand, table, MLXArray([Int32(frontier)]), meta, vbase, prev, scale])
+			// `beside`: with a gate made in two steps, as a round makes it, so that the plan orders its launches as there.
+			let late = beside ? CBv2LateGate(gate: gate, steps: .init(product: { [gate + 0, $0[0] + 0] }, pass: { made, _ in made[0] })) : nil
+			let cand = CBv2LateGate.$current.withValue(late) { candLaunch([q, k, v, gate, segCand, table, MLXArray([Int32(frontier)]), meta, vbase, prev, scale]) }
 			guard cand.count == 3 || cand.count == 5 else { return false }
 			let refOut = concatenated(refOuts, axis: 1), refFloat = refOut.asType(.float32)
 			try error.check()
@@ -4643,6 +4795,20 @@ for (int h = 0; h < HPT; ++h) {
 								}.sorted()[3]
 								raceNotes.append(String(format: "qk_settled bit-exact, chained %.4f of qk_fragments", ratio))
 								if settledMode == "force" || ratio < 0.97 { picked = plan; pickName = "qk_settled" }
+								if pickName == "qk_settled", placedShapes[width] != nil {
+									let own = settledPlan(width: width, placed: true), all = settledPlan(width: width, allOpen: true, placed: true)
+									let same = verifyAll(all) && verifyAll(own) && vastRight(own)
+									raceNotes.append("open outputs in place " + (same ? "bit-exact, serves" : "MISMATCH, off"))
+									if same { picked = own }
+								}
+								/// The plan with the turn and the write beside the scores.
+								func besideRight(_ l: WidePlan) -> Bool {
+									[1, 31, 512, 600, maximumKeys - width].allSatisfy { checkWide(dtype: dtype, width: width, frontier: $0, seed: 1223, magnitude: 6, beside: true, candLaunch: l) }
+								}
+								if pickName == "qk_settled", turnsBeside {
+									turnsBeside = besideRight(picked)
+									raceNotes.append("the turn beside the scores " + (turnsBeside ? "bit-exact, serves" : "MISMATCH, off"))
+								}
 							} else {
 								raceNotes.append("qk_settled MISMATCH, off")
 							}

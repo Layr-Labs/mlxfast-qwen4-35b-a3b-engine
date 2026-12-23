@@ -77,17 +77,14 @@ public final class CBv2LayerSubmission {
 
 	/// Operations a command buffer from the scope's third submission on, nil: the caller's limit.
 	private let operations: Int?
-	/// Operations a command buffer in the scope's first submissions, and how many of them: the GPU has nothing else to do then.
-	private let opening: (operations: Int, submissions: Int)?
 
 	private init(
-		stride: Int, mayEvaluate: @escaping () -> Bool, ahead: (() -> [MLXArray])?, operations: Int?, opening: (operations: Int, submissions: Int)?
+		stride: Int, mayEvaluate: @escaping () -> Bool, ahead: (() -> [MLXArray])?, operations: Int?
 	) {
 		self.stride = stride
 		self.mayEvaluate = mayEvaluate
 		self.ahead = ahead
 		self.operations = operations
-		self.opening = opening
 	}
 
 	/// Runs `body` with a scope open on this thread. Without a positive
@@ -97,13 +94,13 @@ public final class CBv2LayerSubmission {
 	/// attempted partial submission, before the error propagates.
 	static func withScope<R>(
 		stride: Int, mayEvaluate: @escaping () -> Bool,
-		ahead: (() -> [MLXArray])? = nil, operations: Int? = nil, opening: (operations: Int, submissions: Int)? = nil,
+		ahead: (() -> [MLXArray])? = nil, operations: Int? = nil,
 		afterFailedSubmission: () -> Void,
 		_ body: () throws -> R
 	) rethrows -> R {
 		guard stride > 0, current == nil else { return try body() }
 		let scope = CBv2LayerSubmission(
-			stride: stride, mayEvaluate: mayEvaluate, ahead: ahead, operations: operations, opening: opening)
+			stride: stride, mayEvaluate: mayEvaluate, ahead: ahead, operations: operations)
 		Thread.current.threadDictionary[threadKey] = scope
 		lock.withLock { openScopes += 1 }
 		defer {
@@ -155,9 +152,7 @@ public final class CBv2LayerSubmission {
 		attempts += 1
 		do {
 			try withError { error in
-				if let opening, submissions < opening.submissions {
-					GPU.withCommandBufferLimits(.init(operations: opening.operations, megabytes: 1 << 20)) { asyncEval(arrays) }
-				} else if let operations, submissions >= 2 {
+				if let operations, submissions >= 2 {
 					GPU.withCommandBufferLimits(.init(operations: operations, megabytes: 1 << 20)) { asyncEval(arrays) }
 				} else {
 					asyncEval(arrays)
