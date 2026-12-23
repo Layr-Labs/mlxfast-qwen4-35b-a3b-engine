@@ -1832,7 +1832,7 @@ extension Qwen35GatedDeltaNet {
 		var wideSums: MLXArray?
 		if fused == nil, vec,
 			let wide = Qwen4ExpGDNDeferred.wideStep(
-				self, qkv: qkv, z: z, a: a, b: b, convState: convState, ssm: ssmOf(), apart: apart?.channels, verifying: true)
+				self, qkv: qkv, z: z, a: a, b: b, convState: convState, ssm: ssmOf(), apart: apart?.channels, serving: true)
 		{
 			fused = wide.step
 			wideSums = wide.normedSums
@@ -1891,8 +1891,8 @@ extension Qwen35GatedDeltaNet {
 		} ?? 0
 		let unbuiltBytes = pending != nil && state?.ssmUnbuilt == true ? pending!.base.nbytes : 0
 		let strictRoots = convRoots.isEmpty ? replayRoots : replayRoots + convRoots
-		// Allow both the gather and its dense copy at the longest strict prefix.
-		let expansion = thin ? (2 * (S - 1) * 96 * 128 * 2 + 96 * 4) : 0
+		// The restored rows of the longest strict prefix.
+		let expansion = thin ? (S - 1) * 96 * 128 * 2 : 0
 		let strictBytes = strictRoots.reduce(prefixBytes + unbuiltBytes + backing + expansion) { $0 + $1.nbytes }
 		let fullRetainedRoots = deferSSM ? strictRoots : [convStack]
 		let fullRetainedBytes = deferSSM ? strictBytes : convStack.nbytes

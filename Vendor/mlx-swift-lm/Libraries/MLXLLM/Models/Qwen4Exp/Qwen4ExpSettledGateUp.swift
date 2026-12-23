@@ -32,7 +32,7 @@ enum Qwen4ExpSettledGateUp {
 		let rows = Int((Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SETTLED_SHARED_GATE_UP_24"] ?? "24").trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
 		return enabled && [16, 24].contains(rows) ? [24: rows] : [:]
 	}()
-	/// `DARKBLOOM_QWEN4_SHARED_SHORT_LIST`, the widths at which each tile's list of open outputs is divided among four SIMD groups: `104,128` by
+	/// From `12ec9c9b` (iwantaname21). `DARKBLOOM_QWEN4_SHARED_SHORT_LIST`, the widths at which each tile's list of open outputs is divided among four SIMD groups: `104,128` by
 	/// default, `0`: none. The selected widths must also pass a raw bit comparison with the original product on every layer.
 	static let shortLists = Set((Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SHARED_SHORT_LIST"] ?? "104,128").split(separator: ",")
 		.compactMap { Int($0.trimmingCharacters(in: .whitespaces)) })

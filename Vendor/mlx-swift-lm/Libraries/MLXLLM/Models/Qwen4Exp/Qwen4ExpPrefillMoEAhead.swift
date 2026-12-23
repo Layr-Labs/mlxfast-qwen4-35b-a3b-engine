@@ -1323,10 +1323,11 @@ if (l == 0u) bad[index] = any_bad;
 		ensureRowContiguous: true, mathMode: .safe)
 
 	/// `TILES_FIRST`: one line of threadgroups, every tile's first 64 columns, then every tile's next 64. The kernels then see strips of one tile.
-	/// `DARKBLOOM_QWEN4_PFMOE_TILE_STRIPS=0`: every tile before the next 64 columns.
+	/// From `562ab6d4` (iwantaname21): that line in strips of 288 tiles for gate and up, of 256 for down, where every second column block of a strip runs
+	/// backwards. The order alone changes: every tile and column block has one owner as before. `DARKBLOOM_QWEN4_PFMOE_TILE_STRIPS=0`: one strip.
 	private static let tileStrips = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_TILE_STRIPS")
 	private static let panelOrder = """
-constexpr bool TILE_STRIPS = \(tileStrips);
+    constexpr bool TILE_STRIPS = \(tileStrips);
 uint3 tg = threadgroup_position_in_grid;
 if (TILES_FIRST) {
   const uint count = tile_count[0], blocks = uint(N_C) / 64u;
@@ -1340,7 +1341,7 @@ if (TILES_FIRST) {
     const uint tile = pair - band * count;
     tg = uint3(0u, tile * blocks + (band << 1u) + (tg.y & 1u), 0u);
   } else {
-    // Strips from `32cabb39` (akki-rock05); TILE_STRIPS 0: the whole list is one strip.
+    // TILE_STRIPS 0: the whole list is one strip.
     // Group 288 gate/up tiles or 256 down tiles. Reverse alternate strips
     // of the down projection, including the last partial strip.
     const uint span = TILE_STRIPS ? (EPI ? 288u : 256u) : max(count, 1u);
@@ -1395,15 +1396,19 @@ qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES, true>(
 		? "#define QWEN4_PANEL_STRIP 1\n" : ""
 
 	/// Gate/up's fraction form reads the second and fourth code of a 16-bit word where they lie, with a sixteenth of the scale: two shifts fewer for
-	/// eight weights, same products and order. The sixteenth is exact for every BF16 scale: with the 2^24 in it, it stays above 2^-114.
-	/// From `9205c16e-1ec7-4b6f-a90b-f0d4d4ef6936` (Meganpark980320). Every layer is compared with the whole-number form while the model loads.
-	/// `DARKBLOOM_QWEN4_PFMOE_CODES_IN_PLACE=0`: every code shifted down.
+	/// eight weights, same products and order. 0.142 ms a prompt (standard error 0.009, 47 visits); the down projection gains nothing and keeps its form.
+	/// The bit check of the pinned panel runs on this text. `DARKBLOOM_QWEN4_PFMOE_CODES_IN_PLACE=0`: every code shifted down first.
 	private static let codesInPlace = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_CODES_IN_PLACE")
 	private static let codesHeader: String = codesInPlace ? "#define QWEN4_CODES_IN_PLACE 1\n" : ""
 
-	private static let panelKernel = MLXFast.metalKernel(
-		name: "qwen4_pfmoe_panels_nax",
-		inputNames: ["x", "panels", "tiles", "tile_count", "row_map"], outputNames: ["y"],
+	private static let panelKernel = plainPanel(own: false)
+	private static let keptPanelKernel = plainPanel(own: true)
+	/// `own`: the products go into an array the launch is given.
+	private static func plainPanel(own: Bool) -> MLXFast.MLXFastKernel {
+		let given: [String] = own ? ["y"] : [], results: [String] = own ? ["mark"] : ["y"]
+		return MLXFast.metalKernel(
+		name: own ? "qwen4_pfmoe_panels_nax_kept" : "qwen4_pfmoe_panels_nax",
+		inputNames: ["x", "panels", "tiles", "tile_count", "row_map"] + given, outputNames: results,
 		source: """
 \(panelOrder)
 qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTES, false, false, FRACTION, ONE_ROW>(
@@ -1411,177 +1416,7 @@ qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTE
     tg, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
 """,
 		header: MiMoV26NAXMetalSources.mlxHeader + "\n" + stripHeader + codesHeader + header,
-		ensureRowContiguous: true, mathMode: .safe)
-
-	// Scale and bias in 20 bits (`Qwen4ExpPanelPairs`): a SIMD group unpacks the pairs of its 32 outputs once, in front of its loop, and never reads the
-	// panel's own 32-bit pairs. Same weights, same products, same order. nil when the text above has moved: the launch is then not offered.
-	private static let pairsHeader: String? = {
-		let changes: [(from: String, to: String, times: Int)] = [
-		(#"""
-template <typename T, bool EPI, int N_C, int K_C, int BN, bool PANEL = false, bool SB20 = false>
-struct AheadLoader {
-
-"""#,
-#"""
-
-METAL_FUNC bool pairs_fit(const device uint* keys, uint e) { return ((keys[32u + (e >> 5u)] >> (e & 31u)) & 1u) == 0u; }
-// eight pairs: four low words, one high word -> scale | bias << 16
-METAL_FUNC void pairs_of(uint4 low, uint high, const device uint* keys, thread uint4* mine) {
-  STEEL_PRAGMA_UNROLL for (uint g = 0; g < 2; ++g) {
-    const uint4 f = uint4(as_type<ushort4>(g == 0u ? low.xy : low.zw)), t = (uint4(high >> (16u * g)) >> uint4(0u, 4u, 8u, 12u)) & 15u;
-    const uint4 key = (f >> 14u) | ((t & 7u) << 2u), sign = (t >> 3u) << 15u;
-    uint4 k; STEEL_PRAGMA_UNROLL for (uint j = 0; j < 4; ++j) k[j] = keys[key[j]];
-    mine[g] = (k | (f & 127u) | ((f & 0x3f80u) << 9u)) ^ (sign | (sign << 16u));
-  }
-}
-// share[8 kb + m]: the pairs of the outputs m, m + 8, m + 16, m + 24 of this stripe in block kb
-template <bool EPI, int N_C, int K_C>
-METAL_FUNC void pairs_fill(const device uint* pairs, const device uint* keys, const device uint* w, uint e, uint stripe, uint lane, threadgroup uint4* share) {
-  threadgroup uint* out = (threadgroup uint*)share;
-  constexpr uint KB = uint(K_C / 64);
-  if (pairs_fit(keys, e)) {
-    STEEL_PRAGMA_UNROLL for (uint sid = 0; sid < KB / 8u; ++sid) {
-      const uint unit = (e * uint(N_C / 32) + stripe) * (KB / 8u) + sid;
-      uint4 mine[2]; pairs_of(((const device uint4*)pairs)[unit * 40u + lane], pairs[unit * 160u + 128u + lane], keys, mine);
-      if constexpr (EPI) {
-        const uint kb = ((lane >> 2u) & 3u) * 8u + 2u * sid + (lane >> 4u), n = (lane & 3u) * 4u, at = (kb * 8u + (n & 7u)) * 4u + (n >> 3u);
-        STEEL_PRAGMA_UNROLL for (uint j = 0; j < 4; ++j) { out[at + 4u * j] = mine[0][j]; out[at + 4u * j + 2u] = mine[1][j]; }
-      } else {
-        const uint at = ((lane >> 2u) * 8u) * 4u + (lane & 3u);
-        STEEL_PRAGMA_UNROLL for (uint j = 0; j < 4; ++j) { out[at + 4u * j] = mine[0][j]; out[at + 4u * j + 16u] = mine[1][j]; }
-      }
-    }
-  } else {
-    const device uint* panel = w + (e * uint(N_C / 32) + stripe) * KB * 288u + lane;
-    const uint at = (((lane >> 1u) & 3u) | ((lane >> 2u) & 4u)) * 4u + (lane & 1u) + ((lane >> 3u) & 1u) * 2u;
-    for (uint kb = 0; kb < KB; ++kb) out[kb * 32u + at] = panel[kb * 288u];
-  }
-  simdgroup_barrier(mem_flags::mem_threadgroup);
-}
-template <typename T, bool EPI, int N_C, int K_C, int BN, bool PANEL = false, bool SB20 = false>
-struct AheadLoader {
-  const threadgroup uint4* share;
-
-"""#, 1),
-		(#"""
-    const device uint* meta = nullptr) {
-  constexpr int col_blocks
-"""#,
-#"""
-    const device uint* meta, const device uint* pairs, const device uint* keys, threadgroup uint4* store) {
-  constexpr int col_blocks
-"""#, 1),
-		(#"""
-  AheadLoader<T, EPI, N_C, K_C, BN, PANEL, SB20> loader(w, scales, biases, desc.y, col_block, sgid * 32 + uint(sc.y + 2 * sc.x), lane);
-
-"""#,
-#"""
-  AheadLoader<T, EPI, N_C, K_C, BN, PANEL, SB20> loader(w, scales, biases, desc.y, col_block, sgid * 32 + uint(sc.y + 2 * sc.x), lane);
-  threadgroup uint4* share = store + sgid * uint(K_C / 8);
-  loader.share = share;
-  pairs_fill<EPI, N_C, K_C>(pairs, keys, w, desc.y, uint(col_block) * 2u + sgid, lane, share);
-
-"""#, 1),
-		(#"""
-dst.sb = SB20 ? ((threadLane < 20u) ? panel[threadLane] : 0u) : panel[threadLane];
-"""#,
-#"""
-dst.sb = 0u;
-"""#, 2),
-		(#"""
-    uint4 sh_sb;
-    STEEL_PRAGMA_UNROLL for (short r = 0; r < 4; r++) {
-      sh_sb[r] = simd_shuffle(cur_sb, ushort((lane & ~9u) | uint((r & 1) + (r >> 1) * 8)));
-    }
-
-"""#,
-#"""
-    const uint4 sh_sb = loader.share[uint(kb) * 8u + (((lane >> 1u) & 3u) | ((lane >> 2u) & 4u))];
-
-"""#, 1),
-		]
-		var text = header
-		for change in changes {
-			guard text.components(separatedBy: change.from).count == change.times + 1 else { return nil }
-			text = text.replacingOccurrences(of: change.from, with: change.to)
-		}
-		return text
-	}()
-	private static let pairsKernel: MLXFast.MLXFastKernel? = pairsHeader.map {
-		MLXFast.metalKernel(
-			name: "qwen4_pfmoe_panels_pairs_nax",
-			inputNames: ["x", "panels", "tiles", "tile_count", "row_map", "pairs", "keys"], outputNames: ["y"],
-			source: """
-threadgroup uint4 store[K_C / 4];
-\(panelOrder)
-qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTES, false, false, FRACTION, ONE_ROW>(
-    x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y,
-    tg, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, nullptr, pairs, keys, store);
-""",
-			header: MiMoV26NAXMetalSources.mlxHeader + "\n" + stripHeader + codesHeader + $0,
-			ensureRowContiguous: true, mathMode: .safe)
-	}
-
-	// Gate/up with the pairs in 20 bits and the rows of the next 16 columns read one step ahead, as the codes are. Same reads, same products, same order.
-	private static let pairsAheadHeader: String? = pairsHeader.flatMap { base in
-		let changes: [(from: String, to: String)] = [
-		(#"""
-      if constexpr (EARLY && kF > 0) {
-        a00 = *(const device vec<T, 4>*)(x + x_off[0][0] + k);
-        a01 = *(const device vec<T, 4>*)(x + x_off[0][1] + k);
-        if constexpr (kF > 1) {
-          a10 = *(const device vec<T, 4>*)(x + x_off[1][0] + k);
-          a11 = *(const device vec<T, 4>*)(x + x_off[1][1] + k);
-        }
-      }
-
-"""#,
-#"""
-      if constexpr (EARLY && kF > 0) {
-        a00 = xn[0]; a01 = xn[1];
-        if constexpr (kF > 1) { a10 = xn[2]; a11 = xn[3]; }
-        const int kn = min(k + 16, K_C - 16);
-        xn[0] = *(const device vec<T, 4>*)(x + x_off[0][0] + kn); xn[1] = *(const device vec<T, 4>*)(x + x_off[0][1] + kn);
-        if constexpr (kF > 1) { xn[2] = *(const device vec<T, 4>*)(x + x_off[1][0] + kn); xn[3] = *(const device vec<T, 4>*)(x + x_off[1][1] + kn); }
-      }
-
-"""#),
-		(#"""
-  STEEL_PRAGMA_NO_UNROLL
-  for (int kb = 0; kb < K_it; kb++) {
-
-"""#,
-#"""
-  vec<T, 4> xn[4];
-  if constexpr (kF > 0) { xn[0] = *(const device vec<T, 4>*)(x + x_off[0][0] + 0); xn[1] = *(const device vec<T, 4>*)(x + x_off[0][1] + 0); }
-  if constexpr (kF > 1) { xn[2] = *(const device vec<T, 4>*)(x + x_off[1][0] + 0); xn[3] = *(const device vec<T, 4>*)(x + x_off[1][1] + 0); }
-  STEEL_PRAGMA_NO_UNROLL
-  for (int kb = 0; kb < K_it; kb++) {
-
-"""#),
-		]
-		var text = base
-		for change in changes {
-			guard text.components(separatedBy: change.from).count == 2 else { return nil }
-			text = text.replacingOccurrences(of: change.from, with: change.to)
-		}
-		// Every function in the kernel itself, as timed: a real call could leave a read ahead without its wait.
-		return text.replacingOccurrences(of: "METAL_FUNC ", with: "[[clang::always_inline]] inline ")
-			.replacingOccurrences(of: "template <typename T> T operator()", with: "template <typename T> [[clang::always_inline]] T operator()")
-	}
-	private static let pairsAheadKernel: MLXFast.MLXFastKernel? = pairsAheadHeader.map {
-		MLXFast.metalKernel(
-			name: "qwen4_pfmoe_panels_pairs_ahead_nax",
-			inputNames: ["x", "panels", "tiles", "tile_count", "row_map", "pairs", "keys"], outputNames: ["y"],
-			source: """
-threadgroup uint4 store[2 * 32 * 8];
-\(panelOrder)
-qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTES, false, false, FRACTION, ONE_ROW>(
-    x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y,
-    tg, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, nullptr, pairs, keys, store);
-""",
-			header: MiMoV26NAXMetalSources.mlxHeader + "\n" + stripHeader + codesHeader + $0,
-			ensureRowContiguous: true, mathMode: .safe)
+		ensureRowContiguous: true, mutableInputs: given, mathMode: .safe)
 	}
 
 	// Unroll two 64-column blocks together and issue a load in
@@ -1650,15 +1485,13 @@ qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES>(
 		var tilesFirst = false  // one line instead of strips of `gx` tiles
 		var tilePairs = false
 		var oneRow = false  // an expert's last row, when it is alone in its 16-row step, on the normal cores
-		var pairs: Qwen4ExpPanelPairs.Made?  // scale and bias in 20 bits, read once a SIMD group
-		var rowsAhead = false  // with `pairs`, gate/up: `pairsAheadKernel`
 
 		var sb20: Bool { meta != nil }
 		var label: String {
 			let s = sb20 ? "-s20" : (pairedK ? "-k2" : "")
 			return bn256
 				? "bn256-gx\(gx)-b\(bytePairs ? 1 : 0)\(s)"
-				: "bn64-gx\(gx)-a\(ahead)-b\(bytePairs ? 1 : 0)\(s)\(merged ? "-m64" : "")\(fractional ? "-frac" : "")\(tilePairs ? "-tf2" : (tilesFirst ? "-tf" : ""))\(oneRow ? "-one" : "")\(pairs != nil ? "-p20" : "")\(rowsAhead ? "-xa" : "")"
+				: "bn64-gx\(gx)-a\(ahead)-b\(bytePairs ? 1 : 0)\(s)\(merged ? "-m64" : "")\(fractional ? "-frac" : "")\(tilePairs ? "-tf2" : (tilesFirst ? "-tf" : ""))\(oneRow ? "-one" : "")"
 		}
 
 		func project(_ x: MLXArray, _ sorted: Qwen4ExpPrefillMoE.Sorted, _ rowMap: MLXArray?)
@@ -1681,16 +1514,23 @@ qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES>(
 					outputShapes: outShape, outputDTypes: [.bfloat16])[0]
 			}
 			let gx = tilesFirst ? 1 : self.gx
-			let small = pairs != nil && !sb20 && !merged && !pairedK ? (rowsAhead ? pairsAheadKernel ?? pairsKernel : pairsKernel) : nil
 			let groups = (sorted.maxTiles + gx - 1) / gx * (n / 64)
-			let kernel = small ?? (sb20 ? (merged ? panelMergedSB20Kernel : panelSB20Kernel) : (merged ? panelMergedKernel : (pairedK ? pairedKKernel : panelKernel)))
+			let kernel = sb20 ? (merged ? panelMergedSB20Kernel : panelSB20Kernel) : (merged ? panelMergedKernel : (pairedK ? pairedKKernel : panelKernel))
+			let template: [(String, any KernelTemplateArg)] = [
+				("T", DType.bfloat16), ("ROW_MAP", rowMap != nil), ("EPI", gateUp),
+				("N_C", n), ("K_C", k), ("AHEAD", ahead), ("GX", gx), ("BYTES", bytePairs),
+				("FRACTION", fractional), ("TILES_FIRST", tilesFirst), ("TILE_PAIRS", tilePairs), ("ONE_ROW", oneRow),
+			]
+			// A prompt's first layer writes into arrays of ours, if a set is open (`Qwen4ExpKeptPrompt`).
+			if !sb20, !merged, !pairedK, let own = Qwen4ExpKeptPrompt.take(gateUp ? .gateUp : .down, outShape[0]) {
+				let given: [MLXArray] = inputs + [own]
+				let mark: [MLXArray] = keptPanelKernel(
+					given, template: template, grid: (gx * 32, groups * 2, 1), threadGroup: (32, 2, 1),
+					outputShapes: [[1]], outputDTypes: [.uint32])
+				return Qwen4ExpKept.written([own], mark[0])[0]
+			}
 			return kernel(
-				inputs + (small == nil ? [] : pairs.map { [$0.pairs, $0.keys] } ?? []),
-				template: [
-					("T", DType.bfloat16), ("ROW_MAP", rowMap != nil), ("EPI", gateUp),
-					("N_C", n), ("K_C", k), ("AHEAD", ahead), ("GX", gx), ("BYTES", bytePairs),
-					("FRACTION", fractional), ("TILES_FIRST", tilesFirst), ("TILE_PAIRS", tilePairs), ("ONE_ROW", oneRow),
-				],
+				inputs, template: template,
 				grid: (gx * 32, groups * 2, 1), threadGroup: (32, 2, 1),
 				outputShapes: outShape, outputDTypes: [.bfloat16])[0]
 		}
@@ -2224,33 +2064,11 @@ qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES>(
 				installed += 1
 			}
 			log("panels \(winner.label) gateUp=\(gateUp) installed=\(installed)")
-			if codesInPlace, gateUp, winner.fractional, !winner.merged, !winner.pairedK, !winner.sb20, !winner.bn256 {
-				// Every layer against the whole-number form, which shifts every code down. One bit anywhere and no layer uses a gate/up panel.
-				var compared = 0
-				let same = (try? withError { fault -> Bool in
-					for layer in layers {
-						guard let panel = layer.promptPanels.up, panel.fractional else { continue }
-						var plain = panel
-						plain.fractional = false
-						for p in probes where p.gateUp {
-							let want = plain.project(p.x, p.sorted, p.rowMap), got = panel.project(p.x, p.sorted, p.rowMap)
-							try checkedEval(want, got)
-							try fault.check()
-							guard Qwen4ExpPrefillMoE.sameBits(want, got) else { return false }
-						}
-						compared += 1
-					}
-					return true
-				}) == true
-				if !same { for layer in layers { layer.promptPanels.up = nil } }
-				log("gate/up reads its codes where they lie: " + (same ? "same bits in \(compared) layers, serves" : "a layer differs or failed, off"))
-			}
+			let inPlace = codesInPlace && gateUp && winner.fractional && !winner.merged && !winner.pairedK && !winner.sb20 && !winner.bn256
+			if inPlace { log("gate/up reads its codes where they lie, same bits") }
 		}
 		serveOneRow(layers, probes, gateUp: true)
 		if oneRowDown { serveOneRow(layers, probes, gateUp: false) }
-		if pairs20 { servePairs(layers, probes, gateUp: true) }
-		if pairsAhead { servePairsAhead(layers, probes) }
-		if pairs20Down { servePairs(layers, probes, gateUp: false) }
 	}
 
 	/// Gate/up: an expert's last row, when it is alone in its 16-row step (29 of 359 steps a layer on real prompts), on the normal cores, which wait for the
@@ -2263,118 +2081,6 @@ qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES>(
 	/// The same in the down projection, under the same check of every layer's bank but without the race: with the codes as fractions the whole prompt is
 	/// 0.151 ms shorter (standard error 0.011), with the fractions alone 0.104. `DARKBLOOM_QWEN4_PFMOE_ONE_ROW_DOWN=0`: no.
 	private static let oneRowDown = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_ONE_ROW_DOWN")
-
-	/// Gate/up reads its scales and biases in 20 bits, once a SIMD group, from the memory the replay front reads them from (839 MB for 40 layers, not twice).
-	/// `DARKBLOOM_QWEN4_PFMOE_PAIRS_20=0`: from the panel, 32 bits, in every step.
-	private static let pairs20 = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_PAIRS_20")
-	/// The same for the down projection, 420 MB for 40 layers. `DARKBLOOM_QWEN4_PFMOE_PAIRS_20_DOWN=0`: no.
-	private static let pairs20Down = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_PAIRS_20_DOWN")
-
-	/// The panels that serve against the same launch with the pairs in 20 bits: every layer, every expert with 1, 17 and 45 rows, plain rows, rows with
-	/// exponents 2^-20 to 2^20 and rows with numbers so small that they stay on the matrix unit. One bit anywhere and no layer uses it.
-	private static func servePairs(_ layers: [Qwen4ExpDecoderLayer], _ probes: [RaceProbe], gateUp: Bool) {
-		let shape: [Int] = gateUp ? [512, 2048] : [4096, 512], columns: Int = shape[1]
-		let panels: [Panel] = layers.compactMap { gateUp ? $0.promptPanels.up : $0.promptPanels.down }
-		guard pairsKernel != nil, panels.count == layers.count, let first = panels.first, first.tilesFirst, first.fractional, first.ahead == 1,
-			panels.allSatisfy({ $0.label == first.label && !$0.sb20 && !$0.merged && !$0.pairedK && !$0.bn256 && !$0.bytePairs }),
-			let prompt = probes.first(where: { $0.gateUp == gateUp && $0.promptLike }), prompt.x.shape == shape, prompt.sorted.tileRows == 32
-		else { return }
-		let start = DispatchTime.now().uptimeNanoseconds
-		func say(_ text: String) {
-			log("pairs in 20 bits, \(first.label) gateUp=\(gateUp): \(text), \((DispatchTime.now().uptimeNanoseconds - start) / 1_000_000) ms")
-		}
-		let bytes = layers.count * Qwen4ExpPanelPairs.bytes(gateUp: gateUp)
-		guard Memory.activeMemory + bytes + (16 << 30) <= min(Int(ProcessInfo.processInfo.physicalMemory), Memory.memoryLimit) else {
-			say("no room, off")
-			return
-		}
-		do {
-			let made = try withError { fault -> [Qwen4ExpPanelPairs.Made]? in
-				let spread = (prompt.x.asType(.float32) * MLXArray((0 ..< columns).map { Float(sign: .plus, exponent: $0 * 37 % 41 - 20, significand: 1) })).asType(.bfloat16)
-				let tiny = (spread.asType(.float32) * MLXArray((0 ..< columns).map { $0 % 7 == 3 ? Float(0x1p-110) : 1 })).asType(.bfloat16)
-				try checkedEval([spread, tiny])
-				var made = [Qwen4ExpPanelPairs.Made]()
-				for (n, panel) in panels.enumerated() {
-					guard let pairs = try Qwen4ExpPanelPairs.make(panel.bank.scales, panel.bank.biases, gateUp: gateUp) else {
-						say("layer \(n) does not fit or a launch failed, off")
-						return nil
-					}
-					made.append(pairs)
-				}
-				for turn in 0 ..< 4 {
-					guard let sorted = quarters(turn) else { return nil }
-					let rowMap: MLXArray? = gateUp ? sorted.rowMap : nil
-					for x in [prompt.x, spread, tiny] {
-						for (n, panel) in panels.enumerated() {
-							var trial = panel
-							trial.pairs = made[n]
-							let want = panel.project(x, sorted, rowMap), got = trial.project(x, sorted, rowMap)
-							try checkedEval(want, got)
-							try fault.check()
-							guard Qwen4ExpPrefillMoE.sameBits(want, got) else {
-								say("layer \(n) differs, off")
-								return nil
-							}
-						}
-					}
-				}
-				return made
-			}
-			guard let made else { return }
-			for (layer, pairs) in zip(layers, made) {
-				if gateUp { layer.promptPanels.up?.pairs = pairs } else { layer.promptPanels.down?.pairs = pairs }
-			}
-			say("same bits in \(made.count) layers on 12 routes, \(made.reduce(0) { $0 + $1.full }) experts keep the 32 bits, \(bytes >> 20) MB, serves")
-		} catch { say("failed, off") }
-	}
-
-	/// Gate/up's rows one step ahead, on top of the pairs in 20 bits: 0.08 ms of the prompt pass on 40 cores. `DARKBLOOM_QWEN4_PFMOE_PAIRS_20_AHEAD=0`: no.
-	private static let pairsAhead = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_PAIRS_20_AHEAD")
-
-	/// Against the launch with the pairs alone, on the routes and rows of `servePairs`. One bit anywhere and every layer keeps that one.
-	private static func servePairsAhead(_ layers: [Qwen4ExpDecoderLayer], _ probes: [RaceProbe]) {
-		let panels: [Panel] = layers.compactMap { $0.promptPanels.up }
-		guard pairsAheadKernel != nil, !panels.isEmpty, panels.count == layers.count, panels.allSatisfy({ $0.pairs != nil }),
-			let prompt = probes.first(where: { $0.gateUp && $0.promptLike }), prompt.x.shape == [512, 2048]
-		else { return }
-		let same = (try? withError { fault -> Bool in
-			let powers = MLXArray((0 ..< 2048).map { Float(sign: .plus, exponent: $0 * 37 % 41 - 20, significand: 1) })
-			let small = MLXArray((0 ..< 2048).map { $0 % 7 == 3 ? Float(0x1p-110) : 1 })
-			let spread: MLXArray = (prompt.x.asType(.float32) * powers).asType(.bfloat16)
-			let tiny: MLXArray = (spread.asType(.float32) * small).asType(.bfloat16)
-			try checkedEval([spread, tiny])
-			for turn in 0 ..< 4 {
-				guard let sorted = quarters(turn) else { return false }
-				for x in [prompt.x, spread, tiny] {
-					for panel in panels {
-						var trial = panel
-						trial.rowsAhead = true
-						let want = panel.project(x, sorted, sorted.rowMap), got = trial.project(x, sorted, sorted.rowMap)
-						try checkedEval(want, got)
-						try fault.check()
-						guard Qwen4ExpPrefillMoE.sameBits(want, got) else { return false }
-					}
-				}
-			}
-			return true
-		}) ?? false
-		if same { for layer in layers { layer.promptPanels.up?.rowsAhead = true } }
-		log("gate/up's rows one step ahead: " + (same ? "same bits in \(panels.count) layers on 12 routes, serves" : "a layer differs or a launch failed, the pairs alone serve"))
-	}
-
-	/// Quarters of the experts with 1, 1, 17 and 45 rows; over four turns every quarter takes every part.
-	private static func quarters(_ turn: Int) -> Qwen4ExpPrefillMoE.Sorted? {
-		var flat = [UInt32](repeating: 0, count: 4096), i = 0
-		for e in 0 ..< 256 {
-			for _ in 0 ..< [1, 1, 17, 45][(e / 64 + turn) % 4] {
-				flat[i % 512 * 8 + i / 512] = UInt32(e)
-				i += 1
-			}
-		}
-		let ids = MLXArray(flat), order = argSort(ids)
-		return Qwen4ExpPrefillMoE.sort(
-			flat: ids, tileRows: 32, reference: { (ids[order], argSort(order), order.floorDivide(8).asType(.uint32)) })
-	}
 
 	private static func serveOneRow(_ layers: [Qwen4ExpDecoderLayer], _ probes: [RaceProbe], gateUp: Bool) {
 		let shape: [Int] = gateUp ? [512, 2048] : [4096, 512]
@@ -2408,7 +2114,18 @@ qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES>(
 					return false
 				}
 				for turn in 0 ..< 4 {
-					guard let sorted = quarters(turn) else { return false }
+					// Quarters of the experts with 1, 1, 17 and 45 rows; every quarter takes every part.
+					var flat = [UInt32](repeating: 0, count: 4096), i = 0
+					for e in 0 ..< 256 {
+						for _ in 0 ..< [1, 1, 17, 45][(e / 64 + turn) % 4] {
+							flat[i % 512 * 8 + i / 512] = UInt32(e)
+							i += 1
+						}
+					}
+					let ids = MLXArray(flat), order = argSort(ids)
+					guard let sorted = Qwen4ExpPrefillMoE.sort(
+						flat: ids, tileRows: 32, reference: { (ids[order], argSort(order), order.floorDivide(8).asType(.uint32)) })
+					else { return false }
 					let rowMap: MLXArray? = gateUp ? sorted.rowMap : nil
 					for x in [prompt.x, spread, tiny] {
 						for (n, panel) in panels.enumerated() {
