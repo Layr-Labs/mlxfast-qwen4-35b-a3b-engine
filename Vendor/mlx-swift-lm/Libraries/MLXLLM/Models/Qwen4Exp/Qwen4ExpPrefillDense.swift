@@ -737,17 +737,25 @@ tile.store(y+m0*N+n0,N);
 		source: directPanelSource, header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n",
 		ensureRowContiguous: true)
 
-	// The first projection has 8192 QKV, 1024 Z, 64 BA. In the middle,
-	// B takes 8192 QKV, 2048 Z and 64 BA, with A's final 3072 Z before BA.
-	// B's remaining 2048 Z run beside its recurrence and A's output.
+	// The first projection has 8192 QKV, `a` columns of Z, 64 BA. In the middle,
+	// B takes 8192 QKV, `b` of Z and 64 BA, with A's other 4096 - a of Z before BA.
+	// B's remaining 4096 - b of Z run beside its recurrence and A's output.
+	/// The two borders of the delayed z, multiples of 32.
+	struct ZCut: Equatable {
+		let a: Int, b: Int
+		/// Columns of the three launches.
+		var widths: [Int] { [8256 + a, 12_352 + b - a, 4096 - b] }
+		/// The first is served. 704 against 1,024 columns of A in the first launch: 0.138 ms a prompt less (standard error 0.028).
+		static let all = [ZCut(a: 704, b: 2048)]
+	}
 	static let delayZ = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_DELAY_Z")
 	// The columns of all three launches begin at a multiple of 32, and the lane order moves values within 16 of them only.
 	private static func delayedColumns(_ source: String) -> String {
 		var text: String = source.replacingOccurrences(of: "const uint n0 = gx * SN;", with: """
 			const uint col = gx * SN;
-			const bool az = PHASE == 1 && col >= 10240u && col < 13312u;
-			const uint n0 = PHASE == 2 ? col + 10240u
-				: col >= N - 64u ? col + 12352u - N : az ? col - 1024u : col;
+			const bool az = PHASE == 1 && col >= 8192u + ZB && col < 12288u + ZB - ZA;
+			const uint n0 = PHASE == 2 ? col + 8192u + ZB
+				: col >= N - 64u ? col + 12352u - N : az ? col + ZA - ZB : col;
 			const uint offx = PHASE == 0 || az ? 0u : 256u * K;
 			""")
 		text = text.replacingOccurrences(of: "(x+base)", with: "(x+offx+base)")
@@ -764,30 +772,31 @@ tile.store(y+m0*N+n0,N);
 		let w: MLXArray
 		/// The bank is in the lane order of `Panel`.
 		let lanes: Bool
-		private static func prepared(_ kernel: MLXFast.MLXFastKernel) -> [MLXFast.MLXFastKernel.Launch] {
-			let widths: [Int] = [9280, 13376, 2048]
-			return widths.enumerated().map { phase, n -> MLXFast.MLXFastKernel.Launch in
+		let cut: ZCut
+		private static func prepared(_ kernel: MLXFast.MLXFastKernel, _ cut: ZCut) -> [MLXFast.MLXFastKernel.Launch] {
+			cut.widths.enumerated().map { phase, n -> MLXFast.MLXFastKernel.Launch in
 				kernel.prepare(
 					template: [
 						("T", DType.bfloat16), ("K", 2048), ("N", n), ("PHASE", phase),
-						("SM", 32), ("SN", 32), ("SG", 4), ("BAND", 0),
+						("SM", 32), ("SN", 32), ("SG", 4), ("BAND", 0), ("ZA", cut.a), ("ZB", cut.b),
 					], grid: (4 * n, 2, 1), threadGroup: (128, 1, 1),
 					outputShapes: [[1, 256, n]], outputDTypes: [.bfloat16])
 			}
 		}
-		nonisolated(unsafe) private static let plain: [MLXFast.MLXFastKernel.Launch] = prepared(delayedKernel)
-		nonisolated(unsafe) private static let laned: [MLXFast.MLXFastKernel.Launch] = prepared(delayedLaneKernel)
+		nonisolated(unsafe) private static let plain: [[MLXFast.MLXFastKernel.Launch]] = ZCut.all.map { prepared(delayedKernel, $0) }
+		nonisolated(unsafe) private static let laned: [[MLXFast.MLXFastKernel.Launch]] = ZCut.all.map { prepared(delayedLaneKernel, $0) }
 
 		func project(_ x: MLXArray, _ phase: Int) -> MLXArray {
-			let calls: [MLXFast.MLXFastKernel.Launch] = lanes ? Self.laned : Self.plain
+			let place: Int = ZCut.all.firstIndex(of: cut) ?? 0
+			let calls: [MLXFast.MLXFastKernel.Launch] = (lanes ? Self.laned : Self.plain)[place]
 			return calls[phase]([x, w])[0]
 		}
 	}
 
 	nonisolated(unsafe) private static var delayedBanks = [ObjectIdentifier: (Qwen35GatedDeltaNet, DelayedZ)]()
 
-	static func delayedZ(_ layer: Qwen35GatedDeltaNet) -> DelayedZ? {
-		lock.withLock { delayedBanks[ObjectIdentifier(layer)]?.1 }
+	static func delayedZ(_ layer: Qwen35GatedDeltaNet, cut: ZCut = ZCut.all[0]) -> DelayedZ? {
+		lock.withLock { delayedBanks[ObjectIdentifier(layer)]?.1 }.map { DelayedZ(w: $0.w, lanes: $0.lanes, cut: cut) }
 	}
 
 	private static func prepareDelayedZ(_ inputs: [(Qwen35GatedDeltaNet, Linear)], banks: [ObjectIdentifier: Bank]) {
@@ -799,20 +808,23 @@ tile.store(y+m0*N+n0,N);
 				let bank = banks[ObjectIdentifier(linear)], bank.kind == .gdnIn,
 				let w = bank.expanded, w.dtype == .bfloat16, w.shape == [12352, 2048]
 			else { continue }
-			let plan = DelayedZ(w: w, lanes: bank.panel != nil)
+			let plan = DelayedZ(w: w, lanes: bank.panel != nil, cut: ZCut.all[0])
 			let ok = try? withError { fault -> Bool in
 				let x = MLXRandom.normal([1, 512, 2048], key: MLXRandom.key(UInt64(8070 + i))).asType(.bfloat16)
 				let want = layer.projectInputs(x, B: 1, S: 512)
+				for cut in ZCut.all {
+				let plan = DelayedZ(w: w, lanes: plan.lanes, cut: cut), n0 = cut.widths[0], n1 = cut.widths[1]
 				let a = plan.project(x, 0), b = plan.project(x, 1), c = plan.project(x, 2)
 				let qkv = concatenated([a[0..., 0..., ..<8192], b[0..., 0..., ..<8192]], axis: 1)
-				let za = concatenated([a[0..., 0..., 8192..<9216], b[0..., 0..., 10240..<13312]], axis: 2)
-				let zb = concatenated([b[0..., 0..., 8192..<10240], c], axis: 2)
+				let za = concatenated([a[0..., 0..., 8192 ..< (n0 - 64)], b[0..., 0..., (8192 + cut.b) ..< (n1 - 64)]], axis: 2)
+				let zb = concatenated([b[0..., 0..., 8192 ..< (8192 + cut.b)], c], axis: 2)
 				let z = concatenated([za, zb], axis: 1).reshaped(1, 512, 32, 128)
-				let ba = concatenated([a[0..., 0..., 9216...], b[0..., 0..., 13312...]], axis: 1)
+				let ba = concatenated([a[0..., 0..., (n0 - 64)...], b[0..., 0..., (n1 - 64)...]], axis: 1)
 				let got = [qkv, z, ba[0..., 0..., ..<32], ba[0..., 0..., 32...]]
 				let ref = [want.qkv, want.z, want.b, want.a]
 				guard try Qwen4ExpGDNPrefill.sameBits(got, ref) else { return false }
 				try fault.check()
+				}
 				return true
 			}
 			if ok == true { ready[ObjectIdentifier(layer)] = (layer, plan) }
