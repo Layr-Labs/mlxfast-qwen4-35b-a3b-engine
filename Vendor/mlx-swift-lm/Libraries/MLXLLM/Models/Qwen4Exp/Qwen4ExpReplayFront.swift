@@ -47,7 +47,7 @@ enum Qwen4ExpReplayFront {
 	typealias Launch = MLXFast.MLXFastKernel.Launch
 
 	static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_FRONT_REPLAY")
-	/// The codes once more in the order in which `tiles` reads them, so that its four SIMD groups read on without gaps: one copy for both widths, 1 GiB for
+	/// From `7427d922` (patternrecognition9-del). The codes once more in the order in which `tiles` reads them, so that its four SIMD groups read on without gaps: one copy for both widths, 1 GiB for
 	/// four layers, compared with the bank bit by bit at load. Without room for it the panel serves. `DARKBLOOM_QWEN4_REPLAY_STREAM_CODES=0`: the panel.
 	private static let streamCodes = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_STREAM_CODES")
 	static let widths = [104, 128]
@@ -195,7 +195,7 @@ enum Qwen4ExpReplayFront {
 				grid: (128, w, 1), threadGroup: (128, 1, 1),
 				outputShapes: [[w, 2048], [w, 128], [w, 4]], outputDTypes: [.bfloat16, .float32, .uint32], initValue: filled ? 0 : nil),
 			tiles: tilesLaunch(kernel, rows: w, filled: filled),
-			tail: Qwen4ExpAccelFront.routeLaunch(rows: w, Qwen4ExpAccelFront.tailCut), banks: banks)
+			tail: Qwen4ExpAccelFront.routeLaunch(rows: w, Qwen4ExpAccelFront.tailCut(rows: w)), banks: banks)
 	}
 
 	/// Fragments of 16 rows, the replay's own cut. An expert's last one may be short: at most one for each expert beyond the full ones.
@@ -467,6 +467,8 @@ inline void replay_tile(
 #else
   const device uint* codes = panel + ((e * 32u + cb) * 32u + 2u * sid) * 288u + 32u + 4u * lane;
 #endif
+  // The place of a step's codes, rolled on by addition (6176b421): four steps 2,304 words apart, then the next pair's start, at last 0 again.
+  uint place = 0u;
   uint4 next = *(const device uint4*)codes;            // asked for before anything is waited for
   uint slot[LIVE], tok[LIVE], own_marks[LIVE], evs = 0u;
   EACH(r, LIVE) {
@@ -488,16 +490,17 @@ inline void replay_tile(
     float4 acc[2][2 * LIVE];
     EACH(s, 2) EACH(v, 2 * LIVE) acc[s][v] = 0.0f;
     // The loop twice: a pair of lanes in which no sum is marked runs the copy without the marked path.
+    const uint np = (pair + 1u) & 3u, start = (np >> 1u) * 288u + (np & 1u) * 128u;
     auto steps = [&](auto marked) {
     constexpr bool MARKED = decltype(marked)::value;
     _Pragma("clang loop unroll(disable)")
     for (uint k = 0; k < 4u; ++k) {
       const uint4 w4 = next;
-      const uint after = min(4u * pair + k + 1u, 15u);  // the next step's codes, into the next pair too
 #ifdef STREAM_CODES
-      next = *(const device uint4*)(codes + after * 512u);
+      next = *(const device uint4*)(codes + min(4u * pair + k + 1u, 15u) * 512u);  // the next step's codes, into the next pair too
 #else
-      next = *(const device uint4*)(codes + ((after & 3u) * 8u + (after >> 3u)) * 288u + ((after >> 2u) & 1u) * 128u);
+      place = k == 3u ? start : place + 2304u;          // the next step's codes, into the next pair too
+      next = *(const device uint4*)(codes + place);
 #endif
       const device bfloat* c = (const device bfloat*)coef + ic + (8u * k + h) * 64u;
       const float4 sg = float4(*(const device bfloat4*)c), bg = float4(*(const device bfloat4*)(c + 32));
@@ -589,12 +592,33 @@ else replay_tile<2>(xs, sums, marks, panel, coef, list, y, hold, (threadgroup fl
 	private static let rowShare = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_ROW_SHARE")
 	private static let markWord = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_MARK_WORD")
 
+	/// From Meganpark980320's aade0cba: a tile asks for its 20-bit pairs at once, before it knows whether its expert has them and before the rows' places and
+	/// marks; the marks are joined across the SIMD group last. An expert without pairs then overwrites them from `coef`. The pairs' places are there for
+	/// every expert and a key has five bits, so every read stays inside. The order of the reads changes, no arithmetic; `sameAsPackets` covers it at load.
+	/// `DARKBLOOM_QWEN4_REPLAY_SCALES_FIRST=0`: rows and marks first.
+	private static let scalesFirst = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_SCALES_FIRST")
+	static func scalesAhead(_ text: String) -> String? {
+		let join = "  evs = simd_or(evs);\n", stored = "  simdgroup_barrier(mem_flags::mem_threadgroup);\n  float4 first"
+		guard let out = changed(text, [
+			(join, ""), (stored, stored.replacingOccurrences(of: "  float4 first", with: join + "  float4 first")),
+			("  if (small_has(keys, e)) small_pairs(", "  small_pairs("), (", mine);\n  else {\n", ", mine);\n  if (!small_has(keys, e)) {\n"),
+		]), let rows = out.range(of: "  uint slot[LIVE], tok[LIVE]"), let from = out.range(of: "  // Lane (kx, ry) has the pairs"),
+			let to = out.range(of: "  EACH(g, 2) share[2u"), rows.lowerBound < from.lowerBound, from.lowerBound < to.lowerBound
+		else { return nil }
+		return String(out[..<rows.lowerBound]) + out[from.lowerBound ..< to.lowerBound] + out[rows.lowerBound ..< from.lowerBound] + out[to.lowerBound...]
+	}
+
 	/// `text`: `tileHeader`, or for `small` the one with `smallChanges`.
 	private static func makeTiles(_ name: String, _ text: String, small: Bool = false) -> MLXFast.MLXFastKernel? {
 		guard let body = small ? changed(tilesSource, smallSource) : tilesSource else { return nil }
 		var head = matrixHeader + activation + codes + (small ? unpack : "") + text
 		var label = name
 		if small {
+			if scalesFirst {
+				guard let ahead = scalesAhead(head) else { return nil }
+				head = ahead
+				label += "_a"
+			}
 			if sumLate || rowShare || markWord {
 				// The codes stay live across steps. Keep the tile and all of its helpers in the kernel.
 				head = head.replacingOccurrences(of: "inline ", with: "[[clang::always_inline]] inline ")

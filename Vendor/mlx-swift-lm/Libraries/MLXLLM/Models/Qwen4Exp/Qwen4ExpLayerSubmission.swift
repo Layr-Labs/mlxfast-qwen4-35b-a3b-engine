@@ -84,6 +84,17 @@ enum Qwen4ExpLayerSubmission {
         private static let shortLayers =
             Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_FIRST_FOUR"].flatMap { Int($0) } ?? 2
         private var shortSubmissions = 0
+        // MLX signals a shared event at the end of every asyncEval, and the first launch behind the signal runs about 5 us longer
+        // on an M5 (our traces, 104 and 128 rows); a buffer that the operation limit cuts has no signal. So rounds of 104 and 128 rows
+        // group up to ten layers while the second newest submission is unfinished, and the limit cuts the buffers: the GPU
+        // gets a group's first layers while the host encodes the next ones. The arithmetic and the launches are the same.
+        // `DARKBLOOM_QWEN4_WIDE_FEW_SIGNALS=0`: up to three layers, the fourth newest submission.
+        private static let fewSignals =
+            Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_FEW_SIGNALS", default: "1"] != "0"
+        private var groupsWide: Bool {
+            Self.fewSignals && (sequenceWidth == 104 || sequenceWidth == 128)
+                && Device.defaultDevice().deviceType == .gpu
+        }
         private var failed = false
         private var verifyLayersLeft: Int
         private var recent: (MLXArray?, MLXArray?, MLXArray?, MLXArray?) = (nil, nil, nil, nil)
@@ -127,7 +138,9 @@ enum Qwen4ExpLayerSubmission {
                 // the oldest of four submitted branches is unfinished, three
                 // newer submissions are queued behind it. Check once per
                 // boundary, never wait. A ready branch or probe error submits.
-                if verifyLayersLeft > 0, layersSinceSubmit < 3, let oldest = recent.0 {
+                if verifyLayersLeft > 0, layersSinceSubmit < (groupsWide ? 10 : 3),
+                    let oldest = groupsWide ? recent.2 : recent.0
+                {
                     var ready = false
                     if _mlx_array_is_available(&ready, oldest.ctx) == 0 && !ready { return false }
                 }
@@ -154,6 +167,10 @@ enum Qwen4ExpLayerSubmission {
                     {
                         shortSubmissions += 1
                         GPU.withCommandBufferLimits(.init(operations: 4, megabytes: 1 << 20)) {
+                            asyncEval([hidden])
+                        }
+                    } else if groupsWide {
+                        GPU.withCommandBufferLimits(.init(operations: 36, megabytes: 1 << 20)) {
                             asyncEval([hidden])
                         }
                     } else {

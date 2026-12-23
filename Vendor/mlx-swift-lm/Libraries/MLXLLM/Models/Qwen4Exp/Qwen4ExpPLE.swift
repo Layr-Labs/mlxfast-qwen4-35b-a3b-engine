@@ -855,6 +855,7 @@ final class Qwen4ExpNGramEmbedding: Module {
     /// The resident table's GPU row gather; nil for SSD rows or when
     /// `DARKBLOOM_QWEN4_PLE_GPU_GATHER=0`.
     private let shardGather: Qwen4ExpPLEShardGather?
+    var gathersOnGPU: Bool { !mmap && shardGather != nil }
 
     init(
         _ args: Qwen4ExpTextConfiguration,
@@ -1509,7 +1510,11 @@ final class Qwen4ExpNGramEmbedding: Module {
 /// before the first layer of a wide copied round: 0.31 ms at 128 rows in which the host builds the first layer's experts, and for
 /// which the GPU otherwise waits. The same launches with the same inputs, only earlier.
 /// `DARKBLOOM_QWEN4_WIDE_FIRST_PLE=1`: ahead of the first layer; 2 (default): right behind its DeltaNet; 0: in its layer.
+/// A prompt window's pass has the same wait while the host builds the first layer (iwantaname21's 562ab6d4). It starts inside that pass, from
+/// that pass's own tokens and state, never before a request. `DARKBLOOM_QWEN4_PROMPT_FIRST_PLE`: the same values, 1 (default) and 2 and 0,
+/// and 3: in the command buffer of the first layer's DeltaNet.
 final class Qwen4ExpPLEHeadStart {
+    static let promptOrder = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PROMPT_FIRST_PLE"].flatMap { Int($0) } ?? 1
     static let order = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_FIRST_PLE"].flatMap { Int($0) } ?? 2
 
     struct Held {
@@ -1653,6 +1658,9 @@ final class Qwen4ExpPLELayer: Module {
         precondition(recurrentState.count == batch, "Qwen4 PLE CBv2 row count mismatch")
         let width = inputIds.dim(1)
         let fused = decode && chainsChecked && Qwen4ExpPLEFusedChains.applies(hidden, width: width)
+        // Whatever was started for another window is dropped here, too.
+        let started = headStart.take(inputIds, recurrentState)
+        let held = !decode && batch == 1 && hidden.dtype == .bfloat16 && hidden.dim(1) == width ? started : nil
         let tokens = inputIds.asType(.int64)
         let pleIndex = Qwen4ExpNGramGeometry.recurrentLayerIndex(modelLayerIndex)
         var previousRows: [MLXArray] = []
@@ -1669,9 +1677,12 @@ final class Qwen4ExpPLELayer: Module {
         }
         let previous =
             previousRows.count == 1 ? previousRows[0] : concatenated(previousRows, axis: 0)
-        let history = concatenated([previous, tokens], axis: 1)
+        let history = held?.history ?? concatenated([previous, tokens], axis: 1)
         let embeddings: MLXArray
-        if width == 1, Qwen4ExpPLEDeferred.isEnabled(),
+        if let held {
+            embeddings = held.embeddings
+            Qwen4ExpPLEDeferredInvocation.recordEager()
+        } else if width == 1, Qwen4ExpPLEDeferred.isEnabled(),
             let scope = CBv2DeferredHostFill.current,
             let deferred = pleEmbedding.deferredGather(tokenRows: batch)
         {
@@ -1713,7 +1724,8 @@ final class Qwen4ExpPLELayer: Module {
             return g + shortConv(n, state: state)
         }
         let (gated, normed) = mix(
-            hidden: pleInput, embeddings: embeddings, mask: nil, fused: fused)
+            hidden: pleInput, embeddings: embeddings, mask: nil, fused: fused,
+            projected: held.map { ($0.rawKeys, $0.values) })
         let convState = convRows.count == 1 ? convRows[0] : concatenated(convRows, axis: 0)
         Qwen4ExpDecodeProfile.dumpTensor("ple.convState", layer: modelLayerIndex, convState)
         Qwen4ExpDecodeProfile.dumpTensor("ple.gated", layer: modelLayerIndex, gated)
@@ -1817,6 +1829,11 @@ final class Qwen4ExpPLELayer: Module {
             inputIds: inputIds, evaluation: evaluation, history: history, embeddings: embeddings,
             rawKeys: rawKeys, values: values)
         return [rawKeys, values]
+    }
+
+    /// `startWindow` for a prompt window, only where the rows are gathered on the GPU: the host's own gather would hold up the first layer.
+    func startPrompt(_ inputIds: MLXArray, evaluation: CBv2RecurrentStateEvaluation) -> [MLXArray]? {
+        pleEmbedding.gathersOnGPU ? startWindow(inputIds, evaluation: evaluation) : nil
     }
 
     func dropStart() { headStart.held = nil }

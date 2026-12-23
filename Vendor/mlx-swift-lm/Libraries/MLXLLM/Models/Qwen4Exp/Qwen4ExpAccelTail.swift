@@ -59,8 +59,8 @@ enum Qwen4ExpAccelTail {
 	/// then tiles. Otherwise four SIMD groups a threadgroup, strips of packet and tile work interleaved.
 	private static let interleave = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_ACCEL_TAIL_OPT"] != "0"
 
-	/// From `77d09dd8` (akki-rock05), by way of `98495755` (iwantaname21): how many threadgroups of packets, then of tiles, follow each other: 4 at 128
-	/// rows, 2 at 104, so that both kinds run side by side to the end. `DARKBLOOM_QWEN4_TAIL_SHORT_RUNS=0`: 32.
+	/// From `77d09dd8` (akki-rock05): how many threadgroups of packets, then of tiles, follow each other: 4 at 128 rows, 2 at 104, so that both kinds
+	/// run side by side to the end. `DARKBLOOM_QWEN4_TAIL_SHORT_RUNS=0`: 32.
 	private static let shortRuns = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_TAIL_SHORT_RUNS")
 
 	// MARK: Tables
@@ -178,9 +178,10 @@ for (uint16_t i = 0; i < 32 / TAIL_PROBE_SG; ++i) {
 		/// The rows pass by itself, for a race at load.
 		func rowsAlone(_ xr: MLXArray, _ place: MLXArray) -> [MLXArray] { prep([xr, place] + (tables.brief ? [tables.some].compactMap { $0 } : [])) }
 
-		/// `beside`: what else to launch with the rows pass, behind the given output of it.
+		/// `beside`: what else to launch with the rows pass, behind the given output of it. `first`: a launch that goes ahead of the tiles.
 		func callAsFunction(
-			_ xr: MLXArray, _ w: MLXArray, _ sb: MLXArray, scores: MLXArray, _ r: Qwen4ExpAccelFront.Routed, beside: ((MLXArray) -> MLXArray?)? = nil
+			_ xr: MLXArray, _ w: MLXArray, _ sb: MLXArray, scores: MLXArray, _ r: Qwen4ExpAccelFront.Routed, beside: ((MLXArray) -> MLXArray?)? = nil,
+			first: (() -> MLXArray?)? = nil
 		) -> MLXArray? {
 			guard let code = tables.lookup(w, sb) else { return nil }
 			var v = tables.brief ? prep([xr, r.place, code]) : r.prepared.isEmpty ? prep([xr, r.place]) : r.prepared
@@ -189,6 +190,7 @@ for (uint16_t i = 0; i < 32 / TAIL_PROBE_SG; ++i) {
 				guard let other = beside(v[0]) else { return nil }
 				v[0] = depends(input: v[0], dependencies: [other])
 			}
+			if let first, let other = first() { v[0] = depends(input: v[0], dependencies: [other]) }
 			Qwen4ExpServedLog.note(.tail, "matrix units and packets", (512, 2048, rows))
 			return main(v + [w, sb] + (tables.brief ? [] : [code]) + [scores, xr, r.all[1]] + r.left + [r.tiles32, r.tiles16, r.count]).first
 		}
@@ -196,10 +198,9 @@ for (uint16_t i = 0; i < 32 / TAIL_PROBE_SG; ++i) {
 
 	static func makePlan(rows w: Int, tables: Tables, tilesFirst: Bool = false, count: Int) -> Plan? {
 		guard enabled, Qwen4ExpAccelFront.widths.contains(w), !tables.brief || count > 0, case let form = tables.brief ? briefForms[count] : forms[count],
-			let mainKernel = (w == 104 || retryLists128) && interleave && retryLists ? form.retry : form.main else { return nil }
+			let mainKernel = interleave && retryLists && (w == 104 || laneLists) ? form.retry : form.main else { return nil }
 		let s = 8 * w
 		let threads = interleave ? 128 : 64
-		let run: Int = shortRuns ? (w == 128 ? 4 : 2) : 32
 		return Plan(
 			rows: w, count: count,
 			prep: form.rows.prepare(
@@ -208,7 +209,7 @@ for (uint16_t i = 0; i < 32 / TAIL_PROBE_SG; ++i) {
 			// One threadgroup for each piece of work: at most (S + 3 * 256) / 4 packets of 16 pieces, and a tile has no more
 			// than the packets of its rows would.
 			main: mainKernel.prepare(
-				template: [("VEC", tables.columnsPerLane), ("TILES_FIRST", tilesFirst ? 1 : 0), ("RUN", run)],
+				template: [("VEC", tables.columnsPerLane), ("TILES_FIRST", tilesFirst ? 1 : 0), ("RUN", !shortRuns ? 32 : w == 128 ? 4 : 2)],
 				grid: (threads * 4 * (s + 768), 1, 1), threadGroup: (threads, 1, 1),
 				outputShapes: [[s, 2048]], outputDTypes: [.bfloat16]),
 			tables: tables)
@@ -362,19 +363,19 @@ Real tot[C / VEC], run[C / VEC]; ushort mi[C / VEC], ni[C / VEC];
   }
   #endif
   threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);   // yp: an open value is written again below, by another thread
-  // Four open values at a time, in the packets' order: fours, the fours of a lane, scale and bias, 32 lanes.
+  // Two open values at a time, in the packets' order: fours, the fours of a lane, scale and bias, 32 lanes.
   const uint seen = atomic_load_explicit(tally, memory_order_relaxed);
   const bool every = (seen >> 31) != 0u;
   const uint total = every ? own * uint(NT) : seen;
   _Pragma("clang loop unroll(disable)")
 #ifdef QWEN4_TAIL_INTERLEAVE
-  for (uint k = sid * 4u; k < total; k += 16u) {
+  for (uint k = sid * 2u; k < total; k += 8u) {
 #else
-  for (uint k = sid * 4u; k < total; k += 8u) {
+  for (uint k = sid * 2u; k < total; k += 4u) {
 #endif
-    float acc[4]; uint to[4]; float score[4];
+    float acc[2]; uint to[2]; float score[2];
     _Pragma("clang loop unroll(full)")
-    for (uint i = 0; i < 4u; ++i) {
+    for (uint i = 0; i < 2u; ++i) {
       const uint at = min(k + i, total - 1u), id = every ? at : uint(open[at]), sl = slot[id / uint(NT)], n = n0 + id % uint(NT);
       to[i] = sl * 2048u + n; score[i] = float(scores[sl]);
       const device bfloat4* src = (const device bfloat4*)(xr + sl * 512u + lane * 16u);
@@ -403,8 +404,8 @@ Real tot[C / VEC], run[C / VEC]; ushort mi[C / VEC], ni[C / VEC];
       acc[i] = sc * q + xsum * bi;
 #endif
     }
-    const bfloat value = bfloat(qwen4_lane_sum<4>(acc, lane));
-    if (lane < 4u && k + lane < total) yp[to[lane]] = bfloat(float(value) * score[lane]);
+    const bfloat value = bfloat(qwen4_lane_sum<2>(acc, lane));
+    if (lane < 2u && k + lane < total) yp[to[lane]] = bfloat(float(value) * score[lane]);
   }
 }
 """
@@ -811,8 +812,8 @@ const bool is_pkt = at < P;
 const uint tat = at - P;
 #else
 const uint P = count2[0] * 16u, wide = 2u * tile_count[0], TILES = (wide + tile_count[1]) * 32u, ALL = P + TILES;
-// One threadgroup an item. 4 (8 W + 768) threadgroups cover every route: 256 experts of up to R - 1 <= 15 slots beside the tiles make at most
-// (8 W + 3 * 256) / 4 packets, and a tile has no more items than the packets of its rows.
+// One threadgroup an item. 4 (8 W + 768) threadgroups cover every route: tiles and packets together, an expert with c slots takes at most
+// 4 c + 12 items in either form of the packets, with tiles from 8 slots or more; over 256 experts and 8 W slots that is the grid.
 const uint raw_at = threadgroup_position_in_grid.x;
 if (raw_at >= ALL) return;
 const bool is_pkt = (TILES_FIRST != 0) ? (raw_at >= TILES) : (raw_at < P);
@@ -888,8 +889,8 @@ tail_tile<VEC>(rounded, (const device float4*)grp, w_r, sb_r,
 	/// From `32cabb39` (akki-rock05), at 104 rows: a lane lists all its open values with one addition to the shared count instead of one for each.
 	/// The same values are formed again in the same way. `DARKBLOOM_QWEN4_TAIL_RETRY_LISTS=0`: one addition a value.
 	private static let retryLists = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_TAIL_RETRY_LISTS")
-	/// The same at 128 rows, as in `2ff96666` (iwantaname21). About 0.02 ms of a 128-row round, near the error. `DARKBLOOM_QWEN4_TAIL_RETRY_LISTS_128=0`: off.
-	private static let retryLists128 = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_TAIL_RETRY_LISTS_128")
+	/// The same at 128 rows. `DARKBLOOM_QWEN4_TAIL_LANE_LISTS=0`: at 104 rows alone.
+	private static let laneLists = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_TAIL_LANE_LISTS")
 	private static func makeMain(_ count: Int, lists: Bool, brief: Bool = false) -> MLXFast.MLXFastKernel? {
 		header.map {
 			MLXFast.metalKernel(

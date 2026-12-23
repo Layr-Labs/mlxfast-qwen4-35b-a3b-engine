@@ -992,38 +992,12 @@ extension Qwen4ExpPairExperts {
 		return f.count == 5 ? f : nil
 	}
 
-	/// The shared expert's rows beside the router and its gate and up beside the route (`DARKBLOOM_QWEN4_SHARED_BESIDE_ROUTE=1`), not beside the
-	/// route and the routed experts. The same launches, so the same bits.
-	private static let sharedBesideRoute = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SHARED_BESIDE_ROUTE"] == "1"
-
 	/// `runWideFront` with the shared expert's gate and up settled on the matrix units. The rows' pass and the lane sums run beside the route, the
 	/// product beside the routed experts: as many barriers as before. `bound`: the layer's tables, looked up before a trace.
 	private static func runSettledFront(
 		_ front: Launch, route: Launch, sums: Launch?, settled: Qwen4ExpSettledGateUp.Plan, bound: [MLXArray]?,
 		banks: ExpertBanks, x: MLXArray, logits: MLXArray
 	) -> [MLXArray]? {
-		if sharedBesideRoute {
-			// Rows' pass and lane sums beside the router, the product beside the route, both of which leave cores idle; then the routed experts alone.
-			let own: MLXArray = depends(input: x.reshaped([settled.w, 2048]).reshaped([1, settled.w, 2048]), dependencies: [logits])
-			guard var ready = settled.prep(own) else { return nil }
-			var tied = [ready[0]]
-			var inputs = [x, banks.routed.gateUp.weight, banks.routed.gateUp.scales, banks.routed.gateUp.biases]
-			if let sums {
-				guard let s = sums([depends(input: own, dependencies: [ready[0]])]).first else { return nil }
-				inputs.append(s)
-				tied.append(s)
-			}
-			let r = route([depends(input: logits, dependencies: tied)])
-			guard r.count == 2 else { return nil }
-			ready[0] = depends(input: ready[0], dependencies: [r[0]])
-			var a = [x]
-			for q in [banks.gate, banks.up, banks.gateLogit] { a += [q.weight, q.scales, q.biases] }
-			guard let shared = settled.apply(ready: ready, a, bound: bound) else { return nil }
-			inputs.insert(depends(input: r[0], dependencies: [shared[0]]), at: 4)
-			let y = front(inputs)
-			guard y.count == 1 else { return nil }
-			return [shared[0], shared[1], y[0], r[0], r[1]]
-		}
 		let routed = banks.routed.gateUp, r = route([logits])
 		guard r.count == 2 else { return nil }
 		// The input of a compiled trace has no stream of its own: a reshape puts it on this one.
@@ -1073,6 +1047,11 @@ extension Qwen4ExpPairExperts {
 			if let replay = plan.replay {
 				let routed = banks.routed.gateUp
 				plan.replay?.bound = replay.bank(routed.weight, routed.scales, routed.biases)
+			}
+			if plan.settledReplay?.without.contains(ObjectIdentifier(block)) == true { plan.settledReplay = nil }
+			if let replay = plan.settledReplay {
+				let routed = banks.routed.gateUp
+				plan.settledReplay?.bound = replay.bank(routed.weight, routed.scales, routed.biases)
 			}
 			if var matrix = plan.matrix {
 				let g = banks.gate, u = banks.up
@@ -1318,8 +1297,8 @@ extension Qwen4ExpPairExperts {
 						})
 					if let route = Qwen4ExpWideGroupFront.served(rows: rows)?.accel?.route {
 						// The tail's cut: the front's own launch when the two are the same.
-						let own = Qwen4ExpAccelFront.tailCut == Qwen4ExpAccelFront.frontCut
-							? nil : Qwen4ExpAccelFront.routeLaunch(rows: rows, Qwen4ExpAccelFront.tailCut)
+						let own = Qwen4ExpAccelFront.tailCut(rows: rows) == Qwen4ExpAccelFront.frontCut
+							? nil : Qwen4ExpAccelFront.routeLaunch(rows: rows, Qwen4ExpAccelFront.tailCut(rows: rows))
 						Qwen4ExpWideGroupTail.accelerate(experts, rows: rows, cut: own ?? route, tables: &accelTailTables)
 						if Qwen4ExpWideGroupTail.served(rows: rows)?.accel != nil { Qwen4ExpWideGroupFront.setTailRoute(own, rows: rows) }
 						Qwen4ExpWideGroupTail.settle(experts, rows: rows, cut: own ?? route)
@@ -1328,16 +1307,18 @@ extension Qwen4ExpPairExperts {
 						Qwen4ExpWideGroupFront.joinTailRows(experts, rows: rows)
 					}
 					// Last, on top of the front as it is: the routed experts in one launch. It goes again if a whole block differs, before what follows.
-					let replays = Qwen4ExpWideGroupFront.serveReplay(
-						experts, rows: rows, panels: model.layers.map { $0.promptPanels.up },
-						stock: { i, x, logits in
-							ExpertBanks(experts[i]).flatMap {
-								runWideFront(sel.front, route: sel.route, sums: sel.sums, sharedFour: sel.sharedFour, banks: $0, x: x, logits: logits)
-							}
-						})
-					if replays {
+					for form in Qwen4ExpWideGroupFront.replayOrder {
+						let replays = Qwen4ExpWideGroupFront.serveReplay(
+							form, experts, rows: rows, panels: model.layers.map { $0.promptPanels.up },
+							stock: { i, x, logits in
+								ExpertBanks(experts[i]).flatMap {
+									runWideFront(sel.front, route: sel.route, sums: sel.sums, sharedFour: sel.sharedFour, banks: $0, x: x, logits: logits)
+								}
+							})
+						guard replays else { continue }
 						for l in model.layers { l.wideExperts.reset(windows: n) }
-						if attempt({ try wideMatches(layers, windows: n) ? true : nil }) != true { Qwen4ExpWideGroupFront.dropReplay(rows: rows) }
+						if attempt({ try wideMatches(layers, windows: n) ? true : nil }) == true { break }
+						Qwen4ExpWideGroupFront.dropReplay(rows: rows)
 					}
 					if Qwen4ExpWideGroupFront.served(rows: rows) != nil {
 						for l in model.layers { l.wideExperts.reset(windows: n) }
