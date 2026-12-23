@@ -288,12 +288,38 @@ extension EngineLoopV2 {
                 return _mlx_array_is_available(&ready, packet.ctx) == 0 && !ready
             }
         }
+        // A lone wide round: when its last layer is done, about a millisecond before the result, the parked reader comes
+        // back to its thread. Both spins share one budget. A failed buffer ends the request before anything is published.
+        var spun: UInt64 = 0
+        var lastLayerFault: String?
+        if CBv2EdgeCuts.wake, let lastLayer = step.lastLayer, verify.rows.count == 1,
+            CBv2CopiedWide.widths.contains(k + 1), scheduler.runningCount == 1, nativeShutdownState == nil,
+            let id = verify.rows.first?.id, !step.discard.contains(id), let record = scheduler.record(for: id),
+            !record.cancelRequested, record.request.stopStrings.isEmpty
+        {
+            let start = DispatchTime.now().uptimeNanoseconds
+            do {
+                var ready = false
+                try withError { fault in
+                    CBv2ReadbackSpin.spinUntilAvailable([lastLayer], budget: CBv2ReadbackSpin.wideBudget)
+                    try fault.check()
+                    _ = _mlx_array_is_available(&ready, lastLayer.ctx)
+                    try fault.check()
+                }
+                if ready { stream(for: id)?.announce() }
+            } catch {
+                lastLayerFault = "MTP verify evaluation: \(error)"
+                step.discard.insert(id)
+            }
+            spun = DispatchTime.now().uptimeNanoseconds &- start
+        }
+        step.lastLayer = nil
         guard
             completedNativeReadback({
+                let budget = CBv2CopiedWide.widths.contains(k + 1)
+                    ? CBv2ReadbackSpin.wideBudget : CBv2ReadbackSpin.budget
                 CBv2ReadbackSpin.spinUntilAvailable(
-                    [verify.acceptancePacket],
-                    budget: CBv2CopiedWide.widths.contains(k + 1)
-                        ? CBv2ReadbackSpin.wideBudget : CBv2ReadbackSpin.budget)
+                    [verify.acceptancePacket], budget: budget - min(budget, spun))
                 host = verify.acceptancePacket.asArray(Int32.self)
                 CBv2EngineWorkInterval.shared?.restartPeriod()
                 CBv2CoreInstrumentation.recordHostSync()
@@ -469,6 +495,7 @@ extension EngineLoopV2 {
             let id = metadata.id
             if step.discard.contains(id) || scheduler.record(for: id) == nil {
                 releaseDiscarded(metadata)
+                if let lastLayerFault { finishRequest(id, reason: .error(lastLayerFault)) }
                 continue
             }
             let rec = scheduler.record(for: id)!
@@ -821,6 +848,15 @@ extension EngineLoopV2 {
                 }
                 return (true, entries)
             }
+            func recordRound() {
+                mtp.recordRound(
+                    drafted: k, accepted: min(accepted, confirmed), emitted: confirmed,
+                    audit: CBv2MTPRoundAuditRecord(
+                        requestID: id.raw, drafted: k,
+                        accepted: accepted, committed: confirmed))
+            }
+            // A quicker reader may ask for the audit sooner: the record goes in front of the tokens.
+            if CBv2EdgeCuts.wake { recordRound() }
             if hasStopStrings {
                 // A grammar-failing token is never emitted (ordinary decode
                 // finishes with the error before emitting it).
@@ -872,11 +908,7 @@ extension EngineLoopV2 {
                 decodeRowsTotal = Self.saturatingAdd(decodeRowsTotal, 1)
             }
             // engine-local: per-round audit record (benchmark free-run audit)
-            mtp.recordRound(
-                drafted: k, accepted: observedAccepted, emitted: confirmed,
-                audit: CBv2MTPRoundAuditRecord(
-                    requestID: id.raw, drafted: k,
-                    accepted: accepted, committed: confirmed))
+            if !CBv2EdgeCuts.wake { recordRound() }
             let rejectionObserved = accepted < k && confirmed > accepted
             let acceptanceTruncated =
                 !rejectionObserved && confirmed <= accepted && confirmed < k

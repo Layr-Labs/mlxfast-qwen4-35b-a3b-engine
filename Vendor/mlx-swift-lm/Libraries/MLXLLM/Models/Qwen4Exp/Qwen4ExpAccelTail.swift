@@ -110,23 +110,26 @@ enum Qwen4ExpAccelTail {
 
 	// The partial sums on this grid must preserve even the low bits of the
 	// integer dot. Check the tail descriptor independently from the front.
-	private static func vectorWidth() throws -> Int? {
+	private static func vectorWidth(local: Bool = false) throws -> Int? {
+		let columns = local ? 16 : 64, groups = local ? "1" : "TAIL_PROBE_SG"
+		let weights = local ? "w + simdgroup_index_in_threadgroup * 16u * 64u" : "w"
+		let offset = local ? "simdgroup_index_in_threadgroup * 16u + " : ""
 		let probe = MLXFast.metalKernel(
-			name: interleave ? "qwen4_accel_tail_layout_4" : "qwen4_accel_tail_layout", inputNames: ["x", "w"], outputNames: ["places"],
+			name: local ? "qwen4_accel_tail_local_layout" : interleave ? "qwen4_accel_tail_layout_4" : "qwen4_accel_tail_layout", inputNames: ["x", "w"], outputNames: ["places"],
 			source: """
 tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> X(const_cast<device bfloat*>(x), dextents<int32_t, 2>(512, 16));
-tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> Y((device uchar*)const_cast<device uint*>(w), dextents<int32_t, 2>(512, 64));
-constexpr auto a = matmul2d_descriptor(16, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply);
-matmul2d<a, execution_simdgroups<TAIL_PROBE_SG>> op;
-auto u = X.template slice<64, 16>(0, 0); auto v = Y.template slice<64, 64>(0, 0);
+tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> Y((device uchar*)const_cast<device uint*>(\(weights)), dextents<int32_t, 2>(512, \(columns)));
+constexpr auto a = matmul2d_descriptor(16, \(columns), 64, false, true, false, matmul2d_descriptor::mode::multiply);
+matmul2d<a, execution_simdgroups<\(groups)>> op;
+auto u = X.template slice<64, 16>(0, 0); auto v = Y.template slice<64, \(columns)>(0, 0);
 auto y = op.template get_destination_cooperative_tensor<decltype(u), decltype(v), float>();
 op.run(u, v, y);
 for (uint16_t i = 0; i < 32 / TAIL_PROBE_SG; ++i) {
   uint index = 0xffffffffu;
   if (uint(y.get_capacity()) == 32u / TAIL_PROBE_SG && y.is_valid_element(i)) {
     const auto dest = y.get_multidimensional_index(i);
-    const uint n = uint(dest[0]), m = uint(dest[1]);
-    if (n < 64u && m < 16u) {
+    const uint n = \(offset)uint(dest[0]), m = uint(dest[1]);
+    if (\(local ? "uint(dest[0])" : "n") < \(columns)u && m < 16u) {
       int dot = 0;
       for (uint j = 0; j < 64u; ++j) {
         const uint word = w[n * 64u + (j >> 3u)];
@@ -177,6 +180,9 @@ for (uint16_t i = 0; i < 32 / TAIL_PROBE_SG; ++i) {
 		let first: Bool  // tiles before packets
 		/// `main` with the scales and biases in 20 bits, where every layer has them.
 		var short: Short.Served?
+		var local = false  // `short` is `Short.localPlan`'s
+		/// The rows pass and `short`, writing into `Qwen4ExpKept`'s arrays.
+		var kept: (prep: Launch, main: Short.Served)?
 
 		/// The rows pass by itself, for a race at load.
 		func rowsAlone(_ xr: MLXArray, _ place: MLXArray) -> [MLXArray] { prep([xr, place] + (tables.brief ? [tables.some].compactMap { $0 } : [])) }
@@ -186,7 +192,13 @@ for (uint16_t i = 0; i < 32 / TAIL_PROBE_SG; ++i) {
 			_ xr: MLXArray, _ w: MLXArray, _ sb: MLXArray, scores: MLXArray, _ r: Qwen4ExpAccelFront.Routed, beside: ((MLXArray) -> MLXArray?)? = nil
 		) -> MLXArray? {
 			guard let code = tables.lookup(w, sb) else { return nil }
-			var v = tables.brief ? prep([xr, r.place, code]) : r.prepared.isEmpty ? prep([xr, r.place]) : r.prepared
+			let own: Qwen4ExpKept.Tail? = kept != nil && tables.brief ? Qwen4ExpKept.open?.tail(rows: rows) : nil
+			func rowsPass(_ a: [MLXArray]) -> [MLXArray] {
+				guard let kept, let own else { return prep(a) }
+				let rest: [MLXArray] = kept.prep(a + [own.rounded])
+				return rest.first.map { Qwen4ExpKept.written([own.rounded], $0) + rest } ?? []
+			}
+			var v = tables.brief ? rowsPass([xr, r.place, code]) : r.prepared.isEmpty ? prep([xr, r.place]) : r.prepared
 			guard v.count == 3 else { return nil }
 			if let beside {
 				guard let other = beside(v[0]) else { return nil }
@@ -194,6 +206,7 @@ for (uint16_t i = 0; i < 32 / TAIL_PROBE_SG; ++i) {
 			}
 			Qwen4ExpServedLog.note(.tail, "matrix units and packets", (512, 2048, rows))
 			let args: [MLXArray] = v + [w, sb] + (tables.brief ? [] : [code]) + [scores, xr, r.all[1]] + r.left + [r.tiles32, r.tiles16, r.count]
+			if let kept, let own { return kept.main(args, w, into: own.products).flatMap { Qwen4ExpKept.written([own.products], $0).first } }
 			if let short { return short(args, w) }
 			return main(args).first
 		}
@@ -579,10 +592,24 @@ if ((lane & 3u) == 0u) ((device float4*)grp)[q * 8u + (lane >> 2u)] = float4(who
 if ((lane & 3u) == 0u) ((device float4*)grp)[q * 8u + (lane >> 2u)] = float4(err, usable ? x4 : NAN, norm, 2.0f * beta * up);
 #endif
 """
-	private static func makeRows(_ count: Int, brief: Bool = false) -> MLXFast.MLXFastKernel {
-		MLXFast.metalKernel(
-			name: "qwen4_accel_tail_rows" + names[count] + (brief ? "_brief" : ""), inputNames: ["xr", "place"] + (brief ? ["most"] : []), outputNames: ["rounded", "grp", "unsafeSlot"],
-			source: rowsSource, header: "using namespace metal;\n" + slotTest + briefly(brief) + rowsHeader(count) + "\n", ensureRowContiguous: true)
+	/// `own`: the rounded values go into an array the launch is given.
+	private static func makeRows(_ count: Int, brief: Bool = false, own: Bool = false) -> MLXFast.MLXFastKernel {
+		let given: [String] = own ? ["rounded"] : []
+		return MLXFast.metalKernel(
+			name: "qwen4_accel_tail_rows" + names[count] + (brief ? "_brief" : "") + (own ? "_kept" : ""), inputNames: ["xr", "place"] + (brief ? ["most"] : []) + given,
+			outputNames: (own ? [] : ["rounded"]) + ["grp", "unsafeSlot"],
+			source: rowsSource, header: "using namespace metal;\n" + slotTest + briefly(brief) + rowsHeader(count) + "\n", ensureRowContiguous: true, mutableInputs: given)
+	}
+	/// `plan` with its two launches writing into `Qwen4ExpKept`'s arrays as well; nil: it has no such form.
+	static func keeping(_ plan: Plan) -> Plan? {
+		guard let short = plan.short, plan.tables.brief, let launch = Short.launch(plan, local: plan.local, own: true) else { return nil }
+		let s = 8 * plan.rows
+		var next = plan
+		next.kept = (
+			prep: makeRows(plan.count, brief: true, own: true).prepare(
+				grid: (32 * s, 1, 1), threadGroup: (128, 1, 1), outputShapes: [[s + 32, 8, 4], [s]], outputDTypes: [.float32, .uint32]),
+			main: Short.Served(launch: launch, tables: short.tables))
+		return next
 	}
 	/// The front's last launch where its tiles close (`Qwen4ExpAccelFront.Closing.finish`) with the rows pass behind it: a SIMD group has a slot's
 	/// 512 values from the packets or the tiles, writes them, and goes on with them. Outputs: `finish`'s, then the rows pass's three.
@@ -816,8 +843,8 @@ const bool is_pkt = at < P;
 const uint tat = at - P;
 #else
 const uint P = count2[0] * 16u, wide = 2u * tile_count[0], TILES = (wide + tile_count[1]) * 32u, ALL = P + TILES;
-// One threadgroup an item. 4 (8 W + 768) threadgroups cover every route: 256 experts of up to R - 1 <= 15 slots beside the tiles make at most
-// (8 W + 3 * 256) / 4 packets, and a tile has no more items than the packets of its rows.
+// One threadgroup an item. 4 (8 W + 768) threadgroups cover every route: tiles and packets together, an expert with c slots takes at most
+// 4 c + 12 items in either form of the packets, with tiles from 8 slots or more; over 256 experts and 8 W slots that is the grid.
 const uint raw_at = threadgroup_position_in_grid.x;
 if (raw_at >= ALL) return;
 const bool is_pkt = (TILES_FIRST != 0) ? (raw_at >= TILES) : (raw_at < P);
@@ -921,9 +948,10 @@ extension Qwen4ExpAccelTail {
 			let launch: Launch
 			let tables: [ObjectIdentifier: Table]
 
-			func callAsFunction(_ args: [MLXArray], _ w: MLXArray) -> MLXArray? {
+			/// `into`: the array that a launch made with `own` writes; the result is then a mark for those who read it.
+			func callAsFunction(_ args: [MLXArray], _ w: MLXArray, into own: MLXArray? = nil) -> MLXArray? {
 				guard let table = tables[ObjectIdentifier(w)], table.w === w else { return nil }
-				return launch(args + [table.pairs, table.keys]).first
+				return launch(args + [table.pairs, table.keys] + (own.map { [$0] } ?? [])).first
 			}
 		}
 		typealias Edits = [(from: String, to: String, times: Int)]
@@ -939,21 +967,79 @@ extension Qwen4ExpAccelTail {
 		}
 
 		/// Packets and tiles as `plan` launches them.
-		static func launch(_ plan: Plan) -> Launch? {
-			guard plan.tables.brief, plan.count > 0, interleave, let header, let head = edited(header, packetEdits + tileEdits),
+		static func launch(_ plan: Plan, local: Bool = false, own: Bool = false) -> Launch? {
+			guard plan.tables.brief, plan.count > 0, interleave, let header, var head = edited(header, packetEdits + tileEdits),
 				let body = edited(mainSource, callEdits + bodyEdits) else { return nil }
 			let w = plan.rows, s = 8 * w, lists = (w == 104 || retryLists128) && retryLists
+			if local {
+				guard w == 104 || w == 128, lists, plan.count == 2, plan.tables.columnsPerLane == 4,
+					let text = localHeader(head) else { return nil }
+				head = text
+			}
 			let run: Int = shortRuns ? (w == 128 ? 4 : 2) : 32
 			let defines: String = (lists ? "#define TAIL_RETRY_LISTS 1\n" : "") + briefly(true) + "#define COUNTED \(plan.count)\n" + "#define PAIRS_LEAST 1\n#define PAIRS_MOST 4\n"
 			return MLXFast.metalKernel(
-				name: "qwen4_accel_tail_pairs_20" + (lists ? "_lists" : "") + names[plan.count],
+				name: "qwen4_accel_tail_pairs_20" + (local ? "_local" : lists ? "_lists" : "") + names[plan.count] + (own ? "_kept" : ""),
 				inputNames: [
 					"rounded", "grp", "unsafeSlot", "w_r", "sb_r", "scores", "xr", "slots", "jobs2", "slots2", "count2", "tiles32", "tiles16", "tile_count", "pairs", "keys",
-				],
-				outputNames: ["yp"], source: body, header: defines + head, ensureRowContiguous: true
+				] + (own ? ["yp"] : []),
+				outputNames: [own ? "written" : "yp"], source: body, header: defines + head, ensureRowContiguous: true, mutableInputs: own ? ["yp"] : []
 			).prepare(
 				template: [("VEC", plan.tables.columnsPerLane), ("TILES_FIRST", plan.first ? 1 : 0), ("RUN", run)],
-				grid: (128 * 4 * (s + 768), 1, 1), threadGroup: (128, 1, 1), outputShapes: [[s, 2048]], outputDTypes: [.bfloat16])
+				grid: (128 * 4 * (s + 768), 1, 1), threadGroup: (128, 1, 1), outputShapes: [own ? [1] : [s, 2048]], outputDTypes: [own ? .uint32 : .bfloat16])
+		}
+
+		/// One 16 × 16 product per SIMD group. Its lanes unpack all 8 × 16 pairs and gather at most 256 retries.
+		/// The counted allowance covers any order of addition. Each retry still uses the packets' lane sum.
+		private static func localHeader(_ header: String) -> String? {
+			guard let tile = header.range(of: "inline void tail_tile(") else { return nil }
+			let body = String(header[tile.lowerBound...])
+			guard let shape = body.range(of: "#ifdef QWEN4_TAIL_INTERLEAVE"),
+				let tensors = body.range(of: "  tensor<device bfloat,"),
+				let reset = body.range(of: "  if (sid == 0u && lane == 0u) atomic_store_explicit"),
+				let mark = body.range(of: "  if (!placed) atomic_fetch_or_explicit(tally, 1u << 31, memory_order_relaxed);"),
+				let collect = body.range(of: "  #ifdef TAIL_RETRY_LISTS\n  // One addition a lane"),
+				let retry = body.range(of: "    float acc[4]; uint to[4]; float score[4];"),
+				shape.upperBound < tensors.lowerBound, tensors.upperBound < reset.lowerBound,
+				reset.upperBound < mark.lowerBound, mark.upperBound < collect.lowerBound, collect.upperBound < retry.lowerBound
+			else { return nil }
+			let edits: Edits = [
+				(String(body[shape.lowerBound ..< tensors.lowerBound]), #"""
+  constexpr int MT = 16, NT = 16; constexpr uint C = 8u;
+  n0 += sid * 16u;
+  open += sid * 256u;
+  store += sid * 32u;
+  const uint row0 = e * 2048u + n0;
+  const threadgroup uint* held = (const threadgroup uint*)store;
+  store[lane] = tail_pairs4(pairs, keys, sb_r, row0 + (lane & 3u) * 4u, lane >> 2u, 0u);
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+
+"""#, 1),
+				("execution_simdgroups<4>", "execution_simdgroups<1>", 1),
+				("held + uint(g) * 64u", "held + uint(g) * 16u", 1),
+				("held[(lane >> 2) * 64u", "held[(lane >> 2) * 16u", 1),
+				(String(body[reset.lowerBound ..< mark.upperBound]), "  placed = simd_all(placed);\n  uint waiting = 0u;", 1),
+				(String(body[collect.lowerBound ..< retry.upperBound]), #"""
+  const bool every = !placed;
+  const uint count = popcount(waiting), total = every ? own * uint(NT) : simd_sum(count);
+  if (total == 0u) return;
+  uint start = simd_prefix_exclusive_sum(count);
+  for (; waiting; waiting &= waiting - 1u) {
+    const uint j = ctz(waiting), c = j / uint(VEC);
+    open[start++] = ushort(mi[c] * uint(NT) + ni[c] + j % uint(VEC));
+  }
+  // Another lane may have stored the tentative result.
+  simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  _Pragma("clang loop unroll(disable)")
+  for (uint k = 0u; k < total; ++k) {
+    float acc[1]; uint to[1]; float score[1];
+"""#, 1),
+				("for (uint i = 0; i < 4u; ++i)", "for (uint i = 0; i < 1u; ++i)", 1),
+				("qwen4_lane_sum<4>", "qwen4_lane_sum<1>", 1),
+				("lane < 4u && k + lane < total", "lane == 0u", 1),
+			]
+			guard let result = edited(body, edits) else { return nil }
+			return (String(header[..<tile.lowerBound]) + result).replacingOccurrences(of: "\ninline ", with: "\n[[clang::always_inline]] inline ")
 		}
 
 		/// The packets of a round of 24 rows, in the shape that is pinned there: R2 S4 NR8, 96 jobs in bands of 16.
@@ -968,6 +1054,16 @@ extension Qwen4ExpAccelTail {
 			).prepare(
 				template: [("T", DType.bfloat16), ("N", 2048), ("R", 2), ("S", 4), ("NR", 8), ("TALL", 0), ("JG", 96), ("BAND", 16)],
 				grid: (32, 4, 32 * 96), threadGroup: (32, 4, 1), outputShapes: [[192, 2048]], outputDTypes: [.bfloat16])
+		}
+
+		/// Only the tile changes. Keep the selected packet order and each layer's checked table.
+		static func localPlan(_ base: Plan) throws -> Plan? {
+			guard let held = base.short, let launch = launch(base, local: true),
+				try vectorWidth(local: true) == 4, Qwen4ExpAccelQ8.checkNearest(16, 16, 64, nibbles: true) else { return nil }
+			var next = base
+			next.short = Served(launch: launch, tables: held.tables)
+			next.local = true
+			return next
 		}
 
 		/// Every pair as the launches unpack it against `sb_r`: 0 where they agree.

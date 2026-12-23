@@ -227,10 +227,6 @@ enum Qwen4ExpWideGroupTail {
 			form: form, rows: rows)
 	}
 
-	/// At 24 rows a packet asks for the codes, scales and biases of its next two rows one step ahead, for the first two before the loop. The last step
-	/// asks for its own once more. No arithmetic changes. `DARKBLOOM_QWEN4_GT_AHEAD=0`: each step for its own. From `aade0cba`.
-	private static let codesAhead = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_AHEAD")
-
 	/// Split 0-spill wide-amortized shared down (`ST=4, R=2, NR=16`, `SG=8/12`) +
 	/// packet-specialized routed down (`C=1/2/3/4`, compact BF16 `xraw`, `R=4, NR=8`).
 	static func splitLaunches(
@@ -244,16 +240,9 @@ enum Qwen4ExpWideGroupTail {
 			r == 2 || r == 4, (1 ... 8).contains(s), nr >= 1, 2048 % (r * s * nr) == 0,
 			let base = Qwen4ExpExpertTail.wideGroupedHeader(sb20i: form == 2)
 		else { return nil }
-		// From `8c968c8c` (akki-rock05): at 24 rows the codes are unpacked where they lie and the lanes rotated, as in the wider rotated packets. The bit
-		// check and the race at load are those of the shape. `DARKBLOOM_QWEN4_GT_OPEN_CODES=0`: as before.
-		let openCodes = rows == 24 && form == 1 && r == 2 && s == 4 && nr == 8 && packetBand && !rotated && !rowPairs && !fraction
-			&& Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_OPEN_CODES")
-		let openMark: String = openCodes ? "\n#define GT_OPEN_CODES 1\n" + (codesAhead ? "#define GT_AHEAD 1\n" : "") : ""
-		let openName: String = openCodes ? (codesAhead ? "_open_ahead" : "_open") : ""
-		let turn: String = rotated || openCodes ? "\n#define GT_ROTATE 1\n" : "\n#define GT_ROTATE 0\n"
-		let pairMark: String = rowPairs ? "#define GT_ROW_PAIRS 1\n" : "", fractionMark: String = fraction ? "#define GT_FRACTION 1\n" : ""
-		let formMark: String = "\n#define GT_FORM \(form)\n"
-		let header: String = base + formMark + groupHeader + openMark + turn + pairMark + fractionMark + splitPacketHeader
+		let header = base + "\n#define GT_FORM \(form)\n" + groupHeader
+			+ (rotated ? "\n#define GT_ROTATE 1\n" : "\n#define GT_ROTATE 0\n") + (rowPairs ? "#define GT_ROW_PAIRS 1\n" : "")
+			+ (fraction ? "#define GT_FRACTION 1\n" : "") + splitPacketHeader
 		let routed: [String]
 		switch form {
 		case 0: routed = ["s_r", "b_r"]
@@ -276,7 +265,7 @@ enum Qwen4ExpWideGroupTail {
 		// MLX keys a custom kernel by name and template values, not by header: the rotated
 		// row-pair tile needs its own name.
 		let routedKernel = MLXFast.metalKernel(
-			name: "qwen4_wide_group_tail_routed_pkt" + openName + (fraction ? "_frac" : "")
+			name: "qwen4_wide_group_tail_routed_pkt" + (fraction ? "_frac" : "")
 				+ (rowPairs ? (rotated ? "_pairs_rot" : "_pairs") : (rotated ? "_rot" : "")) + suffix + (tall ? "_tall" : ""),
 			inputNames: ["xr", "w_r"] + routed + ["scores", "jobs", "slots", "job_count"],
 			outputNames: ["yp"], source: splitRoutedSource, header: header,
@@ -965,7 +954,7 @@ enum Qwen4ExpWideGroupTail {
 					return run(alt ? candidate : prior, a, packets: r.all, routed: r).map { [$0] } ?? []
 				}
 				try fault.check()
-				let shape = Qwen4ExpAccelFront.tailCut
+				let shape = Qwen4ExpAccelFront.tailCut(rows: rows)
 				var chosen = candidate
 				var orderNote = ""
 				if won, Qwen4ExpAccelTail.tilesFirst,
@@ -1127,27 +1116,18 @@ enum Qwen4ExpWideGroupTail {
 		return tables.count == blocks.count ? (banks, tables) : nil
 	}
 
-	/// `DARKBLOOM_QWEN4_TAIL_PAIRS_20`: the widths whose routed down reads 20 bits a pair, "104,128" by default; "0": none.
-	static let pairs20 = Set((Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_TAIL_PAIRS_20"] ?? "104,128").split(separator: ",")
+	/// `DARKBLOOM_QWEN4_TAIL_PAIRS_20`: the widths whose routed down reads 20 bits a pair, "24,104,128" by default; "0": none.
+	static let pairs20 = Set((Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_TAIL_PAIRS_20"] ?? "24,104,128").split(separator: ",")
 		.compactMap { Int($0.trimmingCharacters(in: .whitespaces)) })
 
-	/// The layers' tables in their order: both widths read them, 10 MB a layer. `shortTables` compares every pair with the layer's bank each time.
-	nonisolated(unsafe) private static var pairTables = [Int: Qwen4ExpPanelPairs.Made]()
-
-	/// Behind everything else that chooses this width's routed down: the same launch on 20-bit pairs. From `12ec9c9b` (iwantaname21), whose tables serve the
-	/// prompt's down panels too; here they are made for the rounds. It serves
+	/// Behind everything else that chooses this width's routed down: the same launch on 20-bit pairs, from the tables of the prompt's down panels. It serves
 	/// once every layer has the present launch's bits; no race.
-	static func shorten(_ blocks: [Qwen35SparseMoeBlock], rows: Int, cut: Launch?) {
-		guard pairs20.contains(rows), let prior = served(rows: rows), prior.form == 1, prior.sharedProj != nil else { return }
+	static func shorten(_ blocks: [Qwen35SparseMoeBlock], rows: Int, cut: Launch?, panels: [Qwen4ExpPrefillMoEAhead.Panel?]) {
+		guard pairs20.contains(rows), let prior = served(rows: rows), prior.form == 1, prior.sharedProj != nil, panels.count == blocks.count, panels.allSatisfy({ $0?.pairs != nil }) else { return }
 		var note = "a launch failed"
 		let made = try? withError { fault -> Launches? in
 			var candidate = prior
-			guard let found = try shortTables(blocks, made: { (i: Int, s: MLXArray, b: MLXArray) throws -> (pairs: MLXArray, keys: MLXArray)? in
-				if let table = pairTables[i] { return (table.pairs, table.keys) }
-				guard let table = try Qwen4ExpPanelPairs.make(s, b, gateUp: false) else { return nil }
-				pairTables[i] = table
-				return (table.pairs, table.keys)
-			}) else { note = "a table differs"; return nil }
+			guard let found = try shortTables(blocks, made: { i, _, _ in panels[i]?.pairs.map { ($0.pairs, $0.keys) } }) else { note = "a table differs"; return nil }
 			if let plan = prior.accel, cut != nil {
 				guard let launch = Qwen4ExpAccelTail.Short.launch(plan) else { note = "not offered"; return nil }
 				candidate.accel?.short = .init(launch: launch, tables: found.tables)
@@ -1160,8 +1140,45 @@ enum Qwen4ExpWideGroupTail {
 			note = wrong ?? "bit-exact on \(blocks.count) layers, serves"
 			return wrong == nil ? candidate : nil
 		}
-		if let made { lock.withLock { selected[rows] = made } }
+		if var made {
+			if Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_TAIL_LOCAL_LISTS"), let base = made.accel, let cut {
+				if let next = localLists(base, blocks, cut: cut) {
+					made.accel = next
+					note += ", local lists"
+				} else {
+					note += ", kept shared lists"
+				}
+			}
+			lock.withLock { selected[rows] = made }
+		}
 		report(rows, "routed down on 20-bit pairs: \(note)")
+	}
+
+	/// Load only, behind every choice for these rows: the routed experts' last step in its form for `Qwen4ExpKept`. The traces made with the set open read it.
+	static func keep(rows: Int) {
+		guard Qwen4ExpKept.wants(.tail), let plan = served(rows: rows)?.accel, let next = Qwen4ExpAccelTail.keeping(plan) else { return }
+		lock.withLock { selected[rows]?.accel = next }
+	}
+
+	/// Compare every routed slot, before the final sum can hide a difference. On any failure the shared list still serves.
+	private static func localLists(_ base: Qwen4ExpAccelTail.Plan, _ blocks: [Qwen35SparseMoeBlock], cut: Launch) -> Qwen4ExpAccelTail.Plan? {
+		try? withError { fault -> Qwen4ExpAccelTail.Plan? in
+			guard let next = try Qwen4ExpAccelTail.Short.localPlan(base) else { return nil }
+			let rows = base.rows, hard = Qwen4ExpAccelTail.Counted.hardRows(base.rows * 8)
+			let routes: [Route] = [.uneven, .same, .mixed, .copy, .singles, .uneven]
+			for (i, block) in blocks.enumerated() {
+				guard let bank = bankInputs(block, form: 1) else { return nil }
+				for (j, route) in routes.enumerated() {
+					let a = tailInputs(bank, rows: rows, route: route, seed: 0x544C_0000 + 7 * i + j, scale: j == 1 ? 4 : 0.25)
+					let x = j == routes.count - 1 ? hard : a[4]
+					guard let r = Qwen4ExpAccelFront.routed(cut, a[5]),
+						let before = base(x, a[6], a[7], scores: a[8], r), let after = next(x, a[6], a[7], scores: a[8], r),
+						try Qwen4ExpExpertFront.matches([before], [after]) else { return nil }
+					try fault.check()
+				}
+			}
+			return next
+		}
 	}
 
 	/// The shared expert's down at 24 rows as `Qwen4ExpSettledDown.Whole`, which checks it on every layer. True if it serves now.
@@ -1805,7 +1822,7 @@ for (uint i = 0; i < uint(NR); ++i) {
 
 	// Split 0-spill shared down + packet-specialized routed down (C=1/2/3/4, compact BF16 xraw).
 	// Bit-identical to `tail_load_vector` + `gt_decode4/8` + `gt_qdot4/8` across all GT_FORM modes.
-	/// `DARKBLOOM_QWEN4_TAIL_PACKET_STEPS=0`: every place in the packets' loop as a sum of unsigned numbers again, and each sum from a 0 of its own. From `12ec9c9b` (iwantaname21).
+	/// `DARKBLOOM_QWEN4_TAIL_PACKET_STEPS=0`: every place in the packets' loop as a sum of unsigned numbers again, and each sum from a 0 of its own.
 	private static let packetSteps = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_TAIL_PACKET_STEPS")
 	static let splitPacketHeader = (packetSteps ? "" : "#define GT_PLAIN 1\n") + """
 template <typename T>
@@ -1862,7 +1879,7 @@ __attribute__((always_inline)) inline void gt_routed_packet(
   const uint owner = min(lane / uint(R), uint(C-1));
   const uint slot = sl[owner];
   const float gate = float(scores[slot]);
-  #if GT_FORM == 1 && !defined(GT_ROW_PAIRS) && !defined(GT_PLAIN) && !defined(GT_AHEAD)
+  #if GT_FORM == 1 && !defined(GT_ROW_PAIRS) && !defined(GT_PLAIN)
   // Where the reads and the write start; a step adds one constant to each. Sums of unsigned places would be formed again for every read.
   const device packed_uint2* codes[R]; const device uint* meta[R];
   _Pragma("clang loop unroll(full)")
@@ -1873,26 +1890,10 @@ __attribute__((always_inline)) inline void gt_routed_packet(
   device T* const out = yp + slot * 2048u + nb + lane % uint(R);
   #define GT_PLACES 1
   #endif
-  #if defined(GT_AHEAD)
-  uint2 pwn[R]; uint prn[R];
-  #define GT_ASK(from) \\
-    _Pragma("clang loop unroll(full)") \\
-    for (uint r = 0; r < uint(R); ++r) { \\
-      const uint row = (from) + (r ^ rowMask); \\
-      pwn[r] = uint2(*(const device packed_uint2*)(w_r + row * 64u + lane * 2u)); prn[r] = sb_r[row * 8u + (lane >> 2)]; \\
-    }
-  GT_ASK(ebase + nb)
-  #endif
   #pragma clang loop unroll(disable)
   for (int i = 0; i < NR; ++i) {
     #if !defined(GT_PLACES)
     const uint n0 = nb + uint(i) * uint(R), first = ebase + n0;
-    #endif
-    #if defined(GT_AHEAD)
-    uint2 pwc[R]; uint prc[R];
-    _Pragma("clang loop unroll(full)")
-    for (uint r = 0; r < uint(R); ++r) { pwc[r] = pwn[r]; prc[r] = prn[r]; }
-    GT_ASK(ebase + nb + min(uint(i) + 1u, uint(NR) - 1u) * uint(R))
     #endif
 #if GT_FORM == 2
     const uint pw0 = lane < uint(R * 5) ? pk_r[(first + lane / 5u) * 5u + (lane % 5u)] : 0u;
@@ -1909,8 +1910,6 @@ __attribute__((always_inline)) inline void gt_routed_packet(
     for (uint r = 0; r < uint(R); ++r) {
       #if defined(GT_ROW_PAIRS)
       const uint2 pw = (r ^ rowMask) == 0u ? weights.xy : weights.zw;
-      #elif defined(GT_AHEAD)
-      const uint2 pw = pwc[r];
       #else
       #if defined(GT_PLACES)
       const uint2 pw = uint2(codes[r][i * R * 32]);
@@ -1924,8 +1923,6 @@ __attribute__((always_inline)) inline void gt_routed_packet(
 #elif GT_FORM == 1
       #if defined(GT_ROW_PAIRS)
       const ushort2 pr = as_type<ushort2>(meta[r ^ rowMask]);
-      #elif defined(GT_AHEAD)
-      const ushort2 pr = as_type<ushort2>(prc[r]);
       #else
       #if defined(GT_PLACES)
       const ushort2 pr = as_type<ushort2>(meta[r][i * R * 8]);
@@ -1942,14 +1939,6 @@ __attribute__((always_inline)) inline void gt_routed_packet(
       _Pragma("clang loop unroll(full)")
       for (uint widx = 0u; widx < 2u; ++widx) {
         const uint w = pw[widx];
-        #if defined(GT_OPEN_CODES)
-        // In a half, 1024 + c has unit spacing; at 64 the spacing is 1/16, so an upper code masked in place adds exactly itself.
-        const uint hi = w >> 8u;
-        const half2 da = as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
-        const half2 db = as_type<half2>((w & 0x00F000F0u) | 0x54005400u) - half2(64.0h);
-        const half2 dc = as_type<half2>((hi & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
-        const half2 dd = as_type<half2>((hi & 0x00F000F0u) | 0x54005400u) - half2(64.0h);
-        #else
         // A nibble in the low bits of a half represents code * 2^-24.
         // Restore its exponent once per scale, keeping dot order intact.
         const half2 da = FRACTION ? as_type<half2>(w & 0x000F000Fu)
@@ -1960,7 +1949,6 @@ __attribute__((always_inline)) inline void gt_routed_packet(
             : as_type<half2>(((w >> 8) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
         const half2 dd = FRACTION ? as_type<half2>((w >> 12u) & 0x000F000Fu)
             : as_type<half2>(((w >> 12) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
-        #endif
         const float4 wd0(float(da.x), float(db.x), float(dc.x), float(dd.x));
         const float4 wd1(float(da.y), float(db.y), float(dc.y), float(dd.y));
         _Pragma("clang loop unroll(full)")

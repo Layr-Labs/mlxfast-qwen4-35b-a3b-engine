@@ -68,7 +68,8 @@ enum Qwen4ExpAccelUp {
 	static let togetherForced = togetherMode == "force"
 	private static let pairedTiles = !togetherForced && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_GRID")
 
-	// Two neighboring column tiles per group. The 128-row grid walks columns first.
+	// Two neighboring column tiles per group. The 128-row grid walks columns first. From submission
+	// 7427d922-1402-4e12-9fdc-936f59fb3e10 (patternrecognition9-del). `DARKBLOOM_QWEN4_HC_UP_GRID=0`: tiles of one column.
 	private static func togetherGrid(_ w: Int, _ tile: Tile) -> (Int, Int, Int) {
 		if pairedTiles && w == 128 && tile.together == 4 { return (32 * 4 * (n / 64), 4, 1) }
 		if pairedTiles && w == 104 && tile.together == 8 { return (32 * 8 * 2, n / 64, 1) }
@@ -82,10 +83,12 @@ enum Qwen4ExpAccelUp {
 	}
 
 	/// At 128 rows the four small tiles serve once they passed the checks, whichever form the short races put first: those lie within 1 % of each
-	/// other. `DARKBLOOM_QWEN4_HC_UP_PIN_128=0`: the fastest of the races, as at the other widths.
+	/// other. At 104 rows the same for the eight small tiles in pairs. `DARKBLOOM_QWEN4_HC_UP_PIN_128=0`, `DARKBLOOM_QWEN4_HC_UP_PIN_104=0`: the
+	/// fastest of the races, as at the other widths.
 	static func pinned(_ w: Int, among tiles: [Tile]) -> Int? {
-		guard w == 128, !togetherForced, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_PIN_128") else { return nil }
-		return tiles.firstIndex(of: Tile(rows: 16, columns: 32, groups: 1, together: 4))
+		let four = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_PIN_128"), pairs = pairedTiles && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_PIN_104")
+		guard !togetherForced, let together = w == 128 && four ? 4 : (w == 104 && pairs ? 8 : nil) else { return nil }
+		return tiles.firstIndex(of: Tile(rows: 16, columns: 32, groups: 1, together: together))
 	}
 
 	static func say(_ text: String) {
@@ -281,10 +284,10 @@ enum Qwen4ExpAccelUp {
 		else { return nil }
 		let own = single ? (singleEnabled ? Qwen4ExpAccelQ8.singleRowsLaunch(w: w, k: k) : nil) : Qwen4ExpAccelQ8.rowsLaunch(w: w, padded: w, k: k)
 		guard let own else { return nil }
-		let few = Qwen4ExpWarmCode.groups
+		let few: Int = Qwen4ExpWarmCode.groups
 		func main(probe: Int = 0, all: Int = 0, brief: Bool = false) -> Launch {
 			if several {
-				let across: Bool = pairedTiles && w == 128 && tile.together == 4
+				let across: Bool = pairedTiles && w == 128 && tile.together == 4  // there the grid's first axis walks the columns
 				let part: (Int, Int, Int) = across ? (32 * few, 1, 1) : (32, few, 1)
 				let shapes: [[Int]] = brief ? [[0], [0]] : [[1, w, 2048], [1, w, 4]]  // stores nothing then
 				return (together ?? togetherKernel).prepare(
@@ -299,7 +302,7 @@ enum Qwen4ExpAccelUp {
 		}
 		return Plan(
 			width: w, single: single, tile: tile, rows: own, main: main(), probe: main(probe: 1), all: main(all: 1), tables: tables,
-			brief: several && tile.together > 1 && Qwen4ExpWarmCode.enabled ? main(brief: true) : nil)
+			brief: several && Qwen4ExpWarmCode.mixers(w) && (w != 104 || Qwen4ExpWarmCode.up104) ? main(brief: true) : nil)
 	}
 
 	// MARK: Kernels
@@ -350,7 +353,8 @@ inline bfloat4 up_gates(bfloat4 x, const device bfloat* gate) { const ushort4 u 
 	/// The single form as in `b9fef709`: nothing is shared between the SIMD groups of a threadgroup. Sizes and second pass as in `mainSource`.
 	private static let togetherSource = """
 const uint lane = thread_index_in_simdgroup, own_tile = simdgroup_index_in_threadgroup;
-const bool keep = TOGETHER == 1 || threads_per_threadgroup.x != 32u;   // `Plan.brief` has one tile a group and stores nothing
+// `Plan.brief` has one tile a threadgroup and stores nothing.
+\(Qwen4ExpWarmCode.mixers(128) ? "const bool keep = \(Qwen4ExpWarmCode.mixers(104) ? "" : "W == 104 || ")TOGETHER == 1 || threads_per_threadgroup.x != 32u;" : "constexpr bool keep = true;")
 // 104 rows are no whole number of tiles: the last one starts eight rows early and leaves the rows before `from` to its neighbour.
 constexpr bool swap_axes = \(pairedTiles ? "true" : "false") && W == 128 && TOGETHER == 4;
 constexpr bool beside = swap_axes || (\(pairedTiles ? "true" : "false") && W == 104 && TOGETHER == 8);

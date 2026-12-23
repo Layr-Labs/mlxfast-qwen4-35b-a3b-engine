@@ -50,11 +50,58 @@ import MLX
 import MLXFast
 import MLXRandom
 
+/// Memory for a wide window's attention that its caller keeps (977dcc56, Meganpark980320): the scores and the weights are written there instead of into
+/// outputs. The next writer has to wait for this window's output: every launch that reads them leads into it.
+public struct CBv2KeptAttention: @unchecked Sendable {
+	/// `DARKBLOOM_QWEN4_KEPT_ARRAYS=0`: none, for all groups of `Qwen4ExpKept`.
+	public static let enabled = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_KEPT_ARRAYS"] != "0"
+	static let steps = 20  // times 32 keys: the weights of a longer row stay outputs
+	let rows: Int, scores: MLXArray, weights: MLXArray
+	public var arrays: [MLXArray] { [scores, weights] }
+	/// `scores`: FP32 [W * 16384]. `weights`: FP16 [W * 20480].
+	public init?(rows w: Int, scores: MLXArray, weights: MLXArray) {
+		guard scores.size == w * 16384, scores.dtype == .float32, weights.size == w * Self.steps * 1024, weights.dtype == .float16 else { return nil }
+		(rows, self.scores, self.weights) = (w, scores, weights.reshaped([w, Self.steps, 2, 16, 32]))
+	}
+
+	/// The arrays for those who read them: behind the launch that writes them, of which `mark` is an output. It stands first because `depends` runs on the
+	/// stream of its first input, and an evaluated array names none: MLX would take the thread's default, and both sides would wait for its event.
+	public static func written(_ arrays: [MLXArray], _ mark: MLXArray) -> [MLXArray] {
+		let all: [MLXArray] = depends(inputs: [mark] + arrays, dependencies: Spoil.early ? Spoil.marks(arrays, after: mark) : [mark])
+		return Array(all.dropFirst())
+	}
+	/// Load only. The attention chosen for these rows with this memory against the reference, then windows in a chain with and without it. nil, or why not.
+	public func fault() -> String? { PagedDirectVectorSDPA.keptFault(self) }
+
+	/// Debug, `DARKBLOOM_QWEN4_KEPT_SPOIL`. `nan` or `finite`: each array is overwritten right behind its last reader, so that a reader without a path to the
+	/// next writer finds that. NaN alone would not show all: the closings, the tiles and the value product take NaN for an open output and form it again from
+	/// other arrays. `early-nan`, `early-finite`: ahead of the readers; the load has to report differences then, else this switch shows nothing.
+	public enum Spoil {
+		public static let mode: String = enabled ? ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_KEPT_SPOIL"] ?? "" : ""
+		// Two lines: in one, Swift 6.2 to 6.4 give `early` the right-hand side of `late`.
+		public static let late = mode == "nan" || mode == "finite"
+		public static let early = mode == "early-nan" || mode == "early-finite"
+		private static let kernel = MLXFast.metalKernel(
+			name: "cbv2_kept_spoil", inputNames: ["after", "x"], outputNames: ["mark"],
+			// NaN, or 100 as FP32 and as bf16 and 3.4 as FP16.
+			source: "((device uint*)x)[thread_position_in_grid.x] = \(mode.hasSuffix("nan") ? "0x7fc07fc0u" : "0x42c842c8u"); if (thread_position_in_grid.x == 0u) mark[0] = 1u;",
+			header: "using namespace metal;\n", ensureRowContiguous: false, mutableInputs: ["x"])
+		/// One launch an array, which reads `after`.
+		static func marks(_ arrays: [MLXArray], after: MLXArray) -> [MLXArray] {
+			arrays.flatMap { x in kernel([after, x], grid: (x.nbytes / 4, 1, 1), threadGroup: (256, 1, 1), outputShapes: [[1]], outputDTypes: [.uint32]) }
+		}
+		/// `y` for readers behind the launches that spoil `arrays`, which wait for `y[0]`.
+		public static func behind(_ y: [MLXArray], _ arrays: [MLXArray]) -> [MLXArray] {
+			y.isEmpty ? y : depends(inputs: y, dependencies: marks(arrays, after: y[0]))
+		}
+	}
+}
+
 /// `gate`, the output gate of the window whose attention is being built, made again so that its last launch comes right behind
 /// given ones. Set only while that one graph is built, on the thread that builds it, and used for that very array.
 public struct CBv2LateGate: @unchecked Sendable {
 	@TaskLocal public static var current: CBv2LateGate?
-	/// The gate in two launches: its product behind given launches, of which it reads the first, so that a barrier stands ahead of it; then its last
+	/// The gate in two launches: its product behind given launches, the first of which it reads, so that a barrier stands ahead of it; then its last
 	/// pass, from what the product made, behind others.
 	public struct Steps: @unchecked Sendable {
 		let product: ([MLXArray]) -> [MLXArray]
@@ -67,10 +114,13 @@ public struct CBv2LateGate: @unchecked Sendable {
 	let gate: MLXArray
 	let make: ([MLXArray]) -> MLXArray?
 	let steps: Steps?
-	public init(gate: MLXArray, steps: Steps? = nil, make: @escaping ([MLXArray]) -> MLXArray? = { _ in nil }) {
+	/// Where that attention puts its scores and weights.
+	let memory: CBv2KeptAttention?
+	public init(gate: MLXArray, steps: Steps? = nil, memory: CBv2KeptAttention? = nil, make: @escaping ([MLXArray]) -> MLXArray? = { _ in nil }) {
 		self.gate = gate
 		self.make = make
 		self.steps = steps
+		self.memory = memory
 	}
 }
 
@@ -1581,6 +1631,8 @@ inline float qk_probe_w(uint v, uint h, uint j) {
 		let pack: Launch?
 		let dot: Launch?
 		let values: SettledValues?
+		var keptDot: Launch? = nil  // `dot` writing into `CBv2KeptAttention`
+		var memory: CBv2KeptAttention? = nil  // load check only; serving takes the late gate's
 
 		init(_ finish: Launch, pack: Launch? = nil, dot: Launch? = nil, values: SettledValues? = nil) {
 			self.finish = finish
@@ -1594,19 +1646,27 @@ inline float qk_probe_w(uint v, uint h, uint j) {
 			// Keep the previous page write as an explicit dependency of the first page read.
 			guard a.count == 11, let p = pack([a[0], a[1], a[10]]).first else { return [] }
 			var inputs = a
-			// The gate's product ahead of `dot` in its stage: neither reads the other. Its pass goes ahead of the weights.
+			let given: CBv2KeptAttention? = memory ?? CBv2LateGate.current.flatMap { $0.gate === a[3] ? $0.memory : nil }
+			let own: CBv2KeptAttention? = keptDot != nil && given?.rows == a[0].dim(2) ? given : nil
+			func scored(_ x: [MLXArray]) -> MLXArray? {
+				guard let keptDot, let own else { return dot(x).first }
+				return keptDot(x + [own.scores]).first.flatMap { CBv2KeptAttention.written([own.scores], $0).first }
+			}
+			func closed(_ y: [MLXArray]) -> [MLXArray] {
+				guard let own, CBv2KeptAttention.Spoil.late else { return y }
+				return CBv2KeptAttention.Spoil.behind(y, own.arrays)
+			}
+			// The gate's product beside `dot`, which does not read it, and its pass beside the weights, encoded behind them.
 			if let late = CBv2LateGate.current, late.gate === a[3], let steps = late.steps, let settled = values, let ready = settled.start(a) {
 				let made = steps.product([p] + ready.turned + ready.stored)
-				guard made.count == 2, let s = dot([depends(input: p, dependencies: made), a[4], a[5], a[7], a[9]]).first,
-					let gate = steps.pass(made, [s]) else { return [] }
-				inputs[3] = gate.reshaped(a[3].shape)
-				return settled.finish(inputs, scores: s, ready)
+				guard made.count == 2, let s = scored([depends(input: p, dependencies: made), a[4], a[5], a[7], a[9]]) else { return [] }
+				return closed(settled.finish(a, scores: s, ready, own) { steps.pass(made, $0)?.reshaped(a[3].shape) })
 			}
-			guard let s = dot([p, a[4], a[5], a[7], a[9]]).first else { return [] }
+			guard let s = scored([p, a[4], a[5], a[7], a[9]]) else { return [] }
 			// The gate's last launch beside `dot`, which does not read it, instead of ahead of `pack`.
 			if let late = CBv2LateGate.current, late.gate === a[3], let gate = late.make([s]), gate.shape == a[3].shape { inputs[3] = gate }
-			if let out = values?(inputs, scores: s) { return out }
-			return finish(inputs + [s])
+			if let out = values?(inputs, scores: s, own) { return closed(out) }
+			return closed(finish(inputs + [s]))
 		}
 	}
 
@@ -1633,29 +1693,37 @@ inline float qk_probe_w(uint v, uint h, uint j) {
 	// t + e are FP32 numbers around the original sum over S >= 1, so its rounded quotient lies between them, and rounding to bf16 is
 	// monotone. A value of 2^64 or more leaves what it reaches open, so neither chain can overflow unseen.
 	private struct SettledValues {
-		struct Size { let steps: Int, turn, weights, product, finish: MLXFast.MLXFastKernel.Launch }
+		struct Size { let steps: Int, turn, weights, product, finish: MLXFast.MLXFastKernel.Launch, keptWeights: MLXFast.MLXFastKernel.Launch? }
 		let store: MLXFast.MLXFastKernel.Launch
 		let sizes: [Size]
 
 		/// nil: more keys than any of the sizes takes.
-		func callAsFunction(_ a: [MLXArray], scores: MLXArray) -> [MLXArray]? { start(a).map { finish(a, scores: scores, $0) } }
+		func callAsFunction(_ a: [MLXArray], scores: MLXArray, _ own: CBv2KeptAttention? = nil) -> [MLXArray]? { start(a).map { finish(a, scores: scores, $0, own) } }
 
 		typealias Ready = (size: Size, turned: [MLXArray], stored: [MLXArray])
-		/// Neither launch reads the scores: they run beside `dot` or ahead of it, and the weights come behind all of them.
+		/// Neither launch reads the scores: they run beside `dot`, and the weights come behind all of them.
 		func start(_ a: [MLXArray]) -> Ready? {
 			let steps = (a[5].size * pageSize + 31) / 32
 			guard let z = sizes.first(where: { $0.steps >= steps }) else { return nil }
 			return (z, z.turn([a[2], a[4], a[5], a[7], a[8], a[9]]), store([a[1], a[2], a[4], a[5], a[7], a[8], a[9]]))
 		}
 
-		func finish(_ a: [MLXArray], scores: MLXArray, _ ready: Ready) -> [MLXArray] {
+		/// `late`: makes the gate behind the given launches, instead of `a[3]`.
+		func finish(_ a: [MLXArray], scores: MLXArray, _ ready: Ready, _ own: CBv2KeptAttention? = nil, late: (([MLXArray]) -> MLXArray?)? = nil) -> [MLXArray] {
 			let (z, turned, stored) = ready
 			guard turned.count == 2, stored.count == 1 else { return [] }
-			let w = z.weights([depends(input: scores, dependencies: [a[3]] + turned + stored), a[7]])
-			guard w.count == 3 else { return [] }
-			let first = z.product([w[0], w[1]] + turned + [a[7], a[3]])
+			let read: [MLXArray] = [depends(input: scores, dependencies: (late == nil ? [a[3]] : []) + turned + stored), a[7]]
+			var w: [MLXArray]
+			if let kept = z.keptWeights, let own {
+				w = kept(read + [own.weights])
+				if let mark = w.first { w = CBv2KeptAttention.written([own.weights], mark) + w }
+			} else {
+				w = z.weights(read)
+			}
+			guard w.count == 3, let gate = late == nil ? a[3] : late?([w[0]]) else { return [] }
+			let first = z.product([w[0], w[1]] + turned + [a[7], gate])
 			guard first.count == 2 else { return [] }
-			return z.finish(first + [scores, w[2], turned[0], a[7], a[3], stored[0], a[6]])
+			return z.finish(first + [scores, w[2], turned[0], a[7], gate, stored[0], a[6]])
 		}
 	}
 
@@ -1757,6 +1825,9 @@ using namespace mpp::tensor_ops;
 			outputShapes: [[1]], outputDTypes: [.int32])
 		let sizes = [20, 24, 32].map { steps -> SettledValues.Size in
 			let keys = 32 * steps, common: [(String, any KernelTemplateArg)] = [("W", width), ("ST", steps)]
+			let kept: MLXFast.MLXFastKernel.Launch? = !CBv2KeptAttention.enabled || steps != CBv2KeptAttention.steps ? nil : settledWeightsKept.prepare(
+				template: common, grid: (32 * width, 16, 1), threadGroup: (128, 1, 1),
+				outputShapes: [[rows, 4 * steps], [rows]], outputDTypes: [.bfloat16, .float32])
 			return SettledValues.Size(
 				steps: steps,
 				turn: settledTurn.prepare(
@@ -1771,9 +1842,16 @@ using namespace mpp::tensor_ops;
 					outputShapes: [[1, width, 16 * headDim], [rows, headDim / 4]], outputDTypes: [.bfloat16, .uint8]),
 				finish: settledFinish.prepare(
 					template: [("T", DType.bfloat16)] + common, grid: (128 * width, 16, 1), threadGroup: (128, 1, 1),
-					outputShapes: [[1, width, 16 * headDim], [1], [1]], outputDTypes: [.bfloat16, .int32, .int32]))
+					outputShapes: [[1, width, 16 * headDim], [1], [1]], outputDTypes: [.bfloat16, .int32, .int32]),
+				keptWeights: kept)
 		}
-		return WidePlan(plan.finish, pack: plan.pack, dot: plan.dot, values: SettledValues(store: store, sizes: sizes))
+		var made = WidePlan(plan.finish, pack: plan.pack, dot: plan.dot, values: SettledValues(store: store, sizes: sizes))
+		if CBv2KeptAttention.enabled {
+			made.keptDot = fragmentDotKernel(dotPlaces ? "#define DOT_PLACES 1\n" : "", own: true).prepare(
+				template: [("T", DType.bfloat16), ("W", width)], grid: (4096, width, 2), threadGroup: (128, 1, 1),
+				outputShapes: [[1]], outputDTypes: [.uint32])
+		}
+		return made
 	}
 
 	/// The window's new keys and values into the pages, as `finish` writes them.
@@ -1836,7 +1914,11 @@ for (uint i = 0; i < 4u; ++i) {
 	/// A SIMD group for each token and head, a lane for each class: `finish`'s factors and S, then each key's weight from the last key back.
 	private static let settledWeights = MLXFast.metalKernel(
 		name: "cbv2_sdpa_settled_weights", inputNames: ["scores", "meta"], outputNames: ["parts", "charge", "sums"],
-		source: """
+		source: settledWeightsSource, header: "using namespace metal;\n")
+	private static let settledWeightsKept = MLXFast.metalKernel(
+		name: "cbv2_sdpa_settled_weights_kept", inputNames: ["scores", "meta", "parts"], outputNames: ["charge", "sums"],
+		source: settledWeightsSource, header: "using namespace metal;\n", mutableInputs: ["parts"])
+	private static let settledWeightsSource = """
 const uint g = thread_index_in_simdgroup, head = threadgroup_position_in_grid.y;
 const uint tok = threadgroup_position_in_grid.x * 4u + simdgroup_index_in_threadgroup;
 const uint n = (uint(meta[1]) + tok + 32u - g) / 32u;      // this class's keys
@@ -1879,7 +1961,7 @@ for (int j = ST - 1; j >= 0; --j) {
   for (ushort bit = 1; bit < 8; bit *= 2) c += simd_shuffle_xor(c, bit);
   if ((g & 7u) == 0u) charge[row * uint(ST * 4) + uint(j) * 4u + g / 8u] = bfloat(c * 1.01f);
 }
-""", header: "using namespace metal;\n")
+"""
 
 	/// 2 tokens x 8 heads by 32 components for each SIMD group: the sums, the bound, and a bit for each output that stays open.
 	private static let settledProduct = MLXFast.metalKernel(
@@ -2039,13 +2121,14 @@ packed[((hg * W + tok) * 32u + i) * 32u + lane] = as_type<uint>(bfloat2(x));
 """, header: "using namespace metal;\n", ensureRowContiguous: false)
 
 	/// `fragmentDot` with every read at a constant distance from two pointers: 234 operations a lane for 297, the same arithmetic. The plan's own check
-	/// runs with it; if that fails the plan is made without. From `12ec9c9b` (iwantaname21). Off by default, no gain shown inside one load; `DARKBLOOM_QWEN4_SDPA_DOT_PLACES=1`: on.
+	/// runs with it; if that fails the plan is made without. `DARKBLOOM_QWEN4_SDPA_DOT_PLACES=0`: no.
 	nonisolated(unsafe) private static var dotPlaces =
-		ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_SDPA_DOT_PLACES"] == "1"
+		!["0", "false", "off", "no"].contains(ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_SDPA_DOT_PLACES"] ?? "")
 	private static let fragmentDot = fragmentDotKernel(""), fragmentDotPlaces = fragmentDotKernel("#define DOT_PLACES 1\n")
-	private static func fragmentDotKernel(_ mark: String) -> MLXFast.MLXFastKernel { MLXFast.metalKernel(
-		name: "cbv2_sdpa_fragment_dot" + (mark.isEmpty ? "" : "_places"),
-		inputNames: ["packed", "segment", "table", "meta", "previous"], outputNames: ["scores"],
+	/// `own`: into an array the launch is given (`CBv2KeptAttention`); its output is a mark for those who read it.
+	private static func fragmentDotKernel(_ mark: String, own: Bool = false) -> MLXFast.MLXFastKernel { MLXFast.metalKernel(
+		name: "cbv2_sdpa_fragment_dot" + (mark.isEmpty ? "" : "_places") + (own ? "_kept" : ""),
+		inputNames: ["packed", "segment", "table", "meta", "previous"] + (own ? ["scores"] : []), outputNames: [own ? "written" : "scores"],
 		source: """
 // Each SIMD group covers eight causal keys by the eight heads sharing K.
 const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
@@ -2108,7 +2191,7 @@ for (uint j = 0; j < 8; ++j) {
 float2 pair = ((x[0]+x[1]) + (x[2]+x[3])) + ((x[4]+x[5]) + (x[6]+x[7]));
 ((device float2*)scores)[((hg * 4u + col / 2u) * W + tok) * 1024u + key] = pair;
 """, header: mark + "#include <metal_simdgroup_matrix>\nusing namespace metal;\n",
-		ensureRowContiguous: false)
+		ensureRowContiguous: false, mutableInputs: own ? ["scores"] : [])
 	}
 
 	private static func fragmentPlan(width: Int) -> WidePlan {
@@ -4489,6 +4572,54 @@ for (int h = 0; h < HPT; ++h) {
 			FileHandle.standardError.write(Data(
 				"[qwen4-sdpa-wide] \(dtype) W=\(width): \(same ? "bit-exact, enabled (\(pickName))" : "MISMATCH, off")\n".utf8))
 		}
+	}
+
+	/// `CBv2KeptAttention.fault`.
+	static func keptFault(_ memory: CBv2KeptAttention) -> String? {
+		let w = memory.rows, key = WideKey(dtype: .bfloat16, width: w)
+		guard var plan = cacheLock.withLock({ wideSelected[key] })?.launch, plan.keptDot != nil, plan.values != nil else { return "the attention chosen has no such form" }
+		let plain = plan
+		plan.memory = memory
+		for (i, f) in [1, 13, 31, 33, 384, 509, 512, 600].enumerated() {
+			for (m, magnitude) in [Float(0.05), 1, 6].enumerated() {
+				let seed = 1301 + UInt64(64 * w + 8 * i + m)
+				guard checkWide(dtype: .bfloat16, width: w, frontier: f, seed: seed, magnitude: magnitude, candLaunch: plan) else { return "from key \(f) on it differs" }
+			}
+		}
+		guard checkWide(dtype: .bfloat16, width: w, frontier: 512, seed: 977, magnitude: 1, vast: true, candLaunch: plan) else { return "with vast values it differs" }
+		// Each window's scores wait for the output before through the page fence, as a round's do through the residual.
+		let windows = 8, kvH = 2, at = 256, base = 5, pages = (at + w + pageSize - 1) / pageSize, half = (pages + 3) * kvH * pageSize * headDim
+		func noise(_ shape: [Int], _ seed: Int, _ i: Int) -> MLXArray {
+			MLXRandom.normal(shape, key: MLXRandom.key(UInt64(0x5345_8000 + 0x1000 * seed + 16 * w + i))).asType(.bfloat16)
+		}
+		let q = (0 ..< windows).map { noise([1, 16, w, headDim], 0, $0) * 4 }, k = (0 ..< windows).map { noise([1, kvH, w, headDim], 1, $0) }
+		let v = (0 ..< windows).map { noise([1, kvH, w, headDim], 2, $0) }, gate = (0 ..< windows).map { noise([1, w, 16, headDim], 3, $0) }
+		let table = MLXArray((1 ... pages).map { Int32($0 + base) }), start = MLXArray([Int32(at)])
+		let meta = MLXArray([Int32(at + w), Int32(at), Int32(w), Int32(base)]), split = MLXArray([Int64(half), 0, 0, 0, 0, 0, 0, 0])
+		let first = MLXArray([Int32(3)]), scale = MLXArray([Float(1.0 / 16.0)])
+		let same: Bool? = try? withError { error -> Bool in
+			func round(_ l: WidePlan) throws -> [MLXArray] {
+				let segments: [MLXArray] = (0 ..< windows).map { noise([2 * half], 4, $0) }
+				try checkedEval(q + k + v + gate + segments + [table, start, meta, split, first, scale])
+				var outs = [MLXArray](), fence = first
+				for i in 0 ..< windows {
+					let o = l([q[i], k[i], v[i], gate[i], segments[i], table, start, meta, split, fence, scale])
+					guard o.count >= 2 else { return [] }
+					outs.append(o[0])
+					fence = o[1]
+				}
+				try checkedEval(outs + [fence])
+				try error.check()
+				return outs
+			}
+			let old = try round(plain), new = try round(plan)
+			guard old.count == windows, new.count == windows else { return false }
+			let equal: [MLXArray] = zip(old, new).map { arrayEqual($0.view(dtype: .uint16), $1.view(dtype: .uint16)) }
+			try checkedEval(equal)
+			try error.check()
+			return equal.allSatisfy { $0.item(Bool.self) }
+		}
+		return same == true ? nil : "windows in a chain differ"
 	}
 
 	static func benchWidePair8(width: Int = 32, frontier prefix: Int? = nil, segs: Int = 12) -> (Double, Double)? {
