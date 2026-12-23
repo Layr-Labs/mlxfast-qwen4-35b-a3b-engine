@@ -3814,6 +3814,7 @@ final class Qwen4ExpTextModelInner: Module {
 		var checkLead: Qwen4ExpPairLeadLane?
 		var checkLeadKV: [[MLXArray]]?
 		var residual: Qwen4ExpDecoderLayer.Residual
+		var keptPrompt: Qwen4ExpKeptPrompt?
 		if let adoption = CBv2MTPCopyPrefixScope.current,
 			let staged = adoption.prefix as? Qwen4ExpSpeculativeVerifyPrefix,
 			staged.owner === self,
@@ -3908,8 +3909,14 @@ final class Qwen4ExpTextModelInner: Module {
 					Qwen4ExpCopyPrefix.recordPairLead(staged.requestID, held: false)
 				}
 			}
+			// The first large outputs of a prompt go into arrays of our own (`Qwen4ExpKeptPrompt`).
+			let promptShape: [Int] = [1, Qwen4ExpKeptPrompt.rows]
+			if !captureRecurrentWindow, deferInjection, inputEmbeddings == nil, positionIds == nil, recurrentState.count == 1,
+				inputs.dtype == .int32, inputs.shape == promptShape,
+				!Qwen4ExpDecodeProfile.evaluatingHooksArmed, Qwen4ExpStageRepeat.spec == nil
+			{ keptPrompt = Qwen4ExpKeptPrompt.begin() }
 			let embedded = Qwen4ExpDecodeProfile.stage("embed+mask") {
-				embedAndTile(inputs, inputEmbeddings: inputEmbeddings)
+				Qwen4ExpKeptPrompt.$open.withValue(keptPrompt) { embedAndTile(inputs, inputEmbeddings: inputEmbeddings) }
 			}
 			residual = .hidden(embedded)
 		}
@@ -4134,8 +4141,13 @@ final class Qwen4ExpTextModelInner: Module {
 				}
 				if let kept, modelLayerIndex < layers.count - 1 {
 					residual = Qwen4ExpKept.$open.withValue(kept) { forward() }
+				} else if let keptPrompt, modelLayerIndex < Qwen4ExpKeptPrompt.layers {
+					residual = Qwen4ExpKeptPrompt.$open.withValue(keptPrompt) { forward() }
 				} else {
 					residual = Qwen4ExpWeightWarm.$pairTouch.withValue(touch) { forward() }
+				}
+				if let keptPrompt, modelLayerIndex == Qwen4ExpKeptPrompt.layers, case .pending(_, _, let factors) = residual {
+					keptPrompt.ended(factors)
 				}
 				if let active {
 					Qwen4ExpWeightWarm.$pairTouch.withValue(touch) {
@@ -6078,6 +6090,10 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
 		// The last to take memory: it stands down first.
 		Qwen4ExpPromptTailHead.prepareLanes()
 		Qwen4ExpPromptLayoutCheck.prepare(model.layers)
+		if configuration.modelType.hasPrefix("qwen4_moe") {
+			// Behind every selection and layer 0's rows: it runs a prompt's first layers as they are served.
+			Qwen4ExpKeptPrompt.prepare(model, vocabulary: vocabularySize, spec: cbv2RecurrentStateSpec)
+		}
 	}
 
 	/// The fast paged verify attention's self-check (`Qwen4PagedVerifySDPA`;

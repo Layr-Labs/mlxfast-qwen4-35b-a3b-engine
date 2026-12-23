@@ -140,17 +140,27 @@ enum Qwen4ExpPLEMixKernel {
 			hiddenSize: hiddenSize, hcCount: hcCount, weightDType: normKey.weight.dtype,
 			batch: batch, tokens: tokens)
 		let launch: MLXFast.MLXFastKernel.Launch
+		func template() -> [(String, any KernelTemplateArg)] {
+			[("T", DType.bfloat16), ("WT", normKey.weight.dtype), ("D", hiddenSize), ("HC", hcCount), ("TG", 512)]
+		}
+		// A prompt's two streams go into arrays of ours, if a set is open (`Qwen4ExpKeptPrompt`).
+		let shape: [Int] = [batch, tokens, width]
+		if let gated = Qwen4ExpKeptPrompt.take(.gated, shape), let normed = Qwen4ExpKeptPrompt.take(.gatedNormed, shape) {
+			let own = Qwen4ExpKeptPrompt.launch(.gated) {
+				keptKernel.prepare(
+					template: template(), grid: (512, 1, totalRows), threadGroup: (512, 1, 1), outputShapes: [[1]], outputDTypes: [.uint32])
+			}
+			let mark: [MLXArray] = own([
+				hidden, rawKeys, values, normKey.weight, normQuery.weight, normConv.weight, consts.eps, consts.divisor, consts.floor, gated, normed,
+			])
+			let both: [MLXArray] = Qwen4ExpKept.written([gated, normed], mark[0])
+			return (both[0], both[1])
+		}
 		if let cached = lock.withLock({ launchCache[lKey] }) {
 			launch = cached
 		} else {
 			let built = kernel.prepare(
-				template: [
-					("T", DType.bfloat16),
-					("WT", normKey.weight.dtype),
-					("D", hiddenSize),
-					("HC", hcCount),
-					("TG", 512),
-				],
+				template: template(),
 				grid: (512, 1, totalRows),
 				threadGroup: (512, 1, 1),
 				outputShapes: [[batch, tokens, width], [batch, tokens, width]],
@@ -252,10 +262,15 @@ struct Qwen4PLEMixMax {
 };
 """
 
-	private static let kernel = MLXFast.metalKernel(
-		name: "qwen4_ple_mix_fused",
-		inputNames: ["h", "rk", "val", "wk", "wq", "wc", "eps", "div_c", "flr_c"],
-		outputNames: ["out_gated", "out_normed"],
+	private static let kernel = make(own: false)
+	private static let keptKernel = make(own: true)
+	/// `own`: both streams go into arrays the launch is given.
+	private static func make(own: Bool) -> MLXFast.MLXFastKernel {
+		let streams: [String] = ["out_gated", "out_normed"], given: [String] = own ? streams : [], results: [String] = own ? ["mark"] : streams
+		return MLXFast.metalKernel(
+		name: own ? "qwen4_ple_mix_fused_kept" : "qwen4_ple_mix_fused",
+		inputNames: ["h", "rk", "val", "wk", "wq", "wc", "eps", "div_c", "flr_c"] + given,
+		outputNames: results,
 		source: """
 constexpr int N_READS = 4;
 constexpr int NS = TG / 32;
@@ -399,5 +414,6 @@ float inv_c;
 }
 """,
 		header: header,
-		ensureRowContiguous: true)
+		ensureRowContiguous: true, mutableInputs: given)
+	}
 }
