@@ -131,11 +131,7 @@ for (uint sub = 0u; sub < uint(QG); ++sub) {
 """,
 		ensureRowContiguous: false)
 
-	static let kernel = MLXFast.metalKernel(
-		name: "qwen4_qsa_qk_norm_rope_lanes",
-		inputNames: ["xq", "xk", "wq", "wk", "eps", "offs", "log_base"],
-		outputNames: ["yq", "yk"],
-		source: """
+	private static let lanesSource = """
 constexpr int N_READS = 4;
 constexpr int BLOCKS = D / (32 * N_READS);
 constexpr int HALF = ROT / 2;
@@ -264,8 +260,78 @@ for (int p = 0; p < PAIRS; ++p) {
     out[d + HALF] = static_cast<T>(rx2);
   }
 }
-""",
+"""
+	static let kernel = MLXFast.metalKernel(
+		name: "qwen4_qsa_qk_norm_rope_lanes",
+		inputNames: ["xq", "xk", "wq", "wk", "eps", "offs", "log_base"],
+		outputNames: ["yq", "yk"],
+		source: lanesSource,
 		ensureRowContiguous: false)
+
+	/// A window's query and keys in the arrays the projections made, both dense: [1, L, 8192] with each head's gate behind its query or
+	/// [1, L, 4096], and [1, L, 512] or [1, L, 1152] with the keys in front.
+	struct Rows {
+		let q: MLXArray, k: MLXArray
+		/// The columns of both at the lengths that are served.
+		static let columns: [Int: [Int]] = [
+			2: [8192, 512], 3: [8192, 512], 4: [8192, 512], 24: [8192, 1152], 104: [4096, 1152], 128: [4096, 1152],
+		]
+		func fits(length l: Int, dtype: DType) -> Bool {
+			guard let n = Rows.columns[l], q.dtype == dtype, k.dtype == dtype else { return false }
+			return q.shape == [1, l, n[0]] && k.shape == [1, l, n[1]]
+		}
+	}
+	/// `kernel` for `Rows`, all distances in the text: reading them from constant buffers costs 1 to 2 us a launch. The same operations in the
+	/// same order. Serves once it has the bits of `kernel` for every length and form. `DARKBLOOM_QWEN4_QSA_QK_ROWS=0`: `kernel` everywhere.
+	static let rowKernel: MLXFast.MLXFastKernel? = {
+		guard Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_QSA_QK_ROWS") else { return nil }
+		let edits: [(String, String)] = [
+			("const uint L = uint(xq_shape[1]);", "const uint L = uint(LEN);"),
+			("const uint total_q = uint(xq_shape[0]) * uint(HQ) * uint(L);", "const uint total_q = uint(HQ) * L;"),
+			("const uint b = row / (uint(L) * heads);", "const uint b = 0;"),
+			("b * xq_strides[0] + l * xq_strides[1] + h * xq_strides[2]", "l * uint(QW) + h * uint(QW / HQ)"),
+			("b * xk_strides[0] + l * xk_strides[1] + h * xk_strides[2]", "l * uint(KW) + h * uint(D)"),
+			("const int64_t step = is_q ? xq_strides[3] : xk_strides[3];", "const int64_t step = 1;"),
+			("offs[(offs_shape[0] == 1 ? 0 : b) * offs_strides[0]]", "offs[0]"),
+			("const int64_t wstep = is_q ? wq_strides[0] : wk_strides[0];", "const int64_t wstep = 1;"),
+		]
+		guard let text = Qwen4ExpWideWindows.edited(lanesSource, edits), !text.contains("_strides"), !text.contains("_shape") else { return nil }
+		return MLXFast.metalKernel(
+			name: "qwen4_qsa_qk_norm_rope_rows", inputNames: ["xq", "xk", "wq", "wk", "eps", "offs", "log_base"], outputNames: ["yq", "yk"],
+			source: text, ensureRowContiguous: true)
+	}()
+	nonisolated(unsafe) private(set) static var rowsVerified = false
+
+	private static func preCheckRows(_ layer: Qwen4ExpAttention) {
+		guard rowKernel != nil, layer.attentionHeads == 16, layer.kvHeads == 2, layer.headDim == 256 else { return }
+		rowsVerified = qwen4PromptLaunchMatches("qwen4-qsa-qk-rows") {
+			var differing = 0
+			let type: DType = layer.qNorm.weight.dtype
+			for (l, n) in Rows.columns.sorted(by: { $0.key < $1.key }) {
+				for j in 0 ..< 2 {
+					let number: Int = 0x514b_C000 + 8 * l + 2 * j, seed = UInt64(number)
+					let q = (MLXRandom.normal([1, l, n[0]], key: MLXRandom.key(seed)) * 3).asType(type)
+					let k = (MLXRandom.normal([1, l, n[1]], key: MLXRandom.key(seed + 1)) * 3).asType(type)
+					let wide: Int = n[0] / 16, at: Int = 37 + 40 * l + 511 * j
+					let heads: MLXArray = q.reshaped([1, l, 16, wide])[0..., 0..., 0..., 0 ..< 256]
+					let keys: MLXArray = k[0..., 0..., 0 ..< 512].reshaped([1, l, 2, 256])
+					let offsets = MLXArray([Int32(at)])
+					func run(_ rows: Rows?) -> [MLXArray]? {
+						Qwen4ExpQSAQKKernel.apply(
+							q: heads, k: keys, qWeight: layer.qNorm.weight, kWeight: layer.kNorm.weight, eps: layer.qNorm.eps, offsets: offsets,
+							rotaryDim: layer.ropeDims, base: layer.ropeBase, rows: rows, checking: true
+						).map { [$0.queries, $0.keys] }
+					}
+					guard let old = run(nil), let new = run(Rows(q: q, k: k)) else { return -1 }
+					for (a, b) in zip(old, new) {
+						guard a.shape == b.shape, a.dtype == b.dtype, a.dtype.size == 2 else { return -1 }
+						differing += notEqual(a.view(dtype: .uint16), b.view(dtype: .uint16)).asType(.int32).sum().item(Int.self)
+					}
+				}
+			}
+			return differing
+		}
+	}
 
 	/// Dedicated paired 8-row Q/K norm + RoPE kernel writing `[2, H, 4, D]`
 	/// directly without modifying single-window `kernel`.
@@ -445,7 +511,10 @@ for (int p = 0; p < PAIRS; ++p) {
 			}
 			return differing
 		}
-		if verified { preCheckFast(layer) }
+		if verified {
+			preCheckRows(layer)
+			preCheckFast(layer)
+		}
 	}
 
 	private static func preCheckFast(_ layer: Qwen4ExpAttention) {
