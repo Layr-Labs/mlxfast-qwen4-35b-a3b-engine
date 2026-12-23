@@ -158,6 +158,8 @@ enum Qwen4ExpWideGroupFront {
 		var tailRoute: Launch?
 		/// All routed experts in one launch, in place of tiles, packets and repair.
 		var replay: Qwen4ExpReplayFront.Plan?
+		/// The shared expert's open outputs closed by the tail's rows launch; for a caller that hands `open` on to it.
+		var closing: Qwen4ExpSettledGateUp.Closing?
 	}
 
 	// A lane consumes two Q4 words in each of two gate rows and their
@@ -596,19 +598,26 @@ const float sc = coeff.x, bi = coeff.y;
 	static func run(_ l: Launches, _ a: [MLXArray]) -> [MLXArray]? {
 		runWithPackets(l, a)?.outputs
 	}
+	/// Every output formed, whatever `l.closing` could leave open.
+	static func runWithPackets(_ l: Launches, _ a: [MLXArray]) -> (outputs: [MLXArray], packets: [MLXArray], routed: Qwen4ExpAccelFront.Routed?)? {
+		var whole = l, open: Qwen4ExpSettledGateUp.Open?
+		whole.closing = nil
+		return runWithPackets(whole, a, open: &open)
+	}
 
 	/// `run` plus its expert packets, which the grouped tail of the same width
 	/// accepts: both cut them from the same ids with the same source. `routed`:
 	/// the cut into tiles for the tail, when the front made one.
 	static func runWithPackets(
-		_ l: Launches, _ a: [MLXArray]
+		_ l: Launches, _ a: [MLXArray], open: inout Qwen4ExpSettledGateUp.Open?
 	) -> (outputs: [MLXArray], packets: [MLXArray], routed: Qwen4ExpAccelFront.Routed?)? {
 		guard a.count == 14 else { return nil }
 		let x = a[0], w_r = a[10], s_r = a[11], b_r = a[12], logits = a[13]
 		guard x.shape == [1, l.rows, 2048], x.dtype == .bfloat16,
 			logits.size == l.rows * 256, logits.dtype == .bfloat16
 		else { return nil }
-		if let replay = l.replay, let bank = replay.bank(w_r, s_r, b_r), let out = runReplay(l, replay, bank, a) { return out }
+		if let replay = l.replay, let bank = replay.bank(w_r, s_r, b_r), let out = runReplay(l, replay, bank, a, open: &open) { return out }
+		open = nil
 		/// `x`, read only once `ready` is there. `depends` runs on the stream of the operation that made its input. The input of a
 		/// compiled trace was made by none, so it would go to the C++ thread's own default stream, and every layer would wait for
 		/// one stream after the other (0.45 ms). A reshape puts it on this stream.
@@ -791,7 +800,7 @@ const float sc = coeff.x, bi = coeff.y;
 	/// experts. Of the present front only what others read stays: the router's ids and scores, the shared expert's two outputs, and the tail's cut with its
 	/// packets. nil: something is missing, and the present front runs.
 	private static func runReplay(
-		_ l: Launches, _ replay: Qwen4ExpReplayFront.Plan, _ bank: Qwen4ExpReplayFront.Bank, _ a: [MLXArray]
+		_ l: Launches, _ replay: Qwen4ExpReplayFront.Plan, _ bank: Qwen4ExpReplayFront.Bank, _ a: [MLXArray], open: inout Qwen4ExpSettledGateUp.Open?
 	) -> (outputs: [MLXArray], packets: [MLXArray], routed: Qwen4ExpAccelFront.Routed?)? {
 		guard let matrix = l.matrix, l.accel != nil, !sharedLate else { return nil }
 		let x = a[0]
@@ -806,7 +815,15 @@ const float sc = coeff.x, bi = coeff.y;
 		var early: (scaled: [MLXArray], packed: [MLXArray])?
 		func makeEarly(_ behind: MLXArray?) -> Bool {
 			guard replaySharedLast, let settled = matrix.settled else { return false }
-			let scaled = replay.prep([behind.map { after([$0]) } ?? x])
+			let input: MLXArray = behind.map { after([$0]) } ?? x
+			if let joint = replay.combinedRows {
+				let made: [MLXArray] = joint([input])
+				if made.count == 8 {
+					early = (Array(made.prefix(3)), Array(made.dropFirst(3)))
+					return true
+				}
+			}
+			let scaled: [MLXArray] = replay.prep([input])
 			guard scaled.count == 3, let packed = settled.prep(after([scaled[0]])), !packed.isEmpty else { return false }
 			early = (scaled, packed); return true
 		}
@@ -827,13 +844,22 @@ const float sc = coeff.x, bi = coeff.y;
 		}
 		guard rs.count == 2 else { return nil }
 		let late = replaySharedLast && matrix.settled != nil, cutLate = replayCutLate && late && early != nil
-		let cutFirst: Qwen4ExpAccelFront.Routed? = cutLate ? nil : Qwen4ExpAccelFront.routed(l.tailRoute ?? replay.tail, rs[0])
-		guard cutLate || cutFirst != nil else { return nil }
-		let route = replay.route([rs[0]]), scaled = early?.scaled ?? replay.prep([x])
+		let route: [MLXArray], cutFirst: Qwen4ExpAccelFront.Routed?
+		if cutLate, let combined = replay.combined {
+			let r: [MLXArray] = combined([rs[0]])
+			guard r.count == 13 else { return nil }
+			cutFirst = .init(all: Array(r[0 ..< 3]), left: Array(r[3 ..< 6]), tiles32: r[6], tiles16: r[7], count: r[8], place: r[9])
+			route = Array(r[10...])
+		} else {
+			cutFirst = cutLate ? nil : Qwen4ExpAccelFront.routed(l.tailRoute ?? replay.tail, rs[0])
+			guard cutLate || cutFirst != nil else { return nil }
+			route = replay.route([rs[0]])
+		}
+		let scaled: [MLXArray] = early?.scaled ?? replay.prep([x])
 		guard route.count == 3, scaled.count == 3 else { return nil }
 		// One barrier each: route, the tail's cut, prep and the packing of the shared expert's activations side by side; then its product and `tiles`.
 		// MLX places a launch by its longest way to the output, so without the dependency `prep` would come beside the product, and `tiles` behind both.
-		let ids: MLXArray = cutFirst.map { depends(input: route[0], dependencies: [$0.place]) } ?? route[0]
+		let ids: MLXArray = cutLate ? route[0] : (cutFirst.map { depends(input: route[0], dependencies: [$0.place]) } ?? route[0])
 		let cut = (ids, route[1], route[2])  // `early`: it stands behind both already
 		var frags = cut.0, ready = [MLXArray](), shared = [MLXArray]()
 		let first = !late && sharedPlace(rows: l.rows) == .first
@@ -860,10 +886,17 @@ const float sc = coeff.x, bi = coeff.y;
 		// `cutLate`: the cut stands behind `tiles` in the order and shares its barrier; the shared expert's product comes behind the cut.
 		guard let tail = cutFirst ?? Qwen4ExpAccelFront.routed(l.tailRoute ?? replay.tail, depends(input: rs[0], dependencies: [yr])) else { return nil }
 		if late, let settled = matrix.settled {
-			let behind: [MLXArray] = cutLate ? [tail.place] : [yr]
-			guard let output = settled.apply(ready: depends(inputs: ready, dependencies: behind), a, bound: matrix.settledBound), output.count == 2 else { return nil }
-			shared = output
-			yr = depends(input: yr, dependencies: [output[0]])
+			// With both layouts already available, keep the shared product behind replay tiles.
+			let behind: [MLXArray] = cutLate && cutFirst == nil ? [tail.place] : [yr]
+			let before = depends(inputs: ready, dependencies: behind)
+			if let closing = l.closing, let table = matrix.settledBound ?? settled.table(a[1], a[2], a[3]), let y = closing.open(ready: before, a, table: table) {
+				open = y.open
+				shared = [y.open.values, y.logits]
+			} else {
+				guard let output = settled.apply(ready: before, a, bound: matrix.settledBound), output.count == 2 else { return nil }
+				shared = output
+			}
+			yr = depends(input: yr, dependencies: [shared[0]])
 		} else if !first {
 			guard let output = matrix.apply(depends(inputs: ready, dependencies: [yr]), x, a) else { return nil }
 			shared = output
@@ -1564,11 +1597,28 @@ const float sc = coeff.x, bi = coeff.y;
 		}
 	}
 
+	/// `Qwen4ExpSettledGateUp.Closing` on top of front and tail as they serve now. Checked on every layer; true if it is set. The caller then compares blocks.
+	static func closeByRows(_ blocks: [Qwen35SparseMoeBlock], rows: Int) -> Bool {
+		guard Qwen4ExpSettledGateUp.closeRows, let l = served(rows: rows), l.replay != nil, replaySharedLast, let plan = l.matrix?.settled,
+			let tail = Qwen4ExpWideGroupTail.served(rows: rows), tail.closes, let down = tail.matrix?.settled?.product else { return false }
+		let all = blocks.compactMap { bankInputs($0) }
+		let made = all.count == blocks.count ? try? withError { fault -> Qwen4ExpSettledGateUp.Closing? in
+			let made = try Qwen4ExpSettledGateUp.closing(plan, fronts: all.map { Array($0[0 ..< 9]) }, down: down)
+			try fault.check()
+			return made
+		} : nil
+		guard let closing = made ?? nil else { Qwen4ExpSettledGateUp.say("W=\(rows): closed by rows: not used"); return false }
+		lock.withLock { selected[rows]?.closing = closing }
+		return true
+	}
+	static func setClosing(_ closing: Qwen4ExpSettledGateUp.Closing?, rows: Int) { lock.withLock { selected[rows]?.closing = closing } }
+
 	/// Back to the present pair. True if that changed anything.
 	static func dropSettledShared(rows: Int) -> Bool {
 		lock.withLock {
 			guard selected[rows]?.matrix?.settled != nil else { return false }
 			selected[rows]?.matrix?.settled = nil
+			selected[rows]?.closing = nil
 			Qwen4ExpSettledGateUp.say("W=\(rows): dropped, a whole block differs")
 			return true
 		}
@@ -1613,10 +1663,12 @@ const float sc = coeff.x, bi = coeff.y;
 			}
 			var candidate = prior
 			candidate.replay = plan
+			candidate.closing = nil
 			candidate.replay?.without = Set(Qwen4ExpReplayFront.skips.filter(blocks.indices.contains).map { ObjectIdentifier(blocks[$0]) })
 			/// The replay's own launches. nil when they do not run: no present front in their place, as in a round.
 			func replayed(_ a: [MLXArray], bank: Qwen4ExpReplayFront.Bank? = nil) -> [MLXArray]? {
-				(bank ?? filled.bank(a[10], a[11], a[12])).flatMap { runReplay(candidate, filled, $0, a)?.outputs }
+				var open: Qwen4ExpSettledGateUp.Open?  // stays nil: `closing` is chosen after the replay
+				return (bank ?? filled.bank(a[10], a[11], a[12])).flatMap { runReplay(candidate, filled, $0, a, open: &open)?.outputs }
 			}
 			let built = Qwen4ExpReplayFront.Built(), beside = Array(all[0][0 ..< 9]) + built.bank
 			var plainly = packets
@@ -1681,13 +1733,40 @@ const float sc = coeff.x, bi = coeff.y;
 			try fault.check()
 			let table = small ? "20-bit pairs (\(all.count * 256 * Qwen4ExpReplayFront.Small.bytesPerExpert >> 20) MB, \(kept) experts keep the full ones)\(banks.held ? " from the prompt's panels" : ""), " : ""
 			let marks = small && banks.streamed && Qwen4ExpReplayFront.localMarks ? (Qwen4ExpReplayFront.holdPairs ? "local marks, pairs in registers, " : "local marks, ") : ""
-			note = "\(table)\(marks)\(checked), \(won ? "selected" : "slower")"
+			let order = small && Qwen4ExpReplayFront.scalesFirst ? "scales first, " : ""
+			note = "\(table)\(marks)\(order)\(checked), \(won ? "selected" : "slower")"
 			return won ? candidate : nil
 		}
 		if let made { lock.withLock { selected[rows] = made } }
 		report(rows, "replay front: \(note)")
 		if made == nil, small { return serveReplay(blocks, rows: rows, panels: panels, small: false, stock: stock) }
 		return made != nil
+	}
+
+	/// Each replacement is qualified separately on the active pair.
+	static func combineRows(_ rows: Int) {
+		guard replaySharedLast, Qwen4ExpLaunchOrder.router != 0,
+			Qwen4ExpRoundFusion.enabled("REPLAY_JOINT_ROWS"), let current = served(rows: rows),
+			let replay = current.replay, let shared = current.matrix?.settled,
+			let joint = Qwen4ExpReplayFront.jointRows(rows, small: replay.small, tile: shared.tile, steps: shared.steps)
+		else { return }
+		let ok: Bool = Qwen4ExpRoundFusion.check("REPLAY_JOINT_ROWS", rows) {
+			try Qwen4ExpReplayFront.rowMatches(rows, joint, replay: replay.prep, shared: shared.rows)
+		}
+		if ok { lock.withLock { selected[rows]?.replay?.combinedRows = joint } }
+	}
+
+	static func combineRoutes(_ rows: Int, verify: () -> Bool) {
+		guard replayCutLate, replaySharedLast, Qwen4ExpLaunchOrder.router != 0,
+			Qwen4ExpRoundFusion.enabled("REPLAY_JOINT_ROUTE"), let current = served(rows: rows),
+			current.replay != nil, current.matrix?.settled != nil,
+			let combined = Qwen4ExpReplayFront.jointRoute(rows) else { return }
+		let ok: Bool = Qwen4ExpRoundFusion.check("REPLAY_JOINT_ROUTE", rows) {
+			guard try Qwen4ExpReplayFront.jointMatches(rows, combined) else { return false }
+			lock.withLock { selected[rows]?.replay?.combined = combined }
+			return verify()
+		}
+		if !ok { lock.withLock { selected[rows]?.replay?.combined = nil } }
 	}
 
 	/// Back to the front beside it.

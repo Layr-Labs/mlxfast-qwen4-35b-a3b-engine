@@ -171,6 +171,8 @@ enum Qwen4ExpReplayFront {
 		let rows: Int
 		let small: Bool
 		let route, prep, tiles: Launch
+		var combined: Launch? = nil
+		var combinedRows: Launch? = nil
 		/// The tail's cut where the front holds none of its own: by the tail's constant, whatever the present front cuts by.
 		let tail: Launch
 		let banks: Banks
@@ -423,7 +425,7 @@ if (lane == 0u) wild[step] = outside;
 threadgroup_barrier(mem_flags::mem_threadgroup);
 if (lane == 0u) marks[token * 4u + step] = (wild[0] | wild[1] | wild[2] | wild[3]) != 0u ? 0xffffffffu : word;
 """
-	private static let prepKernel = MLXFast.metalKernel(
+	static let prepKernel: MLXFast.MLXFastKernel = MLXFast.metalKernel(
 		name: "qwen4_replay_front_prep", inputNames: ["x"], outputNames: ["xs", "sums", "marks"],
 		source: prepSource, header: plainHeader + numbers, ensureRowContiguous: true)
 	/// `prepSource` with the marks by SIMD group: word s of a token has byte k for step k.
@@ -457,7 +459,7 @@ if (lane == 0u) {
   marks[token * 4u + step] = (wild[0] | wild[1] | wild[2] | wild[3]) != 0u ? 0xffffffffu : mask;
 }
 """
-	private static let wordPrepKernel = MLXFast.metalKernel(
+	static let wordPrepKernel: MLXFast.MLXFastKernel = MLXFast.metalKernel(
 		name: "qwen4_replay_front_prep_words", inputNames: ["x"], outputNames: ["xs", "sums", "marks"],
 		source: wordPrepSource, header: plainHeader + numbers, ensureRowContiguous: true)
 
@@ -602,12 +604,34 @@ else replay_tile<2>(xs, sums, marks, panel, coef, list, y, hold, (threadgroup fl
 	/// A pair's first sum stays in its lane until the second is there. `DARKBLOOM_QWEN4_REPLAY_HOLD_PAIRS=0`: it goes through shared memory.
 	static let holdPairs = localMarks && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_HOLD_PAIRS")
 
+	/// `DARKBLOOM_QWEN4_REPLAY_SCALES_FIRST=0`: no. A tile asks for its 20-bit pairs at once: before it knows whether its expert has them, and before the
+	/// rows' places and marks; the marks are joined across the SIMD group last. An expert without pairs then overwrites them from `coef`. The pairs are
+	/// there for every expert and a key has five bits, so all reads stay inside. Only the order of the reads changes, no arithmetic.
+	static let scalesFirst = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_SCALES_FIRST")
+	static func scalesAhead(_ text: String) -> String? {
+		let join = "  evs = simd_or(evs);\n", stored = "  simdgroup_barrier(mem_flags::mem_threadgroup);\n  float4 first"
+		guard let out = changed(text, [
+			(join, ""), (stored, stored.replacingOccurrences(of: "  float4 first", with: join + "  float4 first")),
+			("  if (small_has(keys, e)) small_pairs(", "  small_pairs("), (", mine);\n  else {\n", ", mine);\n  if (!small_has(keys, e)) {\n"),
+		]), let rows = out.range(of: "  uint slot[LIVE], tok[LIVE]"), let from = out.range(of: "  // Lane (kx, ry) has the pairs"),
+			let to = out.range(of: "  EACH(g, 2) share[2u"), rows.lowerBound < from.lowerBound, from.lowerBound < to.lowerBound
+		else { return nil }
+		let before: String = String(out[..<rows.lowerBound]), pairs: String = String(out[from.lowerBound ..< to.lowerBound])
+		let marks: String = String(out[rows.lowerBound ..< from.lowerBound]), rest: String = String(out[to.lowerBound...])
+		return before + pairs + marks + rest
+	}
+
 	/// `text`: `tileHeader`, or for `small` the one with `smallChanges`.
 	private static func makeTiles(_ name: String, _ text: String, small: Bool = false, keepMarks: Bool = false) -> MLXFast.MLXFastKernel? {
 		guard let body = small ? changed(tilesSource, smallSource) : tilesSource else { return nil }
 		var head = matrixHeader + activation + codes + (small ? unpack : "") + text
 		var label = name
 		if small {
+			if scalesFirst {
+				guard let ahead = scalesAhead(head) else { return nil }
+				head = ahead
+				label += "_a"
+			}
 			if sumLate || rowShare || markWord {
 				// The codes stay live across steps. Keep the tile and all of its helpers in the kernel.
 				head = head.replacingOccurrences(of: "inline ", with: "[[clang::always_inline]] inline ")
@@ -724,15 +748,8 @@ else replay_tile<2>(xs, sums, marks, panel, coef, list, y, hold, (threadgroup fl
 	/// four copies per row in the matrix layout. For a marked bit, lane i contributes bit i, still visited in row order.
 	private static let localChanges: [(from: String, to: String)] = [
 		("own_marks[LIVE], ", ""),
-		("""
-    own_marks[r] = simd_shuffle(packed, ushort(at));
-    evs |= own_marks[r];
-  }
-  evs = simd_or(evs);
-""", """
-  }
-  evs = simd_or(packed);
-"""),
+		("    own_marks[r] = simd_shuffle(packed, ushort(at));\n    evs |= own_marks[r];\n", ""),
+		("  evs = simd_or(evs);\n", "  evs = simd_or(packed);\n"),
 		("""
           uint left = 0u;                             // rows of this fragment whose sum is marked
           EACH(r, LIVE) left |= ((own_marks[r] >> (8u * k + bit)) & 1u) << (ry + 8u * r);
@@ -1186,5 +1203,130 @@ value[thread_position_in_grid.y * 65536u + x] = isnan(product) ? 0x7FC00000u : a
 			set += 1
 		}
 		return (x, ids)
+	}
+}
+
+extension Qwen4ExpReplayFront {
+	/// The late cut repeats the front's histogram. Use its tickets for both
+	/// layouts. The low half of the slot prefix fits 1024 slots, the high
+	/// half holds at most 320 fragments. Keep the two tile cuts independent.
+	static func jointRoute(_ w: Int) -> Launch? {
+		let prefix: String = """
+const uint4 both = simd_broadcast(before, ushort(sg)) + offset;
+const uint4 first = both & uint4(0xffffffffu, 65535u, 0xffffffffu, 0xffffffffu);
+if (tid == 8u) frag_count[0] = before.y >> 16u;
+for (uint f = 0u; f * 16u < count; ++f) {
+  const uint index = 3u * ((both.y >> 16u) + f);
+  frags[index] = tid;
+  frags[index + 1u] = first.y + 16u * f;
+  frags[index + 2u] = min(16u, count - 16u * f);
+}
+"""
+		guard w == 128 || w == 104,
+			let source: String = Qwen4ExpWideWindows.edited(Qwen4ExpAccelFront.routeSource, [
+				("4u, count, (kept + 3u)", "4u, count | (((count + 15u) / 16u) << 16u), (kept + 3u)"),
+				("const uint4 first = simd_broadcast(before, ushort(sg)) + offset;", prefix),
+				("place[at] = to;", "place[at] = to; list[b.y + pos[q]] = at;"),
+			]) else { return nil }
+		let cut: Qwen4ExpAccelFront.Cut = Qwen4ExpAccelFront.tailCut(rows: w)
+		let slots: Int = w * 8, jobs: Int = (slots + 768) / 4
+		let outputs: [String] = ["jobs", "slots", "job_count", "jobs2", "slots2", "count2", "tiles32", "tiles16",
+			"tile_count", "place", "frags", "list", "frag_count"]
+		let shapes: [[Int]] = [[jobs], [2 * jobs], [1], [jobs], [2 * jobs], [1], [w / 2, 2], [w, 2], [2], [slots],
+			[mostFragments(w), 3], [slots], [1]]
+		return MLXFast.metalKernel(
+			name: "qwen4_replay_joint_route", inputNames: ["ids"], outputNames: outputs, source: source,
+			header: "using namespace metal;\n", ensureRowContiguous: true
+		).prepare(
+			template: [("W", w), ("R", cut.least), ("CUT", cut.split)], grid: (32, 8, 1), threadGroup: (32, 8, 1),
+			outputShapes: shapes, outputDTypes: Array(repeating: .uint32, count: 13))
+	}
+
+	/// Compare every live integer after matching slots with the same ticket
+	/// in each expert. Atomic ticket order itself varies even on two calls
+	/// of the original. The whole block comparison also checks the consumers.
+	static func jointMatches(_ w: Int, _ launch: Launch) throws -> Bool {
+		let s: Int = 8 * w
+		let front: Launch = routeKernel.prepare(
+			template: [("W", w)], grid: (256, 1, 1), threadGroup: (256, 1, 1),
+			outputShapes: [[mostFragments(w), 3], [s], [1]], outputDTypes: [.uint32, .uint32, .uint32])
+		let tail: Launch = Qwen4ExpAccelFront.routeLaunch(rows: w, Qwen4ExpAccelFront.tailCut(rows: w))
+		let routes: [Qwen4ExpWideGroupFront.Route] = [.copy, .random, .same, .singles, .mixed, .uneven]
+		for route in routes {
+			let ids: [UInt32] = Qwen4ExpWideGroupFront.routeIDs(route, rows: w, seed: 6500 + w)
+			let a: [MLXArray] = [MLXArray(ids, [w, 8])]
+			let want: [MLXArray] = tail(a) + front(a)
+			let got: [MLXArray] = launch(a)
+			guard want.count == 13, got.count == 13 else { return false }
+			try checkedEval(want + got)
+			let u: [[UInt32]] = want.map { $0.asArray(UInt32.self) }
+			let v: [[UInt32]] = got.map { $0.asArray(UInt32.self) }
+			for k in [2, 5, 8, 12] where u[k] != v[k] { return false }
+			let lengths: [(Int, Int)] = [(6, Int(u[8][0]) * 2), (7, Int(u[8][1]) * 2), (10, Int(u[12][0]) * 3)]
+			for (k, n) in lengths where u[k].prefix(n) != v[k].prefix(n) { return false }
+			var original: [Int] = Array(repeating: -1, count: s)
+			for i in ids.indices {
+				let pos: Int = Int(u[9][i] & 65535)
+				guard pos < s else { return false }
+				original[pos] = i
+			}
+			var match: [Int] = Array(repeating: -1, count: s)
+			for pos in ids.indices {
+				let i: Int = Int(v[11][pos]), j: Int = original[pos], other: Int = Int(u[11][pos])
+				guard i < s, j >= 0, other < s, ids[i] == ids[j], ids[i] == ids[other], u[9][j] == v[9][i] else { return false }
+				match[i] = j
+			}
+			guard !match.contains(-1) else { return false }
+			for base in [0, 3] {
+				let jobs: Int = Int(u[base + 2][0])
+				guard u[base].prefix(jobs) == v[base].prefix(jobs) else { return false }
+				let left: [UInt16] = want[base + 1].view(dtype: .uint16).asArray(UInt16.self)
+				let right: [UInt16] = got[base + 1].view(dtype: .uint16).asArray(UInt16.self)
+				for job in 0 ..< jobs {
+					for t in 0 ..< Int(u[base][job] & 255) {
+						let at: Int = 4 * job + t, i: Int = Int(right[at])
+						guard i < s, match[i] == Int(left[at]) else { return false }
+					}
+				}
+			}
+		}
+		return true
+	}
+}
+
+extension Qwen4ExpReplayFront {
+	/// On the shared expert's existing 256-thread grid, let the first four
+	/// SIMD groups do the replay prep too. Everyone reaches its one barrier,
+	/// including the shared product's padding. Keep the two sum orders separate.
+	static func jointRows(_ w: Int, small: Bool, tile: Int, steps: Int) -> Launch? {
+		let words: Bool = small && markWord
+		let text: String = (words ? wordPrepSource : prepSource).replacingOccurrences(of: "wild", with: "outsideRow")
+		guard tile == 16, w == 104 || w == 128,
+			let prep: String = Qwen4ExpWideWindows.edited(text, [
+				("float sum = 0.0f", "const bool activeRow = token < uint(W) && step < 4u; uint mark = 0u;\nif (activeRow) {\nfloat sum = 0.0f"),
+				("threadgroup_barrier(mem_flags::mem_threadgroup);",
+				 "mark = word;\n}\nthreadgroup_barrier(mem_flags::mem_threadgroup);\nif (!activeRow) return;"),
+			]) else { return nil }
+		let source: String = "{\n" + Qwen4ExpSettledGateUp.rowsSource + "\n}\n" + prep.replacingOccurrences(of: ": word;", with: ": mark;")
+		let padded: Int = (w + 15) / 16 * 16
+		let shapes: [[Int]] = [[w, 2048], [w, 128], [w, 4], [padded * 2048], [padded * 32], [padded * 128], [padded * 256], [padded * 8]]
+		return MLXFast.metalKernel(
+			name: words ? "qwen4_replay_shared_words" : "qwen4_replay_shared_rows", inputNames: ["x"],
+			outputNames: ["xs", "sums", "marks", "xp", "gx", "lim", "sp", "wild"], source: source,
+			header: plainHeader + numbers, ensureRowContiguous: true
+		).prepare(
+			template: [("K", 2048), ("W", w), ("R", tile), ("STEPS", steps)],
+			grid: (256, padded, 1), threadGroup: (256, 1, 1), outputShapes: shapes,
+			outputDTypes: [.bfloat16, .float32, .uint32, .bfloat16, .float32, .bfloat16, .float32, .uint8])
+	}
+
+	static func rowMatches(_ w: Int, _ launch: Launch, replay: Launch, shared: Launch) throws -> Bool {
+		let scales: [Float] = [1, 0, 1e-22, 1e20]
+		for (i, scale) in scales.enumerated() {
+			let x: MLXArray = Qwen4ExpRoundFusion.normal([1, w, 2048], i + 410, scale)
+			let expected: [MLXArray] = replay([x]) + shared([x])
+			guard expected.count == 8, try Qwen4ExpWideWindows.bitEqual(expected, launch([x])) else { return false }
+		}
+		return true
 	}
 }

@@ -43,10 +43,15 @@ enum Qwen4ExpSettledGateUp {
 	/// Other steps around the same ones in the launch with a short list: codes as FP16 numbers, reads at fixed distances from addresses worked out once.
 	/// Serves where every layer has the same bits with it. `DARKBLOOM_QWEN4_SHARED_TEXT=0`: as before.
 	private static let short: Set<Int> = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SHARED_TEXT") ? [104, 128] : []
+	/// The same at 24 rows on top of the wide rounds' list of open outputs (`shortLists`), the operands by hand as `Qwen4ExpSettledQ8.smallByHand` takes
+	/// them. `DARKBLOOM_QWEN4_SHARED_TEXT_24=0`: the launch before, with marks.
+	private static let smallText: String? = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SHARED_TEXT_24") && Qwen4ExpSettledQ8.smallLayout
+		? Qwen4ExpSettledQ8.smallByHand(productSource).flatMap { Qwen4ExpWideWindows.edited($0, Array(shortEdits[2...])) } : nil
 
 	struct Plan {
 		let w: Int
-		fileprivate let rows: Launch, product: Launch
+		let rows: Launch, tile: Int, steps: Int
+		fileprivate let product: Launch
 		fileprivate let tables: Table
 
 		func table(_ w: MLXArray, _ s: MLXArray, _ b: MLXArray) -> [MLXArray]? { Bank.key(w, s, b).flatMap { tables[$0] } }
@@ -74,12 +79,84 @@ enum Qwen4ExpSettledGateUp {
 		}
 	}
 
+	// MARK: Closed by rows
+
+	/// The open outputs of a tile go to its four SIMD groups in turn, nine a tile, while the front's tiles hold the chip. Instead the tiles leave
+	/// their values and a bit for each open one, and the launch that packs the activations for the shared down (`Qwen4ExpSettledQ8.rowsSource`, a
+	/// threadgroup a row in the next stage) forms a row's open outputs again over eight SIMD groups, multiplies, and goes on with those activations.
+	/// No stage more. The tiles and the closing read the checkpoint's own codes and `x` in place: whole lines, and the second reader finds them warm.
+	/// Same bound, same marks, same order of the engine's steps. `DARKBLOOM_QWEN4_SHARED_CLOSE_ROWS=0`: the tiles close themselves.
+	static let closeRows = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SHARED_CLOSE_ROWS")
+
+	/// The tiles' values [w, 1024], a byte for four of them, and what forms one again.
+	struct Open {
+		let values: MLXArray
+		fileprivate let marks: MLXArray, reads: [MLXArray], rows: Launch
+
+		/// The activations [1, w, 512], then what the shared down's rows launch makes of them.
+		func close(behind: [MLXArray] = []) -> [MLXArray]? {
+			let y = rows([behind.isEmpty ? values : depends(input: values, dependencies: behind), marks] + reads)
+			return y.count == 6 ? y : nil
+		}
+	}
+
+	struct Closing {
+		let w: Int
+		fileprivate let tiles: Launch, rows: Launch
+
+		/// `ready`, `a`, `table`: as for `Plan.apply`. The gate logits and what `close` needs.
+		func open(ready r: [MLXArray], _ a: [MLXArray], table t: [MLXArray]) -> (open: Open, logits: MLXArray)? {
+			guard r.count == 5, a.count >= 10, t.count == 3 else { return nil }
+			Qwen4ExpServedLog.note(.q8, "settled, shared expert's gate and up, closed by rows", (k, n, w))
+			let y = tiles([r[1], r[2], t[1], t[2], a[1], a[4], a[0], a[7], a[8], a[9]])
+			return y.count == 3 ? (Open(values: y[0], marks: y[1], reads: [a[0], r[3]] + a[1 ... 6], rows: rows), y[2]) : nil
+		}
+	}
+
+	/// The launches, if they give every layer the activations and logits of `plan` on every kind of input, and the shared down the arrays of `down`.
+	static func closing(_ plan: Plan, fronts: [[MLXArray]], down: Qwen4ExpSettledDown.Plan) throws -> Closing? {
+		let w = plan.w
+		guard closeRows, short.contains(w), shortLayout(), let base = Qwen4ExpExpertFront.wideGroupedHeader(), let text = tilesSource,
+			let made = down.closing(rowsOpening, header: base + "\nusing namespace metal;\n", inputs: ["values", "marks", "xf", "so", "wg", "sg", "bg", "wu", "su", "bu"], scales: k / 128)
+		else { return nil }
+		let across = (w + 15) / 16, packs = Qwen4ExpAffineQMV.packsPerThread(inputDim: k, outputDim: 1, bits: 8)
+		let tiles = MLXFast.metalKernel(
+			name: "qwen4_settled_gate_up_open", inputNames: ["gx0", "lim0", "co", "caps", "wg", "wu", "x", "w_l", "s_l", "b_l"],
+			outputNames: ["values", "marks", "yl"], source: text, header: shortHeader(base) + unitsHeader, ensureRowContiguous: true
+		).prepare(
+			template: [("K", k), ("N", n), ("W", 16), ("ROWS", w), ("PACKS", packs)],
+			grid: (128 * across, n / 16 + (w + 4 * across - 1) / (4 * across), 1), threadGroup: (128, 1, 1),
+			outputShapes: [[w, n], [w, n / 4], [1, w, 1]], outputDTypes: [.bfloat16, .uint8, .bfloat16])
+		let it = Closing(w: w, tiles: tiles, rows: made), kinds = probes(w: w, k: k)
+		try checkedEval(kinds)
+		func bits(_ v: MLXArray) -> MLXArray { v.dtype == .float32 ? v.view(dtype: .uint32) : v.dtype == .bfloat16 ? v.view(dtype: .uint16) : v }
+		for bank in fronts {
+			for x in kinds {
+				let a = [x] + bank
+				guard let t = plan.table(a[1], a[2], a[3]), let r = plan.prep(x), let want = plan.apply(ready: r, a), let packed = down.packAll(want[0]),
+					let o = it.open(ready: r, a, table: t), let got = o.open.close() else { return nil }
+				let equal = zip(want + packed, [got[0], o.logits] + got[1...]).enumerated().map { i, v -> MLXArray in
+					let p = bits(v.0).reshaped([-1]), q = bits(v.1).reshaped([-1]), own = i == 4 ? p.size / ((w + 15) / 16 * 16) * w : p.size  // the row factors past the last row are never written
+					return p.size == q.size ? (p[0 ..< own] .== q[0 ..< own]).all() : MLXArray(false)
+				}
+				try checkedEval(equal)
+				guard equal.allSatisfy({ $0.item(Bool.self) }) else { return nil }
+			}
+		}
+		return it
+	}
+
+	private static func shortHeader(_ base: String) -> String {
+		base.replacingOccurrences(of: "\ninline ", with: "\n[[clang::always_inline]] inline ")
+			.replacingOccurrences(of: "  U operator()(U x)", with: "  [[clang::always_inline]] U operator()(U x)") + "\n#define SHORT_LIST 1\n"
+	}
+	private static let unitsHeader = "\n#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace metal;\nusing namespace mpp::tensor_ops;\n"
+
 	/// `tile`: its rows.
 	static func makePlan(w: Int, tables: Table, tile: Int = 16, steps: Int = Qwen4ExpSettledQ8.roundingSteps(), short: Bool = false, text: String? = nil) -> Plan? {
-		guard w % 8 == 0, tile == 16 || (!short && tile == 24), let base = Qwen4ExpExpertFront.wideGroupedHeader() else { return nil }
+		guard w % 8 == 0, tile == 16 || tile == 24, let base = Qwen4ExpExpertFront.wideGroupedHeader() else { return nil }
 		let across = (w + tile - 1) / tile, padded = across * tile, packs = Qwen4ExpAffineQMV.packsPerThread(inputDim: k, outputDim: 1, bits: 8)
-		let header = short ? base.replacingOccurrences(of: "\ninline ", with: "\n[[clang::always_inline]] inline ")
-			.replacingOccurrences(of: "  U operator()(U x)", with: "  [[clang::always_inline]] U operator()(U x)") + "\n#define SHORT_LIST 1\n" : base
+		let header = short ? shortHeader(base) : base
 		return Plan(
 			w: w,
 			rows: MLXFast.metalKernel(
@@ -89,12 +166,12 @@ enum Qwen4ExpSettledGateUp {
 				template: [("K", k), ("W", w), ("R", tile), ("STEPS", steps)], grid: (k / 8, padded, 1), threadGroup: (k / 8, 1, 1),
 				outputShapes: [[padded * k], [padded * 32], [padded * 128], [padded * 256], [padded * 8]],
 				outputDTypes: [.bfloat16, .float32, .bfloat16, .float32, .uint8]),
+			tile: tile, steps: steps,
 			product: MLXFast.metalKernel(
 				name: (short ? "qwen4_settled_gate_up_whole_short" : "qwen4_settled_gate_up_whole") + (text == nil ? "" : "_near"),
 				inputNames: ["xp0", "gx0", "lim0", "cs", "co", "caps", "sp0", "wild0", "x", "w_l", "s_l", "b_l"], outputNames: ["act", "yl"],
 				source: text ?? productSource,
-				header: header + "\n#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
-					+ "using namespace metal;\nusing namespace mpp::tensor_ops;\n",
+				header: header + unitsHeader,
 				ensureRowContiguous: true
 			).prepare(
 				template: [("K", k), ("N", n), ("W", tile), ("ROWS", w), ("PACKS", packs)],
@@ -165,6 +242,7 @@ enum Qwen4ExpSettledGateUp {
 		let other: String? = fixed && shortLayout() ? Qwen4ExpWideWindows.edited(productSource, shortEdits) : nil
 		if fixed && other == nil { say("W=\(w), short turns unavailable, incompatible layout or source") }
 		var last = other.flatMap { makePlan(w: w, tables: tables, tile: tile, short: true, text: $0) }
+		if tile == 24 { last = smallText.flatMap { makePlan(w: w, tables: tables, tile: tile, short: true, text: $0) } }
 		let kinds = probes(w: w, k: k)
 		try checkedEval(kinds)
 		for bank in fronts {
@@ -190,6 +268,10 @@ enum Qwen4ExpSettledGateUp {
 			say("W=\(w): short list \(compact == nil ? "unavailable" : "bit-exact on all layers")")
 		}
 		if other != nil { say("W=\(w): short turns \(last == nil || compact == nil ? "not used" : "bit-exact on all layers, serves")") }
+		if tile == 24 {
+			say("W=\(w): list of open outputs, operands by hand \(last == nil ? "not used" : "bit-exact on all layers, serves")")
+			return last ?? plan
+		}
 		return compact == nil ? plan : last ?? compact
 	}
 
@@ -333,6 +415,108 @@ if (o == 0u) {
 }
 const bool odd = simd_any(!inside);
 if (lane == 0u) wild[m * uint(K / 256) + i] = odd ? 1 : 0;
+"""#
+
+	/// The served tiles up to the marks: codes from the checkpoint's rows, `x` in place, values and marks of the real rows to the device.
+	private static let tilesSource: String? = {
+		guard let text = Qwen4ExpWideWindows.edited(productSource, shortEdits), let cut = text.range(of: "  #if SHORT_LIST\n  // Disjoint intervals") else { return nil }
+		return Qwen4ExpWideWindows.edited(String(text[..<cut.lowerBound]) + "}\n", openEdits)
+	}()
+	private static let openEdits: [(String, String)] = [
+		("auto xp=xp0+r0*2048u;\n", ""), ("auto sp=sp0+r0*256u;\nauto wild=wild0+r0*8u;\n", ""),
+		("((x_) + (c & 1) * 256 + ((c >> 1) & 1) * 16)", "((x_) + (c & 1) * hop_ + ((c >> 1) & 1) * 16)"),
+		("((c_) + (c & 1) * 256 + (c >> 1) * 16)", "(((c & 1) != 0 ? c_##u : c_) + (c >> 1) * 16)"),
+		("as_type<half2>((v_ & 0x00ff00ffu) ^ 0x64806480u) - half2(1152.0h), o_ = as_type<half2>(((v_ >> 8u) & 0x00ff00ffu) ^ 0x64806480u)",
+			"as_type<half2>((v_ & 0x00ff00ffu) ^ 0x64006400u) - half2(1152.0h), o_ = as_type<half2>(((v_ >> 8u) & 0x00ff00ffu) ^ 0x64006400u)"),
+		("const device bfloat* xl = xp + p * uint(64 * W) + uint(a0_[1]) * 32u + uint(a0_[0]);\nconst device int8_t* cl = cs + (block * G + p) * 2048u + (j0 + uint(b0_[1])) * 32u + uint(b0_[0]);\n", #"""
+// Eight rows and eight more, eight gates and their ups. The last tile may be half empty: it reads its real rows twice, and nobody takes the copies.
+const int hop_ = uint(ROWS) % uint(W) == 0u || r0 + 8u < uint(ROWS) ? 16384 : 0;
+const device bfloat* xl = x + (r0 + uint(a0_[1])) * 2048u + p * 64u + uint(a0_[0]);
+const uint from_ = (nt * 8u + uint(b0_[1])) * 2048u + p * 64u + uint(b0_[0]);
+const device uchar* cl = (const device uchar*)wg + from_; const device uchar* clu = (const device uchar*)wu + from_;
+
+"""#),
+		("x_ = xl + i * int(256 * W); const device int8_t* c_ = cl + i * 8192;",
+			"x_ = xl + i * 256; const device uchar* c_ = cl + i * 256; const device uchar* c_u = clu + i * 256; const device uchar* d_ = c_ + 32; const device uchar* d_u = c_u + 32;"),
+		("READ(h1, x_ + 32 * W, c_ + 1024)", "READ(h1, x_ + 32, d_)"),
+		("threadgroup ushort list[16u * uint(W)];\nthreadgroup uint opened;\n", ""), ("threadgroup bfloat4 formed[4 * uint(W)];\n", ""), ("  uint pending = 0u;\n", ""),
+		("    formed[uint(mi[c]) * 4u + ni[c] / 4u] = bfloat4(v);\n", ""),
+		("    if (r0 + mi[c] < uint(ROWS)) pending |= (bit.x | bit.y | bit.z | bit.w) << (4u * c);\n", #"""
+    if (r0 + mi[c] < uint(ROWS)) {
+      const uint to = (r0 + mi[c]) * 256u + nt * 4u + ni[c] / 4u;
+      *(device bfloat4*)(values + to * 4u) = bfloat4(v);
+      marks[to] = uchar(bit.x | bit.y | bit.z | bit.w);
+    }
+
+"""#),
+	]
+
+	/// In front of `Qwen4ExpSettledQ8.rowsSource`, in the place of its read: a row's list, its open outputs, its activations. The chain is that of the tiles.
+	static let rowsOpening = #"""
+const uint lane = thread_index_in_simdgroup, own = simdgroup_index_in_threadgroup;
+const uint j = own * 32u + lane, m = threadgroup_position_in_grid.y, i = j >> 5u, g = j >> 3u, o = j & 7u;
+#define ALL _Pragma("clang loop unroll(full)")
+threadgroup ushort list[1024];
+threadgroup uint opened;
+threadgroup bfloat4 row[256];
+if (m < uint(W)) {
+  if (own < 4u) { ALL for (uint c = 0; c < 64u; c += 32u) row[own * 64u + c + lane] = ((const device bfloat4*)(values + m * 1024u))[own * 64u + c + lane]; }
+  if (own == 0u) {
+    // eight marks a lane, four outputs each
+    uint2 v = *(const device uint2*)(marks + m * 256u + lane * 8u);
+    v = (v | (v >> 4u)) & 0x00ff00ffu;
+    v = (v | (v >> 8u)) & 0xffffu;
+    uint pending = v.x | (v.y << 16u);
+    const uint count = popcount(pending), total = simd_sum(count);
+    uint start = simd_prefix_exclusive_sum(count);
+    if (lane == 0u) opened = total;
+    for (; pending; pending &= pending - 1u) list[start++] = ushort(lane * 32u + ctz(pending));
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint total = opened;
+  _Pragma("clang loop unroll(disable)")
+  for (uint turn = own; turn < total; turn += 8u) {
+    const uint at = uint(list[turn]), n = at & 15u, line = (at >> 4u) * 8u + (n & 7u), each = 2048u / S;
+    const bool up = n >= 8u;
+    const device uchar* cl = (const device uchar*)(up ? wu : wg) + line * 2048u + lane * 8u;
+    const device bfloat* sl = (up ? su : sg) + line * S; const device bfloat* bl = (up ? bu : bg) + line * S;
+    const device bfloat* xl = xf + m * 2048u + lane * 8u;
+    const device float* ml = so + m * 256u + lane;
+    uint2 ww[8];
+    uint4 xw[8];
+    float s1[8], b1[8], sm[8], sum = 0.0f;
+    ALL for (int q = 0; q < 8; ++q) {
+      ww[q] = *(const device uint2*)(cl + q * 256);
+      xw[q] = *(const device uint4*)(xl + q * 256);
+      s1[q] = float(sl[(uint(q) * 256u + lane * 8u) / each]);
+      b1[q] = float(bl[(uint(q) * 256u + lane * 8u) / each]);
+      sm[q] = ml[q * 32];
+    }
+    ALL for (uint q = 0; q < 8u; ++q) {
+      const float4 e = float4(as_type<bfloat4>(xw[q].xy)), f = float4(as_type<bfloat4>(xw[q].zw));
+      const uint2 ev = (ww[q] & 0x00FF00FFu) ^ 0x64006400u, od = ((ww[q] >> 8u) & 0x00FF00FFu) ^ 0x64006400u;
+      const half4 c02 = as_type<half4>(ev) - 1024.0h, c13 = as_type<half4>(od) - 1024.0h;
+      float r = e.x * float(c02.x); r = fma(e.y, float(c13.x), r); r = fma(e.z, float(c02.y), r); r = fma(e.w, float(c13.y), r);
+      r = fma(f.x, float(c02.z), r); r = fma(f.y, float(c13.z), r); r = fma(f.z, float(c02.w), r); r = fma(f.w, float(c13.w), r);
+      sum += fma(s1[q], r, sm[q] * b1[q]);
+    }
+    ALL for (ushort q = 1; q < 32; q *= 2) sum += simd_shuffle_xor(sum, q);
+    if (lane == 0u) ((threadgroup bfloat*)row)[at] = bfloat(sum);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+if (own >= uint(K / 256)) return;
+constexpr uint G = uint(K / 64), Kind = G / uint(JOIN);
+const uint block = m / uint(R), t = m % uint(R);
+uint4 raw = uint4(0u);
+if (m < uint(W)) {
+  const threadgroup bfloat* both = (const threadgroup bfloat*)row + j * 16u;
+  bfloat made[8];
+  ALL for (uint c = 0; c < 8u; ++c) { const bfloat gate = both[c], open = bfloat(Qwen4SharedSigmoid()(gate)), half_way = gate * open; made[c] = half_way * both[8u + c]; }
+  raw = uint4(as_type<uint2>(bfloat4(made[0], made[1], made[2], made[3])), as_type<uint2>(bfloat4(made[4], made[5], made[6], made[7])));
+  *(device uint4*)(act + m * uint(K) + j * 8u) = raw;
+}
+
 """#
 
 	/// The shared pair has 16 columns. Both inputs have 16 elements per lane, the result has two quartets.
@@ -566,7 +750,7 @@ for (uint i = 0; i < G / 4u; ++i) {
 // The first SIMD group adds the nodes in the engine's order. Its own node is still in registers.
 #if SHORT_LIST
 constexpr uint First = 1u;
-threadgroup ushort list[256];
+threadgroup ushort list[16u * uint(W)];
 threadgroup uint opened;
 #else
 constexpr uint First = 0u;
@@ -608,7 +792,7 @@ if (p == 0u) {
     #endif
   }
   #if SHORT_LIST
-  // Disjoint intervals of output indices in the 16 by 16 tile.
+  // Disjoint intervals of output indices in the tile.
   const uint count = popcount(pending);
   uint start = simd_prefix_exclusive_sum(count);
   const uint total = simd_sum(count);

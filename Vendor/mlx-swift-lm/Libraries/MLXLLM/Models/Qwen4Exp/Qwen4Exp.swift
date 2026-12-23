@@ -796,12 +796,13 @@ final class Qwen4ExpGatedResidual: Module {
 
 	/// Call only where `canInjectThenProject` holds.
 	func injectThenProject(
-		branch: MLXArray, hyper: MLXArray, injection: MLXArray,
+		branch: MLXArray, hyper: MLXArray, injection: MLXArray, joint: Qwen4ExpRoundFusion.Joint? = nil,
 		onFusedUpmix: (QuantizedLinear) -> Void = { _ in }
 	) -> (MLXArray, MLXArray, MLXArray)
 	{
 		if wideChunks(hyper) {
-			if let f = Qwen4ExpHCFused.applyWide(self, hyper: hyper, pending: (branch, injection)) { return f }
+			let prepared: [MLXArray]? = joint?.take(branch, hyper, injection, hcNorm.weight)
+			if let f = Qwen4ExpHCFused.applyWide(self, hyper: hyper, pending: (branch, injection), prepared: prepared) { return f }
 			let parts = overChunks(hyper.dim(1)) { r in
 				injectThenProject(
 					branch: branch[0..., r, 0...], hyper: hyper[0..., r, 0...],
@@ -988,7 +989,7 @@ final class Qwen4ExpGatedResidual: Module {
 		let projected: (mix: MLXArray, injectRaw: MLXArray?)
 		if let inject = blockInjectWeight,
 			let joint = Qwen4ExpHCPrefillDown.project(
-				normed, down: inputMixWeightDown, inject: inject, mlpMixer: mlpMixer)
+				normed, down: inputMixWeightDown, inject: inject)
 		{
 			// silu(down / hc) and the raw inject rows in two launches, same bits.
 			mix = joint.0
@@ -1597,13 +1598,16 @@ final class Qwen4ExpAttention: Module {
 		{
 			prepared = preparedQK
 		} else {
+			// The arrays the query and the keys are parts of, for a kernel that knows their distances.
+			let keyRow: MLXArray? = L < 24 ? folded?[1] : joinedKeys.flatMap { Qwen4ExpSettledQ8.takeKeys($0[0]) }
+			let rows: Qwen4ExpQSAQKLanes.Rows? = queryFree || B > 1 ? nil : keyRow.map { Qwen4ExpQSAQKLanes.Rows(q: q, k: $0) }
 			prepared =
 				(B == 1 || rowFolds) && positionIds == nil && qsaType == x.dtype && rope is RoPE
 				? Qwen4ExpQSAQKKernel.apply(
 					q: queryFree ? keyProjection : qSplit[0], k: keyProjection,
 					qWeight: queryFree ? kNorm.weight : qNorm.weight, kWeight: kNorm.weight,
 					eps: qNorm.eps, offsets: cache.positionOffsets, rotaryDim: ropeDims,
-					base: ropeBase)
+					base: ropeBase, rows: rows)
 				: nil
 		}
 		if queryFree, prepared != nil { Qwen4ExpPrimeQueryFree.record() }
@@ -1658,10 +1662,15 @@ final class Qwen4ExpAttention: Module {
 			// A wide window's gate may be finished beside the attention's scores, which do not read it.
 			var lateGate: CBv2LateGate?
 			if let fusedGate, let late = wideOutputs?.lateGate {
-				lateGate = CBv2LateGate(gate: fusedGate) { late($0)?.reshaped(fusedGate.shape) }
+				let memory: CBv2KeptAttention? = Qwen4ExpKept.open?.attention(rows: L)
+				lateGate = CBv2LateGate(gate: fusedGate, memory: memory) { late($0)?.reshaped(fusedGate.shape) }
 			} else if let fusedGate, let steps = wideOutputs?.gateSteps {
-				lateGate = CBv2LateGate(gate: fusedGate, steps: steps)
+				let memory: CBv2KeptAttention? = Qwen4ExpKept.open?.attention(rows: L)
+				lateGate = CBv2LateGate(gate: fusedGate, steps: steps, memory: memory)
 			}
+			// A narrow window's gate and values as their projections made them, for its scores.
+			let narrow: Bool = (2 ... 4).contains(L) && fusedGate != nil && wideOutputs == nil && valueProjection.dtype == qsaType
+			let denseRows: Qwen4DenseRows? = narrow ? Qwen4DenseRows(gate: q, values: valueProjection) : nil
 			output = CBv2LateGate.$current.withValue(lateGate) { attendProjectedImpl(
 				x, queries: queries, keys: keys, values: values,
 				cache: cache, positionIds: positionIds,
@@ -1677,6 +1686,7 @@ final class Qwen4ExpAttention: Module {
 						rawQueries: qSplit[0], rawKeys: keyProjection, queryNorm: qNorm.weight,
 						keyNorm: kNorm.weight, eps: qNorm.eps, logBase: log2(ropeBase),
 						rotaryDim: ropeDims) : nil,
+				denseRows: denseRows,
 				alreadyGated: &alreadyGated,
 				tailQueryRows: tailQueryRows,
 				tailAttendedRows: &tailAttendedRows) }
@@ -2049,7 +2059,7 @@ final class Qwen4ExpAttention: Module {
 		positionIds: MLXArray?, indexProjection: MLXArray? = nil,
 		rawIndexKeys: MLXArray? = nil, skipIndexQueries: Bool = false,
 		batchedRow: Bool = false, roped: Bool = false,
-		fusedGate: MLXArray? = nil, prework: Qwen4QKPrework? = nil,
+		fusedGate: MLXArray? = nil, prework: Qwen4QKPrework? = nil, denseRows: Qwen4DenseRows? = nil,
 		alreadyGated: inout Bool,
 		tailQueryRows: Int = 0, tailAttendedRows: inout Int
 	) -> MLXArray {
@@ -2365,7 +2375,7 @@ final class Qwen4ExpAttention: Module {
 				{ () -> (output: MLXArray, gated: Bool) in
 					if let res = paged.qwen4AttendDenseGated(
 						queries: queries, keys: keys, values: values, gate: fusedGate, scale: scale,
-						prework: roped && positionIds == nil ? prework : nil)
+						prework: roped && positionIds == nil ? prework : nil, rows: denseRows)
 					{
 						if res.gated {
 							return (res.output.asType(x.dtype), true)
@@ -3286,7 +3296,9 @@ final class Qwen4ExpDecoderLayer: Module {
 		attentionBranch: MLXArray? = nil,
 		expertsInput: Qwen4ExpPairExperts.Held? = nil,
 		mixerHold: Qwen4ExpHCWindow.MixerHold? = nil,
-		pleHidden: MLXArray? = nil
+		pleHidden: MLXArray? = nil,
+		incoming: Qwen4ExpRoundFusion.Joint? = nil,
+		outgoing: () -> Qwen4ExpRoundFusion.Joint? = { nil }
 	) -> Residual {
 		// Layer 0 of a verify window: its token rows (`Qwen4ExpLayerZeroTable`).
 		let promptInput = !captureRecurrentWindow && modelLayerIndex == 0
@@ -3327,7 +3339,7 @@ final class Qwen4ExpDecoderLayer: Module {
 			} else {
 				(attnHyper, attnMixed, attnInject) = P.stage3("mlp_residual+attn_hc") {
 					attnHyperConnection.injectThenProject(
-						branch: branch, hyper: hyper, injection: injection,
+						branch: branch, hyper: hyper, injection: injection, joint: incoming,
 						onFusedUpmix: { attnFusedMixerUp = $0.weight })
 				}
 				hiddenStates = attnHyper
@@ -3381,7 +3393,8 @@ final class Qwen4ExpDecoderLayer: Module {
 				&& moeTailRows == 0 && !promptTail && !P.evaluatingHooksArmed
 				&& P.dumpDirectory == nil && Qwen4ExpStageRepeat.spec == nil
 				&& Qwen4ExpSettledQ8.absorbs(attnInput.dim(1))
-			? .init(hyper: attnHyper, injection: attnInject) : nil
+			? .init(hyper: attnHyper, injection: attnInject,
+				joint: Qwen4ExpRoundFusion.joint(mlpHyperConnection, width: attnInput.dim(1), tail: false)) : nil
 		let attnBranch: MLXArray
 		if let attentionBranch {
 			attnBranch = attentionBranch
@@ -3558,7 +3571,7 @@ final class Qwen4ExpDecoderLayer: Module {
 				}
 				(mlpHyper, mlpMixed, mlpInject) = P.stage3("attn_residual+mlp_hc") {
 					mlpHyperConnection.injectThenProject(
-						branch: hcBranch, hyper: effectiveAttnHyper, injection: hcAttnInject,
+						branch: hcBranch, hyper: effectiveAttnHyper, injection: hcAttnInject, joint: sink?.joint,
 						onFusedUpmix: { fusedMixerUp = $0.weight })
 				}
 				hiddenStates = mlpHyper
@@ -3602,7 +3615,7 @@ final class Qwen4ExpDecoderLayer: Module {
 				let wide = Qwen4ExpWideWindow.experts(
 					self, mlpInput,
 					sink: captureRecurrentWindow && selectOutputRow == nil && !promptTail && !P.evaluatingHooksArmed
-						&& Qwen4ExpWideGroupTail.absorbs(mlpInput.dim(1)) ? .init(hyper: mlpHyper, injection: mlpInject) : nil)
+						&& Qwen4ExpWideGroupTail.absorbs(mlpInput.dim(1)) ? .init(hyper: mlpHyper, injection: mlpInject, joint: outgoing()) : nil)
 			{
 				return wide
 			}
@@ -3778,9 +3791,6 @@ final class Qwen4ExpTextModelInner: Module {
 		decodePLE: Bool = false
 	) -> MLXArray {
 		// The engine's step forward (`cbv2Forward` and MTP verify enter here).
-		// Called from outside an engine step it ends the process rather than hand out what a failed submission left.
-		let noted = CBv2SubmissionFaults.count
-		defer { CBv2SubmissionFaults.refuse(since: noted) }
 		cpuPreramp?.forwardBegan()
 		defer { cpuPreramp?.forwardEnded() }
 		batchingPolicy.sealOnForward { currentBatchedQSAPolicy }
@@ -4027,7 +4037,6 @@ final class Qwen4ExpTextModelInner: Module {
 				} catch {
 					ple.dropStart()
 					layerSubmission = nil
-					CBv2SubmissionFaults.note(error)
 				}
 			}
 			if startsPLE == 1 { startPLE() }
@@ -4059,10 +4068,11 @@ final class Qwen4ExpTextModelInner: Module {
 				if startsPLE == 2 { startPLE() }
 			}
 		}
-		// A wide round's layers write their largest arrays again, but for the last layer's (`Qwen4ExpRoundArrays`).
-		let alone: Bool = adjacent == nil && prefixCheck == nil && checkLead == nil && recurrentState.count == 1 && inputs.dim(0) == 1
-		let rewrites: Bool = alone && captureRecurrentWindow && deferInjection && Qwen4ExpStageRepeat.spec == nil && inputs.dim(1) == Qwen4ExpWideWindow.rows
-		let arrays: Qwen4ExpRoundArrays? = rewrites ? Qwen4ExpRoundArrays.round(rows: inputs.dim(1)) : nil
+		// A wide round's largest outputs go into arrays of our own, but for the last layer's (`Qwen4ExpKept`).
+		let keeps: Bool = captureRecurrentWindow && deferInjection && adjacent == nil && prefixCheck == nil && checkLead == nil
+			&& recurrentState.count == 1 && inputs.dim(0) == 1 && inputs.dim(1) == Qwen4ExpWideWindow.rows && Qwen4ExpStageRepeat.spec == nil
+		let kept: Qwen4ExpKept? = keeps ? Qwen4ExpKept.round(rows: inputs.dim(1)) : nil
+		var previous: Qwen4ExpRoundFusion.Joint?
 		for modelLayerIndex in startLayer ..< layers.count {
 			defer { if woven != nil { weave(after: modelLayerIndex) } }
 			let layer = layers[modelLayerIndex]
@@ -4110,6 +4120,16 @@ final class Qwen4ExpTextModelInner: Module {
 					held != nil && Qwen4ExpHCWindow.pairsMLP
 					? (first: Qwen4ExpHCWindow.MixerHold(), second: Qwen4ExpHCWindow.MixerHold()) : nil
 				let current = residual
+				// Look up the next stream only after this layer's mixers have
+				// advanced the turn. The last layer never takes kept outputs.
+				var outgoing: Qwen4ExpRoundFusion.Joint?
+				func nextNorm() -> Qwen4ExpRoundFusion.Joint? {
+					let next: Int = modelLayerIndex + 1
+					guard keeps, next < layers.count, !layers[next].hasPLE else { return nil }
+					outgoing = Qwen4ExpRoundFusion.joint(layers[next].attnHyperConnection,
+						width: inputs.dim(1), tail: true, memory: next < layers.count - 1 ? kept : nil)
+					return outgoing
+				}
 				func forward() -> Qwen4ExpDecoderLayer.Residual {
 					layer.cbv2ForwardDeferred(
 						current,
@@ -4125,14 +4145,14 @@ final class Qwen4ExpTextModelInner: Module {
 						decodePLE: decodePLE,
 						submitFirstMixer: modelLayerIndex == startLayer ? submitFirstMixer : nil,
 						preparedInput: prepared?.0, attentionBranch: branches?.0,
-						expertsInput: held?.first, mixerHold: holds?.first)
+						expertsInput: held?.first, mixerHold: holds?.first, incoming: previous, outgoing: nextNorm)
 				}
-				if let arrays, modelLayerIndex < layers.count - 1 {
-					arrays.enter(layer.attnHyperConnection, layer.mlpHyperConnection)
-					residual = Qwen4ExpRoundArrays.$open.withValue(arrays) { forward() }
+				if let kept, modelLayerIndex < layers.count - 1 {
+					residual = Qwen4ExpKept.$open.withValue(kept) { forward() }
 				} else {
 					residual = Qwen4ExpWeightWarm.$pairTouch.withValue(touch) { forward() }
 				}
+				previous = outgoing
 				if let active {
 					Qwen4ExpWeightWarm.$pairTouch.withValue(touch) {
 						if let branches {
@@ -4198,12 +4218,10 @@ final class Qwen4ExpTextModelInner: Module {
 								modelLayerIndex))
 					{
 						// The window's final evaluation holds these roots as well.
-						do {
-							try withError { fault in
-								asyncEval(states)
-								try fault.check()
-							}
-						} catch { CBv2SubmissionFaults.note(error) }
+						try? withError { fault in
+							asyncEval(states)
+							try fault.check()
+						}
 					}
 				} else if earlyPromptLayers > modelLayerIndex,
 					case .pending(let branch, _, _) = residual
@@ -4285,6 +4303,7 @@ final class Qwen4ExpTextModelInner: Module {
 							+ "failed=\(build.failed)\n").utf8))
 			}
 		}
+		if let kept, case .pending(let branch, _, _) = residual { kept.ended(branch) }
 		guard let last = layers.last else {
 			return embedAndTile(inputs, inputEmbeddings: inputEmbeddings)
 		}
@@ -5068,10 +5087,7 @@ final class Qwen4ExpTextModelInner: Module {
 									+ Qwen4ExpCopyPrefix.leadMarks(i))
 							try fault.check()
 						}
-					} catch {
-						submits = false
-						CBv2SubmissionFaults.note(error)
-					}
+					} catch { submits = false }
 				}
 			}
 			return true
@@ -5224,10 +5240,7 @@ final class Qwen4ExpTextModelInner: Module {
 								+ Qwen4ExpCopyPrefix.leadMarks(i))
 						try fault.check()
 					}
-				} catch {
-					build.submits = false
-					CBv2SubmissionFaults.note(error)
-				}
+				} catch { build.submits = false }
 			}
 		}
 		return true
@@ -5477,10 +5490,7 @@ final class Qwen4ExpTextModelInner: Module {
 							asyncEval([branch] + (states ?? []))
 							try fault.check()
 						}
-					} catch {
-						submits = false
-						CBv2SubmissionFaults.note(error)
-					}
+					} catch { submits = false }
 				}
 			}
 			return current
@@ -5747,7 +5757,7 @@ public class Qwen4ExpTextModel:
 		makeLayerCache: (_ layerIndex: Int, _ kind: CBv2LayerKind) throws ->
 			any CBv2AttendingLayerCache
 	) rethrows -> [any CBv2AttendingLayerCache] {
-		if Qwen4ExpPrefillHeadStart.enabled, Device.defaultDevice().deviceType == .gpu,
+		if Qwen4ExpPrefillHeadStart.enabled, Qwen4ExpPrefillHeadStart.wakes, Device.defaultDevice().deviceType == .gpu,
 			let w = model.layers.first?.attnHyperConnection.hcNorm.weight, w.size > 0
 		{
 			// Tiny 1-element read wakes the GPU command queue during `begin()`.
@@ -5901,7 +5911,6 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
 	/// the target head's), so serving never syncs on a first-use check.
 	public func prepare() throws {
 		Qwen4ExpPromptLayoutCheck.reset()
-		Qwen4ExpHCFused.resetMixerHalves()
 		for layer in model.layers {
 			layer.ple?.prepareResidentGather()
 		}
@@ -5977,12 +5986,17 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
 		Qwen4ExpHCFused.preCheckQuadUpmix(model.layers.prefix(3).map(\.attnHyperConnection))
 		Qwen4ExpHCFused.preCheckPairUpmix8(
 			model.layers.prefix(3).flatMap { [$0.attnHyperConnection, $0.mlpHyperConnection] })
+		Qwen4ExpRoundFusion.reset()
 		Qwen4ExpSpread.install()
 		Qwen4ExpHCFused.prepareWideHC(
 			model.layers, hcWindow: hcWindow, finalMixer: model.hyperConnectionMixer)
 		Qwen4ExpWideWindow.prepareWideQ8(model.layers)
 		Qwen4ExpGDNWideSplit.prepareParts(model.layers.compactMap(\.linearAttn))
+		Qwen4ExpGDNDeferred.prepareRow(model.layers.compactMap(\.linearAttn))
+		Qwen4ExpGDNWideSplit.prepareRow(model.layers.compactMap(\.linearAttn))
 		Qwen4ExpSettledQ8.prepare(model.layers)
+		Qwen4ExpGDNWideSplit.prepareGatedRows()
+		Qwen4ExpGDNDeferred.prepareCompactFold()
 		Qwen4ExpHCPrefillNax.preCheckStaged(model.layers.first?.attnHyperConnection)
 		Qwen4ExpHCPrefillNax.preCheckLate(model.layers.first?.attnHyperConnection)
 		Qwen4ExpHCPrefillNax.prepareResident(model.layers)
@@ -5992,6 +6006,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
 		Qwen4ExpHCFused.preCheckSplitGDNOutput(model.layers.first?.mlpHyperConnection.hcNorm)
 		Qwen4ExpHCPrefillDown.preCheck(model.layers.first?.attnHyperConnection)
 		Qwen4ExpHCPrefillDown.prepareResident(model.layers)
+		Qwen4ExpHCFused.preCheckMixerHalves(model.layers.prefix(3).map(\.mlpHyperConnection))
 		Qwen4ExpFinalHCFused.preCheck(model.hyperConnectionMixer)
 		Qwen4ExpLastLayerTail.preCheckTail320(model.layers.last)
 		Qwen4ExpLastLayerTail.preCheckOneRowMoE(model.layers.last)
@@ -6049,7 +6064,18 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
 				model, planeHead: planeHead, lmHead: lmHead,
 				validLimit: Qwen4ExpReservedTokenMask.reservedIDs.lowerBound,
 				hcWindow: hcWindow, verifyTile8: verifyTile8)
-			Qwen4ExpRoundArrays.prepare(model.layers)
+			for rows in CBv2CopiedWide.widths where rows >= 104 {
+				let layers = model.layers, mixers = layers.flatMap { [$0.attnHyperConnection, $0.mlpHyperConnection] }
+				let recurrent: [Int] = layers.indices.filter { layers[$0].linearAttn != nil }
+				Qwen4ExpKept.prepare(rows: rows, layers: layers.count, recurrent: recurrent) { i, x in
+					let y = Qwen4ExpHCFused.applyWide(mixers[i], hyper: x.hidden, pending: (x.mixed, x.factors))
+					return y.map { (hidden: $0.0, mixed: $0.1, factors: $0.2) }
+				} recurrence: { i, x in
+					layers[i].linearAttn.flatMap { Qwen4ExpGDNDeferred.wideBranch($0, x.mixed) }
+				} experts: { i, x in
+					layers[i].wideExperts.run(layers[i].mlp, x.mixed, sink: .init(hyper: x.hidden, injection: x.factors))?.first
+				}
+			}
 			// After every selection: the first decode's own pipelines.
 			Qwen4ExpFirstUse.prepare(model.layers)
 		}
@@ -6068,11 +6094,10 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
 			}
 		}
 		Qwen4ExpSpread.finish()
+		Qwen4ExpRoundFusion.prepare(model.layers)
 		// The last to take memory: it stands down first.
 		Qwen4ExpPromptTailHead.prepareLanes()
 		Qwen4ExpPromptLayoutCheck.prepare(model.layers)
-		// Behind the check above, whose launch it uses.
-		Qwen4ExpHCFused.preCheckMixerHalves(model.layers.filter { $0.linearAttn != nil }.map(\.mlpHyperConnection))
 	}
 
 	/// The fast paged verify attention's self-check (`Qwen4PagedVerifySDPA`;
@@ -7143,6 +7168,8 @@ enum Qwen4ExpPrefillHeadStart {
 			.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 		return !["0", "false", "no", "off"].contains(raw ?? "")
 	}()
+	/// `DARKBLOOM_QWEN4_PREFILL_WAKE=1`: the one-element launch in `newCacheV2` again. It cost the prompt 0.05 ms of the host's time.
+	static let wakes = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PREFILL_WAKE"] == "1"
 }
 
 /// Kill switch (`DARKBLOOM_QWEN4_MTP_COPY_PREFIX=0`) for speculatively
