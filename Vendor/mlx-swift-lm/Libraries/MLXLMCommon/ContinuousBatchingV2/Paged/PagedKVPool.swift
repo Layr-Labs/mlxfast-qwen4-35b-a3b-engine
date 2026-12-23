@@ -247,6 +247,18 @@ public final class PagedKVPool {
     /// Defer segment buffer allocation until `allocatePage` for standalone
     /// single-row stepper pools (no admission controller or native binding).
     var lazyStepperSegments = false
+    /// From `8c968c8c` (akki-rock05): a standalone stepper pool has no admission and no physical lease, so its retirement gives no charge back that
+    /// would have to wait for the completion handlers. An unfinished command buffer keeps its own references to the segments it uses.
+    /// Yet it waits: the ranked run of `8c968c8c`, without the wait, had one prompt
+    /// 4.8 ms late, cause unknown. `DARKBLOOM_CBV2_STEPPER_RETIRE_SYNC=0`: no wait.
+    static let stepperRetireSync: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_STEPPER_RETIRE_SYNC"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+    private var retiresWithoutLedger: Bool {
+        lazyStepperSegments && nativeModelBinding == nil && memoryAdmission == nil && physicalLease == nil && !Self.stepperRetireSync
+    }
     /// A lazy stepper pool's segment prefill not yet encoded: it waits for the
     /// pool's first row bind (`CBv2LayerCacheBank.layerCaches`) or its first
     /// page, whichever comes first (`flushLazyStepperPrefill`).
@@ -870,7 +882,7 @@ public final class PagedKVPool {
         }
         let remainingBytes = bytesMaterialized
         if remainingBytes < previousBytes { retainedSegmentsTouchedNanos = Self.uptimeNanos() }
-        if previousBytes > 0 && remainingBytes == 0 && dropped {
+        if previousBytes > 0 && remainingBytes == 0 && dropped && !retiresWithoutLedger {
             // Eval/readback can signal before Metal completion handlers drop
             // their input-buffer owners. Drain after the pool's owners die,
             // before refunding its last floor. Native kernels and retirement

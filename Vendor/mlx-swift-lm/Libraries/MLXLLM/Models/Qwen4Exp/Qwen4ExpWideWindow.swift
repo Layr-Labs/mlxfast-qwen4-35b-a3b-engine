@@ -604,7 +604,8 @@ const bfloat2 lo = bfloat2(p.xz), hi = bfloat2(p.yw);
 			}
 		}
 
-		func plan(_ w: Int, p: Int, q: Int, four: Bool = false) -> Plan? {
+		/// `short`: the loop two steps at a time.
+		func plan(_ w: Int, p: Int, q: Int, four: Bool = false, short: Bool = false) -> Plan? {
 			guard w > 0, w <= 128, p >= 1, q >= 1, p * q <= 4, w % (8 * p) == 0, n % (8 * q) == 0
 			else { return nil }
 			let prepare = Self.activationPack.prepare(
@@ -615,7 +616,8 @@ const bfloat2 lo = bfloat2(p.xz), hi = bfloat2(p.yw);
 				outputShapes: [[w * k / 2], [w * k / 8]], outputDTypes: [.uint32, .float32])
 			let groups = four ? 4 : 8
 			guard !expanded || !four else { return nil }
-			let kernel = expanded ? Self.expandedDot : (four ? Self.fourDot : Self.dot)
+			guard !short || (!expanded && !four), let kernel = short ? Self.shortDot : (expanded ? Self.expandedDot : (four ? Self.fourDot : Self.dot))
+			else { return nil }
 			let project = kernel.prepare(
 				template: [("K", k), ("N", n), ("W", w), ("P", p), ("Q", q)],
 				grid: (32, groups, (w / (8 * p)) * (n / (8 * q))), threadGroup: (32, groups, 1),
@@ -1028,6 +1030,16 @@ if (sid<Out) {
 			header: "#include <metal_simdgroup_matrix>\n#define Q8_EXPANDED 1\nusing namespace metal;\n",
 			ensureRowContiguous: true)
 
+		/// The same sums in the same order. nil when the shared source no longer has the expected line.
+		static let shortDot: MLXFast.MLXFastKernel? = {
+			let loop = "#pragma clang loop unroll(disable)\nfor (uint k=0; k<K/64; k+=4u) {"
+			guard dotSource.components(separatedBy: loop).count == 2 else { return nil }
+			return MLXFast.metalKernel(
+				name: "qwen4_q8_frag_dot_short", inputNames: ["x", "w", "params", "sums"], outputNames: ["y"],
+				source: dotSource.replacingOccurrences(of: loop, with: loop.replacingOccurrences(of: "unroll(disable)", with: "unroll_count(2)")),
+				header: "#include <metal_simdgroup_matrix>\nusing namespace metal;\n", ensureRowContiguous: true)
+		}()
+
 		static let fourDot = MLXFast.metalKernel(
 			name: "qwen4_q8_frag_four", inputNames: ["x", "w", "params", "sums"],
 			outputNames: ["y"], source: dotSource, header: "#include <metal_simdgroup_matrix>\n#define Q8_FOUR_GROUPS 1\nusing namespace metal;\n",
@@ -1228,23 +1240,27 @@ if (lane < uint(TOKENS) * R && rr >= r0) y[(t0 + lane / R) * uint(N) + rr] = T(v
 		}
 		// Compare every tile to the original projection for correctness,
 		// and time against the best qualified implementation on this device.
+		func exact(_ pair: SumPair, _ fault: ErrorBox) throws -> Bool {
+			for i in all.indices {
+				let a = args(i)
+				let r = reference(a), y = pair(a)
+				guard r.count == 1, y.count == 1 else { return false }
+				let same = arrayEqual(r[0].view(dtype: .uint16), y[0].view(dtype: .uint16))
+				try checkedEval(same); try fault.check()
+				if !same.item(Bool.self) { return false }
+				if let plan = pair.matrix {
+					guard let sums = pair.first([a[0]]).first,
+						let viaSums = plan.apply(a, sums: sums)?.first else { return false }
+					let reused = arrayEqual(r[0].view(dtype: .uint16), viaSums.view(dtype: .uint16))
+					try checkedEval(reused); try fault.check()
+					if !reused.item(Bool.self) { return false }
+				}
+			}
+			return true
+		}
 		func improves(_ pair: SumPair, over prior: SumPair?, label: String, full: Bool = false) -> Bool {
 			return (try? withError { fault -> Bool in
-				for i in all.indices {
-					let a = args(i)
-					let r = reference(a), y = pair(a)
-					guard r.count == 1, y.count == 1 else { return false }
-					let same = arrayEqual(r[0].view(dtype: .uint16), y[0].view(dtype: .uint16))
-					try checkedEval(same); try fault.check()
-					if !same.item(Bool.self) { return false }
-					if let plan = pair.matrix {
-						guard let sums = pair.first([a[0]]).first,
-							let viaSums = plan.apply(a, sums: sums)?.first else { return false }
-						let reused = arrayEqual(r[0].view(dtype: .uint16), viaSums.view(dtype: .uint16))
-						try checkedEval(reused); try fault.check()
-						if !reused.item(Bool.self) { return false }
-					}
-				}
+				guard try exact(pair, fault) else { return false }
 				return try Qwen4ExpKernelChoice.preferAlternative(
 					label, outputs: 4,
 					timeGraphConstruction: false, trials: full ? 20 : 12, cutoff: full ? 0.993 : (prior == nil ? 0.99 : 0.985)
@@ -1390,15 +1406,26 @@ if (lane < uint(TOKENS) * R && rr >= r0) y[(t0 + lane / R) * uint(N) + rr] = T(v
 				if faster { best?.matrix = trial }
 			}
 		}
+		// A launch of 24 rows waits for one SIMD group's own chain of sums: tiles of 8 rows x 8 outputs, the loop two steps at a time. What serves
+		// is replaced without a race where every table gives the same bits. `DARKBLOOM_QWEN4_FRAG_SHORT=0`: the race's winner.
+		if w == 24, k == 4096, n == 2048, flagOn("DARKBLOOM_QWEN4_FRAG_SHORT"), var trial = best, let old = trial.matrix,
+			let plan = old.bank.plan(w, p: 1, q: 1, short: true)
+		{
+			trial.matrix = plan
+			trial.matrix?.direct = old.direct
+			let same = (try? withError { fault -> Bool in try exact(trial, fault) }) ?? false
+			if same { best = trial }
+			FileHandle.standardError.write(Data("[qwen4-matrix-short] W=24 4096x2048: \(same ? "bit-exact, serves" : "MISMATCH, off")\n".utf8))
+		}
 		return best
 	}
 
 	/// The fused GDN input projection of a wide window as [q, k, b, a], [v], [z] (`Qwen4ExpAccelQ8.Plan.apart`), or nil. `late`: z again.
 	static func inputParts(
-		_ linear: Linear, _ x: MLXArray, checking: Bool
+		_ linear: Linear, _ x: MLXArray, checking: Bool, convolution: MLXArray? = nil
 	) -> (parts: [MLXArray], late: Qwen4ExpAccelQ8.Late?)? {
 		guard rows == x.dim(1), x.dim(0) == 1, let (q, qb, k, n) = asQ8(linear) else { return nil }
-		return Qwen4ExpAccelQ8.apart(q, qb, x, k: k, n: n, checking: checking)
+		return Qwen4ExpAccelQ8.apart(q, qb, x, k: k, n: n, checking: checking, convolution: convolution)
 	}
 
 	/// `packed`: x in the fragment layout, already made for the KVI (`widePacked`).
@@ -1933,20 +1960,20 @@ if (sid<Out) {
 	/// With `gate`, `query` holds the query's columns alone and `gate` the gate's; without, `query` holds both.
 	static func attentionProjections(
 		_ a: Qwen4ExpAttention, _ x: MLXArray
-	) -> (query: MLXArray, gate: MLXArray?, lateGate: Qwen4ExpAccelQ8.Late?, keys: [MLXArray])? {
+	) -> (query: MLXArray, gate: MLXArray?, lateGate: Qwen4ExpAccelQ8.Late?, gateSteps: CBv2LateGate.Steps?, keys: [MLXArray])? {
 		let w = rows
 		let (split, joint, parts) = stateLock.withLock { (splitQSA[w], qsaSet[w], splitParts.contains(w)) }
 		if parts, let split, let y = split.applyParts(a, x) {
 			Qwen4ExpServedLog.note(.q8, split.name + ", query and gate apart", (2048, 1152, w))
-			return (y.arrays[0], y.arrays[1], Qwen4ExpAccelQ8.lateEnabled ? y.late : nil, Array(y.arrays[2...]))
+			return (y.arrays[0], y.arrays[1], Qwen4ExpAccelQ8.lateEnabled ? y.late : nil, y.steps, Array(y.arrays[2...]))
 		}
 		if let split, let y = split.apply(a, x) {
 			Qwen4ExpServedLog.note(.q8, split.name, (2048, 1152, w))
-			return (y[0], nil, nil, [y[1], y[2], y[3]])
+			return (y[0], nil, nil, nil, [y[1], y[2], y[3]])
 		}
 		guard let joint, let y = joint.apply(a, x) else { return nil }
 		Qwen4ExpServedLog.note(.q8, "joint launch", (2048, 9344, w))
-		return (y[0], nil, nil, [y[1], y[2], y[3]])
+		return (y[0], nil, nil, nil, [y[1], y[2], y[3]])
 	}
 
 	/// The query on the matrix units and the three keys in a launch of their own, in place
@@ -1987,12 +2014,12 @@ if (sid<Out) {
 		/// The query's columns, the gate's, then the keys as in `apply`: rows, pack | query, key fragments | gate, the query's
 		/// recompute, and the gate's recompute beside what follows. `late`: the gate again, its recompute behind given launches.
 		/// Or both from one settled product, without `late`.
-		func applyParts(_ a: Qwen4ExpAttention, _ x: MLXArray) -> (arrays: [MLXArray], late: Qwen4ExpAccelQ8.Late?)? {
+		func applyParts(_ a: Qwen4ExpAttention, _ x: MLXArray) -> (arrays: [MLXArray], late: Qwen4ExpAccelQ8.Late?, steps: CBv2LateGate.Steps?)? {
 			guard find(a, x) != nil, let beside = keysBeside(a), a.headDim == 256, a.attentionHeads == 16,
 				let (q, qb, k, n) = asQ8(a.qProj), k == 2048, n == 8192 else { return nil }
 			guard let y = Qwen4ExpAccelQ8.queryApart(q, qb, x, k: k, n: n, beside: beside),
 				y.parts.count == 2, y.beside.count == 3 else { return nil }
-			return (y.parts + y.beside, y.late)
+			return (y.parts + y.beside, y.late, y.steps)
 		}
 
 		func apply(_ a: Qwen4ExpAttention, _ x: MLXArray) -> [MLXArray]? {
@@ -2564,7 +2591,9 @@ if (sid<Out) {
 					eval(eq); ok = eq.item(Bool.self)
 				}
 				var ratio = 0.0
-				if ok && wideQ8Mode == "race" {
+				// From db68308e (bellum19): a race of two sweeps, on which the accelerated plans at 104 and 128 rows rest. The bit check above still decides.
+				let pinned: Bool = Qwen4ExpKernelChoice.fixed("wide Q8 32 \(k)x\(n) vs base") == true
+				if ok && wideQ8Mode == "race" && !pinned {
 					let xs = (0 ..< 2).map { (MLXRandom.normal([1, w, k], key: MLXRandom.key(UInt64(0x5751_4000 + w * 97 + k + n + $0))) * 0.25).asType(.bfloat16) }
 					eval(xs)
 					func sweep(_ f: Bool) -> Double {
@@ -2582,7 +2611,7 @@ if (sid<Out) {
 					ratio = bt > 0 ? ft / bt : 9.9; ok = ratio < 0.985
 				}
 				if ok { kept[q8Key(w, k, n)] = fn }
-				FileHandle.standardError.write(Data(String(format: "[qwen4-wide-q8] W=%d %dx%d: ratio=%.4f -> %@\n", w, k, n, ratio, ok ? "ENABLED" : "off").utf8))
+				FileHandle.standardError.write(Data(String(format: "[qwen4-wide-q8] W=%d %dx%d: ratio=%.4f -> %@\n", w, k, n, ratio, ok ? (pinned ? "ENABLED, fixed" : "ENABLED") : "off").utf8))
 				// Only where stock passed its check and serves: the pair kernels replace stock.
 				if wideQ8PairMode != "off", ok {
 					switch pairCandidates(w: w, k: k, n: n, all: all, banks: banks, stock: fn, base: base) {

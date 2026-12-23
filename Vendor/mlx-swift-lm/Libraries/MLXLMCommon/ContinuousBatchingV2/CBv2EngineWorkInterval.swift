@@ -40,9 +40,12 @@ final class CBv2EngineWorkInterval: @unchecked Sendable {
     private let start: StartFn
     private let finish: FinishFn
     private let periodTicks: UInt64
-    // Engine-thread state (one step at a time on the serial engine queue).
+    // One object for every engine loop of the process, and each loop has a queue of its own: while one loop replaces another, two threads
+    // can be in a step at the same time. The interval belongs to the thread that joined, from its `enterStep` to its `exitStep`; a step that
+    // finds it taken runs without it and the next one asks again. `lock` guards `owner`; the token and the period are the owner's alone.
+    private let lock = NSLock()
+    private var owner: pthread_t?
     private let token = UnsafeMutableRawPointer.allocate(byteCount: 64, alignment: 16)
-    private var joined = false
     private var periodOpen = false
 
     private init(
@@ -93,26 +96,46 @@ final class CBv2EngineWorkInterval: @unchecked Sendable {
 
     /// Top of an engine step: join and open a work period.
     func enterStep() {
-        guard !joined else { return }
+        guard claim() else { return }
         token.initializeMemory(as: UInt8.self, repeating: 0, count: 64)
-        guard join(group, token) == 0 else { return }
-        joined = true
+        // A join that fails (EALREADY: a member of a group this one doesn't nest with) holds for this step alone.
+        guard join(group, token) == 0 else { return release() }
         openPeriod()
     }
 
     /// The host phase starts again (after the round's acceptance readback).
     func restartPeriod() {
-        guard joined else { return }
+        guard isOwner else { return }
         closePeriod()
         openPeriod()
     }
 
     /// End of the engine step: close the period and leave.
     func exitStep() {
-        guard joined else { return }
+        guard isOwner else { return }
         closePeriod()
         leave(group, token)
-        joined = false
+        release()
+    }
+
+    private func claim() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard owner == nil else { return false }
+        owner = pthread_self()
+        return true
+    }
+
+    private func release() {
+        lock.lock()
+        defer { lock.unlock() }
+        owner = nil
+    }
+
+    private var isOwner: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return owner.map { pthread_equal($0, pthread_self()) != 0 } ?? false
     }
 
     private func openPeriod() {

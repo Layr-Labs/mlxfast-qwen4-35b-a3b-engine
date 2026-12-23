@@ -380,6 +380,31 @@ enum Qwen4ExpGDNGatedNorm {
 		name: "qwen4_gdn_gated_rms_norm", inputNames: ["x", "gate", "w", "eps"],
 		outputNames: ["y"], source: source, header: header, ensureRowContiguous: true)
 
+	/// The norm of half a prompt whose z comes from two launches (patternrecognition9-del, c70f08aa): columns below `cut` lie in `early` behind its
+	/// 8,192 columns of q k v, the others in `late` from its column `lateFrom` on.
+	static func delayedZ(
+		out: MLXArray, early: MLXArray, late: MLXArray, lateFrom: Int, cut: Int, weight: MLXArray, eps: Float
+	) -> MLXArray {
+		let epsilon: MLXArray = ResidualRMSNorm.Constants.shared.epsilon(eps)
+		return delayedKernel(
+			[out, early, late, weight, epsilon],
+			template: [
+				("T", out.dtype), ("CUT", cut), ("EARLY", early.dim(2)), ("LATE", late.dim(2)), ("FROM", lateFrom),
+			], grid: (32, 8192, 1), threadGroup: (32, 1, 1), outputShapes: [out.shape], outputDTypes: [out.dtype])[0]
+	}
+	private static let delayedKernel: MLXFast.MLXFastKernel = {
+		let gate: String = """
+const uint c = (row % 32u) * 128u + lane * N_READS, t = row / 32u;
+const device T* gr = c < uint(CUT)
+  ? gate + t * uint(EARLY) + 8192u + c : later + t * uint(LATE) + uint(FROM) + (c - uint(CUT));
+"""
+		let text: String = source.replacingOccurrences(
+			of: "const device T* gr = gate + size_t(row) * D + lane * N_READS;", with: gate)
+		return MLXFast.metalKernel(
+			name: "qwen4_gdn_gated_norm_delayed_z", inputNames: ["x", "gate", "later", "w", "eps"],
+			outputNames: ["y"], source: text, header: header, ensureRowContiguous: true)
+	}()
+
 	private static let stridedGateKernel = MLXFast.metalKernel(
 		name: "qwen4_gdn_gated_rms_norm_strided_gate", inputNames: ["x", "gate", "w", "eps"],
 		outputNames: ["y"], source: stridedGateSource, header: header,

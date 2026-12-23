@@ -469,8 +469,9 @@ enum Qwen4ExpKernelChoice {
 		"wide32 front sep_route_sh4 vs sep_route_sums": true,
 		"wide32 front sep_route_sh4 vs sep_route_shared8": true,
 		"wide32 front sep_route_sh4 vs sep_route_sums_shared8": true,
-		// From `b804bd2a` (akki-rock05): the race's rows are random, nearly every one with experts of its own, and the launch waits for memory; a copied
-		// passage shares them. There, over 24 prompts with such a round, switched from prompt to prompt in one load: 0.27 ms less each.
+		// From 3be1951b (ercumentyildirim): the same front with its codes as small halves. The race's rows are random, so nearly every row has experts of
+		// its own and the launch waits for memory; a copied passage shares them. Its author switched it over 24 prompts in one load: 0.27 ms less each.
+		// In about one load of ten the lane sums in a launch of their own win on such rows; from b804bd2a (akki-rock05): no.
 		"wide32 front sep_route_sums_sh4 vs sep_route_sh4": false,
 		"wide32 front sep_route_sh4_small vs sep_route_sh4": true,
 		"compact grouped vs stock front 24": false,
@@ -492,6 +493,9 @@ enum Qwen4ExpKernelChoice {
 		"gdn rolling rows=24 chunk=8 final=true": false,
 		"gdn rotated pair rows=104": true,
 		"gdn rotated pair rows=128": false,
+		// Two forms within 1 % of each other: over 94 loads the race took the second one in 11 at 104 rows and in 9 at 128 (the pin at 128: c1812df9).
+		"gdn rotated sg8 pair rows=104": false,
+		"gdn rotated sg8 pair rows=128": false,
 		"plane head wide 104 direct vs chunks": false,
 		"plane head wide 104 scan n32_s4_four vs sg8": true,
 		"plane head wide 104 scan n64_s4_four vs n32_s4_four": false,
@@ -733,6 +737,8 @@ enum Qwen4ExpKernelChoice {
 	private static let loadCalibrated: [String: Bool] = [
 		// Below 0.90 in every load (35 to 104 each). The settled input and query need the accelerated plans; without its INT8 screen the head scans
 		// with a slower one.
+		// From db68308e (bellum19): the 32-row launches these plans rest on. Once in 69 loads their race went the other way.
+		"wide Q8 32 4096x2048 vs base": true, "wide Q8 32 2048x12352 vs base": true, "wide Q8 32 2048x8192 vs base": true,
 		"wide Q8 accel104 2048x12352": true, "wide Q8 accel128 2048x12352": true,
 		"wide Q8 accel104 2048x8192": true, "wide Q8 accel128 2048x8192": true,
 		"plane head wide 24 i8 vs fp4": true, "plane head wide 104 i8 vs fp4": true, "plane head wide 128 i8 vs fp4": true,

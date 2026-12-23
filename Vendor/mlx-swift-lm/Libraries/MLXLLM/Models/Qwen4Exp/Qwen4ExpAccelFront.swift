@@ -62,8 +62,10 @@ enum Qwen4ExpAccelFront {
 		(Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_FRONT_LEAST_RACE"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
 	/// A tile of 16 rows costs the front as much as one of 32, the tail half as much: each has its own cut and route launch, side by side. From the
 	/// route to the tail 4 to 5 us a layer less than with one cut of 12 (recorded routes, 104 and 128 rows).
+	/// The tail at 104 rows from 8 slots on, at 128 from 10: since its bound counts the roundings, fewer values are formed again, and a tile pays
+	/// from fewer rows. At 128 rows the engine reads it slower. `DARKBLOOM_QWEN4_WIDE_TAIL_TILE_LEAST=10`: 10 at both.
 	static let frontCut = Cut.named("FRONT", Cut(least: leastRaceEnabled ? 12 : 14, split: 16))
-	static let tailCut = Cut.named("TAIL", Cut(least: leastRaceEnabled ? 12 : 10, split: 16))
+	static func tailCut(rows: Int) -> Cut { Cut.named("TAIL", Cut(least: leastRaceEnabled ? 12 : rows == 104 ? 8 : 10, split: 16)) }
 	static let unified64Enabled = enabled && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_FRONT_UNIFIED_NT64")
 	/// The joined launch with 32 columns on two SIMD groups (`fe3935ed`, akki-rock05), raced after the one with 64.
 	static let unified32Enabled = unified64Enabled && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_FRONT_UNIFIED_NT32")
