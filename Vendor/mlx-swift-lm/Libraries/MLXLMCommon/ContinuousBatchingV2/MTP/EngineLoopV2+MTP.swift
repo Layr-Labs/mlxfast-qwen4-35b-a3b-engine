@@ -269,7 +269,6 @@ extension EngineLoopV2 {
 					leadAfter = built.roots.first ?? leadAfter
 				} catch {
 					// Not adopted: the next round runs the whole window itself.
-					CBv2SubmissionFaults.note(error)
 				}
 			}
 			// A lead handed on above may still lack its last layers
@@ -299,7 +298,6 @@ extension EngineLoopV2 {
 						pendingMTPCopyPrefix = whole
 					} catch {
 						// Dropped, as above.
-						CBv2SubmissionFaults.note(error)
 					}
 				}
 			}
@@ -348,7 +346,6 @@ extension EngineLoopV2 {
 					source.pairLead = lead
 				} catch {
 					// Not handed on: the pass after next starts at layer 0.
-					CBv2SubmissionFaults.note(error)
 				}
 			}
 			// If the next round is expected to pair, start only its first
@@ -447,7 +444,6 @@ extension EngineLoopV2 {
 							submitted = true
 						} catch {
 							submitted = false
-							CBv2SubmissionFaults.note(error)
 						}
 						if submitted {
 							_ = try? nativeWorkSubmitted()
@@ -498,14 +494,14 @@ extension EngineLoopV2 {
 				(try? requireNativeWork()) != nil,
 				let prefix = CBv2PromptLead.$building.withValue(true, operation: {
 					targetProvider.cbv2BuildMTPWideLead(
-					requestID: id,
-					tokens: window,
-					expectedPosition: Self.positionOffset(kvState),
-					detachedEvaluation: detachedEvaluation,
-					sortMinimumAssignments: CBv2CopiedWide.sortMinimumAssignments(
-						rows: 1, width: window.count,
-						drafter: mtp.drafter.verifySortMinimumAssignments),
-					after: first)
+						requestID: id,
+						tokens: window,
+						expectedPosition: Self.positionOffset(kvState),
+						detachedEvaluation: detachedEvaluation,
+						sortMinimumAssignments: CBv2CopiedWide.sortMinimumAssignments(
+							rows: 1, width: window.count,
+							drafter: mtp.drafter.verifySortMinimumAssignments),
+						after: first)
 				})
 			{
 				if let handle = retainNativeWork(prefix.evaluationRoots, owners: [prefix]) {
@@ -521,7 +517,6 @@ extension EngineLoopV2 {
 					pendingMTPCopyPrefix = prefix
 				} catch {
 					// Not staged: the opening runs from layer 0.
-					CBv2SubmissionFaults.note(error)
 				}
 			}
 			// Wide lead: when the next round will be a wide copied window, its
@@ -603,7 +598,6 @@ extension EngineLoopV2 {
 							_ = try? nativeWorkSubmitted()
 						} catch {
 							step.openingLead = nil
-							CBv2SubmissionFaults.note(error)
 						}
 					}
 				} else {
@@ -620,7 +614,6 @@ extension EngineLoopV2 {
 						predictor.noteWideLeadStaged(requestState: assistantState)
 					} catch {
 						// Not staged: the next round runs from layer 0.
-						CBv2SubmissionFaults.note(error)
 					}
 				}
 			}
@@ -697,7 +690,6 @@ extension EngineLoopV2 {
 						step.openingLead = prefix
 					} catch {
 						// Not started: the next round runs from layer 0.
-						CBv2SubmissionFaults.note(error)
 					}
 				} else if CBv2LateOpeningLead.enabled {
 					step.lateOpening = CBv2LateOpeningLead(

@@ -1544,7 +1544,6 @@ final class Qwen4ExpPLEHeadStart {
 
 final class Qwen4ExpPLELayer: Module {
 	private let headStart = Qwen4ExpPLEHeadStart()
-	private var factorPlans = [Int: Qwen4ExpPLEMixKernel.Factors]()
 	let tables: Qwen4ExpNGramTables
 	let hcCount: Int
 	let hiddenSize: Int
@@ -1654,13 +1653,12 @@ final class Qwen4ExpPLELayer: Module {
 		captureRecurrentWindow: Bool = false,
 		tieState: Bool = false,
 		addResidual: Bool = false,
-		decode: Bool = false,
-		pending: Qwen4ExpPLEMixKernel.Pending? = nil
+		decode: Bool = false
 	) -> MLXArray {
 		if captureRecurrentWindow {
 			return cbv2ForwardCaptured(
 				hidden, inputIds: inputIds, recurrentState: recurrentState,
-				addResidual: addResidual, pending: pending)
+				addResidual: addResidual)
 		}
 		let batch = hidden.dim(0)
 		precondition(recurrentState.count == batch, "Qwen4 PLE CBv2 row count mismatch")
@@ -1729,15 +1727,25 @@ final class Qwen4ExpPLELayer: Module {
 			let state = convRows.count == 1 ? convRows[0] : concatenated(convRows, axis: 0)
 			return g + shortConv(n, state: state)
 		}
+		let (gated, normed) = mix(
+			hidden: pleInput, embeddings: embeddings, mask: nil, fused: fused,
+			projected: held.map { ($0.rawKeys, $0.values) })
 		let convState = convRows.count == 1 ? convRows[0] : concatenated(convRows, axis: 0)
-		func finish(_ output: MLXArray, _ newConv: MLXArray) -> MLXArray {
+		Qwen4ExpDecodeProfile.dumpTensor("ple.convState", layer: modelLayerIndex, convState)
+		Qwen4ExpDecodeProfile.dumpTensor("ple.gated", layer: modelLayerIndex, gated)
+		Qwen4ExpDecodeProfile.dumpTensor("ple.normed", layer: modelLayerIndex, normed)
+		if let fast = Qwen4ExpPLEConvKernel.applyForward(
+			hidden: hidden, gated: gated, normed: normed, convState: convState,
+			conv1d: conv1d, shortConvStateLen: shortConvStateLen, convDilation: convDilation,
+			addResidual: addResidual)
+		{
 			let tie = !fused && tieState && width >= Qwen4ExpGDNPrefill.minimumTokens
 			let nextSSM = history[0..., (-tables.contextLen)...]
 				.asType(.float32)
 				.reshaped([batch, 1, 1, tables.contextLen])
 			var staged: [MLXArray] = []
 			for (row, evaluation) in recurrentState.enumerated() {
-				let conv = newConv[row ..< row + 1]
+				let conv = fast.newConv[row ..< row + 1]
 				let ssm = nextSSM[row ..< row + 1]
 				if tie { staged += [conv, ssm] }
 				do {
@@ -1747,26 +1755,7 @@ final class Qwen4ExpPLELayer: Module {
 						"Qwen4 PLE CBv2 stage failed at layer \(modelLayerIndex): \(error)")
 				}
 			}
-			return tie ? Qwen4ExpGDNPrefill.tie(output, to: staged) : output
-		}
-		if !decode, addResidual, batch == 1, width == 512, let pending, let plan = factorPlans[width] {
-			let pair = held.map { ($0.rawKeys, $0.values) } ?? project(embeddings)
-			if let result = plan.run(self, pending, pair.0, pair.1, convState) {
-				return finish(result.output, result.newConv)
-			}
-		}
-		let (gated, normed) = mix(
-			hidden: pleInput, embeddings: embeddings, mask: nil, fused: fused,
-			projected: held.map { ($0.rawKeys, $0.values) })
-		Qwen4ExpDecodeProfile.dumpTensor("ple.convState", layer: modelLayerIndex, convState)
-		Qwen4ExpDecodeProfile.dumpTensor("ple.gated", layer: modelLayerIndex, gated)
-		Qwen4ExpDecodeProfile.dumpTensor("ple.normed", layer: modelLayerIndex, normed)
-		if let fast = Qwen4ExpPLEConvKernel.applyForward(
-			hidden: hidden, gated: gated, normed: normed, convState: convState,
-			conv1d: conv1d, shortConvStateLen: shortConvStateLen, convDilation: convDilation,
-			addResidual: addResidual)
-		{
-			return finish(fast.output, fast.newConv)
+			return tie ? Qwen4ExpGDNPrefill.tie(fast.output, to: staged) : fast.output
 		}
 		if fused {
 			// One concatenation serves the conv and the staged tail; silu,
@@ -1854,8 +1843,7 @@ final class Qwen4ExpPLELayer: Module {
 		_ hidden: MLXArray,
 		inputIds: MLXArray,
 		recurrentState: [CBv2RecurrentStateEvaluation],
-		addResidual: Bool = false,
-		pending: Qwen4ExpPLEMixKernel.Pending? = nil
+		addResidual: Bool = false
 	) -> MLXArray {
 		let batch = hidden.dim(0)
 		let width = inputIds.dim(1)
@@ -1931,7 +1919,13 @@ final class Qwen4ExpPLELayer: Module {
 			? Qwen4ExpWeightWarm.warmPLEKeyProj(
 				embeddings, weight: keyProj.weight, anchor: hidden)
 			: embeddings
+		let (gated, normed) = mix(
+			hidden: hidden, embeddings: mixEmbeddings, mask: nil, fused: fused,
+			projected: held.map { ($0.rawKeys, $0.values) })
 		let convState = convRows.count == 1 ? convRows[0] : concatenated(convRows, axis: 0)
+		Qwen4ExpDecodeProfile.dumpTensor("ple.convState", layer: modelLayerIndex, convState)
+		Qwen4ExpDecodeProfile.dumpTensor("ple.gated", layer: modelLayerIndex, gated)
+		Qwen4ExpDecodeProfile.dumpTensor("ple.normed", layer: modelLayerIndex, normed)
 		// A single, deferred window usually commits completely. Keep just
 		// its final convolution state and reconstruct a shorter state on
 		// partial acceptance from the two input strips. Both convolution
@@ -1939,27 +1933,39 @@ final class Qwen4ExpPLELayer: Module {
 		let context = tables.contextLen
 		// The wide compact path must have passed the convolution checks
 		// for this channel count and this exact number of positions.
-		let compact = batch == 1 && context > 0 && shortConvStateLen > 0 && (
+		if batch == 1, context > 0, shortConvStateLen > 0,
 			(2 ... 4).contains(width)
-				|| Qwen4ExpPLEConvKernel.compactReplayChecked(channels: hidden.dim(-1), width: width))
-			&& Qwen4ExpGDNDeferred.active(positions: width)
-		func finish(_ output: MLXArray, _ newConv: MLXArray, _ inputs: [MLXArray], replay: @escaping (Int) -> MLXArray) -> MLXArray {
+				|| Qwen4ExpPLEConvKernel.compactReplayChecked(channels: hidden.dim(-1), width: width),
+			Qwen4ExpGDNDeferred.active(positions: width),
+			let fast = Qwen4ExpPLEConvKernel.applyForward(
+				hidden: hidden, gated: gated, normed: normed, convState: convState,
+				conv1d: conv1d, shortConvStateLen: shortConvStateLen,
+				convDilation: convDilation, addResidual: addResidual)
+		{
+			let stateLength = convState.dim(1)
 			let finalHistory = history[0..., width ..< (width + context)]
 				.asType(.float32).reshaped([1, 1, 1, context])
-			let replayInputs = inputs + [history]
+			let replayInputs = [convState, normed, history]
 			let inputBytes = replayInputs.reduce(0) { $0 + $1.nbytes }
-			let final = [newConv, finalHistory]
-			let finalBytes = newConv.nbytes + finalHistory.nbytes
+			let final = [fast.newConv, finalHistory]
+			let finalBytes = fast.newConv.nbytes + finalHistory.nbytes
 			do {
 				try recurrentState[0].stagePrefixReplay(
 					modelLayerIndex: pleIndex, positions: width,
-					finalConv: newConv, finalSSM: finalHistory,
+					finalConv: fast.newConv, finalSSM: finalHistory,
 					materializedByteCount: finalBytes + inputBytes,
 					evaluationRoots: final + replayInputs,
 					strictReplayRetainedByteCount: inputBytes, strictReplayRetainedRoots: replayInputs,
 					fullAcceptanceRetainedByteCount: finalBytes, fullAcceptanceRetainedRoots: final,
 					replay: { keep in
-						let nextConv = replay(keep)
+						let nextConv: MLXArray
+						if keep >= stateLength {
+							nextConv = normed[0..., (keep - stateLength) ..< keep, 0...]
+						} else {
+							nextConv = concatenated(
+								[convState[0..., keep ..< stateLength, 0...],
+								 normed[0..., 0 ..< keep, 0...]], axis: 1)
+						}
 						let nextHistory = history[0..., keep ..< (keep + context)]
 							.asType(.float32).reshaped([1, 1, 1, context])
 						return CBv2RecurrentLayerState(conv: nextConv, ssm: nextHistory)
@@ -1967,36 +1973,7 @@ final class Qwen4ExpPLELayer: Module {
 			} catch {
 				preconditionFailure("Qwen4 PLE compact replay stage failed: \(error)")
 			}
-			return output
-		}
-		if compact, addResidual, width == 104 || width == 128, let pending, let plan = factorPlans[width] {
-			let pair = held.map { ($0.rawKeys, $0.values) } ?? project(mixEmbeddings)
-			if let result = plan.run(self, pending, pair.0, pair.1, convState) {
-				return finish(result.output, result.newConv, result.strip.inputs, replay: result.strip.kept)
-			}
-		}
-		let (gated, normed) = mix(
-			hidden: hidden, embeddings: mixEmbeddings, mask: nil, fused: fused,
-			projected: held.map { ($0.rawKeys, $0.values) })
-		Qwen4ExpDecodeProfile.dumpTensor("ple.convState", layer: modelLayerIndex, convState)
-		Qwen4ExpDecodeProfile.dumpTensor("ple.gated", layer: modelLayerIndex, gated)
-		Qwen4ExpDecodeProfile.dumpTensor("ple.normed", layer: modelLayerIndex, normed)
-		if compact,
-			let fast = Qwen4ExpPLEConvKernel.applyForward(
-				hidden: hidden, gated: gated, normed: normed, convState: convState,
-				conv1d: conv1d, shortConvStateLen: shortConvStateLen,
-				convDilation: convDilation, addResidual: addResidual)
-		{
-			let stateLength = convState.dim(1)
-			return finish(fast.output, fast.newConv, [convState, normed]) { keep in
-				if keep >= stateLength {
-					return normed[0..., (keep - stateLength) ..< keep, 0...]
-				} else {
-					return concatenated(
-						[convState[0..., keep ..< stateLength, 0...],
-						 normed[0..., 0 ..< keep, 0...]], axis: 1)
-				}
-			}
+			return fast.output
 		}
 		// Wide fallback. A prefix ending at position p reads state rows
 		// p+1 through p+stateLen, all in the same read-only contiguous strip.
@@ -2277,7 +2254,6 @@ final class Qwen4ExpPLELayer: Module {
 		Qwen4ExpPLEConvKernel.preCheck(
 			conv1d: conv1d, shortConvStateLen: shortConvStateLen,
 			convDilation: convDilation, channels: hcCount * hiddenSize)
-		factorPlans = Qwen4ExpPLEMixKernel.prepareFactors(self)
 		Qwen4ExpVerifyFold8.preCheck([keyProj, valueProj], widths: [1, 2, 3, 4])
 	}
 

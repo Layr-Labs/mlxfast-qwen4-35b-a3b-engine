@@ -56,6 +56,10 @@ enum Qwen4ExpWideGroupTail {
 		var short: Qwen4ExpAccelTail.Short.Served? = nil
 		/// In the place of `sharedProj` at 24 rows: the settled product, and a layer's tables.
 		var whole: (plan: Qwen4ExpSettledDown.Whole, bound: [MLXArray]?)? = nil
+		/// `run` can take the front's activations `open`.
+		var closes: Bool {
+			accel != nil && form == 1 && sharedProj != nil && matrix?.settled != nil && MatrixFinish.apart && Qwen4ExpWideGroupFront.sharedPlace(rows: rows) != .graph
+		}
 	}
 
 	// Store the same two output rows for a lane next to one another.
@@ -319,9 +323,11 @@ enum Qwen4ExpWideGroupTail {
 		_ l: Launches, _ a: [MLXArray], packets: [MLXArray]? = nil,
 		routed: Qwen4ExpAccelFront.Routed? = nil,
 		original: (MLXArray, MLXArray)? = nil,
-		sink: Qwen4ExpSettledQ8.Sink? = nil
+		sink: Qwen4ExpSettledQ8.Sink? = nil, open: Qwen4ExpSettledGateUp.Open? = nil
 	) -> MLXArray? {
 		let routedCount = l.form == 1 ? 1 : 2
+		guard open == nil || (l.closes && routed != nil) else { return nil }
+		var a = a, waits = open != nil  // a[0] holds no activations while it waits
 		guard a.count == 9 + routedCount else { return nil }
 		let r = packets ?? l.route([a[5]])
 		guard r.count == 3 else { return nil }
@@ -344,8 +350,16 @@ enum Qwen4ExpWideGroupTail {
 			var made: [MLXArray]?
 			if l.accel != nil, routed != nil, routedCount == 1, let matrix = l.matrix, Qwen4ExpWideGroupFront.sharedPlace(rows: l.rows) != .graph {
 				func pack(behind: MLXArray) -> MLXArray? {
-					let x = depends(input: a[0], dependencies: [behind])
-					ends = sink.flatMap { matrix.pack(x, for: $0) }
+					let x: MLXArray
+					if let open {
+						guard let closed = open.close(behind: [behind]) else { return nil }
+						x = closed[0]
+						(a[0], waits) = (x, false)
+						ends = sink.flatMap { matrix.takes($0) ? Array(closed[1 ... 3]) : nil }
+					} else {
+						x = depends(input: a[0], dependencies: [behind])
+						ends = sink.flatMap { matrix.pack(x, for: $0) }
+					}
 					let packed = ends ?? matrix.prep([x])
 					guard packed.count >= 2 else { return nil }
 					if ends == nil { ready = packed }
@@ -384,7 +398,7 @@ enum Qwen4ExpWideGroupTail {
 					[xr, a[6]] + metadata
 						+ [a[7 + routedCount], r[0], r[1], r[2]])
 			}
-			guard yp.count == 1 else { return nil }
+			guard yp.count == 1, !waits else { return nil }
 			if let matrix = l.matrix {
 				if let ends, let sink, let y = matrix.close(a, yp[0], a[8 + routedCount], packed: ends, sink, made: made) { return y }
 				return matrix.apply(a, yp[0], a[8 + routedCount], packed: ready)
@@ -1134,7 +1148,8 @@ enum Qwen4ExpWideGroupTail {
 			guard let found = try shortTables(blocks, made: { i, _, _ in panels[i]?.pairs.map { ($0.pairs, $0.keys) } }) else { note = "a table differs"; return nil }
 			if let plan = prior.accel, cut != nil {
 				guard let launch = Qwen4ExpAccelTail.Short.launch(plan) else { note = "not offered"; return nil }
-				candidate.accel?.short = .init(launch: launch, tables: found.tables)
+				let kept: Launch? = plan.kept == nil ? nil : Qwen4ExpAccelTail.Short.launch(plan, own: true)
+				candidate.accel?.short = .init(launch: launch, tables: found.tables, kept: kept)
 			} else {
 				guard rows == 24, prior.accel == nil, prior.pairs == nil, let launch = Qwen4ExpAccelTail.Short.packets() else { note = "not offered"; return nil }
 				candidate.short = .init(launch: launch, tables: found.tables)
@@ -1165,12 +1180,16 @@ enum Qwen4ExpWideGroupTail {
 					let next = localLists(base, blocks, cut: cut, staged: staged, tickets: true) {
 					made.accel = next
 					note += staged ? ", local lists, staged pairs, tickets" : ", local lists, tickets"
-					if Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_TAIL_FIXED_READS"] != "0",
-						let fixed = localLists(next, blocks, cut: cut, staged: staged, tickets: true, fixed: true) {
-						made.accel = fixed
+					// The tile takes its rows alone by hand and works out a lane's groups and scales once. DARKBLOOM_QWEN4_TAIL_FIXED_READS=0: the next form.
+					if Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_TAIL_FIXED_READS"),
+						let plan = localLists(base, blocks, cut: cut, staged: staged, tickets: true, fixed: true) {
+						made.accel = plan
 						note += ", fixed reads"
-					} else if Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_TAIL_FIXED_READS"] == "1" {
-						note += ", FIXED READS REFUSED"
+					// The tile takes its rows and codes by hand. DARKBLOOM_QWEN4_TAIL_TILE_HAND=0: through tensors.
+					} else if Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_TAIL_TILE_HAND") {
+						let found = handTile(base, blocks, cut: cut, staged: staged)
+						if let plan = found.plan { made.accel = plan }
+						note += ", " + found.note
 					}
 				} else if staged, let next = localLists(base, blocks, cut: cut, staged: true) {
 					made.accel = next
@@ -1187,10 +1206,42 @@ enum Qwen4ExpWideGroupTail {
 		report(rows, "routed down on 20-bit pairs: \(note)")
 	}
 
+	/// `localLists` with the tile of `Qwen4ExpAccelTail.Short.Hand`, once a tile with a planted fault has been noticed and every layer has the same bits.
+	/// No race: which of two forms so near to each other a load finds faster is chance.
+	private static func handTile(_ base: Qwen4ExpAccelTail.Plan, _ blocks: [Qwen35SparseMoeBlock], cut: Launch, staged: Bool) -> (plan: Qwen4ExpAccelTail.Plan?, note: String) {
+		typealias Hand = Qwen4ExpAccelTail.Short.Hand
+		let layout: Hand?? = try? withError { fault -> Hand? in
+			let found: Hand? = try Hand.found()
+			try fault.check()
+			return found
+		}
+		guard let hand = layout.flatMap({ $0 }) else { return (nil, "rows and codes by hand: another layout, not used") }
+		var bad = hand
+		bad.wrong = true
+		let noticed: Bool = (try? withError { fault -> Bool in
+			guard let plan = try Qwen4ExpAccelTail.Short.localPlan(base, staged: staged, tickets: true, hand: bad), let block = blocks.first,
+				let bank = bankInputs(block, form: 1) else { return false }
+			let a = tailInputs(bank, rows: base.rows, route: .same, seed: 0x544C_4000, scale: 0.25)
+			guard let r = Qwen4ExpAccelFront.routed(cut, a[5]), let before = base(a[4], a[6], a[7], scores: a[8], r),
+				let after = plan(a[4], a[6], a[7], scores: a[8], r) else { return false }
+			let same: Bool = try Qwen4ExpExpertFront.matches([before], [after])
+			try fault.check()
+			return !same
+		}) ?? false
+		guard noticed else { return (nil, "rows and codes by hand: a planted fault was not noticed, not used") }
+		guard let plan = localLists(base, blocks, cut: cut, staged: staged, tickets: true, hand: hand) else {
+			return (nil, "rows and codes by hand: differ, not used")
+		}
+		return (plan, "rows and codes by hand")
+	}
+
 	/// Compare every routed slot, before the final sum can hide a difference. On any failure the shared list still serves.
-	private static func localLists(_ base: Qwen4ExpAccelTail.Plan, _ blocks: [Qwen35SparseMoeBlock], cut: Launch, staged: Bool, tickets: Bool = false, fixed: Bool = false) -> Qwen4ExpAccelTail.Plan? {
+	private static func localLists(
+		_ base: Qwen4ExpAccelTail.Plan, _ blocks: [Qwen35SparseMoeBlock], cut: Launch, staged: Bool, tickets: Bool = false,
+		hand: Qwen4ExpAccelTail.Short.Hand? = nil, fixed: Bool = false
+	) -> Qwen4ExpAccelTail.Plan? {
 		try? withError { fault -> Qwen4ExpAccelTail.Plan? in
-			guard let next = try Qwen4ExpAccelTail.Short.localPlan(base, staged: staged, tickets: tickets, fixed: fixed) else { return nil }
+			guard let next = try Qwen4ExpAccelTail.Short.localPlan(base, staged: staged, tickets: tickets, hand: hand, fixed: fixed) else { return nil }
 			let rows = base.rows, hard = Qwen4ExpAccelTail.Counted.hardRows(base.rows * 8)
 			let routes: [Route] = [.uneven, .same, .mixed, .copy, .singles, .uneven]
 			for (i, block) in blocks.enumerated() {
@@ -1234,7 +1285,7 @@ enum Qwen4ExpWideGroupTail {
 		var bound: [MLXArray]?
 		/// The product as both ends of an interval, and the sum that closes it; nil: not checked.
 		var settled: (product: Qwen4ExpSettledDown.Plan, sum: Launch, bound: [MLXArray]?)?
-		/// `settled.sum` for a sink with a branch before.
+		/// `settled.sum` for a sink that lacks a branch.
 		var sumBefore: Launch?
 		/// `DARKBLOOM_QWEN4_WIDE_SHARED_DOWN_APART=0`: one launch behind the routed experts.
 		static let apart = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_SHARED_DOWN_APART")
@@ -1262,9 +1313,9 @@ enum Qwen4ExpWideGroupTail {
 
 		/// The rows `x` for the product in both ends, in the place of `prep`; nil: that one serves.
 		func pack(_ x: MLXArray, for sink: Qwen4ExpSettledQ8.Sink) -> [MLXArray]? {
-			guard let settled, Self.apart, bank.stream == .default, sink.fits(rows) else { return nil }
-			return settled.product.pack(x)
+			takes(sink) ? settled?.product.pack(x) : nil
 		}
+		func takes(_ sink: Qwen4ExpSettledQ8.Sink) -> Bool { settled != nil && Self.apart && bank.stream == .default && sink.fits(rows) }
 
 		func settledProduct(_ packed: [MLXArray], _ a: [MLXArray]) -> [MLXArray]? {
 			guard let settled, let table = settled.bound ?? settled.product.table(a[1], a[2], a[3]) else { return nil }
@@ -1280,12 +1331,10 @@ enum Qwen4ExpWideGroupTail {
 				gate.dtype == .bfloat16, gate.size == rows, let table = settled.bound ?? settled.product.table(a[1], a[2], a[3]),
 				let ends = made ?? settled.product(depends(inputs: packed, dependencies: [routed]), table)
 			else { return nil }
-			let own: [MLXArray] = [routed, gate] + ends + [sink.hyper, sink.injection, a[0], a[1], a[2], a[3]]
-			if let before = sink.before {
-				guard let sumBefore, before.branch.size == rows * 2048, before.inject.size == rows * 4 else { return nil }
-				return sumBefore(own + [before.branch, before.inject]).first
-			}
-			return settled.sum(own).first
+			let given: [MLXArray] = [routed, gate] + ends + [sink.hyper, sink.injection, a[0], a[1], a[2], a[3]]
+			guard let before = sink.before else { return settled.sum(given).first }
+			guard let sumBefore, before.branch.size == rows * 2048, before.inject.size == rows * 4 else { return nil }
+			return sumBefore(given + [before.branch, before.inject]).first
 		}
 
 		/// The sum of `sum`, bit for bit, wherever the residual shows it. Between two ends of the product every step up to the residual is
@@ -1294,23 +1343,26 @@ enum Qwen4ExpWideGroupTail {
 		static func closingSum(rows: Int, groups: Int) -> Launch {
 			closing("", [], closingSource, "", rows: rows, groups: groups)
 		}
-		/// The same where the residual still lacks the branch before: the test forms it for the four outputs in question. nil: the text has moved.
+		/// The same where the residual still lacks the branch before (`Qwen4ExpLateResidual`): the test forms it for the outputs in question. From
+		/// submission 9fea0fb0. nil: the text has moved.
 		static func closingSumBefore(rows: Int, groups: Int) -> Launch? {
-			guard let source = Qwen4ExpWideWindows.edited(closingSource, [
-				("absorbed(sum, high, hyper + row * 8192u + col, inject + row * 4u)", "absorbed_before(sum, high, hyper + row * 8192u + col, inject + row * 4u, *(const device bfloat4*)(branch0 + base), inject0 + row * 4u)"),
-			]), let test = Qwen4ExpWideWindows.edited(Qwen4ExpSettledQ8.absorbedSource, [
-				("inline bool4 absorbed(bfloat4 lo, bfloat4 hi, const device bfloat* h, const device bfloat* g) {",
-					"inline bool4 absorbed_before(bfloat4 lo, bfloat4 hi, const device bfloat* h, const device bfloat* g, bfloat4 b0, const device bfloat* g0) {"),
-				("const bfloat4 r = *(const device bfloat4*)(h + s * 2048u), pa", "const bfloat4 w0 = b0 * g0[s], r = bfloat4(*(const device bfloat4*)(h + s * 2048u) + w0), pa"),
-			]) else { return nil }
+			let call: String = "absorbed(sum, high, hyper + row * 8192u + col, inject + row * 4u)"
+			let next: String = "absorbed_before(sum, high, hyper + row * 8192u + col, inject + row * 4u, *(const device bfloat4*)(branch0 + base), inject0 + row * 4u)"
+			let head: String = "inline bool4 absorbed(bfloat4 lo, bfloat4 hi, const device bfloat* h, const device bfloat* g) {"
+			let nextHead: String = "inline bool4 absorbed_before(bfloat4 lo, bfloat4 hi, const device bfloat* h, const device bfloat* g, bfloat4 b0, const device bfloat* g0) {"
+			let read: String = "const bfloat4 r = *(const device bfloat4*)(h + s * 2048u), pa"
+			let nextRead: String = "const bfloat4 w0 = b0 * g0[s], r = bfloat4(*(const device bfloat4*)(h + s * 2048u) + w0), pa"
+			guard let source = Qwen4ExpWideWindows.edited(closingSource, [(call, next)]),
+				let test = Qwen4ExpWideWindows.edited(Qwen4ExpSettledQ8.absorbedSource, [(head, nextHead), (read, nextRead)])
+			else { return nil }
 			return closing("_before", ["branch0", "inject0"], source, test, rows: rows, groups: groups)
 		}
 		private static func closing(_ name: String, _ more: [String], _ source: String, _ test: String, rows: Int, groups: Int) -> Launch {
-			MLXFast.metalKernel(
-				name: "qwen4_closing_slot_sum" + name,
-				inputNames: ["yp", "gate", "lower", "marks", "upper", "hyper", "inject", "x", "w", "sc", "bi"] + more, outputNames: ["y"], source: source,
-				header: Qwen4ExpMoEFrontDedup.frontDedupHeader + Qwen4ExpSettledQ8.absorbedSource + test, ensureRowContiguous: true
-			).prepare(
+			let inputs: [String] = ["yp", "gate", "lower", "marks", "upper", "hyper", "inject", "x", "w", "sc", "bi"] + more
+			let header: String = Qwen4ExpMoEFrontDedup.frontDedupHeader + Qwen4ExpSettledQ8.absorbedSource + test
+			let kernel = MLXFast.metalKernel(
+				name: "qwen4_closing_slot_sum" + name, inputNames: inputs, outputNames: ["y"], source: source, header: header, ensureRowContiguous: true)
+			return kernel.prepare(
 				template: [("G", groups)], grid: (rows * 512, 1, 1), threadGroup: (64, 1, 1), outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])
 		}
 		private static let closingSource = """

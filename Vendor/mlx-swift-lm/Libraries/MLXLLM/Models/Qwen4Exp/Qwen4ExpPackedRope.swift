@@ -8,7 +8,7 @@
 // pages. Each value's arithmetic and each sum's order are those of the two launches.
 //
 // The query as an array of its own stays in the graph, unevaluated, for a plan that does not read the words.
-// `DARKBLOOM_QWEN4_QSA_QK_PACKED=0`: two launches. Load log: `[qwen4-qsa-qk-packed]`.
+// From `9fea0fb0` (iwantaname21), unchanged. `DARKBLOOM_QWEN4_QSA_QK_PACKED=0`: two launches. Load log: `[qwen4-qsa-qk-packed]`.
 import Foundation
 import MLX
 import MLXLMCommon

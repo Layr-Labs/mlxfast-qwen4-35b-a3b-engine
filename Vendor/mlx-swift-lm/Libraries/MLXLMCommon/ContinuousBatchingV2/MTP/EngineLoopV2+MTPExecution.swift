@@ -211,8 +211,15 @@ enum CBv2WidePrewarm {
 		ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_WIDE_PREWARM_DURING_OPENING"]?
 		.trimmingCharacters(in: .whitespacesAndNewlines) != "0"
 
+	/// A round that ends a block of `CBv2CopiedWide.alignBlock` tokens may be the last one the client asks for: memory made for a round
+	/// behind it holds up the reply by the block in the making. `DARKBLOOM_QWEN4_WIDE_PREWARM_PAST_BLOCK=1`: made all the same.
+	private static let pastBlock =
+		ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_WIDE_PREWARM_PAST_BLOCK"]?
+		.trimmingCharacters(in: .whitespacesAndNewlines) == "1"
+
 	static func claim(id: CBv2RequestID, after width: Int, generated: Int, maxTokens: Int) -> Int? {
 		let next = generated + width
+		if !pastBlock, CBv2CopiedWide.alignBlock > 0, next > 1, (next - 1) % CBv2CopiedWide.alignBlock == 0 { return nil }
 		guard enabled,
 			let target = CBv2CopiedWide.widths.first(where: {
 				CBv2CopiedWide.fits(width: $0, generated: next, remaining: maxTokens - next)
@@ -264,7 +271,7 @@ package enum CBv2PromptLead {
 	static let enabled =
 		ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_PROMPT_LEAD"]?
 		.trimmingCharacters(in: .whitespacesAndNewlines) != "0"
-	/// While that layer is built: launches that only bring code in stay out of it.
+	/// While that layer is built: `Qwen4ExpFetchAhead` adds no launch to it.
 	@TaskLocal package static var building = false
 }
 

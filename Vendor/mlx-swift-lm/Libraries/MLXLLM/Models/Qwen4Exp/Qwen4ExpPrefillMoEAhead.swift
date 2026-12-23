@@ -1687,7 +1687,7 @@ qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTE
 			name: two ? "qwen4_pfmoe_panels_pairs_rows32_nax" : "qwen4_pfmoe_panels_pairs_ahead_nax",
 			inputNames: ["x", "panels", "tiles", "tile_count", "row_map", "pairs", "keys"], outputNames: ["y"],
 			source: """
-threadgroup uint4 store[K_C / 4];
+threadgroup uint4 store[2 * 32 * 8];
 \(panelOrder)
 qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTES, false, false, FRACTION, ONE_ROW>(
     x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y,
@@ -2516,8 +2516,8 @@ qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES>(
 	}
 
 	/// The down projection's rows held two steps ahead, on top of the pairs in 20 bits: 3.4 of 203 us a launch on 40 cores, 39 launches a prompt.
-	/// Off: no faster in a whole prompt, as measured. `DARKBLOOM_QWEN4_PFMOE_DOWN_HELD=1`: on.
-	private static let pairsHeld = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PFMOE_DOWN_HELD"] == "1"
+	/// `DARKBLOOM_QWEN4_PFMOE_DOWN_HELD=0`: disable.
+	private static let pairsHeld = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PFMOE_DOWN_HELD"] != "0"
 
 	/// Against the serving launch, including 32 columns ahead when active.
 	private static func servePairsHeld(_ layers: [Qwen4ExpDecoderLayer], _ probes: [RaceProbe]) {

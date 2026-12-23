@@ -132,13 +132,6 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
 			preconditionFailure(
 				"CBv2 recurrent forward reached a model without recurrent-state support")
 		}
-		// Outside an engine step no one reads a note. The process ends, as with any error that has no handler, before it passes on a wrong row.
-		let noted = CBv2SubmissionFaults.count
-		defer {
-			if CBv2SubmissionFaults.count != noted, !CBv2SubmissionFaults.engineReads, let fault = CBv2SubmissionFaults.last {
-				fatalError("prompt submission: \(fault)")
-			}
-		}
 		let kvCaches = asKVCaches(caches)
 		guard let pool = standalonePromptSubmissionPool(tokens: tokens, caches: caches) else {
 			return recurrent.cbv2Forward(tokens, caches: kvCaches, recurrentState: recurrentState)

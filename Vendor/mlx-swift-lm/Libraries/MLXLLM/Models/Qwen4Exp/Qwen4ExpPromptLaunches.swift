@@ -132,8 +132,6 @@ enum Qwen4ExpPrefillShared {
     /// Resident BF16 shared-expert prefill weights (fused gate/up+SwiGLU+sgate
     /// and direct BF16 down). Kill: `DARKBLOOM_QWEN4_SHARED_PREFILL_RESIDENT=0`.
     static let residentEnabled = on("DARKBLOOM_QWEN4_SHARED_PREFILL_RESIDENT")
-    /// The gate's launch beside the route sort (`Qwen4ExpSparseMoePrefill`). `DARKBLOOM_QWEN4_SHARED_GATE_BESIDE_SORT=0`: beside the routed gate/up.
-    static let gateBesideSort = on("DARKBLOOM_QWEN4_SHARED_GATE_BESIDE_SORT")
     private static let check = Qwen4ExpPromptLaunchCheck()
 
     private static let residentRows: [Int] = [320, 512]
@@ -386,19 +384,18 @@ enum Qwen4ExpPrefillShared {
         residentDown(mlp, act) ?? Qwen4ExpAffineQMM.apply(mlp.downProj, act)
     }
 
-    /// `gate`: the shared expert's gate where it has been launched already.
-    static func early(_ block: Qwen35SparseMoeBlock, _ x: MLXArray, gate: MLXArray? = nil)
+    static func early(_ block: Qwen35SparseMoeBlock, _ x: MLXArray)
         -> (act: MLXArray, output: MLXArray, gate: MLXArray)?
     {
         guard runsEarly else { return nil }
-        if gate == nil, let pair = residentGateUpWithSGate(block, x) {
+        if let pair = residentGateUpWithSGate(block, x) {
             let outVal: MLXArray = down(block.sharedExpert, pair.act)
             return (pair.act, outVal, pair.gate)
         }
         guard let actVal = act(block.sharedExpert, x) else { return nil }
         return (
             actVal, down(block.sharedExpert, actVal),
-            gate ?? Qwen4ExpPromptOneLaunch.apply(block.sharedExpertGate, x)
+            Qwen4ExpPromptOneLaunch.apply(block.sharedExpertGate, x)
                 ?? Qwen4ExpAffineQMM.apply(block.sharedExpertGate, x)
         )
     }

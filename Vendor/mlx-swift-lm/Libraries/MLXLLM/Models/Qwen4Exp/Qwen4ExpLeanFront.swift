@@ -5,6 +5,7 @@ import MLX
 /// numbers are read and summed half as often; where two rows take the same expert, their two SIMD groups form four outputs each for both rows, so that a code is
 /// decoded once for two rows. The rows are multiplied as they are (the codes are halves of 2^-24 a step, the scales come times 2^24), which is exact for rows whose
 /// numbers are 0 or in 2^-93 ... 2^60: the pass over the shared expert's rows says so (`wild`), any other row is formed as before. Sums in the engine's order.
+/// From submission 9fea0fb0 (iwantaname21).
 enum Qwen4ExpLeanFront {
 	typealias Served = Qwen4ExpAccelTail.Short.Served
 	/// `DARKBLOOM_QWEN4_FRONT_LEAN_24=0`: the launch with four outputs a SIMD group.
@@ -12,11 +13,24 @@ enum Qwen4ExpLeanFront {
 	/// Two rows of one expert in one SIMD group: saves less than it costs with 24 rows.
 	static let two = false
 
+	/// 2 KB more threadgroup memory than the launch uses, as in the one with four outputs (`Qwen4ExpExpertFront.wideRoutedOnlyLaunch`). In recorded rounds
+	/// 1.3 to 1.6 us a launch; 3 KB gain less. `DARKBLOOM_QWEN4_FRONT_HELD_24=0`: only what it uses.
+	private static let heldText: String = !Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FRONT_HELD_24") ? "" : """
+constexpr uint Held = 512u;
+threadgroup volatile uint held_[Held];
+if (simd_is_first()) {
+  const uint at_ = threadgroup_position_in_grid.x % Held;
+  held_[at_] = threadgroup_position_in_grid.y;
+  (void)held_[at_];
+}
+
+"""
+
 	static func launch(two: Bool) -> MLXFast.MLXFastKernel.Launch? {
 		guard let head = Qwen4ExpExpertFront.routedHeader else { return nil }
 		return MLXFast.metalKernel(
-			name: "qwen4_moe_front_lean" + (two ? "_two" : ""),
-			inputNames: ["x", "w_r", "s_r", "b_r", "ids", "pairs", "marks", "wild"], outputNames: ["yr"], source: source,
+			name: "qwen4_moe_front_lean" + (two ? "_two" : "") + (heldText.isEmpty ? "" : "_held"),
+			inputNames: ["x", "w_r", "s_r", "b_r", "ids", "pairs", "marks", "wild"], outputNames: ["yr"], source: heldText + source,
 			header: head + "\n#define LEAN_TWO \(two ? 1 : 0)\n#define LEAN_AHEAD 0\n" + helper, ensureRowContiguous: true
 		).prepare(
 			template: [("T", DType.bfloat16), ("W", 24)], grid: (32, 24, 512), threadGroup: (32, 1, 1),
