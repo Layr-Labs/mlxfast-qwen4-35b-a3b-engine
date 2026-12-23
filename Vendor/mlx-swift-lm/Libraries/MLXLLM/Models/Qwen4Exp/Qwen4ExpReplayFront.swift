@@ -624,14 +624,17 @@ else replay_tile<2>(xs, sums, marks, panel, coef, list, y, hold, (threadgroup fl
 	private static let sumLate = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_SUM_LATE")
 	private static let rowShare = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_ROW_SHARE")
 	private static let markWord = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_MARK_WORD")
+	private static let tgpUnion = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_TGP_UNION")
+	private static let prefetchOpt = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_PREFETCH_OPT")
 
 	/// `text`: `tileHeader`, or for `small` the one with `smallChanges`.
 	private static func makeTiles(_ name: String, _ text: String, small: Bool = false) -> MLXFast.MLXFastKernel? {
-		guard let body = small ? changed(tilesSource, smallSource) : tilesSource else { return nil }
+		let sourceEdits = (small && tgpUnion) ? unionSource : smallSource
+		guard let body = small ? changed(tilesSource, sourceEdits) : tilesSource else { return nil }
 		var head = matrixHeader + activation + codes + (small ? unpack : "") + text
 		var label = name
 		if small {
-			if sumLate || rowShare || markWord {
+			if sumLate || rowShare || markWord || tgpUnion || prefetchOpt {
 				// The codes stay live across steps. Keep the tile and all of its helpers in the kernel.
 				head = head.replacingOccurrences(of: "inline ", with: "[[clang::always_inline]] inline ")
 				head = head.replacingOccurrences(of: "[&](auto marked)", with: "[&] [[clang::always_inline]] (auto marked)")
@@ -641,7 +644,72 @@ else replay_tile<2>(xs, sums, marks, panel, coef, list, y, hold, (threadgroup fl
 				source = source.replacingOccurrences(of: before, with: after)
 				return true
 			}
-			label += (sumLate ? "_s1" : "_s0") + (rowShare ? "r1" : "r0") + (markWord ? "m1" : "m0")
+			label += (sumLate ? "_s1" : "_s0") + (rowShare ? "r1" : "r0") + (markWord ? "m1" : "m0") + (tgpUnion ? "u1" : "u0") + (prefetchOpt ? "p1" : "p0")
+			if tgpUnion {
+				guard replace(&head, "  float4 first[2 * LIVE];                             // the first half's sum, while `hold` takes the second's\n",
+					"  float4 first[2 * LIVE], hsum[2 * LIVE];\n", 1) else { return nil }
+				guard replace(&head, """
+    EACH(v, 2 * LIVE) {
+      threadgroup float4& to = hold[(sid * 2u * LIVE + v) * 32u + lane];
+      const float4 two = acc[0][v] + acc[1][v];
+      if (pair == 2u) first[v] = to;
+      to = pr == 0u ? two : pair == 1u ? to + two : first[v] + (to + two);
+    }
+  }
+""", """
+    EACH(v, 2 * LIVE) {
+      const float4 two = acc[0][v] + acc[1][v];
+      if (pair == 0u) first[v] = two;
+      else if (pair == 1u) first[v] += two;
+      else if (pair == 2u) hsum[v] = two;
+      else hsum[v] = first[v] + (hsum[v] + two);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  EACH(v, 2 * LIVE) hold[(sid * 2u * LIVE + v) * 32u + lane] = hsum[v];
+""", 1) else { return nil }
+			}
+			if prefetchOpt {
+				guard replace(&head, """
+      const uint after = min(4u * pair + k + 1u, 15u);  // the next step's codes, into the next pair too
+#ifdef STREAM_CODES
+      next = *(const device uint4*)(codes + after * 512u);
+#else
+      next = *(const device uint4*)(codes + ((after & 3u) * 8u + (after >> 3u)) * 288u + ((after >> 2u) & 1u) * 128u);
+#endif
+""", """
+      const uint after = 4u * pair + k + 1u;
+      if (after < 16u) {
+#ifdef STREAM_CODES
+        next = *(const device uint4*)(codes + after * 512u);
+#else
+        next = *(const device uint4*)(codes + ((after & 3u) * 8u + (after >> 3u)) * 288u + ((after >> 2u) & 1u) * 128u);
+#endif
+      }
+""", 1) else { return nil }
+				guard replace(&head, """
+        const uint2 w = s == 0u ? w4.xy : w4.zw;
+        EACH(p, 2) {
+          const Codes n = replay_codes(w[p]);
+          cw[8 * p + 0] = n.a.x; cw[8 * p + 1] = n.b.x; cw[8 * p + 2] = n.c.x; cw[8 * p + 3] = n.d.x;
+          cw[8 * p + 4] = n.a.y; cw[8 * p + 5] = n.b.y; cw[8 * p + 6] = n.c.y; cw[8 * p + 7] = n.d.y;
+        }
+        EACH(r, LIVE) {
+          const bfloat4 a = *(const device bfloat4*)(xs + tok[r] * 2048u + k * 512u + 16u * l + kx);
+          EACH(j, 4) ca[4 * r + j] = a[j];
+        }
+""", """
+        const uint2 w = s == 0u ? w4.xy : w4.zw;
+        bfloat4 ax[LIVE];
+        EACH(r, LIVE) ax[r] = *(const device bfloat4*)(xs + tok[r] * 2048u + k * 512u + 16u * l + kx);
+        EACH(p, 2) {
+          const Codes n = replay_codes(w[p]);
+          cw[8 * p + 0] = n.a.x; cw[8 * p + 1] = n.b.x; cw[8 * p + 2] = n.c.x; cw[8 * p + 3] = n.d.x;
+          cw[8 * p + 4] = n.a.y; cw[8 * p + 5] = n.b.y; cw[8 * p + 6] = n.c.y; cw[8 * p + 7] = n.d.y;
+        }
+        EACH(r, LIVE) EACH(j, 4) ca[4 * r + j] = ax[r][j];
+""", 1) else { return nil }
+			}
 			if sumLate {
 				guard replace(&head, """
       float2 m[LIVE];
@@ -724,6 +792,11 @@ else replay_tile<2>(xs, sums, marks, panel, coef, list, y, hold, (threadgroup fl
 		("hold[8 * 32 * 4], spare[4 * 40];", "hold[4 * 32 * 4], spare[4 * 40]; threadgroup uint4 share[4 * 64];"),
 		("replay_tile<1>(xs, sums, marks, panel, coef, list, y, hold,", "replay_tile<1>(xs, sums, marks, panel, coef, pairs, keys, list, y, hold, share + 64u * simdgroup_index_in_threadgroup,"),
 		("replay_tile<2>(xs, sums, marks, panel, coef, list, y, hold,", "replay_tile<2>(xs, sums, marks, panel, coef, pairs, keys, list, y, hold, share + 64u * simdgroup_index_in_threadgroup,"),
+	]
+	private static let unionSource: [(from: String, to: String)] = [
+		("threadgroup float4 hold[8 * 32 * 4], spare[4 * 40];", "threadgroup float4 tgp[4 * 32 * 4];"),
+		("replay_tile<1>(xs, sums, marks, panel, coef, list, y, hold, (threadgroup float*)spare", "replay_tile<1>(xs, sums, marks, panel, coef, pairs, keys, list, y, tgp, (threadgroup uint4*)tgp + 64u * simdgroup_index_in_threadgroup, (threadgroup float*)(tgp + 256)"),
+		("replay_tile<2>(xs, sums, marks, panel, coef, list, y, hold, (threadgroup float*)spare", "replay_tile<2>(xs, sums, marks, panel, coef, pairs, keys, list, y, tgp, (threadgroup uint4*)tgp + 64u * simdgroup_index_in_threadgroup, (threadgroup float*)(tgp + 256)"),
 	]
 	/// The tile with `Small`: the pairs from `share`, and `hold` with one place a SIMD group for the sum of its two halves.
 	static let smallChanges: [(from: String, to: String)] = [
