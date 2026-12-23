@@ -286,7 +286,7 @@ enum Qwen4ExpHCPrefillNax {
 		tokens: Int, hidden: Int
 	) -> [MLXArray] {
 		// Four 16-row tiles per group of four SIMD groups at 512 rows (`residentBanded`).
-		let band = tokens == 512 ? residentBanded : nil
+		let band = tokens == 512 ? (upSquares ? heldSquares ?? residentSquares ?? residentBanded : residentBanded) : nil
 		let groups = band == nil ? 1 : 4
 		let gridX: Int = (hidden / 16) * 32
 		let gridY: Int = (tokens + 15) / 16
@@ -816,18 +816,20 @@ out[3] = static_cast<T>(scale * float(bytes[3]) + bias);
 	/// and inject banks keep `DARKBLOOM_QWEN4_HC_PREFILL_RESIDENT`);
 	/// `DARKBLOOM_QWEN4_HC_RESIDENT_BANDS=0` turns it off. Off as well when a line it rewrites is
 	/// not in the direct source.
-	/// Since 364e3057 (iwantaname21) the group takes 32 rows of two neighbouring column tiles instead: 0.095 ms a prompt (standard error 0.011).
-	/// `DARKBLOOM_QWEN4_HC_UP_SQUARES=0`: 64 rows of one.
 	static let residentBandEnabled: Bool = {
 		let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_RESIDENT_BANDS"]?
 			.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 		return !["0", "off", "false", "no"].contains(raw ?? "")
 	}()
+	private static let residentBanded: MLXFast.MLXFastKernel? = makeBanded(squares: false)
+	/// From `364e3057` (iwantaname21): a group takes 32 rows of two adjacent column tiles instead of 64 rows of one, under the same check and race.
+	/// `DARKBLOOM_QWEN4_HC_UP_SQUARES=0`: no.
 	private static let upSquares = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_SQUARES")
-	/// From `562ab6d4` (iwantaname21): each threadgroup declares 16 KB of memory that no result reads, so that a core holds fewer of them at a time.
-	/// Same sums, order and bits. `DARKBLOOM_QWEN4_HC_UP_ROOM=0`: without.
-	private static let upRoom = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_ROOM")
-	private static let roomText: String = """
+	private static let residentSquares: MLXFast.MLXFastKernel? = makeBanded(squares: true)
+	/// From `562ab6d4` (iwantaname21): a threadgroup of the 512-row launch declares 16 KB of memory that no result reads, so a core holds fewer of
+	/// them at a time. The same sums in the same order, under the same checks. `DARKBLOOM_QWEN4_PROMPT_UP_HOLD=0`: no.
+	private static let upHold = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PROMPT_UP_HOLD")
+	private static let holdText: String = """
 threadgroup volatile uint occupancy[4096];
 if (thread_index_in_threadgroup == 0u) {
   const uint slot = threadgroup_position_in_grid.x % 4096u;
@@ -836,9 +838,13 @@ if (thread_index_in_threadgroup == 0u) {
 }
 
 """
-	private static let residentBanded: MLXFast.MLXFastKernel? = bandedText(squares: upSquares).map { text -> MLXFast.MLXFastKernel in
-		MLXFast.metalKernel(
-			name: (upSquares ? "qwen4_hc_square_up_tail_nax_panel" : "qwen4_hc_band_up_tail_nax_panel") + (upRoom ? "_room" : ""),
+	private static let heldSquares: MLXFast.MLXFastKernel? = upHold && upSquares ? makeBanded(squares: true, held: true) : nil
+	private static func makeBanded(squares: Bool, held: Bool = false) -> MLXFast.MLXFastKernel? {
+		guard let banded = bandedText(squares: squares) else { return nil }
+		let text: String = held ? holdText + banded : banded
+		let name: String = squares ? "qwen4_hc_square_up_tail_nax_panel" : "qwen4_hc_band_up_tail_nax_panel"
+		return MLXFast.metalKernel(
+			name: held ? name + "_held" : name,
 			inputNames: ["act", "w", "xn", "raw"],
 			outputNames: ["mixed", "inj"],
 			source: text,
@@ -846,8 +852,8 @@ if (thread_index_in_threadgroup == 0u) {
 			ensureRowContiguous: true)
 	}
 
-	/// The same launch with each half's normed streams in an array of its own (`Qwen4ExpHCFused.mixerInHalves`).
-	private static let halvesKernel: MLXFast.MLXFastKernel? = {
+	/// The same launch with each half's normed streams in an array of its own.
+	private static func halvesKernel(held: Bool) -> MLXFast.MLXFastKernel? {
 		let start: String = "const device T* xa = act + size_t(m) * size_t(R);"
 		guard upSquares, let text = bandedText(squares: true), text.components(separatedBy: start).count == 2 else { return nil }
 		let pick: String = """
@@ -856,15 +862,18 @@ const device T* xn = later ? xn_b - 256 * 4 * H : xn_a;
 
 """
 		return MLXFast.metalKernel(
-			name: "qwen4_hc_square_up_tail_halves" + (upRoom ? "_room" : ""), inputNames: ["act", "w", "xn_a", "xn_b", "raw"],
+			name: held ? "qwen4_hc_square_up_tail_halves_held" : "qwen4_hc_square_up_tail_halves", inputNames: ["act", "w", "xn_a", "xn_b", "raw"],
 			outputNames: ["mixed", "inj"],
-			source: text.replacingOccurrences(of: start, with: pick + start),
+			source: (held ? holdText : "") + text.replacingOccurrences(of: start, with: pick + start),
 			header: header, ensureRowContiguous: true)
-	}()
-	nonisolated(unsafe) private static let halvesLaunch: MLXFast.MLXFastKernel.Launch? = halvesKernel?.prepare(
-		template: [("T", DType.bfloat16), ("R", 256), ("H", 2048), ("INJECT", true)],
-		grid: (16384, 8, 1), threadGroup: (128, 1, 1),
-		outputShapes: [[1, 512, 2048], [1, 512, 4]], outputDTypes: [.bfloat16, .bfloat16])
+	}
+	private static func makeHalvesLaunch(held: Bool) -> MLXFast.MLXFastKernel.Launch? {
+		halvesKernel(held: held)?.prepare(
+			template: [("T", DType.bfloat16), ("R", 256), ("H", 2048), ("INJECT", true)],
+			grid: (16384, 8, 1), threadGroup: (128, 1, 1),
+			outputShapes: [[1, 512, 2048], [1, 512, 4]], outputDTypes: [.bfloat16, .bfloat16])
+	}
+	nonisolated(unsafe) private static let halvesLaunch: MLXFast.MLXFastKernel.Launch? = makeHalvesLaunch(held: upHold)
 	static func upTailHalves(
 		_ act: MLXArray, up: Linear, normed: (MLXArray, MLXArray), raw: MLXArray
 	) -> (MLXArray, MLXArray)? {
@@ -875,26 +884,24 @@ const device T* xn = later ? xn_b - 256 * 4 * H : xn_a;
 
 	private static func bandedText(squares: Bool) -> String? {
 		guard residentBandEnabled else { return nil }
-		let rows64 = """
+		let place: String = squares ? """
+const int span = 4*(int(act_shape[0])/32);
+const int tg_x = (linear / span * 4 + linear % 4) * 2 + int(sg) % 2;
+const int y = (linear % span / 4) * 32;
+""" : """
 const int span = 4*(int(act_shape[0])/64);
 const int tg_x = linear / span * 4 + linear % 4;
 const int y = (linear % span / 4) * 64;
 """
-		let rows32 = """
-const int span = 4*(int(act_shape[0])/32);
-const int tg_x = (linear / span * 4 + linear % 4) * 2 + int(sg) % 2;
-const int y = (linear % span / 4) * 32;
-"""
-		let walk: String = squares ? rows32 : rows64
 		let row: String = squares ? "const int m = y + (int(sg) / 2) * 16;" : "const int m = y + int(sg) * 16;"
 		let edits: [(String, String)] = [
 			("const uint t = thread_index_in_threadgroup;\n", ""),
-			("const int m = y + int(sg) * 16;", row),
 			("""
 const int span = 2*(int(act_shape[0])/16);
 const int tg_x = linear / span * 2 + linear % 2;
 const int y = (linear % span / 2) * 16;
-""", walk),
+""", place),
+			("const int m = y + int(sg) * 16;", row),
 			("""
   for (int i = int(t); i < 16 * 4; i += 32) {
     const size_t idx = size_t(y) * 4u + uint(i);
@@ -911,7 +918,7 @@ const int y = (linear % span / 2) * 16;
 			}
 			text = text.replacingOccurrences(of: old, with: new)
 		}
-		return upRoom ? roomText + text : text
+		return text
 	}
 
 	// Direct resident-BF16 up+tail: 0 B TGP, 0 barriers, ~58 live 32-bit GPRs.

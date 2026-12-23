@@ -95,7 +95,8 @@ extension Qwen4ExpExpertFront {
 	/// and paired-window one-group fronts). Bit-checked against the stock
 	/// folded front at load. Kill: `DARKBLOOM_QWEN4_FRONT_VEC=0`.
 	static let frontVecEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FRONT_VEC")
-	/// The routed experts' codes of four bits as small halves, in rounds of 24 and 32 rows. `DARKBLOOM_QWEN4_SMALL_CODES=0`: converted.
+	/// From `ce126b68` (bellum19): the routed experts' codes of four bits as small halves, in rounds of 24 and 32 rows, where they win the race at load.
+	/// `DARKBLOOM_QWEN4_SMALL_CODES=0`: converted.
 	static let smallCodes = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SMALL_CODES")
 
 	/// Four gate/up rows per SIMD group for single-window decode (rows 2..4),
@@ -672,17 +673,17 @@ const int t = int(n_tile);
 				.replacingOccurrences(
 					of: sum,
 					with: """
-float s4 = qwen4_lane_sum<8>(v4, lane);
-if (simd_any((as_type<uint>(s4) & 0x7F800000u) == 0x7F800000u)) {
-  float g4[QR] = {}, u4[QR] = {};
-  pair_rows<T, BITS_R, GS_R, 2, K_SIZE, QR>(x_row, we, se, be,
-      we + size_t(I_SIZE) * 256, se + size_t(I_SIZE) * 32, be + size_t(I_SIZE) * 32, out_row, lane, g4, u4);
-  const float again[8] = {g4[0], g4[1], g4[2], g4[3], u4[0], u4[1], u4[2], u4[3]};
-  s4 = qwen4_lane_sum<8>(again, lane);
-}
-""")
+						float s4 = qwen4_lane_sum<8>(v4, lane);
+						if (simd_any((as_type<uint>(s4) & 0x7F800000u) == 0x7F800000u)) {
+						  float g4[QR] = {}, u4[QR] = {};
+						  pair_rows<T, BITS_R, GS_R, 2, K_SIZE, QR>(x_row, we, se, be,
+							  we + size_t(I_SIZE) * 256, se + size_t(I_SIZE) * 32, be + size_t(I_SIZE) * 32, out_row, lane, g4, u4);
+						  const float again[8] = {g4[0], g4[1], g4[2], g4[3], u4[0], u4[1], u4[2], u4[3]};
+						  s4 = qwen4_lane_sum<8>(again, lane);
+						}
+						""")
 		}
-		let suffix = (precomputedSums ? "_routed_sums" : "_routed") + (small ? "_small" : "")
+		let suffix: String = (precomputedSums ? "_routed_sums" : "_routed") + (small ? "_small" : "")
 		let inputNames = ["x", "w_r", "s_r", "b_r", "ids"] + (precomputedSums ? ["sums"] : [])
 		let kernel = MLXFast.metalKernel(
 			name: (tall ? "qwen4_moe_front_wide_windows_r4" : "qwen4_moe_front_wide_windows") + suffix,
@@ -1126,7 +1127,7 @@ for (uint i = 0u; i < cnt; ++i) {
 
 	/// `oneGroupSmallKernel` against the front that serves 2, 3 and 4 rows: on every layer five outputs bit for bit, for normal inputs of three sizes, one
 	/// with values up to 2^120 and tied scores; then a race on cold banks. Called after every other choice of that front and before any trace is made.
-	/// From `562ab6d4` (iwantaname21). `DARKBLOOM_QWEN4_SMALL_CODES=0` or `DARKBLOOM_QWEN4_SMALL_CODES_NARROW=0`: no.
+	/// `DARKBLOOM_QWEN4_SMALL_CODES=0` or `DARKBLOOM_QWEN4_SMALL_CODES_NARROW=0`: no.
 	static func prepareSmallCodes(_ layers: [Qwen4ExpDecoderLayer]) {
 		oneGroupR4Lock.withLock { smallCodeWidths.removeAll() }
 		guard smallCodes, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SMALL_CODES_NARROW"), lanesEnabled, bandFolded, oneGroup, oneGroupSmallKernel != nil,
@@ -1429,14 +1430,14 @@ const T u = T(simd_shuffle_down(s4, ushort(2)));
 		let call: String = stockRoutedPairSource.replacingOccurrences(of: "pair_rows<", with: "pair_rows_small<")
 		let again: String = stockRoutedPairSource.replacingOccurrences(of: "gate, up);", with: "g4, u4);")
 		let repair: String = """
-float s4 = qwen4_lane_sum<4>(v4, lane);
-if (simd_any((as_type<uint>(s4) & 0x7F800000u) == 0x7F800000u)) {
-  float g4[QR] = {}, u4[QR] = {};
-""" + again + """
-  const float again[4] = {g4[0], g4[1], u4[0], u4[1]};
-  s4 = qwen4_lane_sum<4>(again, lane);
-}
-"""
+			float s4 = qwen4_lane_sum<4>(v4, lane);
+			if (simd_any((as_type<uint>(s4) & 0x7F800000u) == 0x7F800000u)) {
+			  float g4[QR] = {}, u4[QR] = {};
+			""" + again + """
+			  const float again[4] = {g4[0], g4[1], u4[0], u4[1]};
+			  s4 = qwen4_lane_sum<4>(again, lane);
+			}
+			"""
 		// The shared expert's pairs, which stand before the routed ones, have the same sum: they stay as they are.
 		let head = String(text[..<routed.lowerBound]), middle = String(text[routed.upperBound ..< place.lowerBound]), end = String(text[place.upperBound...])
 		text = [head, call, middle, repair, end].joined()
@@ -1848,36 +1849,36 @@ inline float pair_qdot8(
 
 """
 		let small4 = """
-// A code of four bits in the low bits of a half is c 2^-24, four bits higher 16 c 2^-24: exact, and no conversion. x carries the 2^24, behind
-// the engine's own divisions, so that what those lose at the end of the range is lost here too. Each product is the engine's own x c, which
-// FP32 holds exactly, and the additions are the same. From |x| = 2^104 on the operand is infinite: see `wideRoutedOnlyLaunch`.
-template <typename T>
-__attribute__((always_inline)) inline float pair_load_small4(const device T* x, thread float* xt) {
-  float sum = 0.0f;
-  const device packed_ushort4* xa = (const device packed_ushort4*)x;
-  _Pragma("clang loop unroll(full)")
-  for (int j = 0; j < 4; ++j) {
-    const float4 vx = float4(as_type<vec<T, 4>>(ushort4(xa[j])));
-    sum += vx[0] + vx[1] + vx[2] + vx[3];
-    xt[4 * j] = vx[0] * 0x1p24f;
-    xt[4 * j + 1] = (vx[1] / 16.0f) * 0x1p24f;
-    xt[4 * j + 2] = (vx[2] / 256.0f) * 0x1p32f;
-    xt[4 * j + 3] = (vx[3] / 4096.0f) * 0x1p32f;
-  }
-  return sum;
-}
-__attribute__((always_inline)) inline float pair_qdot_small4(uint2 pw, const thread float* xt, float scale, float bias, float sum) {
-  float accum = 0.0f;
-  _Pragma("clang loop unroll(full)")
-  for (int i = 0; i < 2; ++i) {
-    const uint w = pw[i], h = w >> 8u;
-    const half2 a = as_type<half2>(w & 0x000F000Fu), b = as_type<half2>(w & 0x00F000F0u);
-    const half2 c = as_type<half2>(h & 0x000F000Fu), d = as_type<half2>(h & 0x00F000F0u);
-    accum += (xt[8 * i] * float(a.x) + xt[8 * i + 1] * float(b.x) + xt[8 * i + 2] * float(c.x) + xt[8 * i + 3] * float(d.x));
-    accum += (xt[8 * i + 4] * float(a.y) + xt[8 * i + 5] * float(b.y) + xt[8 * i + 6] * float(c.y) + xt[8 * i + 7] * float(d.y));
-  }
-  return scale * accum + sum * bias;
-}
+			// A code of four bits in the low bits of a half is c 2^-24, four bits higher 16 c 2^-24: exact, and no conversion. x carries the 2^24, behind
+			// the engine's own divisions, so that what those lose at the end of the range is lost here too. Each product is the engine's own x c, which
+			// FP32 holds exactly, and the additions are the same. From |x| = 2^104 on the operand is infinite: see `wideRoutedOnlyLaunch`.
+			template <typename T>
+			__attribute__((always_inline)) inline float pair_load_small4(const device T* x, thread float* xt) {
+			  float sum = 0.0f;
+			  const device packed_ushort4* xa = (const device packed_ushort4*)x;
+			  _Pragma("clang loop unroll(full)")
+			  for (int j = 0; j < 4; ++j) {
+				const float4 vx = float4(as_type<vec<T, 4>>(ushort4(xa[j])));
+				sum += vx[0] + vx[1] + vx[2] + vx[3];
+				xt[4 * j] = vx[0] * 0x1p24f;
+				xt[4 * j + 1] = (vx[1] / 16.0f) * 0x1p24f;
+				xt[4 * j + 2] = (vx[2] / 256.0f) * 0x1p32f;
+				xt[4 * j + 3] = (vx[3] / 4096.0f) * 0x1p32f;
+			  }
+			  return sum;
+			}
+			__attribute__((always_inline)) inline float pair_qdot_small4(uint2 pw, const thread float* xt, float scale, float bias, float sum) {
+			  float accum = 0.0f;
+			  _Pragma("clang loop unroll(full)")
+			  for (int i = 0; i < 2; ++i) {
+				const uint w = pw[i], h = w >> 8u;
+				const half2 a = as_type<half2>(w & 0x000F000Fu), b = as_type<half2>(w & 0x00F000F0u);
+				const half2 c = as_type<half2>(h & 0x000F000Fu), d = as_type<half2>(h & 0x00F000F0u);
+				accum += (xt[8 * i] * float(a.x) + xt[8 * i + 1] * float(b.x) + xt[8 * i + 2] * float(c.x) + xt[8 * i + 3] * float(d.x));
+				accum += (xt[8 * i + 4] * float(a.y) + xt[8 * i + 5] * float(b.y) + xt[8 * i + 6] * float(c.y) + xt[8 * i + 7] * float(d.y));
+			  }
+			  return scale * accum + sum * bias;
+			}
 
 """
 		let vecPairRows = """
@@ -1967,15 +1968,10 @@ inline void pair_rows(const device T* x_row, const device uint32_t* wg, const de
 }
 """
 		// The same rows on `small4` (see `smallCodes`): only for codes of four bits, two words a lane.
-		var smallPairRows: String = vecPairRows.replacingOccurrences(of: "inline void pair_rows(", with: "inline void pair_rows_small(")
-		smallPairRows = smallPairRows.replacingOccurrences(of: "pair_load_vector4<T>", with: "pair_load_small4<T>")
-		smallPairRows = smallPairRows.replacingOccurrences(of: "pair_qdot4(", with: "pair_qdot_small4(")
-		let pairRows: String = frontVecEnabled ? vecPairRows : stockPairRows
-		var before: String = helpers  // one step at a time: long sums of strings are hard on the compiler
-		before += small4
-		before += pairRows
-		before += smallPairRows
-		return before + """
+		let smallPairRows: String = vecPairRows.replacingOccurrences(of: "inline void pair_rows(", with: "inline void pair_rows_small(")
+			.replacingOccurrences(of: "pair_load_vector4<T>", with: "pair_load_small4<T>").replacingOccurrences(of: "pair_qdot4(", with: "pair_qdot_small4(")
+		let rowsText: String = frontVecEnabled ? vecPairRows : stockPairRows
+		return helpers + small4 + rowsText + smallPairRows + """
 
 template <typename T, int BITS, int GS, int PPT, int K, int RR>
 inline void pair_rows_sums(

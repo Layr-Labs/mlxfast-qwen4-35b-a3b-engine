@@ -567,14 +567,14 @@ struct RouterFold<1, STEP> {
 	}
 
 	/// The opening round's scores with a shorter chain: four rows a threadgroup in place of eight, four steps of the loop unrolled in place of two.
-	/// Only if every layer gives the same bits. `DARKBLOOM_QWEN4_ROUTER_SHORT=0`: eight rows.
+	/// Only if every layer gives the same bits. Off by default, no gain shown inside one load; `DARKBLOOM_QWEN4_ROUTER_SHORT=1`: on. From `aade0cba`.
 	private static let shortKernel = MLXFast.metalKernel(
 		name: "qwen4_router_gemv_mt_short",
 		inputNames: ["x", "w"], outputNames: ["y"],
 		source: makeMultiTokenSource(unrollCount: 4, grouped: true),
 		ensureRowContiguous: true)
 	private static func shortRouter(_ gates: [Linear], than old: MLXFast.MLXFastKernel.Launch) -> MLXFast.MLXFastKernel.Launch? {
-		guard Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_ROUTER_SHORT") else { return nil }
+		guard Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_ROUTER_SHORT"] == "1" else { return nil }
 		let rows = 24
 		let next = shortKernel.prepare(
 			template: [("T", DType.bfloat16), ("K", 2048), ("N", 256), ("R", 4)],

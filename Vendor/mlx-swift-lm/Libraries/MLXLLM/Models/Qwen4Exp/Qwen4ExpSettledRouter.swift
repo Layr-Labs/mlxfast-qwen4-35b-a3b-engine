@@ -16,7 +16,7 @@
 //
 // From `974daa50` (ercumentyildirim), as written there. After `8c968c8c` (akki-rock05) every score has one writer: a row that two tiles share is
 // written by the first of them, and the lane that wrote an open score writes it again, so no barrier has to order the two.
-// `DARKBLOOM_QWEN4_SETTLED_ROUTER_ONE_WRITER=0`: both tiles write the shared rows, one lane writes all open scores, behind a barrier.
+// Both only with `DARKBLOOM_QWEN4_SETTLED_ROUTER_ONE_WRITER=1` and `..._DEAL=1`. Otherwise two tiles write shared rows, one lane the open scores, behind a barrier.
 // `DARKBLOOM_QWEN4_SETTLED_ROUTER=0`: the present launch. Load log: `[qwen4-settled-router]`.
 import Foundation
 import MLX
@@ -26,11 +26,12 @@ import MLXNN
 enum Qwen4ExpSettledRouter {
 	private typealias Launch = MLXFast.MLXFastKernel.Launch
 	private static let k = 2048, n = 256
-	private static let oneWriter = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_ROUTER_ONE_WRITER")
+	/// Off by default: no gain shown inside one load (`=1`: on).
+	private static let oneWriter: Bool = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SETTLED_ROUTER_ONE_WRITER"] == "1"
 	/// The open scores of a tile go round to its eight SIMD groups, where the four that found them had to form them alone, and a turn of the tile's
 	/// loop starts two products before it reads the first. The same sums in the same order, the open ones written by another lane, behind a barrier.
-	/// `DARKBLOOM_QWEN4_SETTLED_ROUTER_DEAL=0`: as before.
-	private static let deal = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_ROUTER_DEAL")
+	/// Off by default: no gain shown inside one load (`=1`: on).
+	private static let deal: Bool = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SETTLED_ROUTER_DEAL"] == "1"
 	private struct Site {
 		let linear: Linear  // held, so that its identity stays its own
 		let caps: MLXArray
