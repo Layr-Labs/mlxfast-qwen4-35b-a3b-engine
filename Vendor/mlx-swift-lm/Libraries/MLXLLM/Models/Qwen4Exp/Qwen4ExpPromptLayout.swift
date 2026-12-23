@@ -3,7 +3,6 @@
 import Foundation
 import MLX
 import MLXLMCommon
-import MLXNN
 
 /// Fixed prompt launches. The existing launch remains in use until preparation
 /// compares every output and the surrounding operation on this stream.
@@ -64,6 +63,8 @@ enum Qwen4ExpPromptLayout {
 		init() {}
 	}
 	@TaskLocal private static var comparison: Comparison?
+	/// Inside the load check of these launches, which counts the ones of whole mixers.
+	static var inCheck: Bool { comparison != nil }
 	static func checking(_ test: Comparison, _ body: () -> [MLXArray]) -> [MLXArray] {
 		$comparison.withValue(test, operation: body)
 	}
@@ -111,16 +112,19 @@ enum Qwen4ExpPromptLayout {
 			grid: (32768, 4, 1), threadGroup: (256, 1, 1), outputShapes: [[1, 512, 2048], [1, 512, 4]], outputDTypes: [.bfloat16, .bfloat16])
 	}
 
-	/// `mlpUp` with the normed streams of each 256 rows in an array of its own (`Qwen4ExpHCFused.mixerInHalves`): only the address of a tile's
-	/// streams differs. nil where `mlpUp` does not serve.
-	static func mlpUpHalves(_ act: MLXArray, up: Linear, normed: (MLXArray, MLXArray), raw: MLXArray) -> (MLXArray, MLXArray)? {
-		guard mlpUp.serves, let q = up as? QuantizedLinear, let w = Qwen4ExpHCPrefillNax.residentUpWeight(for: q), let halves else { return nil }
-		let r: [MLXArray] = halves([act.reshaped([512, 256]), w, normed.0, normed.1, raw.reshaped([512, 4])])
-		return r.count == 2 ? (r[0], r[1]) : nil
+	/// The experts' shared gate and up product with 32 columns of all operands read before they are used. `DARKBLOOM_QWEN4_PROMPT_LAYOUT_SHARED_UP=0`: as before.
+	static let sharedUp = Plan("SHARED_UP", 40, standard: true) {
+		k_su32h28.prepare(
+			template: [("T", DType.bfloat16), ("TM", 2), ("P", 4), ("N", 512), ("K", 2048), ("GS", 128)],
+			grid: (4096, 16, 1), threadGroup: (128, 1, 1), outputShapes: [[512, 512]], outputDTypes: [.bfloat16])
 	}
-	nonisolated(unsafe) private static let halves: Launch? = {
-		let old = "const device T* xr = xn + size_t(outRow)"
+
+	/// `mlpUp` with each half's normed streams in an array of its own, for `Qwen4ExpHCFused.mixerInHalves`, which has a load check itself.
+	nonisolated(unsafe) static let mlpUpHalves: Launch? = {
+		let start: String = "const device T* xa = act + size_t(m) * size_t(R);"
+		guard mlpUp.requested else { return nil }
 		if upReads {
+			let old = "const device T* xr = xn + size_t(outRow)"
 			guard text_up24h32.components(separatedBy: old).count == 2 else { return nil }
 			return MLXFast.metalKernel(
 				name: "pt_up24h32_halves", inputNames: ["act", "w", "xn_a", "xn_b", "raw"], outputNames: ["mixed", "inj"],
@@ -130,69 +134,18 @@ enum Qwen4ExpPromptLayout {
 				template: [("T", DType.bfloat16), ("R", 256), ("H", 2048), ("INJECT", true)],
 				grid: (32768, 4, 1), threadGroup: (256, 1, 1), outputShapes: [[1, 512, 2048], [1, 512, 4]], outputDTypes: [.bfloat16, .bfloat16])
 		}
-		guard source2.components(separatedBy: old).count == 2 else { return nil }
+		guard source2.components(separatedBy: start).count == 2 else { return nil }
+		let pick: String = "const bool later = m >= 256;\nconst device T* xn = later ? xn_b - 256 * 4 * H : xn_a;\n"
 		return MLXFast.metalKernel(
 			name: "pt_holdmix_halves", inputNames: ["act", "w", "xn_a", "xn_b", "raw"], outputNames: ["mixed", "inj"],
-			source: source2.replacingOccurrences(of: old, with: "const device T* xr = (m >= 256 ? xn_b - size_t(256) * size_t(4 * H) : xn_a) + size_t(outRow)"),
-			header: source3, ensureRowContiguous: true, mathMode: .safe
+			source: source2.replacingOccurrences(of: start, with: pick + start), header: source3, ensureRowContiguous: true, mathMode: .safe
 		).prepare(
 			template: [("T", DType.bfloat16), ("R", 256), ("H", 2048), ("INJECT", true), ("XS", 2), ("YS", 2), ("BAND", 4), ("PAD", 4096)],
 			grid: (16384, 8, 1), threadGroup: (128, 1, 1), outputShapes: [[1, 512, 2048], [1, 512, 4]], outputDTypes: [.bfloat16, .bfloat16])
 	}()
 
-	/// Reads of 32 columns first, 28 standing.
-	static let sharedUp = Plan("SHARED_UP", 40, standard: true) {
-		k_su32h28.prepare(
-			template: [("T", DType.bfloat16), ("TM", 2), ("P", 4), ("N", 512), ("K", 2048), ("GS", 128)],
-			grid: (4096, 16, 1), threadGroup: (128, 1, 1), outputShapes: [[512, 512]], outputDTypes: [.bfloat16])
-	}
-
-	/// 256 tiles of 32 columns, injection without branches.
-	static let mlpDown = Plan("MLP_DOWN", 40, standard: downInjection) {
-		k_dnq.prepare(
-			template: [("T", DType.bfloat16), ("P", 4), ("IP", 32), ("S", 4), ("KI", 8192), ("SB", false)],
-			grid: (40960, 1, 1), threadGroup: (128, 1, 1), outputShapes: [[4, 512, 256], [512, 4]], outputDTypes: [.float32, .bfloat16])
-	}
-
-	/// `mlpDown` with the normed streams of each 256 rows in an array of its own (`Qwen4ExpHCFused.mixerInHalves`): only the address of a tile's
-	/// streams differs. nil where `mlpDown` does not serve.
-	static func mlpDownHalves(_ inputs: [MLXArray]) -> [MLXArray]? {
-		guard mlpDown.serves, let downHalves else { return nil }
-		return downHalves(inputs)
-	}
-	/// For the load log of the mixers in halves: which text each of their launches here runs.
-	static var halfTexts: String {
-		let down: String = mlpDown.serves && downHalves != nil ? "32 columns, branchless injection" : "stock text"
-		let up: String = !mlpUp.serves || halves == nil ? "none" : (upReads ? "squares of 2 x 4" : "held text before")
-		return "down: " + down + ", up: " + up
-	}
-	nonisolated(unsafe) private static let downHalves: Launch? = {
-		let pick: (String) -> String = { "\nconst device T* x = \($0) >= 256 ? x_b - size_t(256) * size_t(8192) : x_a;" }
-		let tile = "const int y_row = ((tg / (N / NC)) % mt) * 64;", row = "const int row0 = (tg - tiles) * 8;"
-		var text: String = text_dnq
-		for (old, new) in [("int(x_shape[0])", "512"), ("int(x_shape[1])", "8192"), (tile, tile + pick("y_row")), (row, row + pick("row0"))] {
-			guard text.components(separatedBy: old).count == 2 else { return nil }
-			text = text.replacingOccurrences(of: old, with: new)
-		}
-		return MLXFast.metalKernel(
-			name: "pt_dnq_halves", inputNames: ["x_a", "x_b", "w", "scales", "biases", "iw", "iscales", "ibiases"], outputNames: ["part", "raw"],
-			source: text, header: Qwen4ExpHCPrefillNax.header + Qwen4ExpHCPrefillDown.loaderHeader + loader16, ensureRowContiguous: true, mathMode: .safe
-		).prepare(
-			template: [("T", DType.bfloat16), ("P", 4), ("IP", 32), ("S", 4), ("KI", 8192), ("SB", false)],
-			grid: (40960, 1, 1), threadGroup: (128, 1, 1), outputShapes: [[4, 512, 256], [512, 4]], outputDTypes: [.float32, .bfloat16])
-	}()
-
-	/// The mixers' down with its injection rows read together, in both mixers. `DARKBLOOM_QWEN4_PROMPT_DOWN_INJECTION=0`: the launch before.
-	private static let downInjection = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PROMPT_DOWN_INJECTION")
-
-	/// 256 tiles of 32 columns, injection without branches.
-	static let attentionDown = Plan("ATTENTION_DOWN", 40, standard: downInjection) {
-		k_dnq.prepare(
-			template: [("T", DType.bfloat16), ("P", 4), ("IP", 32), ("S", 4), ("KI", 8192), ("SB", false)],
-			grid: (40960, 1, 1), threadGroup: (128, 1, 1), outputShapes: [[4, 512, 256], [512, 4]], outputDTypes: [.float32, .bfloat16])
-	}
-
-	/// The mixers' up with its operands read in blocks before the products, in both mixers. `DARKBLOOM_QWEN4_PROMPT_UP_READS=0`: the held launch before.
+	/// The mixers' up with its operands read in blocks before the products, in both mixers. With `sharedUp` from `b96c38af` (iwantaname21).
+	/// `DARKBLOOM_QWEN4_PROMPT_UP_READS=0`: the held launch before.
 	private static let upReads = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PROMPT_UP_READS")
 
 	private static let k_holdquery = MLXFast.metalKernel(
@@ -317,191 +270,6 @@ if (part == 0) {
   device T* yb = y + size_t(row) * size_t(N) + col;
   Y.store_safe(yb, N, short2(16, short(rows)));
 }
-"""#
-
-	private static let k_dnq = MLXFast.metalKernel(
-		name: "pt_dnq", inputNames: ["x", "w", "scales", "biases", "iw", "iscales", "ibiases"], outputNames: ["part", "raw"],
-		source: text_dnq, header: Qwen4ExpHCPrefillNax.header + Qwen4ExpHCPrefillDown.loaderHeader + loader16, ensureRowContiguous: true, mathMode: .safe)
-
-	private static let text_dnq = #"""
-constexpr int BKP = 64 + 8;
-constexpr int NC = 32;
-constexpr int TS = NC * BKP;
-threadgroup T Ws[(SB ? 1 : 2) * TS];
-const int M = int(x_shape[0]);
-const int K = int(x_shape[1]);
-const int N = int(scales_shape[0]);
-const int mt = (M + 63) / 64;
-const int tiles = (N / NC) * mt * P;
-const int job = int(threadgroup_position_in_grid.x);
-const int tg = job;
-const uint sg = simdgroup_index_in_threadgroup;
-if (tg < tiles) {
-    const int KP = K / P;
-    const int pz = tg / ((N / NC) * mt);
-    const int y_row = ((tg / (N / NC)) % mt) * 64;
-    const int y_col = (tg % (N / NC)) * NC;
-    const ushort lane = ushort(thread_index_in_simdgroup);
-    const int k0 = pz * KP;
-    const int tix = int(sg) * 32 + int(lane);
-    const int bi = tix / 4;
-    const int bj = (tix % 4) * 16;
-    const device uint8_t* lsrc = (const device uint8_t*)w + size_t(y_col + bi) * K + k0 + bj;
-    const device T* lsc = scales + size_t(y_col + bi) * (K / 64) + k0 / 64;
-    const device T* lbs = biases + size_t(y_col + bi) * (K / 64) + k0 / 64;
-    HcdLoad16<T> ld;
-    threadgroup T* ldst = Ws + bi * BKP + bj;
-    const int tile_rows = min(64, M - y_row);
-    const int sm = 16 * int(sg);
-    const int rows = min(16, tile_rows - sm);
-    const short2 sc = hcn_frag_coord(lane);
-    const int r0 = min(sm + int(sc.y), tile_rows - 1);
-    const int r1 = min(sm + int(sc.y) + 8, tile_rows - 1);
-    const device T* x0 = x + size_t(y_row + r0) * K + k0 + sc.x;
-    const device T* x1 = x + size_t(y_row + r1) * K + k0 + sc.x;
-    hcn_acc D[2] = {hcn_acc(0), hcn_acc(0)};
-    vec<T, 4> a_cur[4][2];
-    vec<T, 4> a_next[4][2];
-    ld.fetch(lsrc, lsc, lbs, 0);
-    ld.store(ldst);
-    if (rows > 0) {
-        for (short s = 0; s < 4; s++) {
-            a_cur[s][0] = *(const device vec<T, 4>*)(x0 + s * 16);
-            a_cur[s][1] = *(const device vec<T, 4>*)(x1 + s * 16);
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int k = 0, it = 0; k < KP; k += 64, it++) {
-        const bool more = k + 64 < KP;
-        if (more) ld.fetch(lsrc, lsc, lbs, k + 64);
-        if (rows > 0) {
-            const int kn = more ? k + 64 : k;
-            _Pragma("clang loop unroll(full)")
-            for (short s = 0; s < 4; s++) {
-                a_next[s][0] = *(const device vec<T, 4>*)(x0 + kn + s * 16);
-                a_next[s][1] = *(const device vec<T, 4>*)(x1 + kn + s * 16);
-            }
-            const threadgroup T* ws = Ws + (SB ? 0 : (it & 1) * TS) + sc.y * BKP + sc.x;
-            _Pragma("clang loop unroll(full)")
-            for (short s = 0; s < 4; s++) {
-                _Pragma("clang loop unroll(full)")
-                for (short j = 0; j < 2; j += 2) {
-                    const threadgroup T* p0 = ws + (j * 16) * BKP + s * 16;
-                    const threadgroup T* p1 = p0 + 16 * BKP;
-                    vec<T, 8> b0, b1, a;
-                    _Pragma("clang loop unroll(full)")
-                    for (short h = 0; h < 2; h++) {
-                        const vec<T, 4> u0 = *(const threadgroup vec<T, 4>*)(p0 + h * 8 * BKP);
-                        const vec<T, 4> u1 = *(const threadgroup vec<T, 4>*)(p1 + h * 8 * BKP);
-                        for (short c = 0; c < 4; c++) {
-                            b0[h * 4 + c] = u0[c];
-                            b1[h * 4 + c] = u1[c];
-                        }
-                    }
-                    for (short c = 0; c < 4; c++) {
-                        a[c] = a_cur[s][0][c];
-                        a[4 + c] = a_cur[s][1][c];
-                    }
-                    hcn_mma<T>(D[j], D[j + 1], a, b0, b1);
-                }
-            }
-            for (short s = 0; s < 4; s++) {
-                a_cur[s][0] = a_next[s][0];
-                a_cur[s][1] = a_next[s][1];
-            }
-        }
-        if (SB) {
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (more) ld.store(ldst);
-        } else if (more) {
-            ld.store(ldst + ((it + 1) & 1) * TS);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if (rows > 0) {
-        device float* yp = part + size_t(pz) * M * N + size_t(y_row + sm) * N + y_col;
-        for (short j = 0; j < 2; j++) {
-            for (short i = 0; i < 8; i++) {
-                const int r = sc.y + (i / 4) * 8;
-                const int c = j * 16 + sc.x + (i % 4);
-                if (r < rows) yp[r * N + c] = D[j][i];
-            }
-        }
-    }
-} else {
-    typedef metal::simdgroup_matrix<float, 8, 8> mat_t;
-    const int row0 = (tg - tiles) * 8;
-    const short lane = short(thread_index_in_simdgroup), qid = lane / 4;
-    const short fm = (qid & 4) + ((lane / 2) % 4), fn = (qid & 2) * 2 + (lane % 2) * 2;
-    constexpr int KP = KI / IP, EACH = IP / S, NB = KP / 8;
-    threadgroup float (*park)[32] = (threadgroup float (*)[32])(Ws);
-    // Columns 4 to 7 of a product are not used: their lanes repeat 0 to 3 instead of branching.
-    const int c0 = fn & 3, c1 = c0 + 1;
-    const device T* xr = x + size_t(row0 + fm) * size_t(KI) + fn;
-    const device uint8_t* wa = (const device uint8_t*)iw + c0 * KI + fm;
-    struct Part { uint x[NB]; uchar2 w[NB]; ushort s[2][KP / 64], b[2][KP / 64]; };
-    #define READ(to, at) { const int k_ = (at); _Pragma("clang loop unroll(full)") for (int i = 0; i < NB; i++) { to.x[i] = *(const device uint*)(xr + k_ + 8 * i); to.w[i] = uchar2(wa[k_ + 8 * i], wa[KI + k_ + 8 * i]); } \
-        _Pragma("clang loop unroll(full)") for (int g = 0; g < KP / 64; g++) { to.s[0][g] = as_type<ushort>(iscales[c0 * (KI / 64) + k_ / 64 + g]); to.s[1][g] = as_type<ushort>(iscales[c1 * (KI / 64) + k_ / 64 + g]); \
-            to.b[0][g] = as_type<ushort>(ibiases[c0 * (KI / 64) + k_ / 64 + g]); to.b[1][g] = as_type<ushort>(ibiases[c1 * (KI / 64) + k_ / 64 + g]); } }
-    const int first = int(sg) * EACH * KP;
-    Part cur;
-
-    for (int e = 0; e < EACH; e++) {
-        READ(cur, first + e * KP)
-        float2 C = float2(0.0f);
-        _Pragma("clang loop unroll(full)")
-        for (int i = 0; i < NB; i++) {
-            const int g = i / 8;
-            const float2 A = float2(float(as_type<T>(ushort(cur.x[i] & 0xffffu))), float(as_type<T>(ushort(cur.x[i] >> 16))));
-            const float2 B = float2(float(static_cast<T>(float(as_type<T>(cur.s[0][g])) * float(cur.w[i][0]) + float(as_type<T>(cur.b[0][g])))),
-                                    float(static_cast<T>(float(as_type<T>(cur.s[1][g])) * float(cur.w[i][1]) + float(as_type<T>(cur.b[1][g])))));
-            mat_t Am, Bm, Cm, Dm;
-            reinterpret_cast<thread float2&>(Am.thread_elements()) = A;
-            reinterpret_cast<thread float2&>(Bm.thread_elements()) = B;
-            reinterpret_cast<thread float2&>(Cm.thread_elements()) = C;
-            simdgroup_multiply_accumulate(Dm, Am, Bm, Cm);
-            C = reinterpret_cast<thread float2&>(Dm.thread_elements());
-        }
-        if (fn < 4) {
-            park[int(sg) * EACH + e][fm * 4 + fn] = C[0];
-            park[int(sg) * EACH + e][fm * 4 + fn + 1] = C[1];
-        }
-
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0) {
-        float total = 0;
-        for (int p = 0; p < IP; p++) total += park[p][lane];
-        raw[(row0 + lane / 4) * 4 + lane % 4] = static_cast<T>(total);
-    }
-}
-
-"""#
-
-	private static let loader16 = #"""
-template <typename T>
-struct HcdLoad16 {
-  uint32_t raw[4];
-  T scale;
-  T bias;
-  void fetch(const device uint8_t* src, const device T* sc, const device T* bs, int k) thread {
-    *(thread uint4*)raw = *(const device uint4*)(src + k);
-    const int g = k / 64;
-    scale = sc[g];
-    bias = bs[g];
-  }
-  void store(threadgroup T* dst) const thread {
-    const float s = float(scale), bb = float(bias);
-    _Pragma("clang loop unroll(full)")
-    for (short i = 0; i < 4; i++) {
-      const float4 q = float4(as_type<uchar4>(raw[i]));
-      vec<T, 4> v;
-      _Pragma("clang loop unroll(full)")
-      for (short c = 0; c < 4; c++) v[c] = static_cast<T>(s * q[c] + bb);
-      *(threadgroup vec<T, 4>*)(dst + 4 * i) = v;
-    }
-  }
-};
 """#
 
 	private static let k_up24h32 = MLXFast.metalKernel(
@@ -923,9 +691,7 @@ enum Qwen4ExpPromptLayoutCheck {
 	typealias Layout = Qwen4ExpPromptLayout
 	private static let plans: [Layout.Plan] = [
 		Layout.query,
-		Layout.attentionDown,
 		Layout.attentionUp,
-		Layout.mlpDown,
 		Layout.mlpUp,
 		Layout.sharedUp,
 	]

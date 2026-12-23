@@ -65,13 +65,12 @@ enum Qwen4ExpHCPrefillDown {
 	nonisolated(unsafe) private static var jointMode = 0
 	nonisolated(unsafe) private static var useVecSilu = false
 
-	/// Port of 0bb7ee1c (Meganpark980320), after b96c38af and cc1017ef.
 	/// The down tiles of 512 rows dealt evenly. The GPU hands its four clusters eight neighbouring threadgroups in turn, so 128 tiles are 32 for
 	/// the ten cores of a cluster: two cores hold four, eight hold three. Here a cluster takes 30 whole tiles and its other two as four halves of
 	/// 32 columns, then its 16 injection groups, all by position in the grid. The same products in the same order of additions.
 	/// The injection reads a part's operands together and without branches: text of `b96c38af` (iwantaname21, PROMPT_DOWN_INJECTION); so do the tiles' loads.
-	/// Served after a bit check at load. `DARKBLOOM_QWEN4_HC_DOWN_DEAL=0`: disable.
-	private static let dealEnabled = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_DOWN_DEAL"] != "0"
+	/// Served after a bit check at load. `DARKBLOOM_QWEN4_HC_DOWN_DEAL=0`: whole tiles, as before.
+	private static let dealEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_DOWN_DEAL")
 	nonisolated(unsafe) private static var dealServes = false
 	private static let dealGroups = 224
 	/// `text` with its tiles in that order, or nil if a line it changes is not there once.
@@ -94,12 +93,12 @@ enum Qwen4ExpHCPrefillDown {
 			("const int y_col = (tg % (N / 64)) * 64;", "const int y_col = (tg % (N / 64)) * 64 + (part_of & 1) * 32;"),
 		])
 		let place: String = """
-			const int slot = int(threadgroup_position_in_grid.x);
-			const int cluster = (slot / 8) % 4, nth = (slot / 32) * 8 + slot % 8;
-			if (nth >= 50) return;
-			const int part_of = nth - 30;
-			const int tg = nth < 30 ? slot : nth < 34 ? 102 + cluster * 8 + part_of / 2 : tiles + cluster * 16 + nth - 34;
-			"""
+const int slot = int(threadgroup_position_in_grid.x);
+const int cluster = (slot / 8) % 4, nth = (slot / 32) * 8 + slot % 8;
+if (nth >= 50) return;
+const int part_of = nth - 30;
+const int tg = nth < 30 ? slot : nth < 34 ? 102 + cluster * 8 + part_of / 2 : tiles + cluster * 16 + nth - 34;
+"""
 		guard let half else { return nil }
 		let rows: String = halves ? "const device T* x = row0 >= 256 ? x_b - size_t(256) * size_t(8192) : x_a;" : ""
 		return with(String(text[..<to.lowerBound]) + close + dealtInjection.replacingOccurrences(of: "ROWS_OF_HALF", with: rows), [
@@ -262,7 +261,7 @@ struct HcdLoadWords {
 
 	/// `(act, raw)`: silu(down(normed) / 4) `[1, T, 256]` and the raw inject
 	/// rows `[1, T, 4]`, or nil when the launch does not serve this window.
-	static func project(_ normed: MLXArray, down: Linear, inject: Linear, mlpMixer: Bool = false) -> (MLXArray, MLXArray)? {
+	static func project(_ normed: MLXArray, down: Linear, inject: Linear) -> (MLXArray, MLXArray)? {
 		guard enabled else { return nil }
 		if Qwen4ExpHCPrefillNax.residentEnabled,
 			normed.ndim == 3, normed.dim(0) == 1, normed.dim(1) == 512, normed.dim(2) == 8192,
@@ -283,7 +282,7 @@ struct HcdLoadWords {
 		}
 		let state = lock.withLock { (verified, jointMode, useVecSilu) }
 		guard state.0 else { return nil }
-		return launch(normed, down: down, inject: inject, mode: state.1, vecSilu: state.2, mlpMixer: mlpMixer)
+		return launch(normed, down: down, inject: inject, mode: state.1, vecSilu: state.2)
 	}
 
 	// The M dimension moves fastest in the new dispatch. Each group
@@ -315,7 +314,7 @@ struct HcdLoadWords {
 	}
 
 	private static func runJoint(
-		_ x2d: MLXArray, down d: Bank, inject i: Bank, rows: Int, mode: Int, mlpMixer: Bool = false, deal: Bool? = nil
+		_ x2d: MLXArray, down d: Bank, inject i: Bank, rows: Int, mode: Int, deal: Bool? = nil
 	) -> [MLXArray] {
 		let tiles = (256 / 64) * ((rows + 63) / 64) * 4, groups = (rows + 7) / 8
 		let inputs = [x2d, d.weight, d.scales, d.biases, i.weight, i.scales, i.biases]
@@ -326,16 +325,10 @@ struct HcdLoadWords {
 		let tpl = stock
 			? baseTpl + [("SB", mode == 4 || singleBuffer)]
 			: baseTpl + [("DB", mode != 3), ("PREF_A", mode == 2)]
-		if stock, rows == 512, deal ?? lock.withLock({ dealServes }), let jointDealt {
-			return jointDealt(
-				inputs, template: tpl, grid: (dealGroups * 128, 1, 1), threadGroup: (128, 1, 1),
-				outputShapes: [[4, rows, 256], [rows, 4]], outputDTypes: [.float32, .bfloat16])
-		}
-		return Qwen4ExpPromptLayout.apply(rows == 512 ? (mlpMixer ? Qwen4ExpPromptLayout.mlpDown : Qwen4ExpPromptLayout.attentionDown) : nil, inputs) {
-			(stock ? joint : jointBCF)(
-			inputs, template: tpl, grid: ((tiles + groups) * 128, 1, 1), threadGroup: (128, 1, 1),
+		let even: MLXFast.MLXFastKernel? = stock && rows == 512 && (deal ?? lock.withLock { dealServes }) ? jointDealt : nil
+		return (even ?? (stock ? joint : jointBCF))(
+			inputs, template: tpl, grid: ((even == nil ? tiles + groups : dealGroups) * 128, 1, 1), threadGroup: (128, 1, 1),
 			outputShapes: [[4, rows, 256], [rows, 4]], outputDTypes: [.float32, .bfloat16])
-		}
 	}
 
 	private static func runSumSilu(_ part: MLXArray, rows: Int, vecSilu: Bool) -> [MLXArray] {
@@ -345,8 +338,7 @@ struct HcdLoadWords {
 			outputShapes: [[rows, 256]], outputDTypes: [.bfloat16])
 	}
 
-	/// `project` for 512 rows whose halves are arrays of their own (`Qwen4ExpHCFused.mixerInHalves`): the joint launch that serves there, each tile reading its half.
-	/// From submission cb73d714-09bb-44fd-a247-c022137e1db1 (patternrecognition9-del).
+	/// `project` for 512 rows whose halves are arrays of their own (`Qwen4ExpHCFused.mixerInHalves`): the stock joint launch, each tile reading its half.
 	static func projectHalves(_ x: (MLXArray, MLXArray), down: Linear, inject: Linear) -> (act: MLXArray, raw: MLXArray)? {
 		let state = lock.withLock { (verified, jointMode, useVecSilu) }
 		guard enabled, state.0, state.1 == 0 || state.1 == 4, jointHalves != nil,
@@ -360,10 +352,8 @@ struct HcdLoadWords {
 	private static func runHalves(_ x: (MLXArray, MLXArray), down d: Bank, inject i: Bank, mode: Int, deal: Bool? = nil) -> [MLXArray] {
 		let even: MLXFast.MLXFastKernel? = (deal ?? lock.withLock { dealServes }) ? jointHalvesDealt : nil
 		guard let kernel = even ?? jointHalves else { return [] }
-		let inputs = [x.0, x.1, d.weight, d.scales, d.biases, i.weight, i.scales, i.biases]
-		if even == nil, let placed = Qwen4ExpPromptLayout.mlpDownHalves(inputs) { return placed }
 		return kernel(
-			inputs,
+			[x.0, x.1, d.weight, d.scales, d.biases, i.weight, i.scales, i.biases],
 			template: [("T", DType.bfloat16), ("P", 4), ("IP", 32), ("S", 4), ("KI", 8192), ("SB", mode == 4 || singleBuffer)],
 			grid: ((even == nil ? 4 * 8 * 4 + 64 : dealGroups) * 128, 1, 1), threadGroup: (128, 1, 1),
 			outputShapes: [[4, 512, 256], [512, 4]], outputDTypes: [.float32, .bfloat16])
@@ -389,7 +379,7 @@ struct HcdLoadWords {
 	}
 
 	private static func launch(
-		_ normed: MLXArray, down: Linear, inject: Linear, mode: Int = 0, vecSilu: Bool = false, mlpMixer: Bool = false
+		_ normed: MLXArray, down: Linear, inject: Linear, mode: Int = 0, vecSilu: Bool = false
 	) -> (MLXArray, MLXArray)? {
 		guard normed.ndim == 3, normed.dim(0) == 1, normed.dim(2) == 8192,
 			normed.dtype == .bfloat16, (481 ... 512).contains(normed.dim(1)),
@@ -406,7 +396,7 @@ struct HcdLoadWords {
 			return nil
 		}
 		let rows = normed.dim(1)
-		let first = runJoint(normed.reshaped([rows, 8192]), down: d, inject: i, rows: rows, mode: mode, mlpMixer: mlpMixer)
+		let first = runJoint(normed.reshaped([rows, 8192]), down: d, inject: i, rows: rows, mode: mode)
 		guard first.count == 2 else { return nil }
 		let second = runSumSilu(first[0], rows: rows, vecSilu: vecSilu)
 		guard let act = second.first else { return nil }
@@ -418,8 +408,8 @@ struct HcdLoadWords {
 		guard enabled, let mixer, let inject = mixer.blockInjectWeight, mixer.hcCount == 4 else { return }
 		let down = mixer.inputMixWeightDown
 		var pickMode = 0, pickVecSilu = false, raceInfo = ""
-		lock.withLock { dealServes = false }
 		let labels = ["stock", "bcf16k", "bcf16k_pref", "bcf8k", "stock9k"]
+		lock.withLock { dealServes = false }
 		let ok = (try? withError { fault -> Bool in
 			var xs: [MLXArray] = [], wantActs: [MLXArray] = [], wantRaws: [MLXArray] = []
 			for (seed, rows) in [481, 496, 512, 512].enumerated() {
@@ -718,7 +708,7 @@ struct HcdLoadWords {
 
 	// MLX quantized_nax.h, QuantizedBlockLoaderStaged for 8-bit 64 x 64 tiles
 	// and 128 threads (Apple, MIT): 32 bytes of one weight row per thread.
-	static let loaderHeader = """
+	private static let loaderHeader = """
 #include <metal_simdgroup_matrix>
 
 template <typename T>

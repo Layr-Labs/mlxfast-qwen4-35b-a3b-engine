@@ -381,7 +381,6 @@ extension EngineLoopV2 {
 					predictor.noteWideLeadStaged(requestState: state)
 				} catch {
 					// No prefix published. Run the next round from layer zero.
-					CBv2SubmissionFaults.note(error)
 				}
 			}
 		}
@@ -434,7 +433,6 @@ extension EngineLoopV2 {
 					predictor.noteWideLeadStaged(requestState: state)
 				} catch {
 					// No prefix published. Run the next round from layer zero.
-					CBv2SubmissionFaults.note(error)
 				}
 			}
 		}
@@ -442,8 +440,6 @@ extension EngineLoopV2 {
 			guard tracking.beginCommit() else { return }
 			nativeCommitHeld = true
 		}
-		// Behind the last submissions before these tokens go out. `finalize` ends the requests.
-		if openSubmissionFault != nil { step.discard.formUnion(verify.rows.map(\.id)) }
 		let draftCount = verify.rows.count * k
 		let targetWidth = 1 + k
 		// Typical acceptance appends its [B, k] mask after every other part.
