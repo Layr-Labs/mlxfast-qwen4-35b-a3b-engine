@@ -237,7 +237,7 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
 		func number(_ key: String, _ usual: Int) -> Int {
 			ProcessInfo.processInfo.environment[key].flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? usual
 		}
-		let operations = number("DARKBLOOM_QWEN4_PREFILL_FIRST_OPS", 8), submissions = number("DARKBLOOM_QWEN4_PREFILL_FIRST_SUBMISSIONS", 5)
+		let operations = number("DARKBLOOM_QWEN4_PREFILL_FIRST_OPS", 8), submissions = number("DARKBLOOM_QWEN4_PREFILL_FIRST_SUBMISSIONS", 8)
 		return (1 ... 50).contains(operations) && submissions > 0 ? (operations, submissions) : nil
 	}()
 

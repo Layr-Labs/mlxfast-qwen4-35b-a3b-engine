@@ -126,6 +126,14 @@ final class Qwen4ExpKept: @unchecked Sendable {
 		return Mixer(hidden: streams[turn], normed: normed, sums: sums)
 	}
 
+	/// For a mixer that leaves its stream out (`Qwen4ExpLateResidual`): `hidden` stays as it is, and the next mixer writes the other one. The older stream is
+	/// then read by the experts' closing sum too and by the next mixer's norm, both ahead of the next launch that writes it, by point 3.
+	func leaving(rows w: Int) -> Mixer? {
+		guard w == rows, groups.contains(.mixers) else { return nil }
+		writes += 1
+		return Mixer(hidden: streams[turn], normed: normed, sums: sums)
+	}
+
 	func tail(rows w: Int) -> Tail? {
 		guard w == rows, groups.contains(.tail) else { return nil }
 		writes += 1
@@ -265,10 +273,11 @@ final class Qwen4ExpKept: @unchecked Sendable {
 			return same == true ? nil : text
 		}
 		/// All layers in one evaluation, each on the outputs of the one before, as a round chains them.
-		func chain() -> [MLXArray]? {
+		func chain(late: Bool = false) -> [MLXArray]? {
 			var x = start, all = [MLXArray]()
 			for i in 0 ..< 2 * layers {
-				guard let y = run(i, x) else { return nil }
+				let leaves: Bool = late && i % 2 == 1 && Qwen4ExpLateResidual.may(i / 2, rows: w)
+				guard let y = Qwen4ExpLateResidual.$leaves.withValue(leaves, operation: { run(i, x) }) else { return nil }
 				x = y
 				if i % 2 == 0, own.groups.contains(.recurrence), recurrent.contains(i / 2) {
 					guard let made = recurrence(i / 2, y) else { return nil }
@@ -315,6 +324,15 @@ final class Qwen4ExpKept: @unchecked Sendable {
 		own.groups = good
 		guard !good.isEmpty else { return }
 		if good != .attention, let wrong = fault(1, "the chain of layers", { _ in chain() }) { say("W=\(w): not used, \(wrong)"); return }
+		let late: Int = good.contains(.mixers) ? (0 ..< layers).filter { Qwen4ExpLateResidual.may($0, rows: w) }.count : 0
+		if late > 0 {
+			// Residuals left to the next mixer, in the arrays, against a chain in which each mixer writes its own.
+			let taken = Qwen4ExpLateResidual.taken
+			var wrong = fault(1, "the chain with residuals left out", { _ in chain(late: Self.open != nil) })
+			if wrong == nil, Qwen4ExpLateResidual.taken != taken + late { wrong = "the chain has another form" }
+			if wrong != nil { Qwen4ExpLateResidual.drop(w) }
+			say("W=\(w): residuals left to the next mixer " + (wrong.map { "not used, " + $0 } ?? "bit-exact on the chain of layers, \(late) of them, serves"))
+		}
 		lock.withLock { served[w] = own }
 		let size: Int = own.memory.reduce(0) { $0 + $1.nbytes }
 		for name in names { say("W=\(w): \(name), serves") }

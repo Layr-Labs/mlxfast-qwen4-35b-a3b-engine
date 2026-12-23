@@ -1687,7 +1687,7 @@ qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTE
 			name: two ? "qwen4_pfmoe_panels_pairs_rows32_nax" : "qwen4_pfmoe_panels_pairs_ahead_nax",
 			inputNames: ["x", "panels", "tiles", "tile_count", "row_map", "pairs", "keys"], outputNames: ["y"],
 			source: """
-threadgroup uint4 store[2 * 32 * 8];
+threadgroup uint4 store[K_C / 4];
 \(panelOrder)
 qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTES, false, false, FRACTION, ONE_ROW>(
     x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y,

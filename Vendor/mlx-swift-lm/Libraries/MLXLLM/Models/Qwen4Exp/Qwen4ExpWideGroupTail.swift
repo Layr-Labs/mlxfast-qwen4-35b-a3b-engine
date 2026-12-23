@@ -1035,6 +1035,7 @@ enum Qwen4ExpWideGroupTail {
 		else { return report(rows, "shared down: as before") }
 		var candidate = prior
 		candidate.matrix?.settled = (product, MatrixFinish.closingSum(rows: rows, groups: groups), nil)
+		if Qwen4ExpLateResidual.enabled { candidate.matrix?.sumBefore = MatrixFinish.closingSumBefore(rows: rows, groups: groups) }
 		do {
 			let wrong = try withError { fault -> String? in
 				let wrong = try residualDiffers(candidate, prior, all, rows: rows, cut: cut)
@@ -1284,6 +1285,8 @@ enum Qwen4ExpWideGroupTail {
 		var bound: [MLXArray]?
 		/// The product as both ends of an interval, and the sum that closes it; nil: not checked.
 		var settled: (product: Qwen4ExpSettledDown.Plan, sum: Launch, bound: [MLXArray]?)?
+		/// `settled.sum` for a sink with a branch before.
+		var sumBefore: Launch?
 		/// `DARKBLOOM_QWEN4_WIDE_SHARED_DOWN_APART=0`: one launch behind the routed experts.
 		static let apart = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_SHARED_DOWN_APART")
 
@@ -1328,17 +1331,40 @@ enum Qwen4ExpWideGroupTail {
 				gate.dtype == .bfloat16, gate.size == rows, let table = settled.bound ?? settled.product.table(a[1], a[2], a[3]),
 				let ends = made ?? settled.product(depends(inputs: packed, dependencies: [routed]), table)
 			else { return nil }
-			return settled.sum([routed, gate] + ends + [sink.hyper, sink.injection, a[0], a[1], a[2], a[3]]).first
+			let own: [MLXArray] = [routed, gate] + ends + [sink.hyper, sink.injection, a[0], a[1], a[2], a[3]]
+			if let before = sink.before {
+				guard let sumBefore, before.branch.size == rows * 2048, before.inject.size == rows * 4 else { return nil }
+				return sumBefore(own + [before.branch, before.inject]).first
+			}
+			return settled.sum(own).first
 		}
 
 		/// The sum of `sum`, bit for bit, wherever the residual shows it. Between two ends of the product every step up to the residual is
 		/// monotone: scaling by the gate's sigmoid, adding to the parts, one product and one sum for each stream. Where both ends give the
 		/// same bits in all four streams, the engine's value gives them too. Elsewhere it is formed again here.
 		static func closingSum(rows: Int, groups: Int) -> Launch {
+			closing("", [], closingSource, "", rows: rows, groups: groups)
+		}
+		/// The same where the residual still lacks the branch before: the test forms it for the four outputs in question. nil: the text has moved.
+		static func closingSumBefore(rows: Int, groups: Int) -> Launch? {
+			guard let source = Qwen4ExpWideWindows.edited(closingSource, [
+				("absorbed(sum, high, hyper + row * 8192u + col, inject + row * 4u)", "absorbed_before(sum, high, hyper + row * 8192u + col, inject + row * 4u, *(const device bfloat4*)(branch0 + base), inject0 + row * 4u)"),
+			]), let test = Qwen4ExpWideWindows.edited(Qwen4ExpSettledQ8.absorbedSource, [
+				("inline bool4 absorbed(bfloat4 lo, bfloat4 hi, const device bfloat* h, const device bfloat* g) {",
+					"inline bool4 absorbed_before(bfloat4 lo, bfloat4 hi, const device bfloat* h, const device bfloat* g, bfloat4 b0, const device bfloat* g0) {"),
+				("const bfloat4 r = *(const device bfloat4*)(h + s * 2048u), pa", "const bfloat4 w0 = b0 * g0[s], r = bfloat4(*(const device bfloat4*)(h + s * 2048u) + w0), pa"),
+			]) else { return nil }
+			return closing("_before", ["branch0", "inject0"], source, test, rows: rows, groups: groups)
+		}
+		private static func closing(_ name: String, _ more: [String], _ source: String, _ test: String, rows: Int, groups: Int) -> Launch {
 			MLXFast.metalKernel(
-				name: "qwen4_closing_slot_sum",
-				inputNames: ["yp", "gate", "lower", "marks", "upper", "hyper", "inject", "x", "w", "sc", "bi"], outputNames: ["y"],
-				source: """
+				name: "qwen4_closing_slot_sum" + name,
+				inputNames: ["yp", "gate", "lower", "marks", "upper", "hyper", "inject", "x", "w", "sc", "bi"] + more, outputNames: ["y"], source: source,
+				header: Qwen4ExpMoEFrontDedup.frontDedupHeader + Qwen4ExpSettledQ8.absorbedSource + test, ensureRowContiguous: true
+			).prepare(
+				template: [("G", groups)], grid: (rows * 512, 1, 1), threadGroup: (64, 1, 1), outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])
+		}
+		private static let closingSource = """
 const device uchar* codes = (const device uchar*)w;
 const uint lane = thread_index_in_simdgroup, own = threadgroup_position_in_grid.x * simdgroups_per_threadgroup + simdgroup_index_in_threadgroup;
 const uint row = own >> 4u, col = (own & 15u) * 128u + lane * 4u, base = row * 2048u + col;
@@ -1382,11 +1408,7 @@ if (closing != 0u) {
   sum = select(sum, again, bool4(uint4(closing) & bits));
 }
 *(device bfloat4*)(y + base) = sum;
-""",
-				header: Qwen4ExpMoEFrontDedup.frontDedupHeader + Qwen4ExpSettledQ8.absorbedSource, ensureRowContiguous: true
-			).prepare(
-				template: [("G", groups)], grid: (rows * 512, 1, 1), threadGroup: (64, 1, 1), outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])
-		}
+"""
 	}
 
 	static func sharedPlan(_ bank: Qwen4ExpWideWindow.MatrixBank, rows: Int) -> MatrixFinish? {

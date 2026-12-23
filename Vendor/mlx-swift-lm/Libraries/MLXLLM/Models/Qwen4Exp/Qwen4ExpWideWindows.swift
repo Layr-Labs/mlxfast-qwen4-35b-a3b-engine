@@ -1346,7 +1346,8 @@ const device T* const vv = front + 4160;
 		// Only the decode's own step has a variant, and only a round that may write into the kept arrays opens them.
 		let memory: Qwen4ExpKept.Recurrence? = variant == nil ? nil : Qwen4ExpKept.open?.recurrence(rows: qkv.dim(1))
 		if let warm = variant?.warm { tape = warm.ahead(tape, intoKept: variant?.ownRead != nil && memory?.values != nil) }
-		let state = Qwen4ExpKept.launch(variant?.ownRead, [ssm, tape, rows[2]], into: memory?.values, else: r)
+		var state = Qwen4ExpKept.launch(variant?.ownRead, [ssm, tape, rows[2]], into: memory?.values, else: r)
+		state[0] = Qwen4ExpFetchAhead.beside(state[0], .recurrence, gdn.outProj)
 		if let apart, apart.place == 2 { own = apart.lateZ?([state[0]]) }
 		// z's recompute right behind the recurrence's launch and in its group: only the norm reads either.
 		let late = own == nil ? two?.lateZ?([state[0]]) : nil

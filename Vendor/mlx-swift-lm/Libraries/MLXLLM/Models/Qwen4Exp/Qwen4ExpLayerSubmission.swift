@@ -26,6 +26,11 @@ enum Qwen4ExpLayerSubmission {
 	/// evaluation order only, never the arithmetic.
 	static let everyFlag = "DARKBLOOM_QWEN4_LAYER_ASYNC_EVERY"
 
+	/// What a decided round drops is kept until the next one is handed over (`CBv2MTPGapReorder`), so the next one made its states anew although blocks of
+	/// their size lay there: those the decided round had started from. A round that waits for the GPU frees them at its first wait. From `9fea0fb0`
+	/// (iwantaname21). `DARKBLOOM_QWEN4_FREE_EARLY=0`: behind the round, as before.
+	static let freesEarly = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FREE_EARLY")
+
 	static func every(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Int {
 		guard let raw = environment[everyFlag]?.trimmingCharacters(in: .whitespacesAndNewlines),
 			let value = Int(raw), value >= 1
@@ -86,9 +91,12 @@ enum Qwen4ExpLayerSubmission {
 		private var shortSubmissions = 0
 		/// Operations in such a command: `DARKBLOOM_QWEN4_WIDE_OPEN_OPS`, 1 to 25; eight as in `8186082a` (patternrecognition9-del). At 128 rows a layer
 		/// keeps the GPU busy for longer and the host stays ahead of it with 25: `DARKBLOOM_QWEN4_WIDE_OPEN_OPS_128`.
-		private static let shortOperations = operations("") ?? 8
+		/// At 24 and 104 rows twelve, as in `9fea0fb0` (iwantaname21): twelve are faster than eight there, 16 and more slower than twelve.
+		/// `DARKBLOOM_QWEN4_WIDE_OPEN_OPERATIONS=<n>`: n at every width, 8 as before.
+		private static let shortOperations = operations("") ?? opening ?? 12
 		// A declaration of its own: behind a comma, Swift 6.4 gives it the default of the first one, 8.
-		private static let shortOperations128 = operations("_128") ?? operations("") ?? 25
+		private static let shortOperations128 = operations("_128") ?? operations("") ?? opening ?? 25
+		private static let opening: Int? = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_OPEN_OPERATIONS"].flatMap { Int($0) }.map { min(max($0, 1), 25) }
 		private static func operations(_ name: String) -> Int? {
 			Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_OPEN_OPS" + name].flatMap { Int($0) }.map { min(max($0, 1), 25) }
 		}
@@ -114,6 +122,8 @@ enum Qwen4ExpLayerSubmission {
 		/// Rounds of 24 rows wait the same way. `DARKBLOOM_QWEN4_WIDE_PACE_24=0`: they do not.
 		private static let narrow = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_PACE_24"] != "0"
 		private var ahead: [MLXArray] = []
+		/// Runs once, in front of the first wait: the host has time there (`freesEarly`).
+		var beforeFirstWait: (() -> Void)?
 		private let paced: Bool
 		private let free: Int
 		private var failed = false
@@ -220,6 +230,10 @@ enum Qwen4ExpLayerSubmission {
 				ahead.append(hidden)
 				// Submitted already, so this only waits.
 				if ahead.count > Self.pace, verifyLayersLeft >= free {
+					if let run = beforeFirstWait {
+						beforeFirstWait = nil
+						run()
+					}
 					let done = ahead.removeFirst()
 					do {
 						try withError { error in

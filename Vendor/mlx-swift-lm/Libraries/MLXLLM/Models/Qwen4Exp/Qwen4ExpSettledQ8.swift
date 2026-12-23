@@ -212,6 +212,15 @@ enum Qwen4ExpSettledQ8 {
 	/// And for the two products of the attention's query and gate, as in `b96c38af`. `DARKBLOOM_QWEN4_SETTLED_NEAR_QUERY=0`, `DARKBLOOM_QWEN4_SETTLED_NEAR_GATE=0`.
 	private static let nearQuery = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_NEAR_QUERY")
 	private static let nearGate = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_NEAR_GATE")
+	/// Leaner texts of `nearProduct` (`leanTexts`), each after its own check at load. `DARKBLOOM_QWEN4_LEAN_<LAUNCH>_<ROWS>=0`: `nearProduct` there.
+	private static let leanIn104 = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_LEAN_IN_104")
+	private static let leanIn128 = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_LEAN_IN_128")
+	private static let leanZ104 = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_LEAN_Z_104")
+	private static let leanZ128 = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_LEAN_Z_128")
+	private static let leanKeys104 = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_LEAN_KEYS_104")
+	private static let leanKeys128 = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_LEAN_KEYS_128")
+	private static let leanOut104 = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_LEAN_OUT_104")
+	private static let leanGate128 = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_LEAN_GATE_128")
 	/// At 24 rows a lane works out four addresses for an open output and finds all of its steps at fixed distances from them. Serves after the
 	/// same check. `DARKBLOOM_QWEN4_SETTLED_FIXED_24=0`: an address for every load.
 	private static let fixedSmall = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_FIXED_24")
@@ -235,6 +244,8 @@ enum Qwen4ExpSettledQ8 {
 	/// Where a branch goes next, and nowhere else: `hyper + branch * injection`, a residual of four streams.
 	struct Sink: @unchecked Sendable {
 		let hyper: MLXArray, injection: MLXArray
+		/// Branch and gates that go into `hyper` first, where the mixer before the branch left its residual out.
+		var before: (branch: MLXArray, inject: MLXArray)? = nil
 		func fits(_ w: Int) -> Bool {
 			hyper.shape == [1, w, 4 * output.n] && injection.shape == [1, w, 4] && hyper.dtype == .bfloat16 && injection.dtype == .bfloat16
 		}
@@ -510,6 +521,8 @@ enum Qwen4ExpSettledQ8 {
 		var listed = false
 		/// The list of the second of two passes as `wholeListSource`.
 		var wholeLater = false
+		/// On top of `near` and `nearLater`: a text by its name in `leanTexts`.
+		var lean: String? = nil, leanLater: String? = nil
 	}
 
 	/// Launches of `Qwen4ExpWarmCode` for an input in parts, on the pipelines that serve, and the constant arrays they read in place of x and of
@@ -723,9 +736,13 @@ const device uint4* const pair0 = (const device uint4*)co + uint(N) * uint(K / 2
 			let ending: String = (light == nil ? "" : "_light") + (short ? "_short" : "") + (kept ? "_kept" : "")
 			let inner: Bool = local != nil || (made.nodes && !after && light != nil)
 			let text = productSource(inner, short: short, helped: helped)
-			let near: String? = (after ? made.nearLater : made.near) ? nearProduct(text, short: short, helped: helped) : nil
+			// Sums already in registers, or nodes of their own: the decoding alone.
+			let leanName: String? = (after ? made.leanLater : made.lean).map { $0 == "regHalf" && (inner || helped != nil) ? "regHalfRegisters" : $0 }
+			let near: String? = ((after ? made.nearLater : made.near) ? nearProduct(text, short: short, helped: helped) : nil).map { n in
+				leanName.map { leanTexts[$0].flatMap { Qwen4ExpWideWindows.edited(n, $0) } ?? noText } ?? n
+			}
 			return MLXFast.metalKernel(
-				name: "qwen4_settled_product\(helped.map { "_helped\($0.tiles)" } ?? (across == nil ? "" : "_across"))" + form + (split && gates ? "_half" : "") + (inner ? "_registers" : "") + (after ? "_after" : "") + ending + (near == nil ? "" : "_near"),
+				name: "qwen4_settled_product\(helped.map { "_helped\($0.tiles)" } ?? (across == nil ? "" : "_across"))" + form + (split && gates ? "_half" : "") + (inner ? "_registers" : "") + (after ? "_after" : "") + ending + (near == nil ? "" : "_near" + (leanName.map { "_" + $0 } ?? "")),
 				inputNames: ["xp", "gx", "lim", "cs", "co", "caps"] + more,
 				outputNames: results,
 				source: near ?? text,
@@ -861,6 +878,15 @@ const device uint4* const pair0 = (const device uint4*)co + uint(N) * uint(K / 2
 	nonisolated(unsafe) private static var keySets = [Int: [ObjectIdentifier: Keys]]()  // by width and query
 
 	static func reset() { lock.withLock { states.removeAll(); keySets.removeAll() } }
+	/// The codes that this projection's settled product reads at that width; nil where none serves.
+	static func codes(_ linear: Linear, rows w: Int) -> MLXArray? {
+		lock.withLock {
+			for state in states.values where (state.plans[w] ?? state.absorbing[w] ?? state.gates[w]) != nil {
+				if let layer = state.layers[ObjectIdentifier(linear)] { return layer.tables.first }
+			}
+			return nil
+		}
+	}
 	private static func keySet(_ q: QuantizedLinear, _ w: Int) -> Keys? { lock.withLock { keySets[w]?[ObjectIdentifier(q)] } }
 
 	private static func find(
@@ -1015,13 +1041,16 @@ const device uint4* const pair0 = (const device uint4*)co + uint(N) * uint(K / 2
 	private static let nearKeys = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_NEAR_KEYS")
 
 	/// The keys' plan in that text, if its values and marks are those of `plan` on all layers and kinds of `probes`. At 24 rows, in one launch: `smallByHand`.
-	private static func fixedKeys(_ plan: Plan, _ tables: [[MLXArray]], _ inputs: [MLXArray]) -> Plan? {
+	private static func fixedKeys(_ plan: Plan, _ tables: [[MLXArray]], _ inputs: [MLXArray], lean: String? = nil) -> Plan? {
 		let one = plan.w == small
+		guard lean == nil || !one else { return nil }
 		let listed = one && listSmall && fixedSmall && smallListed(wholeSource) != nil
 		guard one ? listed || nearSmall && smallFits : nearKeys && supportsRegisterReads(plan.shape) else { return nil }
 		return try? withError { fault -> Plan? in
 			let hand = !one || nearSmall && smallFits
-			let next = makePlan(plan.shape, w: plan.w, form: Form(counts: prefixCounts && turns, local: one ? nil : 1, steps: roundingSteps(), near: hand, fixed: listed, listed: listed))
+			var form = Form(counts: prefixCounts && turns, local: one ? nil : 1, steps: roundingSteps(), near: hand, fixed: listed, listed: listed)
+			form.lean = lean
+			let next = makePlan(plan.shape, w: plan.w, form: form)
 			let packed = inputs.map { Array(plan.rows([$0]).prefix(one ? 5 : 3)) }
 			guard packed.allSatisfy({ $0.count == (one ? 5 : 3) }) else { return nil }
 			try checkedEval(packed.flatMap { $0 })
@@ -1066,7 +1095,11 @@ const device uint4* const pair0 = (const device uint4*)co + uint(N) * uint(K / 2
 		}
 		for w in only.map({ [$0] }) ?? ([small] + widths) where CBv2CopiedWide.widths.contains(w) && beside(all[0], w) != nil {
 			let ordinary = makePlan(shape, w: w, form: Form(counts: prefixCounts && turns, steps: roundingSteps())), kinds = probes(w: w, shape)
-			let fixed = fixedKeys(ordinary, layers.map(\.tables), kinds.map(\.x)), plan = fixed ?? ordinary
+			let read = fixedKeys(ordinary, layers.map(\.tables), kinds.map(\.x))
+			let leanKeys = read != nil && (w == 104 ? leanKeys104 : w == 128 && leanKeys128)
+			let fewer = leanKeys ? fixedKeys(ordinary, layers.map(\.tables), kinds.map(\.x), lean: "regHalfRegisters") : nil
+			if leanKeys { say("W=\(w), the keys' operands lean: " + (fewer != nil ? "bit-exact on \(layers.count) layers, serves" : "not used")) }
+			let fixed = fewer ?? read, plan = fixed ?? ordinary
 			var made = [ObjectIdentifier: Keys]()
 			// What differs, "" if nothing; nil: a launch failed.
 			let differs: String? = try? withError { fault -> String in
@@ -1221,6 +1254,8 @@ const device uint4* const pair0 = (const device uint4*)co + uint(N) * uint(K / 2
 				("code a phase ahead", Qwen4ExpWarmCode.enabled && apart && zProduct == "2" && shape.name == input.name, { $0.warm = true }),
 				("the first product's operands taken by hand", nearIn && apart && w != small && shape.name == input.name, { $0.near = true }),
 				("z's operands taken by hand", (w == 128 ? nearZ : w == 104 && nearZ104) && apart && shape.name == input.name, { $0.nearLater = true }),
+				("the first product's operands lean", (w == 104 ? leanIn104 : w == 128 && leanIn128) && apart && shape.name == input.name, { $0.lean = "regHalf" }),
+				("z's operands lean", (w == 104 ? leanZ104 : w == 128 && leanZ128) && apart && shape.name == input.name, { $0.leanLater = "regHalf" }),
 				("a bound's open outputs read at fixed distances", fixedSmall && w == small, { $0.fixed = true }),
 				("a bound's open outputs from a list", listSmall && w == small && smallListed(wholeSource) != nil, { $0.listed = true }),
 				("the one launch's operands taken by hand", w == small && (shape.name == input.name ? nearSmallIn : nearSmall), { $0.near = true }),
@@ -1233,6 +1268,10 @@ const device uint4* const pair0 = (const device uint4*)co + uint(N) * uint(K / 2
 				}
 				var other = form
 				change(&other)
+				guard (other.lean == nil || other.near) && (other.leanLater == nil || other.nearLater) else {
+					say("W=\(w), \(name): not used, no operands taken by hand")
+					continue
+				}
 				guard !name.hasSuffix("by hand") || (w == small ? smallFits : form.split && nearFits(shape, other)) else {
 					say("W=\(w), \(name): not used, other places or another text")
 					continue
@@ -1284,11 +1323,12 @@ const device uint4* const pair0 = (const device uint4*)co + uint(N) * uint(K / 2
 				let more: [(name: String, wanted: Bool, change: (inout Form) -> Void)] = [
 					("the query's operands taken by hand", nearQuery, { $0.near = true }),
 					("the gate's operands taken by hand", nearGate, { $0.nearLater = true }),
+					("the gate's operands lean", leanGate128 && w == 128, { $0.leanLater = "regHalfRegisters" }),
 				]
 				for (name, wanted, change) in more where wanted {
 					var other = last
 					change(&other)
-					guard nearFits(queryHalves, other) else {
+					guard other.leanLater == nil || other.nearLater, nearFits(queryHalves, other) else {
 						say("W=\(w), \(name): not used, other places or another text")
 						continue
 					}
@@ -1311,11 +1351,12 @@ const device uint4* const pair0 = (const device uint4*)co + uint(N) * uint(K / 2
 				("two a turn", (w == 128 ? absorbTwos : w == 104 && absorbTwos104) && turns && form.counts, { $0.batch = 2 }),
 				("open outputs into the product's array", placeOut && form.counts, { $0.place = true }),
 				("operands taken by hand", nearOut && residual.local == nil, { $0.near = true }),
+				("operands lean", leanOut104 && w == 104, { $0.lean = "boundHalf" }),
 			]
 			for (name, wanted, change) in more where wanted && absorbing[w] != nil {
 				var other = residual
 				change(&other)
-				guard !other.near || nearFits(shape, other) else {
+				guard !other.near || nearFits(shape, other), other.lean == nil || other.near && boundLayout() else {
 					say("W=\(w), absorbing, \(name): not used, other places or another text")
 					continue
 				}
@@ -2157,10 +2198,13 @@ if (p == 0u) {
     list[start++] = ushort(uint(mi[c]) * 16u + ni[c] + (j & 3u));
 """#),
 		(#"""
-uint open[Words], turn = 0u;
-ALL for (uint j = 0; j < Words; ++j) open[j] = simd_broadcast_first(marked[j]);
+threadgroup_barrier(mem_flags::mem_threadgroup);
+uint open[Words], turn = 0u, any_open = 0u;
+ALL for (uint j = 0; j < Words; ++j) { open[j] = simd_broadcast_first(marked[j]); any_open |= open[j]; }
+if (any_open == 0u) return;
+threadgroup_barrier(mem_flags::mem_device);
 
-"""#, ""),
+"""#, "threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);\n"),
 		(#"""
 #if EVEN
 // Lane n < 16 holds the open rows of output n. The open values, output after output, are cut into four equal runs, one a SIMD group,
@@ -2278,6 +2322,139 @@ checked[lane] = marker[lane];
 
 	/// For a product with its sums in registers, one or two tiles a threadgroup (`Qwen4ExpSettledDown`, `fixedKeys`).
 	static func supportsRegisterReads(_ shape: Shape) -> Bool { nearFits(shape, Form(local: 1, near: true)) }
+
+	/// `nearProduct` with fewer instructions a turn, by name: codes as FP16 numbers by integer conversions where those are fewer steps than their bits, sums in
+	/// registers, the reads of the factors' product issued together. Every product, every sum and its order, and the bound are as they were.
+	private static let leanTexts: [String: [(String, String)]] = [
+		"regHalf": [
+			(#"""
+  _Pragma("clang loop unroll(full)") for (uint c = 0; c < BV; ++c) { const uint v_ = of.b[c]; \
+    const half2 e_ = as_type<half2>((v_ & 0x00ff00ffu) ^ 0x64806480u) - half2(1152.0h), o_ = as_type<half2>(((v_ >> 8u) & 0x00ff00ffu) ^ 0x64806480u) - half2(1152.0h); \
+    cb[uint16_t(4 * c)] = e_.x; cb[uint16_t(4 * c + 1)] = o_.x; cb[uint16_t(4 * c + 2)] = e_.y; cb[uint16_t(4 * c + 3)] = o_.y; } \
+"""#, #"""
+  _Pragma("clang loop unroll(full)") for (uint c = 0; c < BV; ++c) { const uint v_ = of.b[c]; const half2 a_ = as_type<half2>((v_ & 0x00ff00ffu) ^ 0x64806480u) - half2(1152.0h); const uint o_ = v_ >> 8u; const half4 e_ = half4(a_.x, half(as_type<char4>(o_).x), a_.y, half(as_type<char4>(o_).z)); \
+    cb[uint16_t(4 * c)] = e_.x; cb[uint16_t(4 * c + 1)] = e_.y; cb[uint16_t(4 * c + 2)] = e_.z; cb[uint16_t(4 * c + 3)] = e_.w; } \
+"""#),
+			(#"""
+threadgroup float4 hold_[2 * C * 32 * TILES]; threadgroup float4* hold = hold_ + own * (2u * C * 32u) + lane;
+"""#, #"""
+float4 ev[C], first[C];
+"""#),
+			(#"""
+    EACH hold[(p / 2u * C + c) * 32u] = tot[c];
+  } else {
+    EACH {
+      const float4 l = hold[(p / 2u * C + c) * 32u] + tot[c];
+      size[c] += 2.0f * LARGEST(l);      // this level of the tree, in both orders
+      if (p == 1u) hold[c * 32u] = l; else hold[c * 32u] += l;
+"""#, #"""
+    EACH ev[c] = tot[c];
+  } else {
+    EACH {
+      const float4 l = ev[c] + tot[c];
+      size[c] += 2.0f * LARGEST(l);      // this level of the tree, in both orders
+      if (p == 1u) first[c] = l; else first[c] += l;
+"""#),
+			(#"""
+  const float4 v = hold[c * 32u];
+"""#, #"""
+  const float4 v = first[c];
+"""#),
+		],
+		"boundHalf": [
+			(#"""
+  _Pragma("clang loop unroll(full)") for (uint c = 0; c < BV; ++c) { const uint v_ = of.b[c]; \
+    const half2 e_ = as_type<half2>((v_ & 0x00ff00ffu) ^ 0x64806480u) - half2(1152.0h), o_ = as_type<half2>(((v_ >> 8u) & 0x00ff00ffu) ^ 0x64806480u) - half2(1152.0h); \
+    cb[uint16_t(4 * c)] = e_.x; cb[uint16_t(4 * c + 1)] = o_.x; cb[uint16_t(4 * c + 2)] = e_.y; cb[uint16_t(4 * c + 3)] = o_.y; } \
+"""#, #"""
+  _Pragma("clang loop unroll(full)") for (uint c = 0; c < BV; ++c) { const uint v_ = of.b[c]; const half2 a_ = as_type<half2>((v_ & 0x00ff00ffu) ^ 0x64806480u) - half2(1152.0h); const uint o_ = v_ >> 8u; const half4 e_ = half4(a_.x, half(as_type<char4>(o_).x), a_.y, half(as_type<char4>(o_).z)); \
+    cb[uint16_t(4 * c)] = e_.x; cb[uint16_t(4 * c + 1)] = e_.y; cb[uint16_t(4 * c + 2)] = e_.z; cb[uint16_t(4 * c + 3)] = e_.w; } \
+"""#),
+			(#"""
+using LT = tensor<device bfloat, extents<int32_t, Factors, 16>, tensor_inline>;
+using ZT = tensor<device bfloat, extents<int32_t, Factors, 32>, tensor_inline>;
+LT l0(const_cast<device bfloat*>(lim) + mt * uint(16 * Factors), extents<int32_t, Factors, 16>());
+ZT z0(const_cast<device bfloat*>(caps) + nt * uint(32 * Factors), extents<int32_t, Factors, 32>());
+constexpr auto small = matmul2d_descriptor(16, 32, Factors, false, true, false, matmul2d_descriptor::mode::multiply);
+matmul2d<small, execution_simdgroup> bop;
+auto e = bop.template get_destination_cooperative_tensor<LT, ZT, float>();
+bop.run(l0, z0, e);
+"""#, #"""
+#define PUT(to, of, N_) _Pragma("clang loop unroll(full)") for (int c = 0; c < N_; ++c) { const bfloat4 v_ = as_type<bfloat4>(of[c]); to[uint16_t(4 * c)] = v_.x; to[uint16_t(4 * c + 1)] = v_.y; to[uint16_t(4 * c + 2)] = v_.z; to[uint16_t(4 * c + 3)] = v_.w; }
+constexpr auto small = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply), more_ = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+matmul2d<small, execution_simdgroup> bop; matmul2d<more_, execution_simdgroup> bop2;
+auto fa = bop.template get_left_input_cooperative_tensor<bfloat, bfloat, float>(); auto fb = bop.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+auto e = bop.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(fa)>, metal::remove_addrspace_t<decltype(fb)>, float>();
+{
+  static_assert(Factors == 128, "row and column factors");
+  const device bfloat* pa = lim + (mt * 16u + uint(a0_[1])) * uint(Factors) + uint(a0_[0]);
+  const device bfloat* pb = caps + (nt * 32u + uint(b0_[1])) * uint(Factors) + uint(b0_[0]);
+  { ushort4 A_[4][4], B_[4][8];
+    _Pragma("clang loop unroll(full)") for (int f = 0; f < 4; ++f) { const device bfloat* qa = pa + 0 + f * 32; const device bfloat* qb = pb + 0 + f * 32;
+      _Pragma("clang loop unroll(full)") for (int c = 0; c < 4; ++c) A_[f][c] = *(const device ushort4*)(qa + (c & 1) * 8 * Factors + (c >> 1) * 16);
+      _Pragma("clang loop unroll(full)") for (int c = 0; c < 8; ++c) B_[f][c] = *(const device ushort4*)(qb + (c & 1) * 8 * Factors + ((c >> 1) & 1) * 16 * Factors + (c >> 2) * 16); }
+    PUT(fa, A_[0], 4) PUT(fb, B_[0], 8) bop.run(fa, fb, e);
+    PUT(fa, A_[1], 4) PUT(fb, B_[1], 8) bop2.run(fa, fb, e);
+    PUT(fa, A_[2], 4) PUT(fb, B_[2], 8) bop2.run(fa, fb, e);
+    PUT(fa, A_[3], 4) PUT(fb, B_[3], 8) bop2.run(fa, fb, e);
+  }
+}
+"""#),
+		],
+		"regHalfRegisters": [
+			(#"""
+  _Pragma("clang loop unroll(full)") for (uint c = 0; c < BV; ++c) { const uint v_ = of.b[c]; \
+    const half2 e_ = as_type<half2>((v_ & 0x00ff00ffu) ^ 0x64806480u) - half2(1152.0h), o_ = as_type<half2>(((v_ >> 8u) & 0x00ff00ffu) ^ 0x64806480u) - half2(1152.0h); \
+    cb[uint16_t(4 * c)] = e_.x; cb[uint16_t(4 * c + 1)] = o_.x; cb[uint16_t(4 * c + 2)] = e_.y; cb[uint16_t(4 * c + 3)] = o_.y; } \
+"""#, #"""
+  _Pragma("clang loop unroll(full)") for (uint c = 0; c < BV; ++c) { const uint v_ = of.b[c]; const half2 a_ = as_type<half2>((v_ & 0x00ff00ffu) ^ 0x64806480u) - half2(1152.0h); const uint o_ = v_ >> 8u; const half4 e_ = half4(a_.x, half(as_type<char4>(o_).x), a_.y, half(as_type<char4>(o_).z)); \
+    cb[uint16_t(4 * c)] = e_.x; cb[uint16_t(4 * c + 1)] = e_.y; cb[uint16_t(4 * c + 2)] = e_.z; cb[uint16_t(4 * c + 3)] = e_.w; } \
+"""#),
+		],
+	]
+	private static let noText = "#error another text\n"
+
+	/// `boundHalf` fills the operands of the bounds' product itself, at the places of the first product's. Every element of both, of the sum and of the
+	/// form that adds to it has to stand where the first product has it: a factor elsewhere would make some bounds too small, which no output shows.
+	private static func boundLayout() -> Bool {
+		(try? withError { fault -> Bool in
+			let probe = MLXFast.metalKernel(
+				name: "qwen4_settled_bound_layout", inputNames: ["marker"], outputNames: ["checked"], source: #"""
+constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
+constexpr auto more = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+matmul2d<desc, execution_simdgroup> op, bop;
+matmul2d<more, execution_simdgroup> bop2;
+auto ca = op.template get_left_input_cooperative_tensor<bfloat, half, float>();
+auto cb = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
+auto d = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ca)>, metal::remove_addrspace_t<decltype(cb)>, float>();
+auto fa = bop.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+auto fb = bop.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+auto e = bop.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(fa)>, metal::remove_addrspace_t<decltype(fb)>, float>();
+auto ga = bop2.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+auto gb = bop2.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+auto g = bop2.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ga)>, metal::remove_addrspace_t<decltype(gb)>, float>();
+const uint lane = thread_position_in_grid.x;
+checked[lane] = 0u;
+if (ca.get_capacity() != 16 || fa.get_capacity() != 16 || ga.get_capacity() != 16 || cb.get_capacity() != 32 || fb.get_capacity() != 32 ||
+    gb.get_capacity() != 32 || d.get_capacity() != 16 || e.get_capacity() != 16 || g.get_capacity() != 16) return;
+#define SAME(p, q) (q.is_valid_element(j) && all(uint2(p.get_multidimensional_index(j)[0], p.get_multidimensional_index(j)[1]) == \
+    uint2(q.get_multidimensional_index(j)[0], q.get_multidimensional_index(j)[1])))
+for (uint16_t j = 0; j < 32; ++j) {
+  if (!cb.is_valid_element(j) || !SAME(cb, fb) || !SAME(cb, gb)) return;
+  if (j >= 16) continue;
+  if (!ca.is_valid_element(j) || !SAME(ca, fa) || !SAME(ca, ga) || !d.is_valid_element(j) || !SAME(d, e) || !SAME(d, g)) return;
+}
+checked[lane] = marker[lane];
+"""#, header: matrixHeader, ensureRowContiguous: true)
+			let markers = (1 ... 32).map { UInt32($0) }
+			let made = probe([MLXArray(markers)], grid: (32, 1, 1), threadGroup: (32, 1, 1), outputShapes: [[32]], outputDTypes: [.uint32])
+			guard made.count == 1 else { return false }
+			try checkedEval(made)
+			try fault.check()
+			return made[0].asArray(UInt32.self) == markers
+		}) ?? false
+	}
+
 
 	/// The fixed distances in TAKE require a particular order of the left, right and result fragments.
 	/// Check every element before the first such read, including the factor product and the two lanes per mask byte.
@@ -2603,9 +2780,11 @@ if (p == 0u) {
     if (lane == j) marked[j] = all;
   }
 }
-threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-uint open[Words], turn = 0u;
-ALL for (uint j = 0; j < Words; ++j) open[j] = simd_broadcast_first(marked[j]);
+threadgroup_barrier(mem_flags::mem_threadgroup);
+uint open[Words], turn = 0u, any_open = 0u;
+ALL for (uint j = 0; j < Words; ++j) { open[j] = simd_broadcast_first(marked[j]); any_open |= open[j]; }
+if (any_open == 0u) return;
+threadgroup_barrier(mem_flags::mem_device);
 const uint half_block = ((lane >> 2u) & 1u) * 32u, column = (lane & 3u) * 8u;
 #if FIXED
 // Where this lane's codes, values, scales and sums of row 0 and output 0 begin; its steps lie at fixed distances from there.
@@ -2828,12 +3007,15 @@ if (sid == 0u) {
 }
 #if PLACE
 threadgroup_barrier(mem_flags::mem_threadgroup);
+const uint total = opened;
 #else
 const uint c0 = first + me * Own;
 if (c0 < Wide) { ALL for (uint j = 0; j < Own; ++j) y[SLOT(c0 + j)] = y1[m * uint(NY) + From - uint(NT0) * 32u + c0 + j]; }
-threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-#endif
+threadgroup_barrier(mem_flags::mem_threadgroup);
 const uint total = opened;
+if (total == 0u) return;
+threadgroup_barrier(mem_flags::mem_device);
+#endif
 #endif
 #else
 const uint c0 = first + me * Own;

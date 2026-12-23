@@ -51,6 +51,7 @@ enum Qwen4ExpFirstUse {
         run("few-row products") { fewRowProducts() }
         run("vector attention") { vectorAttention() }
         run("settled projection") { Qwen4ExpSettledQ8.firstUse() }
+        run("codes ahead") { Qwen4ExpFetchAhead.firstUse() }
         if decodeTail {
             run("seed mixer tail") { seedMixerTail() }
             run("draft projections") { draftProjections() }

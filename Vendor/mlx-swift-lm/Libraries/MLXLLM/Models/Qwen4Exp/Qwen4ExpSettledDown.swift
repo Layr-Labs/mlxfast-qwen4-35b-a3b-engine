@@ -129,8 +129,10 @@ enum Qwen4ExpSettledDown {
 			note = wrong ?? "the engine's values lie within their ends on \(banks.count) layers"
 			return wrong == nil ? plan : nil
 		}
-		if let plan, let fixed = fixedReads(plan, banks) {
-			say(note + ", fixed reads bit-exact")
+		// Two tiles a threadgroup first; at 104 rows one where two do not hold.
+		let two = plan.flatMap { fixedReads($0, banks, local: 2) }
+		if let plan, let fixed = two ?? (rows == 104 ? fixedReads(plan, banks, local: 1) : nil) {
+			say(note + ", fixed reads bit-exact, \(two == nil ? "one tile" : "two tiles") a threadgroup")
 			return fixed
 		}
 		say(note)
@@ -138,16 +140,19 @@ enum Qwen4ExpSettledDown {
 	}
 
 	/// From `261d9e02` (iwantaname21).
-	/// Read rows and weights at fixed offsets, keeping the sums in registers. A threadgroup takes one tile at 104 rows and two at 128.
-	/// DARKBLOOM_QWEN4_SETTLED_TEXT_DOWN=0 keeps the ordinary reads.
-	private static let textDown = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_TEXT_DOWN")
+	/// Read rows and weights at fixed offsets, keeping the sums in registers. A threadgroup takes two tiles, as with the ordinary reads.
+	/// `DARKBLOOM_QWEN4_SETTLED_TEXT_DOWN`, the widths that take them: `104,128` by default; `0` keeps the ordinary reads, and a width not named here is not compared at load either.
+	private static let textDown: Set<Int> = {
+		let given = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SETTLED_TEXT_DOWN"]?.trimmingCharacters(in: .whitespaces) ?? "104,128"
+		return ["1", "true", "on", "yes"].contains(given) ? [104, 128] : Set(given.split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) })
+	}()
 
 	/// Same lower ends, marks and upper ends as the checked product. A closed output has no upper end to compare.
-	private static func fixedReads(_ plan: Plan, _ banks: [Source]) -> Plan? {
+	private static func fixedReads(_ plan: Plan, _ banks: [Source], local: Int) -> Plan? {
 		let rows = plan.rows
-		guard textDown, Qwen4ExpSettledQ8.supportsRegisterReads(shape) else { return nil }
+		guard textDown.contains(rows), Qwen4ExpSettledQ8.supportsRegisterReads(shape) else { return nil }
 		return try? withError { fault -> Plan? in
-			let form = Qwen4ExpSettledQ8.Form(local: rows == 104 ? 1 : 2, steps: Qwen4ExpSettledQ8.roundingSteps(both: true), near: true)
+			let form = Qwen4ExpSettledQ8.Form(local: local, steps: Qwen4ExpSettledQ8.roundingSteps(both: true), near: true)
 			let made = Qwen4ExpSettledQ8.makePlan(shape, w: rows, form: form, ends: true)
 			let direct = Plan(rows: rows, bank: plan.bank, made: made)
 			let bits = MLXArray((0 ..< 32).map { UInt32(1) << UInt32($0) })
