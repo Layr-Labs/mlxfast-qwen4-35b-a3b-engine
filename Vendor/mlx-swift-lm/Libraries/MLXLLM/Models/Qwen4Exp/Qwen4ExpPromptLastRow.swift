@@ -159,7 +159,7 @@ enum Qwen4ExpPromptLastRow {
 		let start = hyper.dim(1) - rows
 		func last(_ x: MLXArray) -> MLXArray { x[0..., start..., 0...] }
 		let mixer = e.layer.mlpHyperConnection
-		let (kept, inject) = (Qwen4ExpHCFused.lastStreams(hyper, from: start), last(injection))
+		let (kept, inject) = (Qwen4ExpHCFused.lastRows(rows, of: hyper) ?? last(hyper), last(injection))
 		let plan = Qwen4ExpHCFused.PrefillPlan(hidden: 2048, hcCount: 4)
 		let hidden: MLXArray
 		let normed: MLXArray

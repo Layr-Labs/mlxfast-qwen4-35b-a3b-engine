@@ -621,6 +621,19 @@ if (false) {
 				: [.bfloat16, .bfloat16, .bfloat16, .uint32, .bfloat16])
 	}
 
+	/// The routed front of a round of 24 rows (`fixed`) declares 3 KB more threadgroup memory than it uses, and no result reads it: a core then starts
+	/// fewer of its threadgroups at a time, as in the up of the wide rounds (`Qwen4ExpAccelUp.heldText`). In recorded rounds 2.5 to 3.5 KB gain the same.
+	/// `DARKBLOOM_QWEN4_FRONT_HELD_24=0`: only what it uses.
+	private static let heldText: String = !Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FRONT_HELD_24") ? "" : """
+constexpr uint Held = 768u;
+threadgroup volatile uint held_[Held];
+if (simd_is_first()) {
+  const uint at_ = threadgroup_position_in_grid.x % Held;
+  held_[at_] = threadgroup_position_in_grid.y;
+  (void)held_[at_];
+}
+
+"""
 	/// `pairs`: the scales and biases in 20 bits, unpacked once a SIMD group in front of its loop (`pairsHelper`); two more inputs, `pairs` and `keys`.
 	/// Routed-only tiles of `wideWindowsLaunch(routeFirst: true)` for `W=32`
 	/// when the shared expert runs separately via `gf_shared_four`.
@@ -674,15 +687,15 @@ const int t = int(n_tile);
 				.replacingOccurrences(
 					of: sum,
 					with: """
-						float s4 = qwen4_lane_sum<8>(v4, lane);
-						if (simd_any((as_type<uint>(s4) & 0x7F800000u) == 0x7F800000u)) {
-						  float g4[QR] = {}, u4[QR] = {};
-						  pair_rows<T, BITS_R, GS_R, 2, K_SIZE, QR>(x_row, we, se, be,
-							  we + size_t(I_SIZE) * 256, se + size_t(I_SIZE) * 32, be + size_t(I_SIZE) * 32, out_row, lane, g4, u4);
-						  const float again[8] = {g4[0], g4[1], g4[2], g4[3], u4[0], u4[1], u4[2], u4[3]};
-						  s4 = qwen4_lane_sum<8>(again, lane);
-						}
-						""")
+float s4 = qwen4_lane_sum<8>(v4, lane);
+if (simd_any((as_type<uint>(s4) & 0x7F800000u) == 0x7F800000u)) {
+  float g4[QR] = {}, u4[QR] = {};
+  pair_rows<T, BITS_R, GS_R, 2, K_SIZE, QR>(x_row, we, se, be,
+	  we + size_t(I_SIZE) * 256, se + size_t(I_SIZE) * 32, be + size_t(I_SIZE) * 32, out_row, lane, g4, u4);
+  const float again[8] = {g4[0], g4[1], g4[2], g4[3], u4[0], u4[1], u4[2], u4[3]};
+  s4 = qwen4_lane_sum<8>(again, lane);
+}
+""")
 		}
 		if pairs {
 			guard small, frontVecEnabled else { return nil }
@@ -695,11 +708,13 @@ const int t = int(n_tile);
 		if fixed {
 			guard rows == 24, pairs, let adjusted = Qwen4ExpAccelTail.Short.edited(helper, fixedPairs) else { return nil }
 			helper = adjusted
+			served = heldText + served
 		}
+		let held: String = fixed && !heldText.isEmpty ? "_held" : ""
 		let suffix: String = (precomputedSums ? "_routed_sums" : "_routed") + (small ? "_small" : "") + (pairs ? "_pairs_20" : "") + (fixed ? "_fixed" : "")
 		let inputNames = ["x", "w_r", "s_r", "b_r", "ids"] + (precomputedSums ? ["sums"] : []) + (pairs ? ["pairs", "keys"] : [])
 		let kernel = MLXFast.metalKernel(
-			name: (tall ? "qwen4_moe_front_wide_windows_r4" : "qwen4_moe_front_wide_windows") + suffix,
+			name: (tall ? "qwen4_moe_front_wide_windows_r4" : "qwen4_moe_front_wide_windows") + suffix + held,
 			inputNames: inputNames,
 			outputNames: ["yr"],
 			source: served,
@@ -1544,14 +1559,14 @@ const T u = T(simd_shuffle_down(s4, ushort(2)));
 		let call: String = stockRoutedPairSource.replacingOccurrences(of: "pair_rows<", with: "pair_rows_small<")
 		let again: String = stockRoutedPairSource.replacingOccurrences(of: "gate, up);", with: "g4, u4);")
 		let repair: String = """
-			float s4 = qwen4_lane_sum<4>(v4, lane);
-			if (simd_any((as_type<uint>(s4) & 0x7F800000u) == 0x7F800000u)) {
-			  float g4[QR] = {}, u4[QR] = {};
-			""" + again + """
-			  const float again[4] = {g4[0], g4[1], u4[0], u4[1]};
-			  s4 = qwen4_lane_sum<4>(again, lane);
-			}
-			"""
+float s4 = qwen4_lane_sum<4>(v4, lane);
+if (simd_any((as_type<uint>(s4) & 0x7F800000u) == 0x7F800000u)) {
+  float g4[QR] = {}, u4[QR] = {};
+""" + again + """
+  const float again[4] = {g4[0], g4[1], u4[0], u4[1]};
+  s4 = qwen4_lane_sum<4>(again, lane);
+}
+"""
 		// The shared expert's pairs, which stand before the routed ones, have the same sum: they stay as they are.
 		let head = String(text[..<routed.lowerBound]), middle = String(text[routed.upperBound ..< place.lowerBound]), end = String(text[place.upperBound...])
 		text = [head, call, middle, repair, end].joined()
