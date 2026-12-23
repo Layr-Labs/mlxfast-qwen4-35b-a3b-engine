@@ -2610,7 +2610,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
 				let minLen = max(
 					Qwen4ExpMTPContextCopy.enterMatch,
 					Qwen4ExpMTPContextCopy.maximumMatch - 1)
-				let reqRun = max(1, postRun - 1)
+				let reqRun = max(1, Self.cappedOpeningRun(postRun) - 1)
 				if let raw = copy.unambiguousOpeningPreCarry(
 					minLength: minLen, lookahead: width,
 					margin: Self.wideSeamMargin, requiredRun: reqRun,
@@ -2933,8 +2933,18 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
 	/// drafts and the margin. Any other state: the eight-window rule.
 	/// Proposals/width only; the target verifies every committed token.
 	static let wideSeam = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_WIDE_SEAM")
-	static let wideSeamMargin: Int = wideSeamCount("DARKBLOOM_QWEN4_MTP_WIDE_SEAM_MARGIN", 4)
+	static let wideSeamMargin: Int = wideSeamCount("DARKBLOOM_QWEN4_MTP_WIDE_SEAM_MARGIN", 0)
 	static let wideSeamReach: Int = wideSeamCount("DARKBLOOM_QWEN4_MTP_WIDE_SEAM_REACH", 64)
+	/// The most verbatim tokens a 128-row opening asks for (default 64, what the seam itself needs;
+	/// `DARKBLOOM_QWEN4_MTP_OPENING_RUN`: 64 ... 128, `0` none). Without it the opening wants a block, or
+	/// half the room when one block fits: a seam with 64 to 126 tokens behind it then opened with 24
+	/// rows and went on with 104, the same 128 tokens in two rounds. One round took 44.9 ms where the
+	/// two took 62.7 (M5 Max, one load each, six prompts). Room, margin and the one-continuation check
+	/// are as before. Draft length only: the target verifies every proposed token.
+	static let openingRunCap: Int = wideSeamCount("DARKBLOOM_QWEN4_MTP_OPENING_RUN", 64)
+	private static func cappedOpeningRun(_ run: Int) -> Int {
+		(Qwen4ExpMTPContextCopy.maximumMatch ... 128).contains(openingRunCap) ? min(run, openingRunCap) : run
+	}
 	private static func wideSeamCount(_ key: String, _ fallback: Int) -> Int {
 		guard
 			let raw = Qwen4ExpEnvironment.snapshot[key]?
@@ -3082,7 +3092,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
 			let remaining = copy.seamRemaining(),
 			let raw = copy.unambiguousOpening(
 				minLength: Qwen4ExpMTPContextCopy.maximumMatch, lookahead: width - 1,
-				margin: Self.wideSeamMargin, requiredRun: openingRun(remaining),
+				margin: Self.wideSeamMargin, requiredRun: Self.cappedOpeningRun(openingRun(remaining)),
 				prefixRun: Self.prefixRun(width, usable: remaining - Self.wideSeamMargin, beforeCarry: prospective),
 				prospective: prospective),
 			let seam = copy.seamSource(

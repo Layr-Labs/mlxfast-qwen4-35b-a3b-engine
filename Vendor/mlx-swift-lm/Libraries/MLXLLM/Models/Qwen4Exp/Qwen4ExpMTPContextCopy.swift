@@ -353,14 +353,19 @@ final class Qwen4ExpMTPContextCopy {
 		if let matches = index[key], matches.count >= 3 {
 			if matches.count > Self.candidates { return nil }
 			var occurrences = 0
+			var disagrees = false
 			for raw in matches {
 				let end = Int(raw)
-				guard end + 3 < tokens.count else { continue }
+				guard end >= 2, end + 3 < tokens.count else { continue }
 				if tokens[end + 1] == tokens[start + 3],
 					tokens[end + 2] == tokens[start + 4], tokens[end + 3] == tokens[start + 5]
 				{
 					occurrences += 1
-					if occurrences >= 3 { return nil }
+					let avail = min(selected.count, tokens.count - (end - 2))
+					if avail > 6, !tokens[(end - 2) ..< (end - 2 + avail)].elementsEqual(selected.prefix(avail)) {
+						disagrees = true
+					}
+					if occurrences >= 3, (!Self.openingAgree || disagrees) { return nil }
 				}
 			}
 		}
@@ -408,14 +413,19 @@ final class Qwen4ExpMTPContextCopy {
 		if let matches = index[key], matches.count >= 3 {
 			if matches.count > Self.candidates { return nil }
 			var occurrences = 0
+			var disagrees = false
 			for raw in matches {
 				let end = Int(raw)
-				guard end + 3 < tokens.count else { continue }
+				guard end >= 2, end + 3 < tokens.count else { continue }
 				if tokens[end + 1] == tokens[start + 3],
 					tokens[end + 2] == tokens[start + 4], tokens[end + 3] == tokens[start + 5]
 				{
 					occurrences += 1
-					if occurrences >= 3 { return nil }
+					let avail = min(selected.count, tokens.count - (end - 2))
+					if avail > 6, !tokens[(end - 2) ..< (end - 2 + avail)].elementsEqual(selected.prefix(avail)) {
+						disagrees = true
+					}
+					if occurrences >= 3, (!Self.openingAgree || disagrees) { return nil }
 				}
 			}
 		}
@@ -557,14 +567,20 @@ final class Qwen4ExpMTPContextCopy {
 		if let matches = index[key], matches.count >= 3 {
 			if matches.count > Self.candidates { return nil }
 			var occurrences = 0
+			var disagrees = false
+			let postSelected = selected.dropFirst()
 			for raw in matches {
 				let end = Int(raw)
-				guard end + 3 <= tail else { continue }
+				guard end >= 2, end + 3 <= tail else { continue }
 				if tokens[end + 1] == tokens[start + 3],
 					tokens[end + 2] == tokens[start + 4], tokens[end + 3] == tokens[start + 5]
 				{
 					occurrences += 1
-					if occurrences >= 3 { return nil }
+					let avail = min(postSelected.count, tail + 1 - (end - 2))
+					if avail > 6, !tokens[(end - 2) ..< (end - 2 + avail)].elementsEqual(postSelected.prefix(avail)) {
+						disagrees = true
+					}
+					if occurrences >= 3, (!Self.openingAgree || disagrees) { return nil }
 				}
 			}
 		}
@@ -590,6 +606,9 @@ final class Qwen4ExpMTPContextCopy {
 	/// `maximumMatch` before the one token, the copy began where that earlier
 	/// stretch began.
 	static let seamRealign = !off("DARKBLOOM_QWEN4_MTP_WIDE_SEAM_REALIGN")
+	/// Allow a 128-row opening when 3+ occurrences of its 6-token start all agree on the continuation.
+	/// `DARKBLOOM_QWEN4_MTP_OPENING_AGREE=0/off`: reject on 3+ occurrences regardless of agreement.
+	static let openingAgree = !off("DARKBLOOM_QWEN4_MTP_OPENING_AGREE")
 
 	// The same committed suffix can be probed at several wide widths.
 	// Cache only the source search (including a miss). Policy checks stay live.
