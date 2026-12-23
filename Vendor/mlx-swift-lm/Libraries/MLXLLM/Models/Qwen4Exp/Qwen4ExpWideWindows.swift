@@ -362,6 +362,7 @@ enum Qwen4ExpGDNWideSplit {
 		}
 		Qwen4ExpAccelQ8.serveParts([])
 		lock.withLock { fusedInputs.removeAll() }
+		prepareOpening(layers)
 		guard Qwen4ExpAccelQ8.partsEnabled, !layers.isEmpty else { return }
 		for gdn in layers where gdn.prepareFusedInputProjection() {
 			guard let linear = Mirror(reflecting: gdn).children.first(where: { $0.label == "fusedInProj" })?.value as? Linear,
@@ -433,6 +434,71 @@ enum Qwen4ExpGDNWideSplit {
 	static func restoreHeads(_ tape: MLXArray, keep: Int) -> MLXArray {
 		let order = (0 ..< 96).map { Int32($0 < 64 ? $0 / 2 : $0 - 32) }
 		return contiguous(take(tape[0..., 0 ..< keep], MLXArray(order), axis: 2).reshaped([1, keep, 3, 32, 128]))
+	}
+
+	/// From `d1c74287-5120-4238-9659-1276a1e9d8ea` (Meganpark980320): the opening round's step with shorter chains and the same operations in the same order.
+	/// `DARKBLOOM_QWEN4_GDN_OPENING_TAPE=0`: not the tape with one row a threadgroup. `DARKBLOOM_QWEN4_GDN_OPENING_STEPS=0`: not the recurrence with
+	/// two steps unrolled and two SIMD groups a threadgroup. Each serves if it gives every layer the bits of the launch it replaces.
+	private static func prepareOpening(_ layers: [Qwen35GatedDeltaNet]) {
+		let w = 24
+		guard covers(w), !layers.isEmpty else { return }
+		let template: [(String, any KernelTemplateArg)] = [("T", DType.bfloat16), ("S", w)]
+		if Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_OPENING_TAPE") {
+			let (now, update, norm) = launch(w)
+			let final: Bool = now.finalOnly
+			let single: [(String, any KernelTemplateArg)] = [("CHUNK", 1), ("FINAL_ONLY", final ? 1 : 0)]
+			let next = Produce(run: rolling.prepare(
+				template: template + single, grid: (32, 65, w), threadGroup: (32, 1, 1),
+				outputShapes: [[1, final ? 3 : w + 2, 8192], [1, w, 3, 32, 128], [1, w, 32, 2]],
+				outputDTypes: [.bfloat16, .bfloat16, .float32]), width: w, finalOnly: final)
+			let plain: Bool = now.width == w && now.apart == nil && now.nearNorm == nil && now.choices.isEmpty
+			let same: Bool = plain && openingAgrees(layers, w) { inputs, _ in (now(inputs), next(inputs)) }
+			if same { lock.withLock { launches[w] = (next, update, norm) } }
+			Qwen4ExpWideWindows.report("gdn opening tape", same ? "bit-exact on \(layers.count) layers, used" : "off")
+		}
+		if Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_OPENING_STEPS"),
+			let source = Qwen4ExpWideWindows.edited(pairSource, [("clang loop unroll_count(8)", "clang loop unroll_count(2)")])
+		{
+			let (producer, now, norm) = launch(w)
+			let next = MLXFast.metalKernel(
+				name: "qwen4_gdn_opening_two_steps", inputNames: ["state_in", "tape", "tape_gb"], outputNames: ["y", "state_final"], source: source,
+				header: header + "\n#define QWEN4_GDN_PAIR_ROTATED 1\n#define QWEN4_PAIR_STORE 1\n", ensureRowContiguous: true
+			).prepare(
+				template: template, grid: (32, 32, 32), threadGroup: (32, 2, 1),
+				outputShapes: [[1, w, 32, 128], [1, 32, 128, 128]], outputDTypes: [.bfloat16, .float32])
+			let same: Bool = openingAgrees(layers, w) { inputs, state in
+				let rows = producer(inputs)
+				guard rows.count == 3 else { return ([], []) }
+				let args = [state, rows[1], rows[2]]
+				return (now(args), next(args))
+			}
+			if same { lock.withLock { launches[w] = (producer, next, norm) } }
+			Qwen4ExpWideWindows.report("gdn opening steps", same ? "bit-exact on \(layers.count) layers, used" : "off")
+		}
+	}
+
+	/// Two forms of one launch on every layer's own inputs, three windows each. The closure gets the tape launch's inputs and the recurrence's state.
+	private static func openingAgrees(
+		_ layers: [Qwen35GatedDeltaNet], _ w: Int, _ pair: ([MLXArray], MLXArray) -> ([MLXArray], [MLXArray])
+	) -> Bool {
+		(try? withError { error -> Bool in
+			let xs = Array(Qwen4ExpAccelQ8.probes(w: w, k: 2048).prefix(3))
+			let conv = (MLXRandom.normal([1, 3, 8192], key: MLXRandom.key(0x5752_5100)) * 0.1).asType(.bfloat16)
+			let state = (MLXRandom.normal([1, 32, 128, 128], key: MLXRandom.key(0x5752_6100)) * 0.05).asType(.float32)
+			try checkedEval(xs + [conv, state])
+			guard xs.count == 3 else { return false }
+			for gdn in layers {
+				let scale = Qwen35DecodeFusions.qkScales(headDim: gdn.headKDim, dtype: .bfloat16).k.reshaped([1])
+				for x in xs {
+					let p = Qwen4ExpWideWindow.$rows.withValue(w) { gdn.projectInputs(x, B: 1, S: w) }
+					let (want, got) = pair([p.qkv, p.a, p.b, conv, gdn.conv1d.weight, gdn.aLog, gdn.dtBias, scale], state)
+					try error.check()
+					guard !want.isEmpty, try Qwen4ExpWideWindows.bitEqual(want, got) else { return false }
+					try error.check()
+				}
+			}
+			return true
+		}) ?? false
 	}
 
 	private static func nearSource() -> String? {

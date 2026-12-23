@@ -566,6 +566,36 @@ struct RouterFold<1, STEP> {
 			outputShapes: [[rows, 256]], outputDTypes: [.bfloat16])
 	}
 
+	/// From `d1c74287-5120-4238-9659-1276a1e9d8ea` (Meganpark980320): the opening round's scores with four rows a threadgroup in place of eight and four steps
+	/// unrolled in place of two, the same operations in the same order. Serves if every layer gives the bits of `now`. `DARKBLOOM_QWEN4_ROUTER_SHORT=0`: no.
+	private static let shortRouter = MLXFast.metalKernel(
+		name: "qwen4_router_gemv_mt_short", inputNames: ["x", "w"], outputNames: ["y"],
+		source: makeMultiTokenSource(unrollCount: 4, grouped: true), ensureRowContiguous: true)
+	private static func shortLaunch(_ gates: [Linear], than now: MLXFast.MLXFastKernel.Launch) -> MLXFast.MLXFastKernel.Launch? {
+		guard Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_ROUTER_SHORT") else { return nil }
+		let rows = 24
+		let next = shortRouter.prepare(
+			template: [("T", DType.bfloat16), ("K", 2048), ("N", 256), ("R", 4)],
+			grid: (32, 256, rows / 4), threadGroup: (32, 2, 1), outputShapes: [[rows, 256]], outputDTypes: [.bfloat16])
+		let same = (try? withError { fault -> Bool in
+			let xs = Array(Qwen4ExpAccelQ8.probes(w: rows, k: 2048).prefix(3))
+			try checkedEval(xs)
+			guard xs.count == 3 else { return false }
+			for gate in gates {
+				guard gate.bias == nil, gate.weight.dtype == .bfloat16, gate.weight.shape == [256, 2048] else { return false }
+				for x in xs {
+					let want = now([x, gate.weight]), got = next([x, gate.weight])
+					try fault.check()
+					guard !want.isEmpty, try Qwen4ExpWideWindows.bitEqual(want, got) else { return false }
+					try fault.check()
+				}
+			}
+			return true
+		}) ?? false
+		Qwen4ExpWideWindows.report("router short W=\(rows)", same ? "bit-exact on \(gates.count) layers, used" : "off")
+		return same ? next : nil
+	}
+
 	/// Check router scores across three layers before the full expert checks.
 	/// Keep the original for any width without a decisive timing win.
 	static func prepareFoldedRouter(_ gates: [Linear], widths: [Int]) {
@@ -605,7 +635,8 @@ struct RouterFold<1, STEP> {
 					(alt ? next : old)(cases[i])
 				}
 			}) ?? false
-			multiTokenLock.withLock { wideScores[rows] = won ? next : old }
+			let short = rows == 24 && !won ? shortLaunch(gates, than: old) : nil
+			multiTokenLock.withLock { wideScores[rows] = short ?? (won ? next : old) }
 		}
 	}
 

@@ -1044,6 +1044,13 @@ final class Qwen4ExpGatedResidual: Module {
 		secondBranch: MLXArray, secondInjection: MLXArray,
 		hyper: MLXArray, outputHalves: Qwen4ExpGDNPrefill.OutputHalves? = nil
 	) -> (MLXArray, MLXArray, MLXArray)? {
+		if let outputHalves, !Qwen4ExpPromptLayout.isChecking, let inject = blockInjectWeight, prefillPlan(hyper) != nil,
+			let r = Qwen4ExpHCFused.mixerInHalves(
+				hyper: hyper, first: (firstBranch, firstInjection), halves: outputHalves, injection: secondInjection,
+				norm: hcNorm, down: inputMixWeightDown, inject: inject, up: inputMixWeightUp)
+		{
+			return r
+		}
 		guard let plan = prefillPlan(hyper),
 			let (hidden, normed) = Qwen4ExpHCFused.normalizeDoubleInject(
 				plan, hyper: hyper,
@@ -3662,6 +3669,10 @@ final class Qwen4ExpTextModelInner: Module {
 	/// (`DARKBLOOM_QWEN4_WIDE_FIRST_MIXER=0`: off).
 	private static let earlyWideMixer =
 		earlyCopyMixer && Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_FIRST_MIXER"] != "0"
+	/// The same behind a lead that has run layer 0 already: the round's own first layer is then layer 1. Added up
+	/// (`DARKBLOOM_QWEN4_WIDE_LED_FIRST`, default 3; 0: none; 3: both): 1 its DeltaNet output, 2 its per-layer embedding's part that reads the tokens only.
+	private static let ledWideFirst = earlyWideMixer
+		? Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_LED_FIRST"].flatMap { Int($0) } ?? 3 : 0
 
 	let configuration: Qwen4ExpTextConfiguration
 	/// `Qwen4ExpCPUPreramp` (`DARKBLOOM_QWEN4_CPU_PRERAMP`, off: nil): a helper
@@ -3981,13 +3992,15 @@ final class Qwen4ExpTextModelInner: Module {
 			layerSubmission == nil && inputs.dim(0) == 1
 				&& inputs.dim(1) >= Qwen4ExpGDNPrefill.minimumTokens
 				&& inputEmbeddings == nil && positionIds == nil && !captureRecurrentWindow
-			? Qwen4ExpPrefillLayerSubmit.earlyLayers : 0
+			? (CBv2LayerSubmission.isPaced ? layers.count : Qwen4ExpPrefillLayerSubmit.earlyLayers) : 0
 		var submitFirstMixer: ((MLXArray) -> Void)?
-		if startLayer == 0, verifyLayers > 4, let plan = layerSubmission, plan.batchSize == 1,
+		let led = startLayer == 1 && adoptedLead == nil && adjacent == nil && CBv2CopiedWide.widths.contains(inputs.dim(1))
+			? Self.ledWideFirst : 0
+		if startLayer == 0 || led > 0, verifyLayers > 4, let plan = layerSubmission, plan.batchSize == 1,
 			plan.every == 1, recurrentState.count == 1,
 			(2 ... 4).contains(plan.sequenceWidth) && CBv2CopiedVerify.matches(inputs) && Self.earlyCopyMixer
 				|| CBv2CopiedWide.widths.contains(plan.sequenceWidth) && adjacent == nil && Self.earlyWideMixer,
-			let first = layers.first, first.isLinear, !first.hasPLE,
+			case let first = layers[startLayer], first.isLinear, !first.hasPLE || led > 0,
 			CBv2DeferredHostFill.current == nil, Device.defaultDevice().deviceType == .gpu
 		{
 			// Enqueue the existing GDN output while the host builds its MoE.
@@ -3997,7 +4010,7 @@ final class Qwen4ExpTextModelInner: Module {
 			// At the start of a wide round the GPU waits for the host's graph of layer 0's experts. The per-layer embedding's part
 			// that reads the tokens only fills that time (`Qwen4ExpPLEHeadStart`).
 			// Rounds of 128 rows alone: 0.1 ms less there, level at 104 (alternating requests).
-			let startsPLE = captureRecurrentWindow && plan.sequenceWidth == 128 && CBv2CopiedWide.widths.contains(128)
+			let startsPLE = led > 0 ? (led & 2) >> 1 : captureRecurrentWindow && plan.sequenceWidth == 128 && CBv2CopiedWide.widths.contains(128)
 				? Qwen4ExpPLEHeadStart.order : 0
 			func startPLE() {
 				guard let ple = layers.first(where: { $0.ple != nil })?.ple,
@@ -4014,12 +4027,12 @@ final class Qwen4ExpTextModelInner: Module {
 				}
 			}
 			if startsPLE == 1 { startPLE() }
-			submitFirstMixer = { branch in
+			if led != 2 { submitFirstMixer = { branch in
 				let mixer = Qwen4ExpLayerSubmission.Plan(
 					sequenceWidth: plan.sequenceWidth, caches: plan.caches)
 				if !mixer.submit(branch) { layerSubmission = nil }
 				if startsPLE == 2, layerSubmission != nil { startPLE() }
-			}
+			} }
 		} else if Qwen4ExpPrefillHeadStart.enabled, startLayer == 0, earlyPromptLayers > 0,
 			let first = layers.first, first.isLinear, !first.hasPLE,
 			CBv2DeferredHostFill.current == nil, Device.defaultDevice().deviceType == .gpu
@@ -4032,7 +4045,7 @@ final class Qwen4ExpTextModelInner: Module {
 				guard let ple = layers.first(where: { $0.ple != nil })?.ple,
 					let roots = ple.startWindow(inputs, evaluation: recurrentState[0])
 				else { return }
-				CBv2LayerSubmission.modelBoundary(roots)
+				CBv2LayerSubmission.modelBoundary(roots, beside: true)
 			}
 			let startsPLE = recurrentState.count == 1 ? Qwen4ExpPLEHeadStart.promptOrder : 0
 			if startsPLE == 1 { startPLE() }
@@ -4102,7 +4115,7 @@ final class Qwen4ExpTextModelInner: Module {
 						promptTail: lastLayerTailRows > 0 && inputEmbeddings == nil
 							&& !captureRecurrentWindow,
 						decodePLE: decodePLE,
-						submitFirstMixer: modelLayerIndex == 0 ? submitFirstMixer : nil,
+						submitFirstMixer: modelLayerIndex == startLayer ? submitFirstMixer : nil,
 						preparedInput: prepared?.0, attentionBranch: branches?.0,
 						expertsInput: held?.first, mixerHold: holds?.first)
 				}
@@ -5953,6 +5966,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
 		Qwen4ExpHCFused.preCheckSplitGDNOutput(model.layers.first?.mlpHyperConnection.hcNorm)
 		Qwen4ExpHCPrefillDown.preCheck(model.layers.first?.attnHyperConnection)
 		Qwen4ExpHCPrefillDown.prepareResident(model.layers)
+		Qwen4ExpHCFused.preCheckMixerHalves(model.layers.prefix(3).map(\.mlpHyperConnection))
 		Qwen4ExpFinalHCFused.preCheck(model.hyperConnectionMixer)
 		Qwen4ExpLastLayerTail.preCheckTail320(model.layers.last)
 		Qwen4ExpLastLayerTail.preCheckOneRowMoE(model.layers.last)

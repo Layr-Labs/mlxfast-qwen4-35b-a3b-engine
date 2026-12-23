@@ -68,7 +68,8 @@ enum Qwen4ExpAccelUp {
 	static let togetherForced = togetherMode == "force"
 	private static let pairedTiles = !togetherForced && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_GRID")
 
-	// Two neighboring column tiles per group. The 128-row grid walks columns first.
+	// Two neighboring column tiles per group. The 128-row grid walks columns first. From submission
+	// 7427d922-1402-4e12-9fdc-936f59fb3e10 (patternrecognition9-del). `DARKBLOOM_QWEN4_HC_UP_GRID=0`: tiles of one column.
 	private static func togetherGrid(_ w: Int, _ tile: Tile) -> (Int, Int, Int) {
 		if pairedTiles && w == 128 && tile.together == 4 { return (32 * 4 * (n / 64), 4, 1) }
 		if pairedTiles && w == 104 && tile.together == 8 { return (32 * 8 * 2, n / 64, 1) }
@@ -82,10 +83,12 @@ enum Qwen4ExpAccelUp {
 	}
 
 	/// At 128 rows the four small tiles serve once they passed the checks, whichever form the short races put first: those lie within 1 % of each
-	/// other. `DARKBLOOM_QWEN4_HC_UP_PIN_128=0`: the fastest of the races, as at the other widths.
+	/// other. At 104 rows the same for the eight small tiles in pairs. `DARKBLOOM_QWEN4_HC_UP_PIN_128=0`, `DARKBLOOM_QWEN4_HC_UP_PIN_104=0`: the
+	/// fastest of the races, as at the other widths.
 	static func pinned(_ w: Int, among tiles: [Tile]) -> Int? {
-		guard w == 128, !togetherForced, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_PIN_128") else { return nil }
-		return tiles.firstIndex(of: Tile(rows: 16, columns: 32, groups: 1, together: 4))
+		let four = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_PIN_128"), pairs = pairedTiles && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_PIN_104")
+		guard !togetherForced, let together = w == 128 && four ? 4 : (w == 104 && pairs ? 8 : nil) else { return nil }
+		return tiles.firstIndex(of: Tile(rows: 16, columns: 32, groups: 1, together: together))
 	}
 
 	static func say(_ text: String) {

@@ -61,6 +61,8 @@ enum Qwen4ExpPromptLayout {
 		init() {}
 	}
 	@TaskLocal private static var comparison: Comparison?
+	/// The whole mixer runs then, not `Qwen4ExpHCFused.mixerInHalves`: the plain run beside it has the halves, so both are compared on every layer.
+	static var isChecking: Bool { comparison != nil }
 	static func checking(_ test: Comparison, _ body: () -> [MLXArray]) -> [MLXArray] {
 		$comparison.withValue(test, operation: body)
 	}
@@ -484,6 +486,7 @@ enum Qwen4ExpPromptLayoutCheck {
 			}
 			return !test.invalid
 		}) == true
+		if !exact { Qwen4ExpHCFused.dropMixerHalves() }
 		for plan in plans where plan.requested {
 			let count = test.counts[plan.name, default: 0]
 			let use = exact && count >= plan.minimum

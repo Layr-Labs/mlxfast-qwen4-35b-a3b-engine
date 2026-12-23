@@ -833,7 +833,7 @@ out[3] = static_cast<T>(scale * float(bytes[3]) + bias);
 	/// `DARKBLOOM_QWEN4_HC_UP_SQUARES=0`: no.
 	private static let upSquares = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_SQUARES")
 	private static let residentSquares: MLXFast.MLXFastKernel? = makeBanded(squares: true)
-	private static func makeBanded(squares: Bool) -> MLXFast.MLXFastKernel? {
+	private static func bandedText(squares: Bool) -> String? {
 		guard residentBandEnabled else { return nil }
 		let place: String = squares ? """
 const int span = 4*(int(act_shape[0])/32);
@@ -869,6 +869,10 @@ const int y = (linear % span / 2) * 16;
 			}
 			text = text.replacingOccurrences(of: old, with: new)
 		}
+		return text
+	}
+	private static func makeBanded(squares: Bool) -> MLXFast.MLXFastKernel? {
+		guard let text = bandedText(squares: squares) else { return nil }
 		return MLXFast.metalKernel(
 			name: squares ? "qwen4_hc_square_up_tail_nax_panel" : "qwen4_hc_band_up_tail_nax_panel",
 			inputNames: ["act", "w", "xn", "raw"],
@@ -876,6 +880,45 @@ const int y = (linear % span / 2) * 16;
 			source: text,
 			header: header,
 			ensureRowContiguous: true)
+	}
+
+	/// The memory that no result reads, as `Qwen4ExpPromptLayout.mlpUp` declares it, under that plan's switch.
+	private static let mlpHeld = Qwen4ExpPromptLayout.mlpUp.requested
+	private static let roomText: String = """
+threadgroup volatile uint occupancy[4096];
+if (thread_index_in_threadgroup == 0u) {
+  const uint slot = threadgroup_position_in_grid.x % 4096u;
+  occupancy[slot] = threadgroup_position_in_grid.y;
+  (void)occupancy[slot];
+}
+
+"""
+
+	/// The same launch with each half's normed streams in an array of its own (`Qwen4ExpHCFused.mixerInHalves`).
+	private static let halvesKernel: MLXFast.MLXFastKernel? = {
+		let start: String = "const device T* xa = act + size_t(m) * size_t(R);"
+		guard upSquares, let text = bandedText(squares: true), text.components(separatedBy: start).count == 2 else { return nil }
+		let pick: String = """
+const bool later = m >= 256;
+const device T* xn = later ? xn_b - 256 * 4 * H : xn_a;
+
+"""
+		return MLXFast.metalKernel(
+			name: "qwen4_hc_square_up_tail_halves" + (mlpHeld ? "_room" : ""), inputNames: ["act", "w", "xn_a", "xn_b", "raw"],
+			outputNames: ["mixed", "inj"],
+			source: (mlpHeld ? roomText : "") + text.replacingOccurrences(of: start, with: pick + start),
+			header: header, ensureRowContiguous: true)
+	}()
+	nonisolated(unsafe) private static let halvesLaunch: MLXFast.MLXFastKernel.Launch? = halvesKernel?.prepare(
+		template: [("T", DType.bfloat16), ("R", 256), ("H", 2048), ("INJECT", true)],
+		grid: (16384, 8, 1), threadGroup: (128, 1, 1),
+		outputShapes: [[1, 512, 2048], [1, 512, 4]], outputDTypes: [.bfloat16, .bfloat16])
+	static func upTailHalves(
+		_ act: MLXArray, up: Linear, normed: (MLXArray, MLXArray), raw: MLXArray
+	) -> (MLXArray, MLXArray)? {
+		guard let halvesLaunch, let q = up as? QuantizedLinear, let w = residentUpWeight(for: q) else { return nil }
+		let r: [MLXArray] = halvesLaunch([act, w, normed.0, normed.1, raw])
+		return r.count == 2 ? (r[0], r[1]) : nil
 	}
 
 	// Direct resident-BF16 up+tail: 0 B TGP, 0 barriers, ~58 live 32-bit GPRs.
