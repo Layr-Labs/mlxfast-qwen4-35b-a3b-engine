@@ -319,7 +319,9 @@ enum Qwen4ExpWideGroupTail {
 		_ l: Launches, _ a: [MLXArray], packets: [MLXArray]? = nil,
 		routed: Qwen4ExpAccelFront.Routed? = nil,
 		original: (MLXArray, MLXArray)? = nil,
-		sink: Qwen4ExpSettledQ8.Sink? = nil
+		sink: Qwen4ExpSettledQ8.Sink? = nil,
+		tailOwn: Qwen4ExpAccelTail.TailBuffers? = nil,
+		tailOut: ((MLXArray, MLXArray) -> Void)? = nil
 	) -> MLXArray? {
 		let routedCount = l.form == 1 ? 1 : 2
 		guard a.count == 9 + routedCount else { return nil }
@@ -370,9 +372,10 @@ enum Qwen4ExpWideGroupTail {
 				xr = depends(input: xr, dependencies: [packed[0]])
 			}
 			if let accel = l.accel, let routed, routedCount == 1,
-				let y = accel(xr, a[6], a[7], scores: a[8], routed, beside: beside)
+				let res = accel.callWithBuffers(xr, a[6], a[7], scores: a[8], routed, beside: beside, own: tailOwn)
 			{
-				yp = [y]
+				tailOut?(res.rounded, res.yp)
+				yp = [res.yp]
 			} else if let pairs = l.pairs, let bank = pairs.bank.lookup(a[6], metadata) {
 				let launch = l.pairsUnshifted.map { pairs.bank.shiftable(a[6], metadata) ? pairs.projection : $0 }
 					?? pairs.projection
@@ -1133,7 +1136,9 @@ enum Qwen4ExpWideGroupTail {
 			guard let found = try shortTables(blocks, made: { i, _, _ in panels[i]?.pairs.map { ($0.pairs, $0.keys) } }) else { note = "a table differs"; return nil }
 			if let plan = prior.accel, cut != nil {
 				guard let launch = Qwen4ExpAccelTail.Short.launch(plan) else { note = "not offered"; return nil }
-				candidate.accel?.short = .init(launch: launch, tables: found.tables)
+				let again: Launch? = Qwen4ExpRoundArrays.enabled && Qwen4ExpRoundArrays.tailEnabled
+					? Qwen4ExpAccelTail.Short.launch(plan, own: true) : nil
+				candidate.accel?.short = .init(launch: launch, again: again, tables: found.tables)
 			} else {
 				guard rows == 24, prior.accel == nil, prior.pairs == nil, let launch = Qwen4ExpAccelTail.Short.packets() else { note = "not offered"; return nil }
 				candidate.short = .init(launch: launch, tables: found.tables)

@@ -1154,7 +1154,8 @@ extension Qwen4ExpPairExperts {
 	/// Preserve the full activation through router, front and tail. This
 	/// path is published only after checking scores and expert outputs.
 	static func wideExperts(
-		_ block: Qwen35SparseMoeBlock, _ x: MLXArray, plans: TracePlans? = nil, sink: Qwen4ExpSettledQ8.Sink? = nil
+		_ block: Qwen35SparseMoeBlock, _ x: MLXArray, plans: TracePlans? = nil, sink: Qwen4ExpSettledQ8.Sink? = nil,
+		tailOwn: Qwen4ExpAccelTail.TailBuffers? = nil, exportTail: Bool = false
 	) -> [MLXArray]? {
 		let rows = x.ndim == 3 ? x.dim(1) : 0
 		guard live, rows >= 24, rows % 4 == 0, x.shape == [1, rows, 2048], x.dtype == .bfloat16,
@@ -1200,13 +1201,20 @@ extension Qwen4ExpPairExperts {
 			tailInputs += [banks.routed.down.scales, banks.routed.down.biases]
 		}
 		tailInputs += [f[4], f[1]]
+		var capturedTail: (MLXArray, MLXArray)?
 		let out = (plans?.tail ?? Qwen4ExpWideGroupTail.served(rows: rows))
 			.flatMap {
 				Qwen4ExpWideGroupTail.run(
 					$0, tailInputs, packets: packets, routed: cut,
-					original: sel.sb20i ? (banks.routed.down.scales, banks.routed.down.biases) : nil, sink: sink)
+					original: sel.sb20i ? (banks.routed.down.scales, banks.routed.down.biases) : nil, sink: sink,
+					tailOwn: tailOwn,
+					tailOut: exportTail ? { capturedTail = ($0, $1) } : nil)
 			}.map { [$0] } ?? sel.tail(tailInputs)
 		guard out.count == 1 else { return nil }
+		if exportTail, let (rounded, yp) = capturedTail {
+			let chained: [MLXArray] = depends(inputs: [out[0], rounded, yp], dependencies: [out[0]])
+			return [out[0].reshaped(1, rows, 2048), chained[1], chained[2]]
+		}
 		return [out[0].reshaped(1, rows, 2048)]
 	}
 
@@ -1585,7 +1593,9 @@ extension Qwen4ExpPairExperts {
 }
 final class Qwen4ExpWideBlock: @unchecked Sendable {
 	private let lock = NSLock()
-	private var compiled: [Int: @Sendable ([MLXArray]) -> [MLXArray]] = [:]
+	/// `tailMode`: 0 = normal, 1 = layer-0 export `[out, rounded, yp]`, 2 = reuse `[prevRounded, prevProducts]` -> `[out, newRounded, newProducts]`.
+	private struct Key: Hashable { let windows: Int, sink: Bool, tailMode: Int }
+	private var compiled: [Key: @Sendable ([MLXArray]) -> [MLXArray]] = [:]
 	/// `sink`: the residual the block's output goes into, where nothing else reads it.
 	func run(_ block: Qwen35SparseMoeBlock, _ x: MLXArray, sink: Qwen4ExpSettledQ8.Sink? = nil) -> [MLXArray]? {
 		let n = x.ndim == 3 ? x.dim(1) / 4 : 0
@@ -1593,26 +1603,58 @@ final class Qwen4ExpWideBlock: @unchecked Sendable {
 			SwitchGLUSortScope.minimumAssignments == nil || Qwen4ExpWideWindow.rows == 4 * n,
 			!CBv2ForwardShapeObservation.isActive, x.shape == [1, 4 * n, 2048], x.dtype == .bfloat16
 		else { return nil }
+		let round = Qwen4ExpRoundArrays.open
+		let useTail = round?.allowsTail == true
 		var out = [MLXArray]()
-		if let sink, sink.fits(4 * n) { out = trace(block, windows: n, sink: true)([x, sink.hyper, sink.injection]) }
-		if out.count != 1 { out = trace(block, windows: n)([x]) }
+		if useTail, let round {
+			if let prev = round.takeTail() {
+				if let sink, sink.fits(4 * n) {
+					out = trace(block, windows: n, sink: true, tailMode: 2)([x, sink.hyper, sink.injection, prev.rounded, prev.products])
+				}
+				if out.count != 3 {
+					out = trace(block, windows: n, sink: false, tailMode: 2)([x, prev.rounded, prev.products])
+				}
+				if out.count == 3 {
+					round.storeTail(rounded: out[1], products: out[2], reused: true)
+					Qwen4ExpPairExperts.wideServed += 1; return [out[0]]
+				}
+			} else {
+				if let sink, sink.fits(4 * n) {
+					out = trace(block, windows: n, sink: true, tailMode: 1)([x, sink.hyper, sink.injection])
+				}
+				if out.count != 3 {
+					out = trace(block, windows: n, sink: false, tailMode: 1)([x])
+				}
+				if out.count == 3 {
+					round.storeTail(rounded: out[1], products: out[2], reused: false)
+					Qwen4ExpPairExperts.wideServed += 1; return [out[0]]
+				}
+			}
+		}
+		out = []
+		if let sink, sink.fits(4 * n) { out = trace(block, windows: n, sink: true, tailMode: 0)([x, sink.hyper, sink.injection]) }
+		if out.count != 1 { out = trace(block, windows: n, sink: false, tailMode: 0)([x]) }
 		guard out.count == 1 else { return nil }
 		Qwen4ExpPairExperts.wideServed += 1; return out
 	}
 	/// Drops the traces of one width, or of all. The other widths' selections did not change.
 	func reset(windows n: Int? = nil) {
-		lock.withLock { if let n { compiled[n] = nil; compiled[-n] = nil } else { compiled = [:] } }
+		lock.withLock { if let n { compiled = compiled.filter { $0.key.windows != n } } else { compiled = [:] } }
 	}
-	func traced(windows n: Int) -> Bool { lock.withLock { compiled[n] != nil } }
-	/// The trace with a sink has the key `-n`.
-	private func trace(_ block: Qwen35SparseMoeBlock, windows n: Int, sink: Bool = false) -> @Sendable ([MLXArray]) -> [MLXArray] {
+	func traced(windows n: Int) -> Bool { lock.withLock { compiled[Key(windows: n, sink: false, tailMode: 0)] != nil } }
+	private func trace(_ block: Qwen35SparseMoeBlock, windows n: Int, sink: Bool = false, tailMode: Int = 0) -> @Sendable ([MLXArray]) -> [MLXArray] {
 		lock.withLock {
-			if let f = compiled[sink ? -n : n] { return f }
+			let key = Key(windows: n, sink: sink, tailMode: tailMode)
+			if let f = compiled[key] { return f }
 			let plans = Qwen4ExpPairExperts.plansForTrace(block, rows: 4 * n)
 			nonisolated(unsafe) let body = compile(inputs: [], outputs: []) { [unowned block] (a: [MLXArray]) -> [MLXArray] in
-				Qwen4ExpPairExperts.wideExperts(block, a[0], plans: plans, sink: a.count == 3 ? .init(hyper: a[1], injection: a[2]) : nil) ?? []
+				let s: Qwen4ExpSettledQ8.Sink? = sink ? .init(hyper: a[1], injection: a[2]) : nil
+				let own: Qwen4ExpAccelTail.TailBuffers? = tailMode == 2
+					? .init(rounded: a[sink ? 3 : 1], products: a[sink ? 4 : 2]) : nil
+				return Qwen4ExpPairExperts.wideExperts(
+					block, a[0], plans: plans, sink: s, tailOwn: own, exportTail: tailMode > 0) ?? []
 			}
-			let r: @Sendable ([MLXArray]) -> [MLXArray] = { body($0) }; compiled[sink ? -n : n] = r; return r
+			let r: @Sendable ([MLXArray]) -> [MLXArray] = { body($0) }; compiled[key] = r; return r
 		}
 	}
 }
