@@ -516,13 +516,18 @@ enum Qwen4ExpGDNWideSplit {
 		let produce, read: Launch
 		let final, thin: Bool
 		let values: Launch?
+		/// `read`'s code brought in behind the tape (`Qwen4ExpWarmCode`), and the constant arrays that launch reads.
+		var warm: (launch: Launch, still: [MLXArray])? = nil
 	}
 
 	/// The reader with the last sums for y shared by the steps of a block (`sharedSums`). Off for good when a check of `prepareVariant` fails with it.
 	/// `DARKBLOOM_QWEN4_GDN_SHARED_SUMS=0`: no.
 	nonisolated(unsafe) private static var shared = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_SHARED_SUMS")
 
-	private static func compact(_ w: Int, _ producer: Produce, _ final: Bool, _ tag: String) -> (Launch, Launch)? {
+	/// The recurrence's code brought in behind the tape. `DARKBLOOM_QWEN4_WARM_RECURRENCE=0`: no.
+	private static let warmed: Bool = Qwen4ExpWarmCode.enabled && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WARM_RECURRENCE")
+
+	private static func compact(_ w: Int, _ producer: Produce, _ final: Bool, _ tag: String) -> (Launch, Launch, (launch: Launch, still: [MLXArray])?)? {
 		guard let source = Qwen4ExpWideWindows.edited(rollingSource, [
 				("  if (which == 2) *(device V*)(tape + ((s * 3 + 2) * HV + (stream - 2 * HK)) * D + 4 * lane) = x;", "  *(device V*)(tape + (s * 64u + stream) * D + 4 * lane) = x;"),
 				("  else { const uint h = (stream % HK) * 2; device T* o = tape + ((s * 3 + which) * HV + h) * D + 4 * lane; *(device V*)o = x; *(device V*)(o + D) = x; }", ""),
@@ -543,6 +548,28 @@ enum Qwen4ExpGDNWideSplit {
 			]) else { return nil }
 			update = reordered
 		}
+		// The unrolled steps in a loop of their own, which a launch of `Qwen4ExpWarmCode` leaves after the first turn. Its threadgroups are one SIMD
+		// group, where the served ones are two, and cover disjoint rows of two heads.
+		let block: Int = shared ? 4 : (heads ? 4 : 8)
+		let ownLoop: [(String, String)] = [
+			("constexpr int HV = 32, D = 128, R = 2, H = 2;", "constexpr int HV = 32, D = 128, R = 2, H = 2;\nconst bool few = threads_per_threadgroup.x * threads_per_threadgroup.y == 32u;"),
+			("_Pragma(\"clang loop unroll_count(\(block))\")\nfor (int s = 0; s < S; ++s) {", """
+_Pragma("clang loop unroll(disable)")
+for (int from = 0; from < (few ? \(block) : S); from += \(block))
+_Pragma("clang loop unroll(full)")
+for (int s = from; s < from + \(block); ++s) {
+"""),
+		]
+		// `sharedSums` has that loop already.
+		let sharedLoop: [(String, String)] = [
+			("constexpr int HV = 32, D = 128;", "constexpr int HV = 32, D = 128;\n" + Qwen4ExpWarmCode.few),
+			("for (int b = 0; b < S / BLOCK; ++b) {", "for (int b = 0; b < (few ? 1 : S / BLOCK); ++b) {"),
+		]
+		var text: String = shared ? sharedSums : update, brief = false
+		if warmed, w % block == 0, let blocks = Qwen4ExpWideWindows.edited(text, shared ? sharedLoop : ownLoop) {
+			text = blocks
+			brief = true
+		}
 		let chunk = producer.finalOnly ? 8 : 4
 		guard w % chunk == 0 else { return nil }
 		let template: [(String, any KernelTemplateArg)] = [("T", DType.bfloat16), ("S", w)]
@@ -555,15 +582,26 @@ enum Qwen4ExpGDNWideSplit {
 			grid: (32, 65, w / chunk), threadGroup: (32, 1, 1),
 			outputShapes: [[1, final ? 3 : w + 2, 8192], [1, w, 64, 128], [1, w, 32, 2]],
 			outputDTypes: [.bfloat16, .bfloat16, .float32])
-		let next = MLXFast.metalKernel(
-			name: "qwen4_gdn_read_single_qk_\(tag)\(shared ? "_shared" : "")", inputNames: ["state_in", "tape", "tape_gb"], outputNames: ["y", "state_final"],
-			source: shared ? sharedSums : update, header: header + "\n#define QWEN4_GDN_PAIR_ROTATED 1\n" + (w == 128 ? "#define QWEN4_PAIR_STORE 1\n" : ""),
-			ensureRowContiguous: true
-		).prepare(
-			template: shared ? template + [("HEADS", heads), ("TAPE", 2), ("BLOCK", 4)] : template,
-			grid: (64, heads ? 32 : 16, heads ? 16 : 32), threadGroup: (64, 1, 1),
+		let reader = MLXFast.metalKernel(
+			name: "qwen4_gdn_read_single_qk_\(tag)" + (shared ? "_shared" : "") + (brief ? "_brief" : ""), inputNames: ["state_in", "tape", "tape_gb"], outputNames: ["y", "state_final"],
+			source: text, header: header + "\n#define QWEN4_GDN_PAIR_ROTATED 1\n" + (w == 128 ? "#define QWEN4_PAIR_STORE 1\n" : ""),
+			ensureRowContiguous: true)
+		let given: [(String, any KernelTemplateArg)] = shared ? template + [("HEADS", heads), ("TAPE", 2), ("BLOCK", 4)] : template
+		let next = reader.prepare(
+			template: given, grid: (64, heads ? 32 : 16, heads ? 16 : 32), threadGroup: (64, 1, 1),
 			outputShapes: [[1, w, 32, 128], [1, 32, 128, 128]], outputDTypes: [.bfloat16, .float32])
-		return (produce, next)
+		guard brief else { return (produce, next, nil) }
+		let still: [MLXArray] = [
+			MLXArray.zeros([1, 32, 128, 128], dtype: .float32), MLXArray.zeros([1, w, 64, 128], dtype: .bfloat16), MLXArray.zeros([1, w, 32, 2], dtype: .float32),
+		]
+		eval(still)
+		// Keep the reader's normal head and row indexing. A single SIMD group writes four rows at offsets
+		// 0, 8, ..., 72 in each of two heads. No two groups write the same scratch location.
+		let bands = Qwen4ExpWarmCode.groups / 2
+		let ahead = reader.prepare(
+			template: given, grid: heads ? (32, 2, bands) : (32, bands, 2), threadGroup: (32, 1, 1),
+			outputShapes: [[1, block, 32, 128], [1, 2, 128, 128]], outputDTypes: [.bfloat16, .float32])
+		return (produce, next, (ahead, still))
 	}
 
 	private static func prepareVariant(_ layers: [Qwen35GatedDeltaNet], _ w: Int, key: Int, thin: Bool, history: Bool, bare: Bool) -> Bool {
@@ -574,9 +612,10 @@ enum Qwen4ExpGDNWideSplit {
 		let tag = "w\(w)_q\(thin ? 1 : 0)_f\(final ? 1 : 0)_v\(bare ? 1 : 0)"
 		let template: [(String, any KernelTemplateArg)] = [("T", DType.bfloat16), ("S", w)]
 		let produce, read: Launch
+		var warm: (launch: Launch, still: [MLXArray])?
 		if thin {
 			guard let pair = compact(w, base.0, final, tag) else { return false }
-			(produce, read) = pair
+			(produce, read, warm) = pair
 		} else if change {
 			produce = rollingApart.prepare(
 				template: template + [("CHUNK", 4), ("FINAL_ONLY", 1)],
@@ -596,7 +635,7 @@ enum Qwen4ExpGDNWideSplit {
 			).prepare(
 			template: template, grid: (32, 32, w), threadGroup: (32, 16, 1), outputShapes: [[1, w, 32, 128]], outputDTypes: [.bfloat16])
 		}
-		let trial = Variant(produce: produce, read: read, final: final, thin: thin, values: values), began = ContinuousClock.now
+		let trial = Variant(produce: produce, read: read, final: final, thin: thin, values: values, warm: warm), began = ContinuousClock.now
 		let same = (try? withError { error -> Bool in
 			let xs = Array(Qwen4ExpAccelQ8.probes(w: w, k: 2048).prefix(3))
 			let conv = (MLXRandom.normal([1, 3, 8192], key: MLXRandom.key(0x5752_5100)) * 0.1).asType(.bfloat16)
@@ -1118,6 +1157,7 @@ enum Qwen4ExpGDNWideSplit {
 			own = beside
 			tape = depends(input: tape, dependencies: [beside])
 		}
+		if let warm = variant?.warm { tape = Qwen4ExpWarmCode.ahead(tape, warm.launch(Qwen4ExpWarmCode.behind(tape, warm.still))) }
 		let state = r([ssm, tape, rows[2]])
 		if let apart, apart.place == 2 { own = apart.lateZ?([state[0]]) }
 		// z's recompute right behind the recurrence's launch and in its group: only the norm reads either.

@@ -627,7 +627,7 @@ if (false) {
 	/// `small`: the codes are read as small halves, with no conversion (`pair_qdot_small4`). An activation of 2^104 and more makes every output it
 	/// reaches infinite or NaN there; a SIMD group with such an output forms its own again with the operands from before.
 	static func wideRoutedOnlyLaunch(
-		rows: Int, precomputedSums: Bool = false, small: Bool = false, pairs: Bool = false
+		rows: Int, precomputedSums: Bool = false, small: Bool = false, pairs: Bool = false, fixed: Bool = false
 	) -> MLXFast.MLXFastKernel.Launch? {
 		let baseSrc = oneGroupKernelSpec.source
 		let routeSource = "const uint expert = ids[slot];"
@@ -691,14 +691,19 @@ const int t = int(n_tile);
 			guard let text = Qwen4ExpAccelTail.Short.edited(served, pairsEdits) else { return nil }
 			served = text
 		}
-		let suffix: String = (precomputedSums ? "_routed_sums" : "_routed") + (small ? "_small" : "") + (pairs ? "_pairs_20" : "")
+		var helper = pairs ? pairsHelper : ""
+		if fixed {
+			guard rows == 24, pairs, let adjusted = Qwen4ExpAccelTail.Short.edited(helper, fixedPairs) else { return nil }
+			helper = adjusted
+		}
+		let suffix: String = (precomputedSums ? "_routed_sums" : "_routed") + (small ? "_small" : "") + (pairs ? "_pairs_20" : "") + (fixed ? "_fixed" : "")
 		let inputNames = ["x", "w_r", "s_r", "b_r", "ids"] + (precomputedSums ? ["sums"] : []) + (pairs ? ["pairs", "keys"] : [])
 		let kernel = MLXFast.metalKernel(
 			name: (tall ? "qwen4_moe_front_wide_windows_r4" : "qwen4_moe_front_wide_windows") + suffix,
 			inputNames: inputNames,
 			outputNames: ["yr"],
 			source: served,
-			header: oneGroupKernelSpec.header + (pairs ? pairsHelper : ""), ensureRowContiguous: true)
+			header: oneGroupKernelSpec.header + helper, ensureRowContiguous: true)
 		return kernel.prepare(
 			template: [("T", DType.bfloat16), ("BAND", pairBand)],
 			grid: (32, rows, 8 * tiles), threadGroup: (32, 1, 1),
@@ -757,6 +762,36 @@ inline void pair_rows_held(const device T* x_row, const device uint* wg, const d
 }
 
 """#
+	/// The same four columns and dot order as pairsHelper. Derived from the fixed reads of b96c38af (iwantaname21).
+	private static let fixedPairs: Qwen4ExpAccelTail.Short.Edits = [
+		(#"""
+  for (uint b = 0; b < 4u; ++b) {
+    uint2 gw[4], uw[4];
+    _Pragma("clang loop unroll(full)")
+    for (uint r = 0; r < 4u; ++r) {
+      gw[r] = uint2(*(const device packed_uint2*)(wg + at + r * 256u + b * 64u));
+      uw[r] = uint2(*(const device packed_uint2*)(wu + at + r * 256u + b * 64u));
+    }
+    const uint g = 2u * (b * 8u + (lane >> 2u));
+    const uint4 pg = held[g], pu = held[g + 1u];
+"""#, #"""
+  const device uint* gate0 = wg + at;
+  const device uint* up0 = wu + at;
+  const device T* x0 = x_row + lane * 16u;
+  const threadgroup uint4* step0 = held + 2u * (lane >> 2u);
+  _Pragma("clang loop unroll_count(2)")
+  for (uint b = 0; b < 4u; ++b) {
+    uint2 gw[4], uw[4];
+    _Pragma("clang loop unroll(full)")
+    for (uint r = 0; r < 4u; ++r) {
+      gw[r] = uint2(*(const device packed_uint2*)(gate0 + b * 64u + r * 256u));
+      uw[r] = uint2(*(const device packed_uint2*)(up0 + b * 64u + r * 256u));
+    }
+    const uint4 pg = step0[b * 16u], pu = step0[b * 16u + 1u];
+"""#, 1),
+		("x_row + lane * 16u + b * 512u", "x0 + b * 512u", 1),
+	]
+
 	private static let pairsEdits: Qwen4ExpAccelTail.Short.Edits = [
 			(#"""
 pair_rows_small<T, BITS_R, GS_R, 2, K_SIZE, QR>(x_row, we, se, be,

@@ -1210,6 +1210,12 @@ extension Qwen4ExpPairExperts {
 		return [out[0].reshaped(1, rows, 2048)]
 	}
 
+	private static let fixedOpening = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_FRONT_FIXED_24"] != "0"
+	private static func openingReads(_ before: Qwen4ExpAccelTail.Short.Served) throws -> Qwen4ExpAccelTail.Short.Served? {
+		guard let kernel = Qwen4ExpExpertFront.wideRoutedOnlyLaunch(rows: 24, small: true, pairs: true, fixed: true) else { return nil }
+		return .init(launch: kernel, tables: before.tables)
+	}
+
 	/// Gate and up at 24 rows on the 20-bit pairs that the prompt's panels and the replay front read. It serves once every layer gives the present launch's bits
 	/// and whole blocks theirs; no race.
 	private static func shortenFront(_ all: [Qwen4ExpDecoderLayer], windows n: Int, some: [Qwen4ExpDecoderLayer]) {
@@ -1224,7 +1230,13 @@ extension Qwen4ExpPairExperts {
 			if let wrong = try shortFrontDiffers(served, sel.front, all.map(\.mlp), rows: 4 * n) { note = wrong; return nil }
 			return served
 		}
-		if let made {
+		var switched = false
+		if var made {
+			if fixedOpening, n == 6, let next = attempt({ try openingReads(made) }),
+				attempt({ try shortFrontDiffers(next, sel.front, all.map(\.mlp), rows: 24) == nil ? true : nil }) == true {
+				made = next
+				switched = true
+			}
 			wideLock.withLock { shortFront = made }
 			for l in all { l.wideExperts.reset(windows: n) }
 			if attempt({ try wideMatches(some, windows: n) ? true : nil }) == true { note = "bit-exact on \(all.count) layers, serves" } else {
@@ -1233,7 +1245,7 @@ extension Qwen4ExpPairExperts {
 			}
 			for l in all { l.wideExperts.reset(windows: n) }
 		}
-		FileHandle.standardError.write(Data("[qwen4-wide-moe] W=\(4 * n) routed gate and up on 20-bit pairs: \(note)\n".utf8))
+		FileHandle.standardError.write(Data("[qwen4-wide-moe] W=\(4 * n) routed gate and up on 20-bit pairs: \(note)\(switched ? ", fixed reads" : "")\n".utf8))
 	}
 
 	fileprivate static func prepareWide(_ model: Qwen4ExpTextModelInner, tailLabel: String?, tailSB20: Bool) -> (sb: Bool, sb20i: Bool) {

@@ -472,10 +472,12 @@ if (lane < 8u) {
 		return ok ? got : nil
 	}
 
-	private static func countedSort(_ flat: MLXArray, tileRows: Int, useMasks: Bool) -> Sorted {
+	private static func countedSort(_ flat: MLXArray, tileRows: Int, useMasks: Bool, oneScan: Bool? = nil) -> Sorted {
 		let n = flat.size
 		let bound = maxTiles(rows: n, tileRows: tileRows, experts: 256)
-		let kernel = useMasks ? maskSortKernel : sortKernel
+		let single: Bool = useMasks && (oneScan ?? lock.withLock { oneScanServes })
+		let masks: MLXFast.MLXFastKernel = single ? oneScanSortKernel : maskSortKernel
+		let kernel: MLXFast.MLXFastKernel = useMasks ? masks : sortKernel
 		let threads = useMasks ? 512 : 1024
 		let sizes: [Int32] = [Int32(n), Int32(bound)], params = MLXArray(sizes)
 		let shapes: [[Int]] = [[n], [n], [n], [bound * 4], [1]]
@@ -493,6 +495,46 @@ if (lane < 8u) {
 	/// Tiles of 32 rows, 257 to 512 tokens: no race behind the bit check. In 3 of 37 loads a ratio lay over the cutoff of 0.96, and the
 	/// slower sort served; inside one load the masks save 0.161 ms +- 0.036 of the prompt pass. `DARKBLOOM_QWEN4_PFMOE_MASK_SORT_PIN=0`: the race.
 	private static let maskSortPinned = flag("DARKBLOOM_QWEN4_PFMOE_MASK_SORT_PIN")
+	/// The sort with masks sums rows (at most 4,096) and tiles in the two halves of one word, and stores an expert's first row once. From
+	/// `eb441089` (Truemachinery) as `e24118ec` (Meganpark980320) has it: 0.022 ms (se 0.0005) less a prompt pass by its author.
+	/// `DARKBLOOM_QWEN4_PFMOE_SORT_ONE_SCAN=0`: two sums, one behind the other.
+	private static let oneScanEnabled = flag("DARKBLOOM_QWEN4_PFMOE_SORT_ONE_SCAN")
+	nonisolated(unsafe) private static var oneScanServes = false
+
+	/// Load check: every output of the one sum against the counting sort, for every tile height and input. One changed expert has to be noticed.
+	private static func preCheckOneScan(_ inputs: [MLXArray]) {
+		lock.withLock { oneScanServes = false }
+		guard oneScanEnabled else { return }
+		let ok: Bool = (try? withError { fault -> Bool in
+			func same(_ a: Sorted, _ b: Sorted) throws -> Bool {
+				try checkedEval([a.ids, a.inverse, a.rowMap, a.tiles, a.tileCount, b.ids, b.inverse, b.rowMap, b.tiles, b.tileCount])
+				try fault.check()
+				let count: Int = a.tileCount.item(Int.self)
+				guard count > 0, count <= a.maxTiles, count == b.tileCount.item(Int.self) else { return false }
+				guard sameBits(a.ids, b.ids), sameBits(a.inverse, b.inverse), sameBits(a.rowMap, b.rowMap) else { return false }
+				return sameBits(a.tiles[0 ..< (count * 4)], b.tiles[0 ..< (count * 4)])
+			}
+			for flat in inputs {
+				var ids: [UInt32] = flat.asArray(UInt32.self)
+				let row: [UInt32] = Array(ids.suffix(8))
+				guard let other = (0 ..< 256).map({ UInt32(255 - $0) }).first(where: { !row.contains($0) }) else { return false }
+				ids[ids.count - 3] = other
+				let moved = MLXArray(ids)
+				for tileRows in [32, 64, 128] {
+					let want: Sorted = countedSort(flat, tileRows: tileRows, useMasks: false)
+					let got: Sorted = countedSort(flat, tileRows: tileRows, useMasks: true, oneScan: true)
+					let bad: Sorted = countedSort(moved, tileRows: tileRows, useMasks: true, oneScan: true)
+					guard try same(want, got) else { return false }
+					let missed: Bool = try same(want, bad)
+					guard !missed else { return false }
+				}
+			}
+			return true
+		}) ?? false
+		lock.withLock { oneScanServes = ok }
+		logMaskSort("in one scan: " + (ok ? "same bits on \(inputs.count) inputs, serves" : "not used"))
+	}
+
 	private struct MaskSortGeometry: Hashable {
 		let tileRows: Int
 		let tokenLimit: Int
@@ -543,6 +585,8 @@ if (lane < 8u) {
 			return MLXArray(ids)
 		}
 		}
+		// Before the comparison and the choice below, which then see the form that serves.
+		preCheckOneScan(probes.flatMap { $0 })
 		func outputs(_ sorted: Sorted) -> [MLXArray] {
 			[sorted.ids, sorted.inverse, sorted.rowMap, sorted.tiles, sorted.tileCount]
 	}
@@ -614,8 +658,10 @@ if (lane < 8u) {
 	// A token's top eight IDs are distinct. One bit per token therefore records
 	// every assignment to an expert in a chunk. Counting earlier bits gives
 	// the stable rank, with no serial per-token SIMD barriers.
-	private static let maskSortKernel = MLXFast.metalKernel(
-		name: "qwen4_pfmoe_token_mask_sort",
+	private static let maskSortKernel = makeMaskSort("qwen4_pfmoe_token_mask_sort", header: "")
+	private static let oneScanSortKernel = makeMaskSort("qwen4_pfmoe_token_mask_sort_one_scan", header: "#define QWEN4_ONE_SCAN 1\n")
+	private static func makeMaskSort(_ name: String, header: String) -> MLXFast.MLXFastKernel { MLXFast.metalKernel(
+		name: name,
 		inputNames: ["flat", "params"],
 		outputNames: ["ids", "inv", "rm", "tiles", "tile_count"],
 		source: """
@@ -625,8 +671,13 @@ if (lane < 8u) {
 			constexpr uint THREADS = 32u * CHUNKS;
 			threadgroup atomic_uint masks[CHUNKS * E];
 			threadgroup ushort bases[CHUNKS * E];
+			#ifdef QWEN4_ONE_SCAN
+			threadgroup ushort origins[E];
+			threadgroup uint totals[E / 32u];
+			#else
 			threadgroup uint sg_rows[E / 32u];
 			threadgroup uint sg_tiles[E / 32u];
+			#endif
 			const uint lid = thread_index_in_threadgroup;
 			const uint sg = simdgroup_index_in_threadgroup;
 			const uint lane = thread_index_in_simdgroup;
@@ -650,8 +701,12 @@ if (lane < 8u) {
 			threadgroup_barrier(mem_flags::mem_threadgroup);
 			uint count = 0;
 			uint ntiles = 0;
+			#ifdef QWEN4_ONE_SCAN
+			uint prefix = 0;
+			#else
 			uint first_row = 0;
 			uint first_tile = 0;
+			#endif
 			if (lid < E) {
 			  for (uint c = 0; c < CHUNKS; ++c) {
 			    const uint offset = c * E + lid;
@@ -660,15 +715,26 @@ if (lane < 8u) {
 			    count += popcount(mask);
 			  }
 			  ntiles = (count + uint(BM) - 1u) / uint(BM);
+			  #ifdef QWEN4_ONE_SCAN
+			  const uint both = count | (ntiles << 16);
+			  prefix = simd_prefix_exclusive_sum(both);
+			  if (lane == 31u) totals[sg] = prefix + both;
+			  #else
 			  first_row = simd_prefix_exclusive_sum(count);
 			  first_tile = simd_prefix_exclusive_sum(ntiles);
 			  if (lane == 31u) {
 			    sg_rows[sg] = first_row + count;
 			    sg_tiles[sg] = first_tile + ntiles;
 			  }
+			  #endif
 			}
 			threadgroup_barrier(mem_flags::mem_threadgroup);
 			if (lid < E) {
+			  #ifdef QWEN4_ONE_SCAN
+			  prefix += simd_sum(lane < sg ? totals[lane] : 0u);
+			  const uint first_row = prefix & 0xffffu, first_tile = prefix >> 16;
+			  origins[lid] = ushort(first_row);
+			  #else
 			  for (uint s = 0; s < sg; ++s) {
 			    first_row += sg_rows[s];
 			    first_tile += sg_tiles[s];
@@ -676,6 +742,7 @@ if (lane < 8u) {
 			  for (uint c = 0; c < CHUNKS; ++c) {
 			    bases[c * E + lid] += ushort(first_row);
 			  }
+			  #endif
 			  for (uint j = 0; j < ntiles && first_tile + j < max_tiles; ++j) {
 			    const uint r = first_row + j * uint(BM);
 			    ((device uint4*)tiles)[first_tile + j] =
@@ -693,14 +760,19 @@ if (lane < 8u) {
 			    const uint before = (1u << (token - start)) - 1u;
 			    const uint index = sg * E + e;
 			    const uint mask = atomic_load_explicit(&masks[index], memory_order_relaxed);
+			    #ifdef QWEN4_ONE_SCAN
+			    const uint pos = uint(origins[e]) + uint(bases[index]) + popcount(mask & before);
+			    #else
 			    const uint pos = uint(bases[index]) + popcount(mask & before);
+			    #endif
 			    ids[pos] = e;
 			    inv[i] = pos;
 			    rm[pos] = token;
 			  }
 			}
 			""",
-		ensureRowContiguous: true)
+		header: header,
+		ensureRowContiguous: true) }
 
 	/// One threadgroup of 1024 threads (32 SIMD groups). Chunk c (SIMD group c)
 	/// owns tokens [c * per, (c + 1) * per): (A) per-chunk expert counts, one

@@ -30,6 +30,9 @@ final class Qwen4ExpRoundArrays: @unchecked Sendable {
 	enum Slot: Hashable { case attentionStream, expertsStream, normed, octets, sums }
 
 	static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_ROUND_ARRAYS")
+	/// The round of 128 rows was faster with separate arrays per layer. Set
+	/// DARKBLOOM_QWEN4_ROUND_ARRAYS_128=1 to share these arrays there as in 261d9e02.
+	private static let enabled128 = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_ROUND_ARRAYS_128"] == "1"
 	/// Set around the layers of a round but the last.
 	@TaskLocal static var open: Qwen4ExpRoundArrays?
 	/// The widths that passed the check at load. Written while a model loads, only read from then on.
@@ -87,7 +90,7 @@ final class Qwen4ExpRoundArrays: @unchecked Sendable {
 		served = []
 		guard enabled, layers.count > 2, Device.defaultDevice().deviceType == .gpu else { return }
 		let used = Array(layers.dropLast())
-		for w in CBv2CopiedWide.widths.sorted() where Qwen4ExpHCFront.widths.contains(w) {
+		for w in CBv2CopiedWide.widths.sorted() where Qwen4ExpHCFront.widths.contains(w) && (w != 128 || enabled128) {
 			if agree("W=\(w) mixers' streams, normed copy and sums", "\(2 * used.count) mixers", { try mixersDiffer(used, w) }) { served.insert(w) }
 		}
 	}

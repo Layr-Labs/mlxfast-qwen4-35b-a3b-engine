@@ -1603,7 +1603,8 @@ final class Qwen4ExpAttention: Module {
 					q: queryFree ? keyProjection : qSplit[0], k: keyProjection,
 					qWeight: queryFree ? kNorm.weight : qNorm.weight, kWeight: kNorm.weight,
 					eps: qNorm.eps, offsets: cache.positionOffsets, rotaryDim: ropeDims,
-					base: ropeBase)
+					base: ropeBase,
+					rows: queryFree || B > 1 ? nil : (L < 24 ? folded?[1] : nil).map { Qwen4ExpQSAQKLanes.Rows(q: q, k: $0) })
 				: nil
 		}
 		if queryFree, prepared != nil { Qwen4ExpPrimeQueryFree.record() }
