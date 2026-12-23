@@ -34,6 +34,13 @@ public final class CBv2LayerSubmission {
         ProcessInfo.processInfo.environment[flag])
     static let configuredIncludesPrefill = CBv2LayerSubmission.includesPrefill(
         ProcessInfo.processInfo.environment[prefillFlag])
+    /// Command buffer op limit from the 3rd prompt submission on (`DARKBLOOM_QWEN4_PREFILL_CB_OPS`, default 25; 0: MLX default).
+    private static let prefillCBOps: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PREFILL_CB_OPS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty
+        else { return 25 }
+        return max(0, Int(raw) ?? 0)
+    }()
 
     static func stride(_ raw: String?) -> Int {
         guard let raw, let value = Int(raw.trimmingCharacters(in: .whitespaces)), value > 0
@@ -63,6 +70,7 @@ public final class CBv2LayerSubmission {
 
     let stride: Int
     private let mayEvaluate: () -> Bool
+    private let usePrefillCBOps: Bool
     /// Arrays that every layer boundary but the first submits ahead of its own, in an evaluation of their own.
     private let ahead: (() -> [MLXArray])?
     private var layers = 0
@@ -75,10 +83,11 @@ public final class CBv2LayerSubmission {
     /// step's own evaluation reports the error where it did before.
     private(set) var failed = false
 
-    private init(stride: Int, mayEvaluate: @escaping () -> Bool, ahead: (() -> [MLXArray])?) {
+    private init(stride: Int, mayEvaluate: @escaping () -> Bool, ahead: (() -> [MLXArray])?, usePrefillCBOps: Bool = false) {
         self.stride = stride
         self.mayEvaluate = mayEvaluate
         self.ahead = ahead
+        self.usePrefillCBOps = usePrefillCBOps
     }
 
     /// Runs `body` with a scope open on this thread. Without a positive
@@ -89,11 +98,12 @@ public final class CBv2LayerSubmission {
     static func withScope<R>(
         stride: Int, mayEvaluate: @escaping () -> Bool,
         ahead: (() -> [MLXArray])? = nil,
+        usePrefillCBOps: Bool = false,
         afterFailedSubmission: () -> Void,
         _ body: () throws -> R
     ) rethrows -> R {
         guard stride > 0, current == nil else { return try body() }
-        let scope = CBv2LayerSubmission(stride: stride, mayEvaluate: mayEvaluate, ahead: ahead)
+        let scope = CBv2LayerSubmission(stride: stride, mayEvaluate: mayEvaluate, ahead: ahead, usePrefillCBOps: usePrefillCBOps)
         Thread.current.threadDictionary[threadKey] = scope
         lock.withLock { openScopes += 1 }
         defer {
@@ -145,7 +155,13 @@ public final class CBv2LayerSubmission {
         attempts += 1
         do {
             try withError { error in
-                asyncEval(arrays)
+                if usePrefillCBOps, submissions >= 2, Self.prefillCBOps > 0, Device.defaultDevice().deviceType == .gpu {
+                    GPU.withCommandBufferLimits(.init(operations: Self.prefillCBOps, megabytes: 1 << 20)) {
+                        asyncEval(arrays)
+                    }
+                } else {
+                    asyncEval(arrays)
+                }
                 try error.check()
             }
             submissions += 1
@@ -227,6 +243,7 @@ extension EngineLoopV2 {
         return try CBv2LayerSubmission.withScope(
             stride: 1,
             mayEvaluate: { !(pool?.writeValidation.isFaulted ?? false) },
+            usePrefillCBOps: true,
             afterFailedSubmission: { Stream.gpu.synchronize() },
             body)
     }

@@ -62,6 +62,7 @@ enum Qwen4ExpAccelTail {
 	/// From `77d09dd8` (akki-rock05), by way of `98495755` (iwantaname21): how many threadgroups of packets, then of tiles, follow each other: 4 at 128
 	/// rows, 2 at 104, so that both kinds run side by side to the end. `DARKBLOOM_QWEN4_TAIL_SHORT_RUNS=0`: 32.
 	private static let shortRuns = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_TAIL_SHORT_RUNS")
+	private static let fastRedo = "#define TAIL_FAST_REDO \(Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_TAIL_FAST_REDO") ? 1 : 0)\n"
 
 	// MARK: Tables
 
@@ -223,7 +224,7 @@ for (uint16_t i = 0; i < 32 / TAIL_PROBE_SG; ++i) {
 
 	/// The packets' own header first: the redo and the packets use its functions.
 	private static let header: String? = Qwen4ExpExpertTail.wideGroupedHeader(sb20i: false).map {
-		$0 + "\n" + slotTest + "#define GT_FORM 1\n" + Qwen4ExpWideGroupTail.groupHeader + "\n#define GT_ROTATE 1\n"
+		$0 + "\n" + slotTest + fastRedo + "#define GT_FORM 1\n" + Qwen4ExpWideGroupTail.groupHeader + "\n#define GT_ROTATE 1\n"
 			+ Qwen4ExpWideGroupTail.splitPacketHeader + "\n" + (interleave ? "#define QWEN4_TAIL_INTERLEAVE 1\n" : "") + own + "\n"
 	}
 	static let own = """
@@ -366,9 +367,16 @@ Real tot[C / VEC], run[C / VEC]; ushort mi[C / VEC], ni[C / VEC];
     }
   }
   #endif
+#if TAIL_FAST_REDO
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint seen = atomic_load_explicit(tally, memory_order_relaxed);
+  if (seen == 0u) return;
+  threadgroup_barrier(mem_flags::mem_device);
+#else
   threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);   // yp: an open value is written again below, by another thread
   // Four open values at a time, in the packets' order: fours, the fours of a lane, scale and bias, 32 lanes.
   const uint seen = atomic_load_explicit(tally, memory_order_relaxed);
+#endif
   const bool every = (seen >> 31) != 0u;
   const uint total = every ? own * uint(NT) : seen;
   _Pragma("clang loop unroll(disable)")
@@ -380,7 +388,12 @@ Real tot[C / VEC], run[C / VEC]; ushort mi[C / VEC], ni[C / VEC];
     float acc[4]; uint to[4]; float score[4];
     _Pragma("clang loop unroll(full)")
     for (uint i = 0; i < 4u; ++i) {
+#if TAIL_FAST_REDO
+      if (k + i >= total) { acc[i] = 0.0f; to[i] = 0u; score[i] = 0.0f; continue; }
+      const uint at = k + i, id = every ? at : uint(open[at]), sl = slot[id / uint(NT)], n = n0 + id % uint(NT);
+#else
       const uint at = min(k + i, total - 1u), id = every ? at : uint(open[at]), sl = slot[id / uint(NT)], n = n0 + id % uint(NT);
+#endif
       to[i] = sl * 2048u + n; score[i] = float(scores[sl]);
       const device bfloat4* src = (const device bfloat4*)(xr + sl * 512u + lane * 16u);
       #ifdef TAIL_RETRY_LISTS

@@ -455,7 +455,8 @@ enum Qwen4ExpHCFront {
 		let halvesMark: String = halves ? "#define LIST_HALVES 1\n" : ""
 		let runsMark: String = split ? "" : "#define HC_FRONT_RUNS \(runs)\n"
 		let blindMark: String = blind ? "#define HC_BLIND 1\n" : ""
-		let closeMarks: String = halvesMark + runsMark + wideMark + blindMark
+		let sameActMark: String = (!blind && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_CLOSE_SAME_ACTIVATION")) ? "#define HC_SAME_ACT 1\n" : ""
+		let closeMarks: String = halvesMark + runsMark + wideMark + blindMark + sameActMark
 		let closeHeader: String = "using namespace metal;\n" + Qwen4ExpAccelQ8.upLoss + closeMarks + layout + qwen4HCActHeader
 		let close = MLXFast.metalKernel(
 			name: closeName, inputNames: closeInputs,
@@ -1019,7 +1020,7 @@ EACH {
 		("for (uint i = me; i < uint(K / 8); i += SGS * 32u) {", "for (uint i = sid * 32u + lane; i < uint(K / 8); i += SGS * 32u) {"),
 		("threadgroup bfloat4 acts[N / 4]; threadgroup ushort list[N];", "threadgroup bfloat4 acts[N / 8]; threadgroup ushort list[N / 2];"),
 		("#ifdef HC_FRONT_RUNS\nif (me < FOURS) {", "#ifdef HC_FRONT_RUNS\nif (sid == 0u) {"),
-		("  acts[me] = bfloat4(tot);", "  acts[lane] = bfloat4(tot);"),
+		("  acts[me] = lo;", "  acts[lane] = lo;"),
 		("if (sid < 2u) {", "if (sid == 0u) {"),
 		("uint at = sid * 128u + before;", "uint at = before;"),
 		("const uint left = counts[0], total = left + counts[1];\n#define OPEN(j) list[(j) < left ? (j) : (j) + 128u - left]",
@@ -1087,9 +1088,23 @@ if (me < FOURS) {
   #else
   const float4 d = (size + 3.0f * abs(tot)) * (0x1p-24f * (1.0f + 0x1p-6f));
   #endif
-  const bool4 same = as_type<ushort4>(bfloat4(tot - d)) == as_type<ushort4>(bfloat4(tot + d)) && d > 0x1p-100f && d < INFINITY;
+  const bfloat4 lo = bfloat4(tot - d), hi = bfloat4(tot + d);
+  const ushort4 ulo = as_type<ushort4>(lo), uhi = as_type<ushort4>(hi);
+  const bool4 bounded = d > 0x1p-100f && d < INFINITY;
+  bool4 same = (ulo == uhi) && bounded;
+  #if HC_SAME_ACT
+  if (!metal::all(same)) {
+    const bool4 adj = bounded && isfinite(lo) && isfinite(hi) && (((ulo ^ uhi) & ushort4(0x8000u)) == ushort4(0u))
+      && ((ulo + ushort4(1u) == uhi) || (uhi + ushort4(1u) == ulo));
+    if (metal::any(adj)) {
+      const bfloat4 alo = bfloat4(hca_activate(lo.x), hca_activate(lo.y), hca_activate(lo.z), hca_activate(lo.w));
+      const bfloat4 ahi = bfloat4(hca_activate(hi.x), hca_activate(hi.y), hca_activate(hi.z), hca_activate(hi.w));
+      same = same || (adj && (as_type<ushort4>(alo) == as_type<ushort4>(ahi)));
+    }
+  }
+  #endif
   own = (same.x ? 0u : 1u) | (same.y ? 0u : 2u) | (same.z ? 0u : 4u) | (same.w ? 0u : 8u);
-  acts[me] = bfloat4(tot);
+  acts[me] = lo;
 }
 #else
 if (me < FOURS) {

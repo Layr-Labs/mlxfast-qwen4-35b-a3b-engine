@@ -59,14 +59,19 @@ enum Qwen4ExpLayerSubmission {
         // The 32-row copied verify (`wide`) is far behind the host for every
         // layer: group up to three layers there too
         // (`DARKBLOOM_QWEN4_WIDE_VERIFY_COALESCE=0` keeps one per layer).
-        let coalesce = verifyLayers > 4 && batchSize == 1
+        let pace = Plan.widePace > 0 && batchSize == 1
+            && (sequenceWidth == 24 || sequenceWidth == 104 || sequenceWidth == 128)
+            && environment[everyFlag] == nil && CBv2DeferredHostFill.current == nil
+            && Device.defaultDevice().deviceType == .gpu
+        let coalesce = !pace && verifyLayers > 4 && batchSize == 1
             && ((2 ... 4).contains(sequenceWidth)
                 || (wide && environment["DARKBLOOM_QWEN4_WIDE_VERIFY_COALESCE", default: "1"] == "1"))
             && environment[everyFlag] == nil && environment[coalesceFlag, default: "1"] == "1"
             && CBv2DeferredHostFill.current == nil && Device.defaultDevice().deviceType == .gpu
         return Plan(
             batchSize: batchSize, sequenceWidth: sequenceWidth, caches: native,
-            every: every(environment: environment), verifyLayers: coalesce ? verifyLayers : 0)
+            every: every(environment: environment), verifyLayers: coalesce ? verifyLayers : 0,
+            pacedTotalLayers: pace ? verifyLayers : 0)
     }
 
     final class Plan {
@@ -83,23 +88,39 @@ enum Qwen4ExpLayerSubmission {
         // `DARKBLOOM_QWEN4_WIDE_FIRST_FOUR=<layers>` (default 2, 0: none).
         private static let shortLayers =
             Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_FIRST_FOUR"].flatMap { Int($0) } ?? 2
+        /// Pace wide rounds (`DARKBLOOM_QWEN4_WIDE_PACE`, default 2; 0: off) so finished layer buffers return to MLX's pool.
+        static let widePace: Int = {
+            guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_PACE"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty
+            else { return 2 }
+            return max(0, Int(raw) ?? 0)
+        }()
+        private static let widePaceFree: Int = {
+            guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_PACE_FREE"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty
+            else { return 0 }
+            return max(0, Int(raw) ?? 0)
+        }()
         private var shortSubmissions = 0
         private var failed = false
         private var verifyLayersLeft: Int
+        private var pacedLayersLeft: Int
+        private var paceQueue: [MLXArray] = []
         private var recent: (MLXArray?, MLXArray?, MLXArray?, MLXArray?) = (nil, nil, nil, nil)
         private let sharedFaultCache: PagedLayerCache?
 
         init(
             batchSize: Int = 1, sequenceWidth: Int, caches: [PagedLayerCache], every: Int = 1,
-            verifyLayers: Int = 0
+            verifyLayers: Int = 0, pacedTotalLayers: Int = 0
         ) {
             self.batchSize = batchSize
             self.sequenceWidth = sequenceWidth
             self.caches = caches
             self.every = max(1, every)
             self.verifyLayersLeft = verifyLayers
+            self.pacedLayersLeft = pacedTotalLayers
             // Pool identity is fixed. Each pool shares a single write-fault latch.
-            if verifyLayers > 0, let first = caches.first,
+            if (verifyLayers > 0 || pacedTotalLayers > 0), let first = caches.first,
                 caches.allSatisfy({ $0.poolIdentity == first.poolIdentity })
             {
                 sharedFaultCache = first
@@ -133,6 +154,9 @@ enum Qwen4ExpLayerSubmission {
                     var ready = false
                     if _mlx_array_is_available(&ready, oldest.ctx) == 0 && !ready { return false }
                 }
+            } else if pacedLayersLeft > 0 {
+                pacedLayersLeft -= 1
+                isLast = pacedLayersLeft == 0
             }
             layersSinceSubmit = 0
             guard hidden.ndim == 3, hidden.dim(0) == batchSize,
@@ -174,6 +198,14 @@ enum Qwen4ExpLayerSubmission {
             }
             if verifyLayersLeft > 0 {
                 recent = (recent.1, recent.2, recent.3, hidden)
+            } else if Self.widePace > 0, paired == nil,
+                (sequenceWidth == 24 || sequenceWidth == 104 || sequenceWidth == 128)
+            {
+                paceQueue.append(hidden)
+                if paceQueue.count > Self.widePace, pacedLayersLeft >= Self.widePaceFree {
+                    let oldest = paceQueue.removeFirst()
+                    oldest.eval()
+                }
             }
             Qwen4ExpLayerSubmissionInvocation.record(width: sequenceWidth)
             return true

@@ -595,6 +595,7 @@ else replay_tile<2>(xs, sums, marks, panel, coef, list, y, hold, (threadgroup fl
 	private static let sumLate = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_SUM_LATE")
 	private static let rowShare = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_ROW_SHARE")
 	private static let markWord = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_MARK_WORD")
+	private static let deadPrefetch = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_DEAD_PREFETCH")
 
 	/// `text`: `tileHeader`, or for `small` the one with `smallChanges`.
 	private static func makeTiles(_ name: String, _ text: String, small: Bool = false) -> MLXFast.MLXFastKernel? {
@@ -612,7 +613,26 @@ else replay_tile<2>(xs, sums, marks, panel, coef, list, y, hold, (threadgroup fl
 				source = source.replacingOccurrences(of: before, with: after)
 				return true
 			}
-			label += (sumLate ? "_s1" : "_s0") + (rowShare ? "r1" : "r0") + (markWord ? "m1" : "m0")
+			label += (sumLate ? "_s1" : "_s0") + (rowShare ? "r1" : "r0") + (markWord ? "m1" : "m0") + (deadPrefetch ? "d1" : "d0")
+			if deadPrefetch {
+				guard replace(&head, """
+      const uint after = min(4u * pair + k + 1u, 15u);  // the next step's codes, into the next pair too
+#ifdef STREAM_CODES
+      next = *(const device uint4*)(codes + after * 512u);
+#else
+      next = *(const device uint4*)(codes + ((after & 3u) * 8u + (after >> 3u)) * 288u + ((after >> 2u) & 1u) * 128u);
+#endif
+""", """
+      const uint after = 4u * pair + k + 1u;
+      if (after < 16u) {
+#ifdef STREAM_CODES
+        next = *(const device uint4*)(codes + after * 512u);
+#else
+        next = *(const device uint4*)(codes + ((after & 3u) * 8u + (after >> 3u)) * 288u + ((after >> 2u) & 1u) * 128u);
+#endif
+      }
+""", 1) else { return nil }
+			}
 			if sumLate {
 				guard replace(&head, """
       float2 m[LIVE];
