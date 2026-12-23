@@ -59,8 +59,8 @@ enum Qwen4ExpAccelTail {
 	/// then tiles. Otherwise four SIMD groups a threadgroup, strips of packet and tile work interleaved.
 	private static let interleave = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_ACCEL_TAIL_OPT"] != "0"
 
-	/// From `77d09dd8` (akki-rock05), by way of `98495755` (iwantaname21) and `0ddf40a0` (patternrecognition9-del): how many threadgroups of packets,
-	/// then of tiles, take turns: 4 at 128 rows, 2 at 104. `DARKBLOOM_QWEN4_TAIL_SHORT_RUNS=0`: 32, a strip of 64 packets' or of a tile's outputs.
+	/// From `77d09dd8` (akki-rock05), by way of `98495755` (iwantaname21): how many threadgroups of packets, then of tiles, follow each other: 4 at 128
+	/// rows, 2 at 104, so that both kinds run side by side to the end. `DARKBLOOM_QWEN4_TAIL_SHORT_RUNS=0`: 32.
 	private static let shortRuns = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_TAIL_SHORT_RUNS")
 
 	// MARK: Tables
@@ -110,23 +110,26 @@ enum Qwen4ExpAccelTail {
 
 	// The partial sums on this grid must preserve even the low bits of the
 	// integer dot. Check the tail descriptor independently from the front.
-	private static func vectorWidth() throws -> Int? {
+	private static func vectorWidth(local: Bool = false) throws -> Int? {
+		let columns = local ? 16 : 64, groups = local ? "1" : "TAIL_PROBE_SG"
+		let weights = local ? "w + simdgroup_index_in_threadgroup * 16u * 64u" : "w"
+		let offset = local ? "simdgroup_index_in_threadgroup * 16u + " : ""
 		let probe = MLXFast.metalKernel(
-			name: interleave ? "qwen4_accel_tail_layout_4" : "qwen4_accel_tail_layout", inputNames: ["x", "w"], outputNames: ["places"],
+			name: local ? "qwen4_accel_tail_local_layout" : interleave ? "qwen4_accel_tail_layout_4" : "qwen4_accel_tail_layout", inputNames: ["x", "w"], outputNames: ["places"],
 			source: """
 tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> X(const_cast<device bfloat*>(x), dextents<int32_t, 2>(512, 16));
-tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> Y((device uchar*)const_cast<device uint*>(w), dextents<int32_t, 2>(512, 64));
-constexpr auto a = matmul2d_descriptor(16, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply);
-matmul2d<a, execution_simdgroups<TAIL_PROBE_SG>> op;
-auto u = X.template slice<64, 16>(0, 0); auto v = Y.template slice<64, 64>(0, 0);
+tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> Y((device uchar*)const_cast<device uint*>(\(weights)), dextents<int32_t, 2>(512, \(columns)));
+constexpr auto a = matmul2d_descriptor(16, \(columns), 64, false, true, false, matmul2d_descriptor::mode::multiply);
+matmul2d<a, execution_simdgroups<\(groups)>> op;
+auto u = X.template slice<64, 16>(0, 0); auto v = Y.template slice<64, \(columns)>(0, 0);
 auto y = op.template get_destination_cooperative_tensor<decltype(u), decltype(v), float>();
 op.run(u, v, y);
 for (uint16_t i = 0; i < 32 / TAIL_PROBE_SG; ++i) {
   uint index = 0xffffffffu;
   if (uint(y.get_capacity()) == 32u / TAIL_PROBE_SG && y.is_valid_element(i)) {
     const auto dest = y.get_multidimensional_index(i);
-    const uint n = uint(dest[0]), m = uint(dest[1]);
-    if (n < 64u && m < 16u) {
+    const uint n = \(offset)uint(dest[0]), m = uint(dest[1]);
+    if (\(local ? "uint(dest[0])" : "n") < \(columns)u && m < 16u) {
       int dot = 0;
       for (uint j = 0; j < 64u; ++j) {
         const uint word = w[n * 64u + (j >> 3u)];
@@ -175,17 +178,20 @@ for (uint16_t i = 0; i < 32 / TAIL_PROBE_SG; ++i) {
 		let prep, main: Launch
 		let kept: (prep: Launch, main: Launch)?  // the same two, writing into `Qwen4ExpKept`'s arrays
 		let tables: Tables
+		let first: Bool  // tiles before packets
+		/// `main` with the scales and biases in 20 bits, where every layer has them.
+		var short: Short.Served?
 
 		/// The rows pass by itself, for a race at load.
 		func rowsAlone(_ xr: MLXArray, _ place: MLXArray) -> [MLXArray] { prep([xr, place] + (tables.brief ? [tables.some].compactMap { $0 } : [])) }
 
-		/// `beside`: what else to launch with the rows pass, behind the given output of it. `first`: a launch that goes ahead of the tiles.
+		/// `beside`: what else to launch with the rows pass, behind the given output of it.
 		func callAsFunction(
-			_ xr: MLXArray, _ w: MLXArray, _ sb: MLXArray, scores: MLXArray, _ r: Qwen4ExpAccelFront.Routed, beside: ((MLXArray) -> MLXArray?)? = nil,
-			first: (() -> MLXArray?)? = nil
+			_ xr: MLXArray, _ w: MLXArray, _ sb: MLXArray, scores: MLXArray, _ r: Qwen4ExpAccelFront.Routed, beside: ((MLXArray) -> MLXArray?)? = nil
 		) -> MLXArray? {
 			guard let code = tables.lookup(w, sb) else { return nil }
-			let own: Qwen4ExpKept.Tail? = kept != nil ? Qwen4ExpKept.open?.tail(rows: rows) : nil
+			let keeps: Bool = kept != nil && (short == nil || short?.kept != nil)
+			let own: Qwen4ExpKept.Tail? = keeps ? Qwen4ExpKept.open?.tail(rows: rows) : nil
 			func rowsPass(_ a: [MLXArray]) -> [MLXArray] {
 				guard let kept, let own else { return prep(a) }
 				let rest: [MLXArray] = kept.prep(a + [own.rounded])
@@ -198,19 +204,22 @@ for (uint16_t i = 0; i < 32 / TAIL_PROBE_SG; ++i) {
 				guard let other = beside(v[0]) else { return nil }
 				v[0] = depends(input: v[0], dependencies: [other])
 			}
-			if let first, let other = first() { v[0] = depends(input: v[0], dependencies: [other]) }
 			Qwen4ExpServedLog.note(.tail, "matrix units and packets", (512, 2048, rows))
 			let bank: [MLXArray] = [w, sb] + (tables.brief ? [] : [code])
-			let all: [MLXArray] = v + bank + [scores, xr, r.all[1]] + r.left + [r.tiles32, r.tiles16, r.count]
-			guard let kept, let own else { return main(all).first }
-			guard let mark = kept.main(all + [own.products]).first else { return nil }
+			let args: [MLXArray] = v + bank + [scores, xr, r.all[1]] + r.left + [r.tiles32, r.tiles16, r.count]
+			guard let kept, let own else {
+				if let short { return short(args, w) }
+				return main(args).first
+			}
+			let marks: [MLXArray]? = short != nil ? short?.into(own.products, args, w) : kept.main(args + [own.products])
+			guard let mark = marks?.first else { return nil }
 			return Qwen4ExpKept.written([own.products], mark).first
 		}
 	}
 
 	static func makePlan(rows w: Int, tables: Tables, tilesFirst: Bool = false, count: Int) -> Plan? {
 		guard enabled, Qwen4ExpAccelFront.widths.contains(w), !tables.brief || count > 0, case let form = tables.brief ? briefForms[count] : forms[count],
-			case let lists = interleave && retryLists && (w == 104 || laneLists), let mainKernel = lists ? form.retry : form.main else { return nil }
+			case let lists = (w == 104 || retryLists128) && interleave && retryLists, let mainKernel = lists ? form.retry : form.main else { return nil }
 		let s = 8 * w
 		let threads = interleave ? 128 : 64
 		let run: Int = shortRuns ? (w == 128 ? 4 : 2) : 32
@@ -233,7 +242,7 @@ for (uint16_t i = 0; i < 32 / TAIL_PROBE_SG; ++i) {
 		if Qwen4ExpKept.enabled, Qwen4ExpKept.Groups.wanted.contains(.tail), let own = makeMain(count, lists: lists, brief: tables.brief, own: true) {
 			kept = (prep: prep(makeRows(count, brief: tables.brief, own: true), own: true), main: main(own, own: true))
 		}
-		return Plan(rows: w, count: count, prep: prep(form.rows), main: main(mainKernel), kept: kept, tables: tables)
+		return Plan(rows: w, count: count, prep: prep(form.rows), main: main(mainKernel), kept: kept, tables: tables, first: tilesFirst)
 	}
 
 	// MARK: Kernels
@@ -596,11 +605,12 @@ if ((lane & 3u) == 0u) ((device float4*)grp)[q * 8u + (lane >> 2u)] = float4(who
 if ((lane & 3u) == 0u) ((device float4*)grp)[q * 8u + (lane >> 2u)] = float4(err, usable ? x4 : NAN, norm, 2.0f * beta * up);
 #endif
 """
-	/// `own`: the rounded values go into an array the launch is given.
+	/// `own`: the rounded rows go into an array the launch is given.
 	private static func makeRows(_ count: Int, brief: Bool = false, own: Bool = false) -> MLXFast.MLXFastKernel {
-		MLXFast.metalKernel(
-			name: "qwen4_accel_tail_rows" + names[count] + (brief ? "_brief" : "") + (own ? "_kept" : ""),
-			inputNames: ["xr", "place"] + (brief ? ["most"] : []) + (own ? ["rounded"] : []), outputNames: (own ? [] : ["rounded"]) + ["grp", "unsafeSlot"],
+		let inputs: [String] = ["xr", "place"] + (brief ? ["most"] : []) + (own ? ["rounded"] : [])
+		let outputs: [String] = (own ? [] : ["rounded"]) + ["grp", "unsafeSlot"]
+		return MLXFast.metalKernel(
+			name: "qwen4_accel_tail_rows" + names[count] + (brief ? "_brief" : "") + (own ? "_kept" : ""), inputNames: inputs, outputNames: outputs,
 			source: rowsSource, header: "using namespace metal;\n" + slotTest + briefly(brief) + rowsHeader(count) + "\n", ensureRowContiguous: true,
 			mutableInputs: own ? ["rounded"] : [])
 	}
@@ -817,8 +827,7 @@ const uint P = count2[0] * 8u, wide = 2u * tile_count[0], totalTiles = wide + ti
 const uint idx = threadgroup_position_in_grid.x;
 if (idx >= P + items) return;
 // idx is in dispatch order. at indexes the original packet-then-tile list.
-constexpr uint L = uint(RUN);
-const uint blocks = min(P / L, items / L);
+const uint L = uint(RUN), blocks = min(P / L, items / L);
 const uint i = idx / (2u * L), j = idx % (2u * L);
 uint at;
 if (TILES_FIRST != 0) {
@@ -837,8 +846,8 @@ const bool is_pkt = at < P;
 const uint tat = at - P;
 #else
 const uint P = count2[0] * 16u, wide = 2u * tile_count[0], TILES = (wide + tile_count[1]) * 32u, ALL = P + TILES;
-// One threadgroup an item. 4 (8 W + 768) threadgroups cover every route: 256 experts of up to R - 1 <= 15 slots beside the tiles make at most
-// (8 W + 3 * 256) / 4 packets, and a tile has no more items than the packets of its rows.
+// One threadgroup an item. 4 (8 W + 768) threadgroups cover every route: tiles and packets together, an expert with c slots takes at most
+// 4 c + 12 items in either form of the packets, with tiles from 8 slots or more; over 256 experts and 8 W slots that is the grid.
 const uint raw_at = threadgroup_position_in_grid.x;
 if (raw_at >= ALL) return;
 const bool is_pkt = (TILES_FIRST != 0) ? (raw_at >= TILES) : (raw_at < P);
@@ -914,8 +923,8 @@ tail_tile<VEC>(rounded, (const device float4*)grp, w_r, sb_r,
 	/// From `32cabb39` (akki-rock05), at 104 rows: a lane lists all its open values with one addition to the shared count instead of one for each.
 	/// The same values are formed again in the same way. `DARKBLOOM_QWEN4_TAIL_RETRY_LISTS=0`: one addition a value.
 	private static let retryLists = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_TAIL_RETRY_LISTS")
-	/// The same at 128 rows, from `c1812df9` (iwantaname21). `DARKBLOOM_QWEN4_TAIL_LANE_LISTS=0`: at 104 rows alone.
-	private static let laneLists = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_TAIL_LANE_LISTS")
+	/// The same at 128 rows, as in `2ff96666` (iwantaname21). About 0.02 ms of a 128-row round, near the error. `DARKBLOOM_QWEN4_TAIL_RETRY_LISTS_128=0`: off.
+	private static let retryLists128 = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_TAIL_RETRY_LISTS_128")
 	/// `own`: the products go into an array the launch is given; its output is a mark for those who read them.
 	private static func makeMain(_ count: Int, lists: Bool, brief: Bool = false, own: Bool = false) -> MLXFast.MLXFastKernel? {
 		header.map {
@@ -928,5 +937,352 @@ tail_tile<VEC>(rounded, (const device float4*)grp, w_r, sb_r,
 				header: (lists ? "#define TAIL_RETRY_LISTS 1\n" : "") + briefly(brief) + "#define COUNTED \(count)\n" + $0, ensureRowContiguous: true,
 				mutableInputs: own ? ["yp"] : [])
 		}
+	}
+}
+
+// MARK: Scale and bias in 20 bits
+
+extension Qwen4ExpAccelTail {
+	/// The rounds' routed down reads a scale and a bias in 20 bits, from the table that the prompt's down panels read (`Qwen4ExpPanelPairs`): 40 KB an
+	/// expert in place of 64 beside 512 of codes. A tile's 128 lanes unpack its 512 pairs once, four each, into threadgroup memory, for the product and for
+	/// the values that are formed again; in a packet a lane unpacks four outputs of its group every 16 and gets the others from its three neighbours. Same
+	/// values, allowance and order. An expert with a pair that does not fit is read from `sb_r`.
+	enum Short {
+		struct Served {
+			struct Table { let w, pairs, keys: MLXArray }
+			let launch: Launch
+			let tables: [ObjectIdentifier: Table]
+			/// `launch` with its products in an array it is given (`Qwen4ExpKept`).
+			var kept: Launch? = nil
+
+			func callAsFunction(_ args: [MLXArray], _ w: MLXArray) -> MLXArray? {
+				guard let table = tables[ObjectIdentifier(w)], table.w === w else { return nil }
+				return launch(args + [table.pairs, table.keys]).first
+			}
+
+			/// The products into `own`; the output is a mark for those who read them.
+			func into(_ own: MLXArray, _ args: [MLXArray], _ w: MLXArray) -> [MLXArray]? {
+				guard let kept, let table = tables[ObjectIdentifier(w)], table.w === w else { return nil }
+				return kept(args + [table.pairs, table.keys, own])
+			}
+		}
+		typealias Edits = [(from: String, to: String, times: Int)]
+
+		/// nil when the text above has moved: the launch is then not offered.
+		static func edited(_ text: String, _ edits: Edits) -> String? {
+			var out = text
+			for edit in edits {
+				guard out.components(separatedBy: edit.from).count == edit.times + 1 else { return nil }
+				out = out.replacingOccurrences(of: edit.from, with: edit.to)
+			}
+			return out
+		}
+
+		/// Packets and tiles as `plan` launches them. `own`: the products go into an array the launch is given.
+		static func launch(_ plan: Plan, local: Bool = false, own: Bool = false) -> Launch? {
+			guard plan.tables.brief, plan.count > 0, interleave, let header, var head = edited(header, packetEdits + tileEdits),
+				let body = edited(mainSource, callEdits + bodyEdits) else { return nil }
+			let w = plan.rows, s = 8 * w, lists = (w == 104 || retryLists128) && retryLists
+			if local {
+				guard w == 104 || w == 128, lists, plan.count == 2, plan.tables.columnsPerLane == 4,
+					let text = localHeader(head) else { return nil }
+				head = text
+			}
+			let run: Int = shortRuns ? (w == 128 ? 4 : 2) : 32
+			let defines: String = (lists ? "#define TAIL_RETRY_LISTS 1\n" : "") + briefly(true) + "#define COUNTED \(plan.count)\n" + "#define PAIRS_LEAST 1\n#define PAIRS_MOST 4\n"
+			let suffix: String = (local ? "_local" : lists ? "_lists" : "") + names[plan.count] + (own ? "_kept" : "")
+			let given: [String] = own ? ["yp"] : []
+			let output: [Int] = own ? [1] : [s, 2048]
+			let type: DType = own ? .uint32 : .bfloat16
+			return MLXFast.metalKernel(
+				name: "qwen4_accel_tail_pairs_20" + suffix,
+				inputNames: [
+					"rounded", "grp", "unsafeSlot", "w_r", "sb_r", "scores", "xr", "slots", "jobs2", "slots2", "count2", "tiles32", "tiles16", "tile_count", "pairs", "keys",
+				] + given,
+				outputNames: [own ? "written" : "yp"], source: body, header: defines + head, ensureRowContiguous: true, mutableInputs: given
+			).prepare(
+				template: [("VEC", plan.tables.columnsPerLane), ("TILES_FIRST", plan.first ? 1 : 0), ("RUN", run)],
+				grid: (128 * 4 * (s + 768), 1, 1), threadGroup: (128, 1, 1), outputShapes: [output], outputDTypes: [type])
+		}
+
+		/// One 16 × 16 product per SIMD group. Its lanes unpack all 8 × 16 pairs and gather at most 256 retries.
+		/// The counted allowance covers any order of addition. Each retry still uses the packets' lane sum.
+		private static func localHeader(_ header: String) -> String? {
+			guard let tile = header.range(of: "inline void tail_tile(") else { return nil }
+			let body = String(header[tile.lowerBound...])
+			guard let shape = body.range(of: "#ifdef QWEN4_TAIL_INTERLEAVE"),
+				let tensors = body.range(of: "  tensor<device bfloat,"),
+				let reset = body.range(of: "  if (sid == 0u && lane == 0u) atomic_store_explicit"),
+				let mark = body.range(of: "  if (!placed) atomic_fetch_or_explicit(tally, 1u << 31, memory_order_relaxed);"),
+				let collect = body.range(of: "  #ifdef TAIL_RETRY_LISTS\n  // One addition a lane"),
+				let retry = body.range(of: "    float acc[4]; uint to[4]; float score[4];"),
+				shape.upperBound < tensors.lowerBound, tensors.upperBound < reset.lowerBound,
+				reset.upperBound < mark.lowerBound, mark.upperBound < collect.lowerBound, collect.upperBound < retry.lowerBound
+			else { return nil }
+			let edits: Edits = [
+				(String(body[shape.lowerBound ..< tensors.lowerBound]), #"""
+  constexpr int MT = 16, NT = 16; constexpr uint C = 8u;
+  n0 += sid * 16u;
+  open += sid * 256u;
+  store += sid * 32u;
+  const uint row0 = e * 2048u + n0;
+  const threadgroup uint* held = (const threadgroup uint*)store;
+  store[lane] = tail_pairs4(pairs, keys, sb_r, row0 + (lane & 3u) * 4u, lane >> 2u, 0u);
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+
+"""#, 1),
+				("execution_simdgroups<4>", "execution_simdgroups<1>", 1),
+				("held + uint(g) * 64u", "held + uint(g) * 16u", 1),
+				("held[(lane >> 2) * 64u", "held[(lane >> 2) * 16u", 1),
+				(String(body[reset.lowerBound ..< mark.upperBound]), "  placed = simd_all(placed);\n  uint waiting = 0u;", 1),
+				(String(body[collect.lowerBound ..< retry.upperBound]), #"""
+  const bool every = !placed;
+  const uint count = popcount(waiting), total = every ? own * uint(NT) : simd_sum(count);
+  if (total == 0u) return;
+  uint start = simd_prefix_exclusive_sum(count);
+  for (; waiting; waiting &= waiting - 1u) {
+    const uint j = ctz(waiting), c = j / uint(VEC);
+    open[start++] = ushort(mi[c] * uint(NT) + ni[c] + j % uint(VEC));
+  }
+  // Another lane may have stored the tentative result.
+  simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  _Pragma("clang loop unroll(disable)")
+  for (uint k = 0u; k < total; ++k) {
+    float acc[1]; uint to[1]; float score[1];
+"""#, 1),
+				("for (uint i = 0; i < 4u; ++i)", "for (uint i = 0; i < 1u; ++i)", 1),
+				("qwen4_lane_sum<4>", "qwen4_lane_sum<1>", 1),
+				("lane < 4u && k + lane < total", "lane == 0u", 1),
+			]
+			guard let result = edited(body, edits) else { return nil }
+			return (String(header[..<tile.lowerBound]) + result).replacingOccurrences(of: "\ninline ", with: "\n[[clang::always_inline]] inline ")
+		}
+
+		/// The packets of a round of 24 rows, in the shape that is pinned there: R2 S4 NR8, 96 jobs in bands of 16.
+		static func packets() -> Launch? {
+			guard let base = Qwen4ExpExpertTail.wideGroupedHeader(sb20i: false),
+				let head = edited(base + "\n#define GT_FORM 1\n" + Qwen4ExpWideGroupTail.groupHeader + "\n#define GT_ROTATE 0\n" + Qwen4ExpWideGroupTail.splitPacketHeader, packetEdits),
+				let body = edited(Qwen4ExpWideGroupTail.splitRoutedSource, narrowEdits) else { return nil }
+			return MLXFast.metalKernel(
+				name: "qwen4_wide_group_tail_routed_pkt_pairs_20",
+				inputNames: ["xr", "w_r", "sb_r", "scores", "jobs", "slots", "job_count", "pairs", "keys"], outputNames: ["yp"], source: body,
+				header: "#define PAIRS_LEAST 1\n#define PAIRS_MOST 4\n" + head, ensureRowContiguous: true
+			).prepare(
+				template: [("T", DType.bfloat16), ("N", 2048), ("R", 2), ("S", 4), ("NR", 8), ("TALL", 0), ("JG", 96), ("BAND", 16)],
+				grid: (32, 4, 32 * 96), threadGroup: (32, 4, 1), outputShapes: [[192, 2048]], outputDTypes: [.bfloat16])
+		}
+
+		/// Only the tile changes. Keep the selected packet order and each layer's checked table.
+		static func localPlan(_ base: Plan) throws -> Plan? {
+			guard let held = base.short, let launch = launch(base, local: true),
+				try vectorWidth(local: true) == 4, Qwen4ExpAccelQ8.checkNearest(16, 16, 64, nibbles: true) else { return nil }
+			var next = base
+			next.short = Served(launch: launch, tables: held.tables, kept: base.kept == nil ? nil : Self.launch(base, local: true, own: true))
+			return next
+		}
+
+		/// Every pair as the launches unpack it against `sb_r`: 0 where they agree.
+		static func wrong(_ sb: MLXArray, _ pairs: MLXArray, _ keys: MLXArray) -> MLXArray? {
+			MLXFast.metalKernel(
+				name: "qwen4_tail_pairs_20_agree", inputNames: ["sb_r", "pairs", "keys"], outputNames: ["wrong"],
+				source: """
+const uint lane = thread_index_in_simdgroup, y = threadgroup_position_in_grid.y, e = threadgroup_position_in_grid.z;
+const uint row = e * 2048u + y * 16u + (lane & 3u) * 4u, g = lane >> 2u;
+const device uint* s = sb_r + row * 8u + g;
+const uint any_bad = uint(simd_any(any(tail_pairs4(pairs, keys, sb_r, row, g, keys[lane]) != uint4(s[0], s[8], s[16], s[24]))));
+if (lane == 0u) wrong[e * 128u + y] = any_bad;
+""",
+				header: "using namespace metal;\n" + helper, ensureRowContiguous: true
+			)([sb, pairs, keys], grid: (32, 128, 256), threadGroup: (32, 1, 1), outputShapes: [[256, 128]], outputDTypes: [.uint32]).first?.max()
+		}
+
+		private static let helper = #"""
+
+// Scale and bias in 20 bits (`Qwen4ExpPanelPairs`, down): stripes of 32 outputs, in each the 8 groups of 64 columns one after the other: a 16-bit word an
+// output, then four bits an output. Four neighbouring outputs of one group -> scale | bias << 16. `row`: expert * 2048 + output, a multiple of 4.
+// `mine`: keys[lane], where the lanes hold the 32 pairs of exponents.
+__attribute__((always_inline)) inline uint4 tail_pairs4(const device uint* pairs, const device uint* keys, const device uint* sb_r, uint row, uint g, uint mine) {
+  const uint e = row >> 11u, o = row & 31u, base = (row >> 5u) * 160u;
+  if (((keys[32u + (e >> 5u)] >> (e & 31u)) & 1u) != 0u) {         // a pair of this expert does not fit
+    const device uint* s = sb_r + row * 8u + g;
+    return uint4(s[0], s[8], s[16], s[24]);
+  }
+  const uint4 f = uint4(as_type<ushort4>(*(const device uint2*)(pairs + base + g * 16u + (o >> 1u))));
+  const uint4 t = (uint4(pairs[base + 128u + g * 4u + (o >> 3u)]) >> (uint4(0u, 4u, 8u, 12u) + 4u * (o & 4u))) & 15u;
+  const uint4 key = (f >> 14u) | ((t & 7u) << 2u), sign = (t >> 3u) << 15u;
+  const uint4 k = uint4(keys[key.x], keys[key.y], keys[key.z], keys[key.w]);
+  return (k | (f & 127u) | ((f & 0x3f80u) << 9u)) ^ (sign | (sign << 16u));
+}
+
+"""#
+		private static let packetEdits: Edits = [
+			(#"""
+template <typename T, int C, int R, int NR, bool FRACTION>
+__attribute__((always_inline)) inline void gt_routed_packet(
+"""#,
+helper + #"""
+template <typename T, int C, int R, int NR, bool FRACTION>
+__attribute__((always_inline)) inline void gt_routed_packet(
+"""#, 1),
+			(#"""
+#elif GT_FORM == 1
+    const device uint* sb_r,
+#else
+    const device uint* pk_r, const device uint* mt_r,
+#endif
+    const device T* scores, const thread uint* sl, uint cnt,
+
+"""#,
+#"""
+#elif GT_FORM == 1
+    const device uint* sb_r, const device uint* pairs, const device uint* keys, threadgroup uint4* room,
+#else
+    const device uint* pk_r, const device uint* mt_r,
+#endif
+    const device T* scores, const thread uint* sl, uint cnt,
+
+"""#, 1),
+			(#"""
+  #pragma clang loop unroll(disable)
+  for (int i = 0; i < NR; ++i) {
+    #if !defined(GT_PLACES)
+    const uint n0 = nb + uint(i) * uint(R), first = ebase + n0;
+    #endif
+
+"""#,
+#"""
+  constexpr bool SHORT = R == 2 && C >= PAIRS_LEAST && C <= PAIRS_MOST;
+  // Eight steps' pairs a turn, two turns' room: group after group, in each the 16 steps. The barrier in between keeps a write behind the reads of the turn before the last.
+  threadgroup uint4* const share = room + (lane >> 2u) * 8u + (lane & 3u);
+  const threadgroup uint2* const held = (const threadgroup uint2*)(room + (lane >> 2u) * 8u);
+  #pragma clang loop unroll(disable)
+  for (int i = 0; i < NR; ++i) {
+    #if !defined(GT_PLACES)
+    const uint n0 = nb + uint(i) * uint(R), first = ebase + n0;
+    #endif
+    uint2 both = uint2(0u);
+    if (SHORT) {
+      if ((i & 7) == 0) {
+        share[(i & 8) >> 1] = tail_pairs4(pairs, keys, sb_r, ebase + nb + uint(i) * 2u + (lane & 3u) * 4u, lane >> 2u, 0u);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+      }
+      both = held[i & 15];
+    }
+
+"""#, 1),
+			(#"""
+      const ushort2 pr = as_type<ushort2>(meta[r][i * R * 8]);
+
+"""#,
+#"""
+      const ushort2 pr = as_type<ushort2>(SHORT ? both[(r ^ rowMask) & 1u] : meta[r][i * R * 8]);
+
+"""#, 1),
+			(#"""
+      const ushort2 pr = as_type<ushort2>(sb_r[(first + (r ^ rowMask)) * 8u + (lane >> 2)]);
+
+"""#,
+#"""
+      const ushort2 pr = as_type<ushort2>(SHORT ? both[(r ^ rowMask) & 1u] : sb_r[(first + (r ^ rowMask)) * 8u + (lane >> 2)]);
+
+"""#, 1),
+		]
+		private static let callEdits: Edits = [
+			(#"""
+(xr, w_r, sb_r, scores, sl, cnt, ebase, nb, lane, yp)
+"""#,
+#"""
+(xr, w_r, sb_r, pairs, keys, store + sid * 64u, scores, sl, cnt, ebase, nb, lane, yp)
+"""#, 16),
+			(#"""
+const uint lane = thread_index_in_simdgroup, sid = simdgroup_index_in_threadgroup;
+
+"""#,
+#"""
+const uint lane = thread_index_in_simdgroup, sid = simdgroup_index_in_threadgroup;
+threadgroup uint4 store[256];
+
+"""#, 1),
+		]
+		private static let tileEdits: Edits = [
+			(#"""
+    uint lane, uint sid, threadgroup ushort* open, threadgroup atomic_uint* tally) {
+
+"""#,
+#"""
+    uint lane, uint sid, threadgroup ushort* open, threadgroup atomic_uint* tally,
+    const device uint* pairs, const device uint* keys, threadgroup uint4* store) {
+
+"""#, 1),
+			(#"""
+  const uint row0 = e * 2048u + n0;
+
+"""#,
+#"""
+  const uint row0 = e * 2048u + n0, own4 = sid * 32u + lane;
+  const threadgroup uint* held = (const threadgroup uint*)store;
+  const uint exps = 0u;
+  store[own4] = tail_pairs4(pairs, keys, sb_r, row0 + (own4 & 15u) * 4u, own4 >> 4u, exps);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+"""#, 1),
+			(#"""
+      op.run(ls, ys, il);
+
+"""#,
+#"""
+      op.run(ls, ys, il);
+
+"""#, 1),
+			(#"""
+    for (uint16_t j = 0; j < VEC; ++j) pr[j] = sb_r[r + j * 8u];
+
+"""#,
+#"""
+    for (uint16_t j = 0; j < 1; ++j) pr = *(const threadgroup Bits*)(held + uint(g) * 64u + (ni[c] & ~uint(VEC - 1)));
+
+"""#, 1),
+			(#"""
+      const ushort2 pr = as_type<ushort2>(sb_r[(e * 2048u + n) * 8u + (lane >> 2)]);
+
+"""#,
+#"""
+      const ushort2 pr = as_type<ushort2>(held[(lane >> 2) * 64u + (n - n0)]);
+
+"""#, 1),
+		]
+		private static let bodyEdits: Edits = [
+			(#"""
+threadgroup ushort open[1024]; threadgroup atomic_uint tally;
+
+"""#,
+#"""
+threadgroup ushort open[1024]; threadgroup atomic_uint tally;
+
+"""#, 1),
+			(#"""
+part * 64u, lane, sid, open, &tally);
+"""#,
+#"""
+part * 64u, lane, sid, open, &tally, pairs, keys, store);
+"""#, 1),
+		]
+		private static let narrowEdits: Edits = [
+			(#"""
+#define GT_R_ARGS xr, w_r, sb_r, scores,
+"""#,
+#"""
+#define GT_R_ARGS xr, w_r, sb_r, pairs, keys, room + simdgroup_index_in_threadgroup * 64u + 4u * ((job / uint(JG)) & 1u), scores,
+"""#, 1),
+			(#"""
+constexpr uint TILES = uint(N) / uint(S * R * NR);
+
+"""#,
+#"""
+constexpr uint TILES = uint(N) / uint(S * R * NR);
+threadgroup uint4 room[256];
+
+"""#, 1),
+		]
 	}
 }

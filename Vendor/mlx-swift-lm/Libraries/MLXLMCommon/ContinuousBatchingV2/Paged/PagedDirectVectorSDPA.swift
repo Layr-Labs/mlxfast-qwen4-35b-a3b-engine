@@ -78,7 +78,7 @@ public struct CBv2KeptAttention: @unchecked Sendable {
 /// `memory`: where that attention puts its scores and weights.
 public struct CBv2LateGate: @unchecked Sendable {
 	@TaskLocal public static var current: CBv2LateGate?
-	/// The gate in two launches: its product behind given launches, of which it reads the first, so that a barrier stands ahead of it; then its last
+	/// The gate in two launches: its product behind given launches, the first of which it reads, so that a barrier stands ahead of it; then its last
 	/// pass, from what the product made, behind others.
 	public struct Steps: @unchecked Sendable {
 		let product: ([MLXArray]) -> [MLXArray]
@@ -1630,13 +1630,11 @@ inline float qk_probe_w(uint v, uint h, uint j) {
 				guard let mark = keptDot(x + [own.scores]).first else { return nil }
 				return CBv2KeptAttention.written([own.scores], mark).first
 			}
-			// The gate's product ahead of `dot` in its stage: neither reads the other. Its pass goes ahead of the weights.
+			// The gate's product beside `dot`, which does not read it, and its pass beside the weights, encoded behind them.
 			if let late = CBv2LateGate.current, late.gate === a[3], let steps = late.steps, let settled = values, let ready = settled.start(a) {
 				let made = steps.product([p] + ready.turned + ready.stored)
-				guard made.count == 2, let s = scored([depends(input: p, dependencies: made), a[4], a[5], a[7], a[9]]),
-					let gate = steps.pass(made, [s]) else { return [] }
-				inputs[3] = gate.reshaped(a[3].shape)
-				return settled.finish(inputs, scores: s, ready, own)
+				guard made.count == 2, let s = scored([depends(input: p, dependencies: made), a[4], a[5], a[7], a[9]]) else { return [] }
+				return settled.finish(a, scores: s, ready, own) { steps.pass(made, $0)?.reshaped(a[3].shape) }
 			}
 			guard let s = scored([p, a[4], a[5], a[7], a[9]]) else { return [] }
 			// The gate's last launch beside `dot`, which does not read it, instead of ahead of `pack`.
@@ -1679,28 +1677,30 @@ inline float qk_probe_w(uint v, uint h, uint j) {
 		}
 
 		typealias Ready = (size: Size, turned: [MLXArray], stored: [MLXArray])
-		/// Neither launch reads the scores: they run beside `dot` or ahead of it, and the weights come behind all of them.
+		/// Neither launch reads the scores: they run beside `dot`, and the weights come behind all of them.
 		func start(_ a: [MLXArray]) -> Ready? {
 			let steps = (a[5].size * pageSize + 31) / 32
 			guard let z = sizes.first(where: { $0.steps >= steps }) else { return nil }
 			return (z, z.turn([a[2], a[4], a[5], a[7], a[8], a[9]]), store([a[1], a[2], a[4], a[5], a[7], a[8], a[9]]))
 		}
 
-		func finish(_ a: [MLXArray], scores: MLXArray, _ ready: Ready, _ own: CBv2KeptAttention?) -> [MLXArray] {
+		/// `late`: makes the gate behind the given launches, instead of `a[3]`.
+		func finish(_ a: [MLXArray], scores: MLXArray, _ ready: Ready, _ own: CBv2KeptAttention?, late: (([MLXArray]) -> MLXArray?)? = nil) -> [MLXArray] {
 			let (z, turned, stored) = ready
 			guard turned.count == 2, stored.count == 1 else { return [] }
-			let late: [MLXArray] = [depends(input: scores, dependencies: [a[3]] + turned + stored), a[7]]
+			let before: [MLXArray] = (late == nil ? [a[3]] : []) + turned + stored
+			let given: [MLXArray] = [depends(input: scores, dependencies: before), a[7]]
 			var w: [MLXArray]
 			if let kept = z.keptWeights, let own {
-				w = kept(late + [own.weights])
+				w = kept(given + [own.weights])
 				if let mark = w.first { w = CBv2KeptAttention.written([own.weights], mark) + w }
 			} else {
-				w = z.weights(late)
+				w = z.weights(given)
 			}
-			guard w.count == 3 else { return [] }
-			let first = z.product([w[0], w[1]] + turned + [a[7], a[3]])
+			guard w.count == 3, let gate = late == nil ? a[3] : late?([w[0]]) else { return [] }
+			let first = z.product([w[0], w[1]] + turned + [a[7], gate])
 			guard first.count == 2 else { return [] }
-			return z.finish(first + [scores, w[2], turned[0], a[7], a[3], stored[0], a[6]])
+			return z.finish(first + [scores, w[2], turned[0], a[7], gate, stored[0], a[6]])
 		}
 	}
 
@@ -2094,18 +2094,14 @@ if (i < 4u) {
 packed[((hg * W + tok) * 32u + i) * 32u + lane] = as_type<uint>(bfloat2(x));
 """, header: "using namespace metal;\n", ensureRowContiguous: false)
 
-	/// From `12ec9c9b` (iwantaname21): `fragmentDot` with every read at a constant distance from two pointers, the same arithmetic. By its author 234
-	/// operations a lane for 297. The plan's own check runs with it; if that fails the plan is made without. `DARKBLOOM_QWEN4_SDPA_DOT_PLACES=0`: no.
-	nonisolated(unsafe) private static var dotPlaces: Bool = {
-		let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_SDPA_DOT_PLACES"]?
-			.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-		return !["0", "false", "off", "no"].contains(raw ?? "")
-	}()
-	private static let fragmentDot: MLXFast.MLXFastKernel = makeFragmentDot("")
-	private static let fragmentDotPlaces: MLXFast.MLXFastKernel = makeFragmentDot("#define DOT_PLACES 1\n")
+	/// `fragmentDot` with every read at a constant distance from two pointers: 234 operations a lane for 297, the same arithmetic. The plan's own check
+	/// runs with it; if that fails the plan is made without. `DARKBLOOM_QWEN4_SDPA_DOT_PLACES=0`: no.
+	nonisolated(unsafe) private static var dotPlaces =
+		!["0", "false", "off", "no"].contains(ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_SDPA_DOT_PLACES"] ?? "")
+	private static let fragmentDot = fragmentDotKernel(""), fragmentDotPlaces = fragmentDotKernel("#define DOT_PLACES 1\n")
 	/// The same into an array the launch is given (`CBv2KeptAttention`); its output is a mark for those who read them.
-	private static let fragmentDotKept: MLXFast.MLXFastKernel = makeFragmentDot(dotPlaces ? "#define DOT_PLACES 1\n" : "", own: true)
-	private static func makeFragmentDot(_ mark: String, own: Bool = false) -> MLXFast.MLXFastKernel {
+	private static let fragmentDotKept: MLXFast.MLXFastKernel = fragmentDotKernel(dotPlaces ? "#define DOT_PLACES 1\n" : "", own: true)
+	private static func fragmentDotKernel(_ mark: String, own: Bool = false) -> MLXFast.MLXFastKernel {
 		let given: [String] = own ? ["scores"] : [], results: [String] = own ? ["written"] : ["scores"]
 		return MLXFast.metalKernel(
 		name: "cbv2_sdpa_fragment_dot" + (mark.isEmpty ? "" : "_places") + (own ? "_kept" : ""),

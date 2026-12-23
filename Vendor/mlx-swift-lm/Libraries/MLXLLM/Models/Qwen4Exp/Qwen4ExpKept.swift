@@ -14,6 +14,9 @@
 //      the experts the mixer's row, that row its closing, its product and its norm. MLX sets a barrier or a fence between a launch and one that reads
 //      its output, so a chain of such pairs orders the reader before the writer. Inside an encoder it also sets one between a reader and a writer.
 //      The attention's scores and weights are read by the launches that lead to its output alone, and that output is the branch.
+//      The recurrence: its rows and z are read by the norm alone, the normed rows by the output projection, whose output is the branch. What a later round
+//      reads stays in arrays of MLX's: the tape, the states, and q, k, v, a and b, which their lists fill in place in the product's array and whose rows the
+//      convolution's replay takes.
 //   4. A round starts with the set only when the last layer's branch of the round before has been computed (`last`), and that waits for all of them.
 //      Otherwise, as for two requests in turn, it runs with arrays of its own as before.
 //   5. The CPU never reads them, and MLX gives no memory away that has another owner: `Qwen4ExpKept` holds every array.
@@ -21,7 +24,7 @@
 // only writes a state, say) would break point 3, and nothing would report it.
 //
 // By groups, each with a switch and a load check of its own (every mixer or layer by itself), then all groups that passed on the chain of all layers.
-// `DARKBLOOM_QWEN4_KEPT_ARRAYS=0` turns all off, `DARKBLOOM_QWEN4_KEPT_MIXERS=0` / `_TAIL=0` / `_ATTENTION=0` that group. Load log: `[qwen4-kept]`.
+// `DARKBLOOM_QWEN4_KEPT_ARRAYS=0` turns all off, `DARKBLOOM_QWEN4_KEPT_MIXERS=0` / `_TAIL=0` / `_ATTENTION=0` / `_RECURRENCE=0` that group. Load log: `[qwen4-kept]`.
 import Cmlx
 import Foundation
 import MLX
@@ -36,11 +39,14 @@ final class Qwen4ExpKept: @unchecked Sendable {
 		static let tail = Groups(rawValue: 2)
 		/// The attention's scores and weights.
 		static let attention = Groups(rawValue: 4)
+		/// The recurrence's z, its rows and their norm.
+		static let recurrence = Groups(rawValue: 8)
 
 		static let all: [(group: Groups, name: String, key: String)] = [
 			(.mixers, "mixers' streams and sums", "DARKBLOOM_QWEN4_KEPT_MIXERS"),
 			(.tail, "experts' activations and products", "DARKBLOOM_QWEN4_KEPT_TAIL"),
 			(.attention, "the attention's scores and weights", "DARKBLOOM_QWEN4_KEPT_ATTENTION"),
+			(.recurrence, "the recurrence's z, rows and normed rows", "DARKBLOOM_QWEN4_KEPT_RECURRENCE"),
 		]
 		/// Those the switches allow.
 		static let wanted: Groups = all.reduce(into: []) { if Qwen4ExpPrefillMoE.flag($1.key) { $0.insert($1.group) } }
@@ -57,6 +63,11 @@ final class Qwen4ExpKept: @unchecked Sendable {
 		let rounded: MLXArray, products: MLXArray
 	}
 
+	/// The product that gives the recurrence's z, z with its open outputs filled in, the recurrence's rows and the normed ones.
+	struct Recurrence {
+		let z: MLXArray, closed: MLXArray, values: MLXArray, normed: MLXArray
+	}
+
 	/// Set around one layer of a round.
 	@TaskLocal static var open: Qwen4ExpKept?
 
@@ -68,11 +79,13 @@ final class Qwen4ExpKept: @unchecked Sendable {
 	private(set) var groups: Groups = []
 	/// The memory. `large` and `small` have several users whose lives follow each other: a mixer's readers are done before the layer's experts begin, for these
 	/// begin with its row, and the experts' readers before the next mixer's norm, which waits for their branch. The attention stands where the experts do:
-	/// it begins with its mixer's row, and the next norm waits for its output.
+	/// it begins with its mixer's row, and the next norm waits for its output. The recurrence
+	/// with its rows as well. z is written beside other launches, so that it and the normed rows have arrays of their own.
 	private let streams: [MLXArray], large: MLXArray, small: MLXArray
 	private let normed: MLXArray, sums: MLXArray
 	private let rounded: MLXArray, products: MLXArray
 	private let scores: MLXArray, weights: MLXArray, attended: CBv2KeptAttention?
+	private let recurrent: Recurrence?  // its own three arrays only where the group is wanted
 	private var turn = 0
 	private var writes = 0
 	private var building = false
@@ -86,14 +99,24 @@ final class Qwen4ExpKept: @unchecked Sendable {
 		normed = large[0 ..< w * 8192].reshaped([1, w, 8192])
 		products = large[0 ..< w * 16384].reshaped([8 * w, 2048])
 		rounded = small[0 ..< (8 * w + 32) * 512].reshaped([8 * w + 32, 512])
-		sums = small[0 ..< w * 2048].view(dtype: .float32).reshaped([w * 4, 256])
+		sums = small[0 ..< w * 4096].view(dtype: .float32).reshaped([w * 8, 256])  // two runs a node; behind joined ones half of it
 		scores = large.view(dtype: .float32)
 		weights = small.view(dtype: .float16)
 		attended = CBv2KeptAttention(rows: w, scores: scores, weights: weights)
+		recurrent = !Groups.wanted.contains(.recurrence) ? nil : Recurrence(
+			z: MLXArray.zeros([1, w, 4096], dtype: .bfloat16),
+			closed: MLXArray.zeros([1, w, 4096], dtype: .bfloat16), values: small[0 ..< w * 4096].reshaped([1, w, 32, 128]),
+			normed: MLXArray.zeros([1, w, 32, 128], dtype: .bfloat16))
 	}
 
-	private var memory: [MLXArray] { streams + [large, small] }
-	private var views: [MLXArray] { [normed, sums, rounded, products, scores, weights] + (attended?.arrays ?? []) }
+	private var memory: [MLXArray] {
+		let apart: [MLXArray] = recurrent.map { [$0.z, $0.closed, $0.normed] } ?? []
+		return streams + [large, small] + apart
+	}
+	private var views: [MLXArray] {
+		let rows: [MLXArray] = recurrent.map { [$0.values] } ?? [], other: [MLXArray] = attended?.arrays ?? []
+		return [normed, sums, rounded, products, scores, weights] + rows + other
+	}
 
 	/// nil for another width. Each call takes the other one of the two streams.
 	func mixer(rows w: Int) -> Mixer? {
@@ -113,6 +136,25 @@ final class Qwen4ExpKept: @unchecked Sendable {
 		guard w == rows, groups.contains(.attention) else { return nil }
 		writes += 1
 		return attended
+	}
+
+	func recurrence(rows w: Int) -> Recurrence? {
+		guard w == rows, groups.contains(.recurrence), let recurrent else { return nil }
+		writes += 1
+		return recurrent
+	}
+
+	/// Whether a width gets the set at load, for those who make their launches before.
+	static func wants(_ group: Groups, rows w: Int) -> Bool { enabled && Groups.wanted.contains(group) && w >= 104 }
+
+	/// `kept` with its large output in `memory`, or `plain` with an array of MLX's: the same outputs in the same order.
+	static func launch(
+		_ kept: MLXFast.MLXFastKernel.Launch?, _ inputs: [MLXArray], into memory: MLXArray?, else plain: MLXFast.MLXFastKernel.Launch
+	) -> [MLXArray] {
+		guard let kept, let memory else { return plain(inputs) }
+		let others: [MLXArray] = kept(inputs + [memory])
+		guard let mark = others.first else { return [] }
+		return written([memory], mark) + others
 	}
 
 	/// The arrays for those who read them: behind the launch that writes them, of which `mark` is an output. It stands first because `depends` runs on the
@@ -157,8 +199,12 @@ final class Qwen4ExpKept: @unchecked Sendable {
 	/// A mixer's outputs: the stream that goes on, the row for the layer's branch, the branch's four factors.
 	typealias Out = (hidden: MLXArray, mixed: MLXArray, factors: MLXArray)
 
-	/// `run`: mixer i on a stream with a pending branch and its factors. `experts`: layer i's branch from its second mixer's outputs.
-	static func prepare(rows w: Int, layers: Int, run: (Int, Out) -> Out?, experts: (Int, Out) -> MLXArray?) {
+	/// `run`: mixer i on a stream with a pending branch and its factors. `experts`: layer i's branch from its second mixer's outputs. `recurrent`: the layers
+	/// with a recurrence, `recurrence`: such a layer's branch from its first mixer's outputs, and what the step leaves for later rounds.
+	static func prepare(
+		rows w: Int, layers: Int, recurrent: [Int], run: (Int, Out) -> Out?,
+		recurrence: (Int, Out) -> (branch: MLXArray, left: [MLXArray])?, experts: (Int, Out) -> MLXArray?
+	) {
 		lock.withLock { served[w] = nil }
 		guard enabled, layers > 1, !Groups.wanted.isEmpty else { return }
 		func normal(_ shape: [Int], _ seed: Int) -> MLXArray {
@@ -191,12 +237,42 @@ final class Qwen4ExpKept: @unchecked Sendable {
 			guard let given = own.attended else { return "other sizes" }
 			return given.fault()
 		}
+		/// A recurrence's branch, then what it leaves behind, read only when a mixer, a layer's experts and another recurrence have written into the set:
+		/// that is how a later round reads it.
+		func stepped() -> String? {
+			var text = "a launch failed"
+			let same: Bool? = try? withError { error -> Bool in
+				for (n, i) in recurrent.enumerated() {
+					let writes = own.writes, next: Int = recurrent[(n + 1) % recurrent.count]
+					guard let old = recurrence(i, start), let new = $open.withValue(own, operation: { recurrence(i, start) }) else { return false }
+					guard own.writes != writes else { text = "no launch writes into them"; return false }
+					try checkedEval([new.branch])
+					let behind: [MLXArray]? = $open.withValue(own) { () -> [MLXArray]? in
+						guard let mixed = run(2 * i + 1, start), let branch = experts(i, start), let step = recurrence(next, start) else { return nil }
+						return [mixed.hidden, mixed.mixed, mixed.factors, branch, step.branch]
+					}
+					guard let behind else { return false }
+					try checkedEval(behind)
+					try checkedEval(new.left)
+					guard let bits = equal([old.branch] + old.left, [new.branch] + new.left) else { return false }
+					try checkedEval([bits])
+					try error.check()
+					guard bits.item(Bool.self) else { text = "recurrence \(i) differs"; return false }
+				}
+				return !recurrent.isEmpty
+			}
+			return same == true ? nil : text
+		}
 		/// All layers in one evaluation, each on the outputs of the one before, as a round chains them.
 		func chain() -> [MLXArray]? {
 			var x = start, all = [MLXArray]()
 			for i in 0 ..< 2 * layers {
 				guard let y = run(i, x) else { return nil }
 				x = y
+				if i % 2 == 0, own.groups.contains(.recurrence), recurrent.contains(i / 2) {
+					guard let made = recurrence(i / 2, y) else { return nil }
+					x.mixed = made.branch
+				}
 				if i % 2 == 1 {
 					guard let branch = experts(i / 2, y) else { return nil }
 					x.mixed = branch
@@ -223,12 +299,16 @@ final class Qwen4ExpKept: @unchecked Sendable {
 				wrong = fault(2 * layers, "mixer") { i -> [MLXArray]? in run(i, start).map { [$0.hidden, $0.mixed, $0.factors] } }
 			} else if group == .attention {
 				wrong = attended()
+			} else if group == .recurrence {
+				own.groups = good.union(group)
+				wrong = stepped()
 			} else {
 				wrong = fault(layers, "layer") { i -> [MLXArray]? in experts(i, start).map { [$0] } }
 			}
 			if let wrong { say("W=\(w): \(name) not used, \(wrong)"); continue }
 			good.insert(group)
-			let extent: String = group == .attention ? "alone and window behind window" : "on \(layers) layers and their chain"
+			let count: Int = group == .recurrence ? recurrent.count : layers
+			let extent: String = group == .attention ? "alone and window behind window" : "on \(count) layers and their chain"
 			names.append("\(name) in arrays of our own, bit-exact \(extent)")
 		}
 		own.groups = good
