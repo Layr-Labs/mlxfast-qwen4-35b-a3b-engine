@@ -181,6 +181,7 @@ enum Qwen4ExpAccelUp {
 		fileprivate let tables: Tables
 		/// A few threadgroups of one tile of `main`, which store nothing (`Qwen4ExpWarmCode.mixers`).
 		fileprivate let brief: Launch?
+		fileprivate var near = false  // `shorter`
 
 		/// `main`'s code brought in. `still`: rest, group sums, row factors, combined and normed streams, all constant; `bank`: the up projection's weight,
 		/// scales and biases.
@@ -209,7 +210,19 @@ enum Qwen4ExpAccelUp {
 				say("W=\(width), short turns unavailable, incompatible fragment layout")
 				return nil
 			}
-			return makePlan(rows: width, tables: tables, single: true, tile: tile, together: kernel)
+			var plan = makePlan(rows: width, tables: tables, single: true, tile: tile, together: kernel)
+			plan?.near = true
+			return plan
+		}
+
+		/// `shorter` at 104 rows in a whole number of threadgroups a core, from `9fea0fb0` (iwantaname21). `DARKBLOOM_QWEN4_DEAL_UP_104=0`: 256.
+		/// Same checks.
+		func dealt() -> Plan? {
+			guard near, width == 104, tile.together == 8,
+				let made = Qwen4ExpCoreDeal.groups(
+					.up, rows: width, tiles: (width + tile.rows - 1) / tile.rows * (Qwen4ExpAccelUp.n / tile.columns), today: 256, memory: 4 * tile.rows * tile.columns),
+				let kernel = Qwen4ExpAccelUp.dealtKernel(made, blocks: (width + tile.rows - 1) / tile.rows) else { return nil }
+			return makePlan(rows: width, tables: tables, single: true, tile: tile, together: kernel, dealt: made)
 		}
 
 		/// `a`: combined, the up bank's weight, scales and biases, the normed streams, act; as the present up kernels take them.
@@ -289,7 +302,8 @@ enum Qwen4ExpAccelUp {
 	}
 
 	static func makePlan(
-		rows w: Int, tables: Tables, single: Bool = false, tile: Tile = .small, together: MLXFast.MLXFastKernel? = nil
+		rows w: Int, tables: Tables, single: Bool = false, tile: Tile = .small, together: MLXFast.MLXFastKernel? = nil,
+		dealt: Qwen4ExpCoreDeal.Groups? = nil
 	) -> Plan? {
 		guard enabled, widths.contains(w) else { return nil }
 		guard w >= tile.rows else { return nil }
@@ -311,7 +325,7 @@ enum Qwen4ExpAccelUp {
 				let shapes: [[Int]] = brief ? [[0], [0]] : [[1, w, 2048], [1, w, 4]]
 				return (together ?? togetherKernel).prepare(
 					template: [("K", k), ("W", w), ("MT", tile.rows), ("NT", tile.columns), ("TOGETHER", tile.together), ("PROBE", probe), ("ALL", all), ("WARMED", warmed)],
-					grid: brief ? part : togetherGrid(w, tile), threadGroup: (brief ? 32 : 32 * tile.together, 1, 1),
+					grid: brief ? part : (dealt?.threads ?? togetherGrid(w, tile)), threadGroup: (brief ? 32 : 32 * (dealt?.slots ?? tile.together), 1, 1),
 					outputShapes: shapes, outputDTypes: [.bfloat16, .bfloat16])
 			}
 			return (single ? singleKernel : mainKernel).prepare(
@@ -440,6 +454,21 @@ if (thread_index_in_simdgroup == 0u && simdgroup_index_in_threadgroup == 0u) {
 			name: "qwen4_accel_up_together_two_near_held",
 			inputNames: ["rest", "grp", "lim", "codes", "pairs", "caps", "gate", "combined", "normed", "act"],
 			outputNames: ["mixed", "injection"], source: heldText + source,
+			header: "using namespace metal;\n" + Qwen4ExpLaneSums.header + own, ensureRowContiguous: true)
+	}
+	/// `togetherShortKernel` with the tiles of `groups` in the place of eight a threadgroup, `blocks` for every 32 outputs (`Plan.dealt`).
+	private static func dealtKernel(_ groups: Qwen4ExpCoreDeal.Groups, blocks: Int) -> MLXFast.MLXFastKernel? {
+		guard let source = togetherTwoSource.flatMap({ Qwen4ExpWideWindows.edited($0, shortEdits + [
+			("const uint bx = ", groups.text(own: "own_tile") + "const uint bx = "),
+			("const uint from = (bx * tall + own_tile % tall) * uint(MT)", "const uint from = (at % \(blocks)u) * uint(MT)"),
+			("const uint n0 = (by * (beside ? 2u : 1u) + own_tile / tall) * uint(NT);", "const uint n0 = (at / \(blocks)u) * uint(NT);"),
+			("gates_[MT * NT * TOGETHER];", "gates_[MT * NT * \(groups.most)];"),
+			("open_[MT * NT * TOGETHER];", "open_[MT * NT * \(groups.most)];"),
+		]) }) else { return nil }
+		return MLXFast.metalKernel(
+			name: "qwen4_accel_up_together_two_near_dealt\(groups.count)",
+			inputNames: ["rest", "grp", "lim", "codes", "pairs", "caps", "gate", "combined", "normed", "act"],
+			outputNames: ["mixed", "injection"], source: source,
 			header: "using namespace metal;\n" + Qwen4ExpLaneSums.header + own, ensureRowContiguous: true)
 	}
 	private static let togetherShortKernel: MLXFast.MLXFastKernel? = togetherTwoSource.flatMap { Qwen4ExpWideWindows.edited($0, shortEdits) }.map { source in

@@ -284,6 +284,10 @@ enum Qwen4ExpSparseMoePrefill {
 		// Opt-in (`Qwen4ExpPromptExpertForms.sharedLast`): the shared expert behind the
 		// routed launch of each stage, where it runs while that one drains.
 		let sharedLast = besideExperts && Qwen4ExpPromptExpertForms.sharedLast
+		// The shared expert's gate beside the route sort, which is one threadgroup on one core, not beside the routed gate/up. It reads only `x`:
+		// encoded behind the sort it waits for nothing new, and the routed gate/up waits for the sort anyway. Order only.
+		let gateBesideSort: MLXArray? = sharedLast && !narrowTail && Qwen4ExpPrefillShared.gateBesideSort
+			? Qwen4ExpPromptOneLaunch.apply(block.sharedExpertGate, depends(input: x, dependencies: [ids])) : nil
 		var early =
 			routerEarly
 			?? (besideExperts && !sharedLast
@@ -311,7 +315,7 @@ enum Qwen4ExpSparseMoePrefill {
 		let naxGateUpInput =
 			besideExperts && routerEarly == nil && early != nil
 			? depends(input: naxGateUpInputPlain, dependencies: [early!.act, early!.gate])
-			: naxGateUpInputPlain
+			: gateBesideSort.map { depends(input: naxGateUpInputPlain, dependencies: [$0]) } ?? naxGateUpInputPlain
 		let naxGateUp =
 			nax.map {
 				Qwen4ExpNAXGateUp.supports(
@@ -398,7 +402,7 @@ enum Qwen4ExpSparseMoePrefill {
 		}
 		if sharedLast {
 			early = Qwen4ExpPrefillShared.early(
-				block, depends(input: x, dependencies: [activated]))
+				block, depends(input: x, dependencies: [activated]), gate: gateBesideSort)
 			// The routed down waits for this stage, and the shared down for the
 			// routed one, or that for the shared one (`sharedDownFirst`).
 			if let first = early, Qwen4ExpPromptExpertForms.sharedDownFirst {

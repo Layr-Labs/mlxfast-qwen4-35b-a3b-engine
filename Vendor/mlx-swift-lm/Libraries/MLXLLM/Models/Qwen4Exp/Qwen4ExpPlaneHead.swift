@@ -4419,10 +4419,12 @@ Qwen4ExpWideWindows.report(label, faster ? "bit-exact, used" : "bit-exact, slowe
 // 2^-16 for the last columns' sums, at most 256 steps). All stored norms round up.
 extension Qwen4ExpPlaneHead {
 static let turnedEnabled = i8Enabled && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HEAD_TURNED")
-/// `DARKBLOOM_QWEN4_HEAD_SORTED=0`: the rows keep their order and all end at 1,536 columns.
+/// Rows with equally short ends stand together, and every 64 stop at their own column. Meganpark980320's sorted rows, as carried by submission
+/// e4d80e9e-875a-466d-825d-47355fa63f02 (akki-rock05). `DARKBLOOM_QWEN4_HEAD_SORTED=0`: the rows keep their order and all end at 1,536 columns.
 private static let turnedSorted = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HEAD_SORTED")
 /// A row ends where the norm of its columns behind is at most this: more ends the scan earlier and lists more rows. Speed only; the bound holds for
-/// any value. The list has `turnedPlaces` places: 30,000 rows at .42, 120,000 at .44, too many at .48 (then all rows are multiplied in full).
+/// any value. The list has `turnedPlaces` places. At .42 recorded windows with right drafts list 12,000 to 113,000 rows; the load's own list 48,000 to
+/// 148,000 (score .32) or over a million (.26: then all rows are multiplied in full).
 private static let turnedTail: Float = 0.42
 /// The window is turned in 128 parts of 16 columns on four SIMD groups each, not in 32 of 64 on eight, so that a core works on several at once.
 /// `DARKBLOOM_QWEN4_HEAD_TURN_PARTS=0`: 32 parts.
@@ -4939,18 +4941,110 @@ MLXFast.metalKernel(name: name, inputNames: inputs, outputNames: outputs, source
 private static let turnedTermsKernel = turnedKernel(
 "qwen4_turned_terms", ["x", "mean", "hints", "w", "scales", "biases"], ["terms", "codes", "sx", "meta", "bars"], turnedTermsSource, headerV3)
 private static let turnedTurnKernel = turnedKernel("qwen4_turned_turn", ["codes", "sx", "basis", "rho"], ["y"], turnedTurnSource, headerPair8NAX)
-private static let turnedLeadKernel = turnedKernel("qwen4_turned_lead", ["y", "meta", "bars"], ["yc", "yr", "pv"], turnedLeadSource, headerV3 + i8Keys + turnedKeys)
+private static let turnedLeadKernel = turnedKernel("qwen4_turned_lead_ends", ["y", "meta", "bars"], ["yc", "yr", "pv"], turnedLeadSource, headerV3 + i8Keys + turnedKeys)
 private static let turnedScanKernel = turnedKernel(
-"qwen4_turned_scan", ["yc", "pv", "w8", "alpha", "norms", "ends"], ["open"], turnedScanSource, headerPair8NAX + i8Keys + turnedKeys + turnedProductHeader, atomic: true)
+"qwen4_turned_scan_ends", ["yc", "pv", "w8", "alpha", "norms", "ends"], ["open"], turnedScanSource, headerPair8NAX + i8Keys + turnedKeys + turnedProductHeader, atomic: true)
 private static let turnedBarKernel = turnedKernel(
-"qwen4_turned_bar", ["open", "bars", "pv", "meta", "terms", "w", "scales", "biases", "order", "hints"], ["high", "least", "place"], turnedBarSource, headerV3 + i8Keys + turnedKeys)
+"qwen4_turned_bar_ends", ["open", "bars", "pv", "meta", "terms", "w", "scales", "biases", "order", "hints"], ["high", "least", "place"], turnedBarSource, headerV3 + i8Keys + turnedKeys)
 private static let turnedRefineKernel = turnedKernel(
-"qwen4_turned_refine", ["open", "pv", "high", "least", "yc", "yr", "w8", "alpha", "norms", "terms", "w", "scales", "biases", "late", "ends", "order", "place"], ["state"],
+"qwen4_turned_refine_ends", ["open", "pv", "high", "least", "yc", "yr", "w8", "alpha", "norms", "terms", "w", "scales", "biases", "late", "ends", "order", "place"], ["state"],
 turnedRefineSource, headerPair8NAX + widePairRescueHeader + "\n" + i8Keys + turnedKeys + turnedProductHeader + turnedScoreHeader, atomic: true)
+/// One factor for the window's codes from column 32 on, not one for every 256 columns: their products are whole numbers of the same unit then, and
+/// the matrix unit adds them up itself. The scan turns one sum into FP32 where it turned one a block; what that rounds off is within the allowance the limits hold for it. What the coarser codes leave out is measured as before (`pv`
+/// 11 and 16), so the limits hold; a few more rows are listed. `DARKBLOOM_QWEN4_HEAD_JOINT=0`: a factor for every 256 columns.
+private static let turnedJoint = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HEAD_JOINT")
+private static let turnedJointLeadSource = Qwen4ExpWideWindows.edited(turnedLeadSource, [
+("good[8], fell[4];", "good[8], fell[4], peak[8];"),
+("""
+const float top = first ? ahead : behind;
+const bool some = whole && top > 0.0f;
+""", """
+if (lane == 0u) peak[block] = behind;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+float joint = 0.0f;
+for (uint k = 0; k < 8u; ++k) joint = metal::max(joint, peak[k]);
+const float top = first ? ahead : joint;
+const bool some = whole && top > 0.0f && isfinite(top);
+"""),
+])
+private static let turnedJointHeader = """
+#define TURN_SEE(BLOCK, UNITS) \\
+  for (uint i = seat; i < 1024u; i += uint(SG) * 32u) if (i % 16u < (UNITS)) \\
+    seen ^= *(const device uint4*)((const device uchar*)w8 + (row0 + i / 16u) * 2048u + uint(BLOCK) * 256u + (i % 16u) * 16u);
+#define TURN_INTO(OP, COL, ROW, PART) { auto xb = X.slice(COL, ROW); auto wb = W.slice(COL, int(row0)); OP.run(xb, wb, PART); }
+#define TURN_TAKE(PART, AT, COUNT, FACTOR) { \\
+  _Pragma("clang loop unroll(full)") \\
+  for (uint16_t c = 0; c < uint16_t(COUNT); ++c) \\
+    if (4 * c + 3 < PART.get_capacity() && PART.is_valid_element(4 * c)) \\
+      accf[(AT) + c] = fma(float4(int4(PART[4 * c], PART[4 * c + 1], PART[4 * c + 2], PART[4 * c + 3])), FACTOR, accf[(AT) + c]); }
+#define TURN_OF(AT, N) pv[min(spot[(AT) + c] >> 16u, uint(WD - 1)) * 24u + (N)]
+#define TURN_ALPHA(AT, N) ((const device float4*)alpha)[min((row0 + (spot[(AT) + c] & 0xffffu)) >> 2u, uint(N_ROWS / 4 - 1)) * 2u + (N)]
+
+"""
+/// Columns 256 to the row's end, then 32 to 255 as one whole number, at most 2,016 * 127^2 < 2^25; then the first 32 in units of the rows' second factor.
+private static let turnedJointScanSource = Qwen4ExpWideWindows.edited(turnedScanSource, [
+("""
+TURN_FIRST
+for (int b = 1; 2 * b + 1 < int(stop); ++b) TURN_FULL(b)
+if (stop & 1u) TURN_HALF(int(stop >> 1u))
+
+""", """
+constexpr auto dma = matmul2d_descriptor(WM, 64, 256, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+constexpr auto dma1 = matmul2d_descriptor(WM, 64, 224, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+constexpr auto dmah = matmul2d_descriptor(WM, 64, 128, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+constexpr auto dra = matmul2d_descriptor(WX, 64, 256, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+constexpr auto dra1 = matmul2d_descriptor(WX, 64, 224, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+constexpr auto drah = matmul2d_descriptor(WX, 64, 128, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+matmul2d<dma, execution_simdgroups<SG>> oma; matmul2d<dma1, execution_simdgroups<SG>> oma1; matmul2d<dmah, execution_simdgroups<SG>> omah;
+matmul2d<dra, execution_simdgroups<SG>> ora; matmul2d<dra1, execution_simdgroups<SG>> ora1; matmul2d<drah, execution_simdgroups<SG>> orah;
+TURN_PLACE(oma, 256, 0, 0u, CM)
+TURN_PLACE(oma1, 32, 0, 0u, CM)
+TURN_PLACE(omah, 1024, 0, 0u, CM)
+if (WR > 0) { TURN_PLACE(ora, 256, WM, CM, CR) TURN_PLACE(ora1, 32, WM, CM, CR) TURN_PLACE(orah, 1024, WM, CM, CR) }
+{
+  auto xm = X.slice(256, 0); auto xr = X.slice(256, WM); auto wm = W.slice(256, int(row0));
+  auto sums = om.template get_destination_cooperative_tensor<decltype(xm), decltype(wm), int>();
+  auto last = orr.template get_destination_cooperative_tensor<decltype(xr), decltype(wm), int>();
+  TURN_SEE(1, 16u)
+  TURN_INTO(om, 256, 0, sums)
+  if (WR > 0) TURN_INTO(orr, 256, WM, last)
+  for (int b = 2; 2 * b + 1 < int(stop); ++b) {
+    TURN_SEE(b, 16u)
+    TURN_INTO(oma, b * 256, 0, sums)
+    if (WR > 0) TURN_INTO(ora, b * 256, WM, last)
+  }
+  if (stop & 1u) {
+    const int b = int(stop >> 1u);
+    TURN_SEE(b, 8u)
+    TURN_INTO(omah, b * 256, 0, sums)
+    if (WR > 0) TURN_INTO(orah, b * 256, WM, last)
+  }
+  TURN_SEE(0, 16u)
+  TURN_INTO(oma1, 32, 0, sums)
+  if (WR > 0) TURN_INTO(ora1, 32, WM, last)
+  TURN_TAKE(sums, 0u, CM, TURN_OF(0u, 2u))
+  if (WR > 0) TURN_TAKE(last, CM, CR, TURN_OF(CM, 2u))
+}
+{
+  auto xm = X.slice(0, 0); auto xr = X.slice(0, WM); auto wm = W.slice(0, int(row0));
+  auto sums = om0.template get_destination_cooperative_tensor<decltype(xm), decltype(wm), int>();
+  auto last = or0.template get_destination_cooperative_tensor<decltype(xr), decltype(wm), int>();
+  TURN_INTO(om0, 0, 0, sums)
+  if (WR > 0) TURN_INTO(or0, 0, WM, last)
+  TURN_TAKE(sums, 0u, CM, TURN_OF(0u, 0u) * (TURN_ALPHA(0u, 0u) / TURN_ALPHA(0u, 1u)))
+  if (WR > 0) TURN_TAKE(last, CM, CR, TURN_OF(CM, 0u) * (TURN_ALPHA(CM, 0u) / TURN_ALPHA(CM, 1u)))
+}
+
+"""),
+])
+private static let turnedJointLeadKernel = turnedJointLeadSource.map { turnedKernel("qwen4_turned_lead_ends_joint", ["y", "meta", "bars"], ["yc", "yr", "pv"], $0, headerV3 + i8Keys + turnedKeys) }
+private static let turnedJointScanKernel = turnedJointScanSource.map {
+turnedKernel("qwen4_turned_scan_ends_joint", ["yc", "pv", "w8", "alpha", "norms", "ends"], ["open"], $0, headerPair8NAX + i8Keys + turnedKeys + turnedProductHeader + turnedJointHeader, atomic: true)
+}
 /// Mean, basis, its factors, the turned head's codes, their factors and norms, the share of the last block's norm in each turned column, the turned
 /// columns, then the places' rows, ends and late norms.
 /// nil on an error, or where the products below would not be exact.
-private static func turnedTables(_ sources: [MLXArray], gram: MLXArray, limit: Int) throws -> [MLXArray]? {
+private static func turnedTables(_ sources: [MLXArray], gram: MLXArray, limit: Int, sorted: Bool) throws -> [MLXArray]? {
 try withError { error -> [MLXArray]? in
 let chunk = 8192, eye = MLXArray.eye(2048, dtype: .float32)
 let starts = Array(stride(from: 0, to: Self.n, by: chunk))
@@ -5031,8 +5125,8 @@ try checkedEval(made)
 // Where a row's products end: at the first step from which on its columns are short, a little later for a long row. Rows with the same end stand
 // together, the longest first; the rows no token names stay behind all others.
 let sizes = made[2][0..., 1].asType(.float32), middle = MLX.sorted(sizes[0 ..< limit])[limit / 2], index = MLXArray(0 ..< Int32(Self.n)), real = index .< Int32(limit)
-var end = MLXArray(Int32(turnedSorted ? 16 : 12))
-if turnedSorted { for k in (0 ..< 8).reversed() { end = MLX.where(made[2][0..., 2 + k].asType(.float32) - 0.1 * (sizes - middle) .<= turnedTail, Int32(8 + k), end) } }
+var end = MLXArray(Int32(sorted ? 16 : 12))
+if sorted { for k in (0 ..< 8).reversed() { end = MLX.where(made[2][0..., 2 + k].asType(.float32) - 0.1 * (sizes - middle) .<= turnedTail, Int32(8 + k), end) } }
 end = MLX.where(real, end, Int32(8))
 let stands = argSort(MLX.where(real, (16 - end) * Int32(Self.n), 9 * Int32(Self.n)) + index).asType(.uint32)
 let ends = take(end, stands).reshaped([-1, 64]).max(axis: 1).asType(.uint32)
@@ -5077,8 +5171,8 @@ return tables
 }
 /// Windows for the races: each position leans to a head row of its own; the rest has about the norm by turned column that decoded rows have (three
 /// quarters of it in the first 256, a quarter in the last 512), so that about as many rows stay open. Drafts: the best rows, none at the last position.
-private static func turnedWindows(_ wide: Wide, rows: Int, share: MLXArray, turned: MLXArray, sources: [MLXArray], limit: Int) -> [(x: MLXArray, hint: MLXArray)] {
-let score: Float = 0.26, norm: Float = 105
+private static func turnedWindows(_ wide: Wide, rows: Int, score: Float, share: MLXArray, turned: MLXArray, sources: [MLXArray], limit: Int) -> [(x: MLXArray, hint: MLXArray)] {
+let norm: Float = 105
 func unit(_ v: MLXArray) -> MLXArray { v / sqrt(sum(v * v, axis: -1, keepDims: true)) }
 return (0 ..< 3).compactMap { g -> (x: MLXArray, hint: MLXArray)? in
 let at = MLXArray((0 ..< rows).map { Int32((g * 104_729 + $0 * 7_919 + 13) % limit) })
@@ -5103,14 +5197,20 @@ guard let gram = Qwen4ExpSplitHead.lastGram else { return off("no basis") }
 guard Memory.activeMemory + Self.n * 2048 + (16 << 30) < min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory)) else {
 return off("memory, \(Memory.activeMemory >> 20) MB taken")
 }
+// Where the sorted rows do not serve, the same screen with the rows in their own order, all to 1,536 columns.
+for sorted in turnedSorted ? [true, false] : [false] {
+let left = widths.filter { turnedScreen($0) == nil }
+if left.isEmpty { break }
 let begun = DispatchTime.now().uptimeNanoseconds
-guard let made = try? turnedTables(sources, gram: gram, limit: limit), made.count == 11 else { return off("the tables failed, their products are not exact, or a planted fault in them was not noticed") }
-Qwen4ExpWideWindows.report("plane head turned", "tables in \((DispatchTime.now().uptimeNanoseconds - begun) / 1_000_000) ms")
-for rows in widths { if let wide = wides[rows] { installTurned(wide, made: made, rows: rows, sources: sources, probes8: probes8, limit: limit) } }
+guard let made = try? turnedTables(sources, gram: gram, limit: limit, sorted: sorted), made.count == 11 else { off("the tables failed, their products are not exact, or a planted fault in them was not noticed"); continue }
+Qwen4ExpWideWindows.report("plane head turned", "tables in \((DispatchTime.now().uptimeNanoseconds - begun) / 1_000_000) ms, rows \(sorted ? "sorted by their ends" : "in their own order")")
+for rows in left { if let wide = wides[rows] { installTurned(wide, made: made, rows: rows, sources: sources, probes8: probes8, limit: limit) } }
+}
 }
 private static func installTurned(_ wide: Wide, made: [MLXArray], rows: Int, sources: [MLXArray], probes8: [MLXArray], limit: Int) {
 let label = "plane head wide \(rows) turned", planes = rows / 8, sg = 8
-let inputs = i8Windows(probes8, rows: rows), timed = turnedWindows(wide, rows: rows, share: made[6], turned: made[7], sources: sources, limit: limit)
+// Three windows with less sure rows, whose lists are too long, and three whose lists fit, as those of decoded windows do.
+let inputs = i8Windows(probes8, rows: rows), timed = [Float(0.26), 0.32].flatMap { turnedWindows(wide, rows: rows, score: $0, share: made[6], turned: made[7], sources: sources, limit: limit) }
 let terms = turnedTermsKernel.prepare(
 template: [("T", DType.bfloat16), ("WD", rows), ("LIMIT", limit)], grid: (256, rows, 1), threadGroup: (256, 1, 1),
 outputShapes: [[rows, 8, 288], [2 * rows, 2048], [rows, 8], [rows, 4], [rows]], outputDTypes: [.float32, .int8, .float32, .float32, .uint32])
@@ -5129,7 +5229,7 @@ try error.check()
 }
 return !inputs.isEmpty
 }) ?? false)
-let screen = Turned(
+let blocks = Turned(
 rows: rows, mean: made[0], basis: made[1], rho: made[2], codes: made[3], alpha: made[4], norms: made[5], order: made[8], ends: made[9], late: made[10],
 terms: terms, turn: parts ? small : whole,
 lead: turnedLeadKernel.prepare(
@@ -5145,6 +5245,32 @@ refine: turnedRefineKernel.prepare(
 template: [("T", DType.bfloat16), ("LIMIT", limit), ("N_ROWS", Self.n), ("WD", rows), ("SG", sg), ("PLACES", turnedPlaces), ("SLOTS", turnedSlots)],
 grid: (32 * sg * ((limit + 255) / 256), 1, 1), threadGroup: (32 * sg, 1, 1), outputShapes: [[planes, 41]], outputDTypes: [.uint32], initValue: 0),
 merge: wide.merge)
+var joined: Turned?
+if turnedJoint, let lead = turnedJointLeadKernel, let scan = turnedJointScanKernel {
+joined = Turned(
+rows: rows, mean: made[0], basis: made[1], rho: made[2], codes: made[3], alpha: made[4], norms: made[5], order: made[8], ends: made[9], late: made[10], terms: terms, turn: blocks.turn,
+lead: lead.prepare(
+template: [("WD", rows), ("SLOTS", turnedSlots)], grid: (256, rows, 1), threadGroup: (256, 1, 1),
+outputShapes: [[rows, 2048], [rows, 1024], [rows, 24]], outputDTypes: [.int8, .float16, .float32]),
+scan: scan.prepare(
+template: [("LIMIT", limit), ("N_ROWS", Self.n), ("WD", rows), ("SG", sg), ("PLACES", turnedPlaces)],
+grid: (32 * sg, 1, (limit + 63) / 64), threadGroup: (32 * sg, 1, 1),
+outputShapes: [[256 + 2 * turnedPlaces + turnedSlots * Self.n / 2]], outputDTypes: [.uint32], initValue: 0),
+bar: blocks.bar, refine: blocks.refine, merge: blocks.merge)
+}
+// Its tokens and flags have to be the other's, and no result may lie in an unexpected order; then it meets the FP4 screen below in the other's place.
+let joint = joined.map { one in ((try? withError { error -> Bool in
+var windows = [(x: MLXArray, hint: MLXArray?)]()
+for x in inputs { windows.append((x: x, hint: nil)) }
+for v in timed { windows.append((x: v.x, hint: v.hint)); windows.append((x: v.x, hint: nil)) }
+for (x, hint) in windows {
+let a = blocks.run(x, sources, seedTokens: hint), b = one.run(x, sources, seedTokens: hint)
+guard a.count == 3, b.count == 3, try Qwen4ExpWideWindows.bitEqual(Array(a.prefix(2)), Array(b.prefix(2))), b[2][0, 40].item(UInt32.self) < 0x8000_0000 else { return false }
+try error.check()
+}
+return !inputs.isEmpty && timed.count == 6
+}) ?? false) } ?? false
+let screen = joint ? joined ?? blocks : blocks
 let i8 = i8Screen(rows)
 let served = { (x: MLXArray, hint: MLXArray?) -> [MLXArray] in
 let out = i8.map { $0.run(x, sources, seedTokens: hint) } ?? wide.screen(x, launch: wide.runScan).map { wide.run($0, sources, seedTokens: hint) } ?? []
@@ -5153,8 +5279,8 @@ return out.count == 3 ? [out[0], out[1]] : []
 var counts = [UInt32](), refused = "no window to compare"
 do {
 let exact = try withError { error -> Bool in
-refused = "\(inputs.count) probes, \(timed.count) of 3 windows"
-guard !inputs.isEmpty, timed.count == 3 else { return false }
+refused = "\(inputs.count) probes, \(timed.count) of 6 windows"
+guard !inputs.isEmpty, timed.count == 6 else { return false }
 try checkedEval(timed.flatMap { [$0.x, $0.hint] })
 let odd = MLXArray((0 ..< rows).map { Int32(($0 * 7_919 + 131) % limit) })
 var windows: [(x: MLXArray, hint: MLXArray?, name: String)] = inputs.enumerated().map { (x: $1, hint: nil, name: "probe \($0), no drafts") }
@@ -5178,7 +5304,11 @@ refused = name + ": \(off.count) \(k == 0 ? "tokens" : "flags") differ, first at
 return false
 }
 }
-return !windows.isEmpty
+// Both ways must have run: the products over all columns for a list that is too long, and the rows of a list that fits.
+refused = "no window took the longer way"
+guard counts.contains(where: { $0 > UInt32(turnedPlaces) && $0 < 0x8000_0000 }) else { return false }
+refused = "no window fits the list"
+return counts.contains { $0 > 0 && $0 <= UInt32(turnedPlaces) }
 }
 guard exact else { Qwen4ExpWideWindows.report(label, "MISMATCH, off: \(refused); listed \(counts)"); return }
 } catch {
@@ -5188,7 +5318,7 @@ return
 }
 let faster = (try? withError { error -> Bool in
 let r = try Qwen4ExpKernelChoice.preferAlternative("\(label) vs \(i8 != nil ? "i8" : "fp4")", outputs: 2, trials: 12, cutoff: 0.985) { alt, i in
-let v = timed[i % timed.count]
+let v = timed[3 + i % 3]
 return alt ? Array(screen.run(v.x, sources, seedTokens: v.hint).prefix(2)) : served(v.x, v.hint)
 }
 try error.check()
@@ -5198,6 +5328,6 @@ if faster {
 i8Lock.withLock { turnedScreens[rows] = screen }
 i8Drop(rows)
 }
-Qwen4ExpWideWindows.report(label, (faster ? "bit-exact, serves at \(rows) rows" : "bit-exact, slower, off") + ", listed \(counts), window turned in \(parts ? 128 : 32) parts")
+Qwen4ExpWideWindows.report(label, (faster ? "bit-exact, serves at \(rows) rows" : "bit-exact, slower, off") + ", listed \(counts), window turned in \(parts ? 128 : 32) parts, \(joint ? "one factor for its codes" : "a factor a block")")
 }
 }
