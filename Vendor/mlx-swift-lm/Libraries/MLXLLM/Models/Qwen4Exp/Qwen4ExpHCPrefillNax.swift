@@ -179,7 +179,7 @@ enum Qwen4ExpHCPrefillNax {
 		launchLock.withLock { residentUpTable = [:] }
 	}
 
-	private static func residentUpWeight(for up: QuantizedLinear) -> MLXArray? {
+	static func residentUpWeight(for up: QuantizedLinear) -> MLXArray? {
 		launchLock.withLock {
 			guard let entry = residentUpTable[ObjectIdentifier(up)], entry.bank === up else {
 				return nil
@@ -300,27 +300,18 @@ enum Qwen4ExpHCPrefillNax {
 				injectRaw.reshaped([tokens, 4]),
 			]) {
 			(band ?? directUpKernel)(
-				[
-					act.reshaped([tokens, 256]),
-					wBF16,
-					normed.reshaped([tokens, 4 * hidden]),
-					injectRaw.reshaped([tokens, 4]),
-				],
-				template: tpl,
-				grid: (gridX * groups, gridY / groups, 1),
-				threadGroup: (32 * groups, 1, 1),
-				outputShapes: [[1, tokens, hidden], [1, tokens, 4]],
-				outputDTypes: [.bfloat16, .bfloat16])
+			[
+				act.reshaped([tokens, 256]),
+				wBF16,
+				normed.reshaped([tokens, 4 * hidden]),
+				injectRaw.reshaped([tokens, 4]),
+			],
+			template: tpl,
+			grid: (gridX * groups, gridY / groups, 1),
+			threadGroup: (32 * groups, 1, 1),
+			outputShapes: [[1, tokens, hidden], [1, tokens, 4]],
+			outputDTypes: [.bfloat16, .bfloat16])
 		}
-	}
-
-	/// The up launch and tail of 512 rows whose normed streams are two arrays (`Qwen4ExpHCFused.mixerInHalves`).
-	static func upTailHalves(
-		_ act: MLXArray, up: Linear, normed: (MLXArray, MLXArray), raw: MLXArray
-	) -> (MLXArray, MLXArray)? {
-		guard let launch = Qwen4ExpPromptLayout.mlpUpHalves, let q = up as? QuantizedLinear, let w = residentUpWeight(for: q) else { return nil }
-		let r: [MLXArray] = launch([act, w, normed.0, normed.1, raw])
-		return r.count == 2 ? (r[0], r[1]) : nil
 	}
 
 	/// Load-time pre-decode, 0-ULP bit check on every accepted row count
@@ -838,7 +829,7 @@ out[3] = static_cast<T>(scale * float(bytes[3]) + bias);
 		return !["0", "off", "false", "no"].contains(raw ?? "")
 	}()
 	private static let residentBanded: MLXFast.MLXFastKernel? = makeBanded(squares: false)
-	/// From `364e3057` (iwantaname21): a group takes 32 rows of two adjacent column tiles instead of 64 rows of one, under the same check and race.
+	/// After iwantaname21: a group takes 32 rows of two adjacent column tiles instead of 64 rows of one, under the same check and race.
 	/// `DARKBLOOM_QWEN4_HC_UP_SQUARES=0`: no.
 	private static let upSquares = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_SQUARES")
 	private static let residentSquares: MLXFast.MLXFastKernel? = makeBanded(squares: true)

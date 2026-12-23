@@ -305,95 +305,9 @@ enum Qwen4ExpGDNDeferred {
 		return out
 	}
 
-	/// `text` (the packed step) on the input projection as the one array it is (`projectInputsRow`), every input dense (MLX copies one that is not), so
-	/// that all distances stand in it. Reading them from ten constant buffers costs more than two of the launch's 19 us. Same arithmetic, same order.
-	private static func onRow(_ text: String) -> String? {
-		let strides: [(String, [Int])] = [
-			("qkv", [0, 12_352, 1]), ("zg", [0, 12_352, 128, 1]), ("ga", [0, 12_352, 1]), ("gb", [0, 12_352, 1]), ("st", [0, 8192, 1]),
-			("cw", [4, 1]), ("state_in", [0, 16_384, 128, 1]), ("alog", [1]), ("dtb", [1]), ("nw", [1]),
-		]
-		guard let dense = Qwen4ExpWideWindows.dense(text, strides) else { return nil }
-		return """
-const device T* const qkv = fused;
-const device T* const zg = fused + 8192;
-const device T* const gb = fused + 12288;
-const device T* const ga = fused + 12320;
-
-""" + dense
-	}
-
-	/// `DARKBLOOM_QWEN4_GDN_STEP_ROW=0`: the step reads its four slices as before.
-	private static let rowAsked: Bool = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_STEP_ROW")
-	nonisolated(unsafe) private static var rowServes = false
-	private static let rowWidths = 2 ... 4
-	static func readsRow(steps: Int) -> Bool { rowServes && rowWidths.contains(steps) }
-	private static func takesRow(_ row: MLXArray?, steps: Int, keyHeads: Int, valueHeads: Int, channels: Int) -> Bool {
-		guard rowServes, let row, rowWidths.contains(steps), keyHeads == 16, valueHeads == 32, channels == 8192 else { return false }
-		return row.shape == [1, steps, 12_352] && row.dtype == .bfloat16
-	}
-	private static let stepKernelRow = rowAsked ? makeStepKernel(vec: true, packed: true, row: true) : nil
-	private static let stepReplayKernelRow = rowAsked ? makeStepKernel(vec: true, replay: true, packed: true, row: true) : nil
-	private static let stepReplayKernelPrefixRow = rowAsked ? makeStepKernel(vec: true, replay: true, packed: true, carry: true, row: true) : nil
-
-	/// Load only: the step on the projection's own array against the step on its slices, bit for bit, from each layer's own projection. The first layer
-	/// with every width and every count of kept rows, the others with two rows and none, one or two kept.
-	static func prepareRow(_ layers: [Qwen35GatedDeltaNet]) {
-		rowServes = false
-		guard rowAsked, verified, packedCount > 0, stepKernelRow != nil, stepReplayKernelRow != nil, stepReplayKernelPrefixRow != nil, !layers.isEmpty
-		else { return }
-		rowServes = true
-		var probes = 0
-		let same: Bool = (try? withError { error -> Bool in
-			for (i, gdn) in layers.enumerated() {
-				let widths: [Int] = i == 0 ? Array(rowWidths) : [2]
-				let most: Int = i == 0 ? maxFusedReplayKeep : 2
-				for steps in widths {
-					guard rowAgrees(gdn, steps: steps, most: most, seed: UInt64(0x5752_7000 + 8 * i + steps)) else { return false }
-					probes += most + 1
-				}
-				try error.check()
-			}
-			return true
-		}) ?? false
-		rowServes = same
-		Qwen4ExpWideWindows.report("gdn step row", same ? "bit-exact on \(layers.count) layers, \(probes) probes, used" : "off")
-	}
-
-	private static func rowAgrees(_ gdn: Qwen35GatedDeltaNet, steps: Int, most: Int, seed: UInt64) -> Bool {
-		func normal(_ shape: [Int], _ k: UInt64, _ size: Float) -> MLXArray { MLXRandom.normal(shape, key: MLXRandom.key(seed &* 16 &+ k)) * size }
-		let x: MLXArray = normal([1, steps, 2048], 1, 1).asType(.bfloat16), old: MLXArray = normal([1, 6, 2048], 2, 1).asType(.bfloat16)
-		let conv: MLXArray = normal([1, 3, 8192], 3, 0.1).asType(.bfloat16), base: MLXArray = normal([1, 32, 128, 128], 4, 0.05)
-		let scale: MLXArray = Qwen35DecodeFusions.qkScales(headDim: gdn.headKDim, dtype: .bfloat16).k
-		func ordinary(_ p: Qwen35GatedDeltaNet.PairedProjection, _ row: MLXArray?) -> Step? {
-			step(
-				qkv: p.qkv, z: p.z, a: p.a, b: p.b, convState: conv, convWeight: gdn.conv1d.weight, ssm: base, aLog: gdn.aLog, dtBias: gdn.dtBias,
-				qScale: scale, normWeight: gdn.norm.weight, eps: gdn.norm.eps, keyHeads: gdn.numKHeads, valueHeads: gdn.numVHeads, vec: true, packed: true, row: row)
-		}
-		eval(x, old, conv, base)
-		let slices: Qwen35GatedDeltaNet.PairedProjection = gdn.projectInputs(x, B: 1, S: steps)
-		guard let whole = gdn.projectInputsRow(x), let before = ordinary(gdn.projectInputs(old, B: 1, S: 6), nil) else { return false }
-		var want: [MLXArray] = [slices.qkv, slices.z, slices.b, slices.a], got: [MLXArray] = [whole.parts.qkv, whole.parts.z, whole.parts.b, whole.parts.a]
-		guard let plain = ordinary(slices, nil), let rowed = ordinary(whole.parts, whole.row) else { return false }
-		want += plain.outputs
-		got += rowed.outputs
-		for keep in 1 ... most {
-			let state: MLXArray = before.convStack[0..., (keep - 1) ..< keep].reshaped(1, 3, 8192)
-			func replayed(_ p: Qwen35GatedDeltaNet.PairedProjection, _ row: MLXArray?) -> Step? {
-				stepWithPrevReplay(
-					qkv: p.qkv, z: p.z, a: p.a, b: p.b, convState: state, convWeight: gdn.conv1d.weight, baseSSM: base, prevTape: before.tape,
-					prevTapeGB: before.tapeGB, prevKeep: keep, aLog: gdn.aLog, dtBias: gdn.dtBias, qScale: scale, normWeight: gdn.norm.weight,
-					eps: gdn.norm.eps, keyHeads: gdn.numKHeads, valueHeads: gdn.numVHeads, vec: true, packed: true, row: row)
-			}
-			guard let plain = replayed(slices, nil), let rowed = replayed(whole.parts, whole.row) else { return false }
-			want += plain.outputs
-			got += rowed.outputs
-		}
-		return bitEqual(want, got)
-	}
-
 	private static func makeStepKernel(
 		vec: Bool, replay: Bool = false, packed: Bool = false, carry: Bool = false,
-		fixed: Bool = false, row: Bool = false
+		fixed: Bool = false
 	) -> MLXFast.MLXFastKernel? {
 		let source = packed
 			? Qwen4ExpGDNPackedWindow.source(carry: carry) : deferredSource(vec: vec)
@@ -401,23 +315,21 @@ const device T* const ga = fused + 12320;
 			var src = replay ? deferredReplaySource(source, packed: packed) : source
 		else { return nil }
 		if packed { src = Qwen4ExpGDNPackedWindow.laneSummed(src) }
-		if row {
-			guard packed, let text = onRow(src) else { return nil }
-			src = text
-		}
 		if packed && fixed { src = Qwen4ExpGDNPackedWindow.fixedLayout(src) }
 		let suffix = (packed ? (carry ? "_packed_prefix" : "_packed") : (vec ? "_vec" : ""))
-			+ (packed && fixed ? "_fixed" : "") + (row ? "_row" : "")
-		let inputs: [String] = row ? ["fused"] : ["qkv", "zg", "ga", "gb"]
+			+ (packed && fixed ? "_fixed" : "")
 		let prefix = slidingConv ? "#define QWEN4_SLIDING_CONV 1\n" : ""
 		return MLXFast.metalKernel(
 			name: "qwen4_gdn_window_step_deferred" + (replay ? "_replay" : "") + suffix + (slidingConv ? "_sliding" : ""),
-			inputNames: inputs + ["st", "cw", "state_in", "alog", "dtb", "qs", "nw", "eps"] + (replay ? ["prev_tape", "prev_gb"] : [])
+			inputNames: [
+				"qkv", "zg", "ga", "gb", "st", "cw", "state_in", "alog", "dtb", "qs",
+				"nw", "eps",
+			] + (replay ? ["prev_tape", "prev_gb"] : [])
 				+ (replay && packed ? ["PREV_KEEP"] : []),
 			outputNames: ["y", "conv_stack", "state_final", "tape", "tape_gb"],
 			source: src,
 			header: prefix + (packed ? Qwen4ExpGDNPackedWindow.header : Qwen4ExpGDNFusedStep.header),
-			ensureRowContiguous: row)
+			ensureRowContiguous: false)
 	}
 
 	private static let stepKernel = makeStepKernel(vec: false)
@@ -557,7 +469,7 @@ for (int ps = 0; ps < PREV_KEEP; ++ps) {
 		prevTape: MLXArray, prevTapeGB: MLXArray, prevKeep: Int,
 		aLog: MLXArray, dtBias: MLXArray, qScale: MLXArray,
 		normWeight: MLXArray, eps: Float, keyHeads: Int, valueHeads: Int, vec: Bool,
-		packed: Bool = false, fusedLayout: Bool = false, fixedProbe: Bool = false, row: MLXArray? = nil
+		packed: Bool = false, fusedLayout: Bool = false, fixedProbe: Bool = false
 	) -> Step? {
 		guard prevKeep >= 1, prevKeep <= maxFusedReplayKeep,
 			qkv.ndim == 3, qkv.dim(0) == 1, convState.ndim == 3,
@@ -588,8 +500,7 @@ for (int ps = 0; ps < PREV_KEEP; ++ps) {
 				qkv: qkv, z: z, a: a, b: b, convState: convState, convWeight: convWeight,
 				aLog: aLog, dtBias: dtBias, normWeight: normWeight)
 		let fixedKernel = fixed ? (carry ? stepReplayKernelPrefixFixed : stepReplayKernelPackedFixed) : nil
-		let rowed: Bool = usePacked && takesRow(row, steps: steps, keyHeads: keyHeads, valueHeads: valueHeads, channels: channels)
-		guard let kernel = fixedKernel ?? (rowed ? (carry ? stepReplayKernelPrefixRow : stepReplayKernelRow) : nil) ?? (usePacked
+		guard let kernel = fixedKernel ?? (usePacked
 			? (carry ? stepReplayKernelPrefix : stepReplayKernelPacked)
 			: (vec ? stepReplayKernelVec : stepReplayKernel))
 		else { return nil }
@@ -623,9 +534,8 @@ for (int ps = 0; ps < PREV_KEEP; ++ps) {
 		}
 		let boundTape: MLXArray = tapeInPlace ? prevTape : contiguous(prevTape)
 		let boundGB: MLXArray = tapeInPlace ? prevTapeGB : contiguous(prevTapeGB)
-		let source: [MLXArray] = rowed ? [row!] : [qkv, z, a, b]
-		var inputs = source + [
-			convState, convWeight, baseSSM, aLog, dtBias, qScale.reshaped([1]),
+		var inputs = [
+			qkv, z, a, b, convState, convWeight, baseSSM, aLog, dtBias, qScale.reshaped([1]),
 			normWeight, epsilon, boundTape, boundGB,
 		]
 		if usePacked { inputs.append(keepScalars[prevKeep - 1]) }
@@ -641,7 +551,7 @@ for (int ps = 0; ps < PREV_KEEP; ++ps) {
 		convState: MLXArray, convWeight: MLXArray, ssm: MLXArray,
 		aLog: MLXArray, dtBias: MLXArray, qScale: MLXArray,
 		normWeight: MLXArray, eps: Float, keyHeads: Int, valueHeads: Int, vec: Bool,
-		packed: Bool = false, fusedLayout: Bool = false, fixedProbe: Bool = false, row: MLXArray? = nil
+		packed: Bool = false, fusedLayout: Bool = false, fixedProbe: Bool = false
 	) -> Step? {
 		guard qkv.ndim == 3, qkv.dim(0) == 1, convState.ndim == 3,
 			convState.dtype == .bfloat16, convState.dim(0) == 1,
@@ -663,8 +573,7 @@ for (int ps = 0; ps < PREV_KEEP; ++ps) {
 			&& Qwen4ExpGDNPackedWindow.fixedShapes(
 				qkv: qkv, z: z, a: a, b: b, convState: convState, convWeight: convWeight,
 				aLog: aLog, dtBias: dtBias, normWeight: normWeight)
-		let rowed: Bool = usePacked && takesRow(row, steps: steps, keyHeads: keyHeads, valueHeads: valueHeads, channels: channels)
-		guard let kernel = (fixed ? stepKernelPackedFixed : nil) ?? (rowed ? stepKernelRow : nil)
+		guard let kernel = (fixed ? stepKernelPackedFixed : nil)
 			?? (usePacked ? stepKernelPacked : (vec ? stepKernelVec : stepKernel))
 		else { return nil }
 		let epsilon = ResidualRMSNorm.Constants.shared.epsilon(eps)
@@ -691,8 +600,10 @@ for (int ps = 0; ps < PREV_KEEP; ++ps) {
 				],
 				outputDTypes: [.bfloat16, .bfloat16, .float32, .bfloat16, .float32])
 		}
-		let source: [MLXArray] = rowed ? [row!] : [qkv, z, a, b]
-		let o = launch(source + [convState, convWeight, ssm, aLog, dtBias, qScale.reshaped([1]), normWeight, epsilon])
+		let o = launch([
+			qkv, z, a, b, convState, convWeight, ssm, aLog, dtBias, qScale.reshaped([1]),
+			normWeight, epsilon,
+		])
 		guard o.count == 5 else { return nil }
 		return Step(
 			normed: o[0], storedConv: o[1], sliding: slidingConv, stateFinal: o[2], tape: o[3], tapeGB: o[4])
@@ -1895,9 +1806,7 @@ extension Qwen35GatedDeltaNet {
 			self.projectInputs($0, B: B, S: S).qkv
 		}
 		let apart = projected == nil ? projectInputsApart(projectionInput) : nil
-		let reads: Bool = Qwen4ExpGDNDeferred.readsRow(steps: S) || Qwen4ExpGDNWideSplit.readsRow(S)
-		let rowed: Bool = projected == nil && apart == nil && reads
-		let whole = rowed ? projectInputsRow(projectionInput) : nil
+		let whole = projected == nil && apart == nil && Qwen4ExpGDNWideSplit.readsRow(S) ? projectInputsRow(projectionInput) : nil
 		let (qkv, z, b, a) = projected ?? apart?.whole ?? whole?.parts ?? projectInputs(projectionInput, B: B, S: S)
 		// q/k/v, a and b are row views of the fused projection only on this path.
 		// Checked only with the fixed layout asked for: otherwise no extra host work per call.
@@ -1929,7 +1838,7 @@ extension Qwen35GatedDeltaNet {
 					prevTape: pending.tape, prevTapeGB: pending.tapeGB, prevKeep: pending.keep,
 					aLog: aLog, dtBias: dtBias, qScale: qScale,
 					normWeight: norm.weight, eps: norm.eps, keyHeads: numKHeads,
-					valueHeads: numVHeads, vec: vec, packed: packed, fusedLayout: fusedLayout, row: whole?.row)
+					valueHeads: numVHeads, vec: vec, packed: packed, fusedLayout: fusedLayout)
 			}
 			if options.packed.contains(pending.keep) { fused = replay(true) }
 			if fused == nil { fused = replay(false) }
@@ -1952,7 +1861,7 @@ extension Qwen35GatedDeltaNet {
 					convWeight: conv1d.weight, ssm: ssmOf(), aLog: aLog, dtBias: dtBias,
 					qScale: qScale, normWeight: norm.weight, eps: norm.eps,
 					keyHeads: numKHeads, valueHeads: numVHeads, vec: vec, packed: packed,
-					fusedLayout: fusedLayout, row: whole?.row)
+					fusedLayout: fusedLayout)
 			}
 			if options.packed.contains(0) { fused = ordinary(true) }
 			if fused == nil { fused = ordinary(false) }

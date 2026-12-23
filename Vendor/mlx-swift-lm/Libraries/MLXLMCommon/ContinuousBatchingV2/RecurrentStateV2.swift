@@ -1142,6 +1142,9 @@ public final class CBv2RecurrentStateEvaluation {
 		stagedPrefixReplay.removeAll(keepingCapacity: false)
 	}
 
+	/// Frees what the commits before this transaction dropped (`CBv2RecurrentRequestState.releaseHeldArrays`), from inside its forward.
+	package func releaseHeldArrays() { owner?.releaseHeldArrays() }
+
 	public func rollback() throws {
 		guard !isDetached, let owner, evaluated, !finalized else {
 			throw CBv2RecurrentStateError.lifecycleViolation("invalid recurrent rollback")

@@ -24,14 +24,6 @@ public enum CBv2Qwen4PromptAttention {
 	private static let lock = NSLock()
 	nonisolated(unsafe) private static var chosen = false
 	public static var isServed: Bool { lock.withLock { chosen } }
-	/// Rows and SIMD groups of a threadgroup: 16 and 4, or the shape that won a race at load. The other shapes and the race are from `cc1017ef`
-	/// (zereraz). `DARKBLOOM_QWEN4_PROMPT_ATTENTION_TILES=0`: always 16 and 4.
-	typealias Tile = (r: Int, sg: Int)
-	nonisolated(unsafe) private static var tile: Tile = (16, 4)
-	private static let tilesEnabled: Bool = {
-		let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PROMPT_ATTENTION_TILES"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-		return !["0", "false", "off", "no"].contains(raw ?? "")
-	}()
 
 	/// `queries` `[1, 16, 512, 256]`, `keys` and `values` `[1, 2, 512, 256]`, `gate` `[1, 512, 16, 256]` -> `[1, 16, 512, 256]`, gated with a
 	/// gate. Nil where this launch does not serve the call.
@@ -40,14 +32,14 @@ public enum CBv2Qwen4PromptAttention {
 			keys.shape == [1, keyHeads, rows, headDim], values.shape == keys.shape, gate == nil || gate!.shape == [1, rows, heads, headDim],
 			queries.dtype == .bfloat16, keys.dtype == .bfloat16, values.dtype == .bfloat16, gate == nil || gate!.dtype == .bfloat16
 		else { return nil }
-		return launch(queries, keys, values, gate, lock.withLock { tile })
+		return launch(queries, keys, values, gate)
 	}
 
-	private static func launch(_ q: MLXArray, _ k: MLXArray, _ v: MLXArray, _ gate: MLXArray?, _ t: Tile = (16, 4)) -> MLXArray {
+	private static func launch(_ q: MLXArray, _ k: MLXArray, _ v: MLXArray, _ gate: MLXArray?) -> MLXArray {
 		kernel(
 			[q, k, v, gate ?? q],
-			template: [("T", DType.bfloat16), ("L", rows), ("HQ", heads), ("HK", keyHeads), ("R", t.r), ("SG", t.sg), ("ORDER", 1), ("GATE", gate == nil ? 0 : 1)],
-			grid: (heads * rows / t.r * t.sg * 32, 1, 1), threadGroup: (t.sg * 32, 1, 1), outputShapes: [[1, rows, heads, headDim]],
+			template: [("T", DType.bfloat16), ("L", rows), ("HQ", heads), ("HK", keyHeads), ("R", 16), ("SG", 4), ("ORDER", 1), ("GATE", gate == nil ? 0 : 1)],
+			grid: (heads * rows / 16 * 128, 1, 1), threadGroup: (128, 1, 1), outputShapes: [[1, rows, heads, headDim]],
 			outputDTypes: [.bfloat16])[0].transposed(0, 2, 1, 3)
 	}
 
@@ -67,7 +59,7 @@ public enum CBv2Qwen4PromptAttention {
 	/// At load: random inputs in the engine's own views, small and large, with and without the gate, against the blocks; then a race of
 	/// three layers, each waiting for the one before it.
 	public static func prepare(heads: Int, kvHeads: Int) {
-		lock.withLock { (chosen, tile) = (false, (16, 4)) }
+		lock.withLock { chosen = false }
 		guard enabled, heads == Self.heads, kvHeads == keyHeads, CBv2Qwen4CausalSoftmax.isVerified, Device.defaultDevice().deviceType == .gpu
 		else { return }
 		let start = DispatchTime.now().uptimeNanoseconds
@@ -80,7 +72,7 @@ public enum CBv2Qwen4PromptAttention {
 				normal([1, rows, keyHeads, headDim], 2, 1).transposed(0, 2, 1, 3), gates,
 			]
 		}
-		var probes = 0, same = 0, races = [Double]()
+		var probes = 0, same = 0
 		let result = try? withError { fault -> (won: Bool, ratio: Double) in
 			for (i, size) in [Float(0.25), 1, 1, 2, 6].enumerated() {
 				let x = inputs(UInt64(i), size)
@@ -103,78 +95,23 @@ public enum CBv2Qwen4PromptAttention {
 				try checkedEval(last)
 				return DispatchTime.now().uptimeNanoseconds - t
 			}
-			func race() throws -> Double {
-				var ratios = [Double]()
-				for i in 0 ..< 12 {
-					let one = i % 2 == 0, a = try pass(one), b = try pass(!one)
-					if i >= 2 { ratios.append(one ? Double(a) / Double(b) : Double(b) / Double(a)) }
-				}
-				try fault.check()
-				return ratios.sorted()[ratios.count / 2]
+			var ratios = [Double]()
+			for i in 0 ..< 12 {
+				let one = i % 2 == 0, a = try pass(one), b = try pass(!one)
+				if i >= 2 { ratios.append(one ? Double(a) / Double(b) : Double(b) / Double(a)) }
 			}
-			// A lost race runs again, twice at most: some loads disturb the first one. From `22a7fb05` (bellum19).
-			var ratio = try race()
-			races.append(ratio)
-			while ratio > 0.97, races.count < 3 {
-				races.append(try race())
-				ratio = min(ratio, races[races.count - 1])
-			}
+			try fault.check()
+			let ratio = ratios.sorted()[ratios.count / 2]
 			return (ratio <= 0.97, ratio)
 		}
 		lock.withLock { chosen = result?.won == true }
 		FileHandle.standardError.write(
 			Data(
 				String(
-					format: "[qwen4-prompt-attention] %d of %d probes same bits, one launch against the blocks %.4f: %@, %.0f ms, races %@\n", same, probes,
+					format: "[qwen4-prompt-attention] %d of %d probes same bits, one launch against the blocks %.4f: %@, %.0f ms\n", same, probes,
 					result?.ratio ?? 0, result == nil ? "launch error, blocks kept" : (isServed ? "served" : "blocks kept"),
-					Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6, races.map { String(format: "%.3f", $0) }.joined(separator: " ")
+					Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
 				).utf8))
-		guard result?.won == true, tilesEnabled else { return }
-		// Other tiles: the same bits as the one that serves on every probe, then the race against the best so far. An error here leaves 16 and 4.
-		var notes = [String]()
-		let best = try? withError { fault -> Tile in
-			let sets = (0 ..< 3).map { inputs(UInt64(20 + $0), 1) }, zero = MLXArray(Float(0)).asType(.bfloat16)
-			try checkedEval(sets.flatMap { $0 } + [zero])
-			func pass(_ t: Tile) throws -> UInt64 {
-				var last = sets[0][0]
-				for x in sets { last = x[0] + launch(last, x[1], x[2], x[3], t) * zero }
-				let begin = DispatchTime.now().uptimeNanoseconds
-				try checkedEval(last)
-				return DispatchTime.now().uptimeNanoseconds - begin
-			}
-			var best: Tile = (16, 4)
-			for other in [(32, 4), (32, 8), (16, 8)] as [Tile] {
-				var equal = true
-				for (i, size) in [Float(0.25), 1, 1, 2, 6].enumerated() where equal {
-					let x = inputs(UInt64(i), size)
-					for gate in [x[3], nil] where equal {
-						let a = launch(x[0], x[1], x[2], gate, other), b = launch(x[0], x[1], x[2], gate)
-						let bits = arrayEqual(contiguous(a).view(dtype: .uint16), contiguous(b).view(dtype: .uint16))
-						try checkedEval(bits)
-						equal = bits.item(Bool.self)
-					}
-				}
-				try fault.check()
-				guard equal else {
-					notes.append("\(other.r)x\(other.sg) DIFFERENT")
-					continue
-				}
-				var ratios = [Double]()
-				for i in 0 ..< 12 {
-					let first = i % 2 == 0, a = try pass(first ? other : best), b = try pass(first ? best : other)
-					if i >= 2 { ratios.append(first ? Double(a) / Double(b) : Double(b) / Double(a)) }
-				}
-				try fault.check()
-				let ratio = ratios.sorted()[ratios.count / 2]
-				notes.append(String(format: "%dx%d %.3f", other.r, other.sg, ratio))
-				if ratio <= 0.98 { best = other }
-			}
-			return best
-		}
-		if let best { lock.withLock { tile = best } }
-		let now = lock.withLock { tile }
-		FileHandle.standardError.write(
-			Data("[qwen4-prompt-attention] rows x SIMD groups a threadgroup: \(now.r)x\(now.sg) served\(best == nil ? ", error in the race" : ""); \(notes.joined(separator: ", "))\n".utf8))
 	}
 
 	private static let kernel = MLXFast.metalKernel(

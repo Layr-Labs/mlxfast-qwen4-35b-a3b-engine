@@ -1239,6 +1239,29 @@ public final class EngineLoopV2: @unchecked Sendable {
 	/// popped at the next verify or cleared on non-MTP steps / request finish.
 	var pendingMTPCopyPrefix: (any CBv2MTPSpeculativeVerifyPrefix)?
 
+	/// The noted errors (`CBv2SubmissionFaults`) whose requests have ended.
+	private var settledSubmissionFaults = CBv2SubmissionFaults.count
+
+	/// A noted error that no request has ended for yet.
+	var openSubmissionFault: (any Error)? {
+		CBv2SubmissionFaults.count == settledSubmissionFaults ? nil : CBv2SubmissionFaults.last
+	}
+
+	/// The step fails already. What is submitted finishes here and hands over its further errors, so the waits behind meet none.
+	private func drainSubmissionFaults() {
+		try? withError { fault in
+			Stream.gpu.synchronize()
+			try fault.check()
+		}
+	}
+
+	/// Its requests have ended; no error of theirs is left for a later one.
+	private func settleSubmissionFaults() {
+		guard openSubmissionFault != nil else { return }
+		drainSubmissionFaults()
+		settledSubmissionFaults = CBv2SubmissionFaults.count
+	}
+
 	/// Host-gap reorder (`DARKBLOOM_MTP_DEFER_RECURRENT_COMMIT=0` disables): an
 	/// MTP round's captured recurrent commits (device-side slices of the
 	/// accepted position) are queued at finalize and run just before the next
@@ -3612,6 +3635,8 @@ public final class EngineLoopV2: @unchecked Sendable {
 				&& nativeShutdownState?.mayExecute == true
 				&& rectangularDenseBudget?.engineID == nativeShutdownState?.engineID
 			? rectangularDenseBudget : nil
+		CBv2SubmissionFaults.engineReads = true
+		defer { CBv2SubmissionFaults.engineReads = false }
 		let value = MiMoV26RectangularDenseAdmission.withBudget(denseBudget) {
 			MiMoV26BlockBatchAttention.withBudget(phase == .prefill ? blockBatchBudget : nil) {
 				MiMoV26NAXKeyRangeNative.withContext(rangeContext) {
@@ -3622,6 +3647,10 @@ public final class EngineLoopV2: @unchecked Sendable {
 		}
 		try rangeContext?.close()
 		try validation?.check()
+		if let fault = openSubmissionFault {
+			drainSubmissionFaults()
+			throw fault
+		}
 		return value
 	}
 
@@ -3992,6 +4021,7 @@ public final class EngineLoopV2: @unchecked Sendable {
 			(backend as? PagedKVBackend)?.pool.discardQuantizedStorageStepAfterSynchronization()
 		}
 		(backend as? PagedKVBackend)?.pool.writeValidation.clearAfterRetirement()
+		settleSubmissionFaults()
 		if nativeShutdownState != nil {
 			if nativeCommitHeld {
 				nativeShutdownState?.endCommit()
@@ -4425,6 +4455,7 @@ public final class EngineLoopV2: @unchecked Sendable {
 				pool.discardQuantizedStorageStepAfterSynchronization()
 			}
 			(backend as? PagedKVBackend)?.pool.writeValidation.clearAfterRetirement()
+			settleSubmissionFaults()
 			recurrentReservation?.release()
 		}
 		defer {
@@ -5528,6 +5559,13 @@ public final class EngineLoopV2: @unchecked Sendable {
 			failNativeCompletion(.nativeWorkFailed)
 			return
 		}
+		// The error may be this step's own: nothing of it is published, and its requests end below.
+		if openSubmissionFault != nil {
+			drainSubmissionFaults()
+			step.discard.formUnion(step.participants)
+			host = Array(repeating: Int32(0), count: step.sampledRows.count)
+			nonFiniteIndices.removeAll()
+		}
 		finishStatefulMTPEvaluation(step)
 		var assistantCopyFailure: MLXError?
 		do { try captureSettledHistoricalAssistants(step) } catch {
@@ -5950,6 +5988,12 @@ public final class EngineLoopV2: @unchecked Sendable {
 			for id in step.participants where scheduler.record(for: id) != nil {
 				finishRequest(id, reason: .error(String(describing: historicalFailure)), now: now)
 			}
+		}
+		if let fault = openSubmissionFault {
+			for id in step.participants where scheduler.record(for: id) != nil {
+				finishRequest(id, reason: .error("submission: \(fault)"), now: now)
+			}
+			settleSubmissionFaults()
 		}
 
 		// Refresh progress leases from CONFIRMED work this step — covers plain

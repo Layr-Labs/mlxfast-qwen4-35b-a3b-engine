@@ -14,6 +14,7 @@ enum Qwen4ExpServedLog {
         case head = "head"
         case front = "wide routed front"
         case tail = "wide routed tail"
+        case norm = "query and key norm"
     }
     private struct Key: Hashable {
         let site: Site

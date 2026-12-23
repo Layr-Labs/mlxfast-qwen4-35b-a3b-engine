@@ -763,7 +763,6 @@ tile.store(y+m0*N+n0,N);
 		source: directPanelSource, header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n",
 		ensureRowContiguous: true)
 
-	/// From `261d9e02` (iwantaname21). `DARKBLOOM_QWEN4_GDN_OUT_B_SPLIT=0`: as before.
 	/// Only the second output runs alone. Keep 240 tiles whole and give the last 16 to two
 	/// groups each. Their 16-row fragments have the same K loop and the same final store.
 	private static let splitLastTiles = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_OUT_B_SPLIT")
@@ -816,37 +815,34 @@ if (kind == 0u) {
 }
 """
 
-	// The first projection has 8192 QKV, `delayedFirst` columns of Z, 64 BA. In the middle,
-	// B takes 8192 QKV, `delayedBorder` of Z and 64 BA, with A's other Z before BA.
-	// B's remaining Z run beside its recurrence and A's output.
+	// The first projection has 8192 QKV, 1024 Z, 64 BA. In the middle,
+	// B takes 8192 QKV, 2048 Z and 64 BA, with A's final 3072 Z before BA.
+	// B's remaining 2048 Z run beside its recurrence and A's output.
 	static let delayZ = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_DELAY_Z")
-	/// How many of A's 4096 Z the first launch makes; the middle one makes the rest. From `dfcdd193` (patternrecognition9-del) in the form of
-	/// `22a7fb05` (bellum19), which have 704, the first one with a border of 2048 below. With the border here whole prompts
-	/// are 0.133 ms (se 0.010) shorter with 704 than with 1024, and 0.187 longer with 1984.
-	/// `DARKBLOOM_QWEN4_GDN_DELAY_Z_FIRST=1024`: that number, a multiple of 32 up to 1024.
-	static let delayedFirst: Int = {
-		let columns = Int(Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_DELAY_Z_FIRST"] ?? "") ?? 704
-		return columns > 0 && columns <= 1024 && columns % 32 == 0 ? columns : 704
-	}()
-	/// How many of B's 4096 Z the middle launch makes; the last one makes the rest. With 1536 and 704 of A's the launches
-	/// have 560, 824 and 160 threadgroups. The same tiles in another launch, whole heads of B in each. With 28,672 bytes held below, whole
-	/// prompts are 0.080 (se 0.012) and 0.136 ms (0.019) shorter in two loads than with 1280 and 22,912; 2048 gives nothing here.
-	/// `DARKBLOOM_QWEN4_GDN_DELAY_Z_BORDER`: that number, a multiple of 128.
+	/// The middle launch computes the first 1536 of B's 4096 z columns. The last launch computes the remaining 2560.
+	/// `DARKBLOOM_QWEN4_GDN_DELAY_Z_BORDER`: 2048 for the original split, 1536 as in 0bb7ee1c.
 	static let delayedBorder: Int = {
 		let columns = Int(Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_DELAY_Z_BORDER"] ?? "") ?? 1536
-		return columns > 1024 && columns < 4096 && columns % 128 == 0 ? columns : 1536
+		return columns > 1024 && columns < 4096 && columns % 128 == 0 ? columns : 2048
+	}()
+	/// How many of A's 4096 Z the first launch makes, which runs beside nothing; the middle one makes the rest beside A's recurrence.
+	/// `DARKBLOOM_QWEN4_GDN_DELAY_Z_FIRST`: that number, a multiple of 32 up to 1024. 704, as built, is from submission
+	/// cb73d714-09bb-44fd-a247-c022137e1db1 (patternrecognition9-del).
+	static let delayedFirst: Int = {
+		let columns = Int(Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_DELAY_Z_FIRST"] ?? "") ?? 704
+		return columns >= 32 && columns <= 1024 && columns % 32 == 0 ? columns : 1024
 	}()
 	/// The columns of the three launches.
 	static let delayedWidths: [Int] = [8256 + delayedFirst, 12352 + delayedBorder - delayedFirst, 4096 - delayedBorder]
 	// The columns of all three launches begin at a multiple of 32, and the lane order moves values within 16 of them only.
 	private static func delayedColumns(_ source: String) -> String {
 		var text: String = source.replacingOccurrences(of: "const uint n0 = gx * SN;", with: """
-const uint col = gx * SN;
-const bool az = PHASE == 1 && col >= \(8192 + delayedBorder)u && col < \(12288 + delayedBorder - delayedFirst)u;
-const uint n0 = PHASE == 2 ? col + \(8192 + delayedBorder)u
-	: col >= N - 64u ? col + 12352u - N : az ? col - \(delayedBorder - delayedFirst)u : col;
-const uint offx = PHASE == 0 || az ? 0u : 256u * K;
-""")
+			const uint col = gx * SN;
+			const bool az = PHASE == 1 && col >= \(8192 + delayedBorder)u && col < \(12288 + delayedBorder - delayedFirst)u;
+			const uint n0 = PHASE == 2 ? col + \(8192 + delayedBorder)u
+				: col >= N - 64u ? col + 12352u - N : az ? col - \(delayedBorder - delayedFirst)u : col;
+			const uint offx = PHASE == 0 || az ? 0u : 256u * K;
+			""")
 		text = text.replacingOccurrences(of: "(x+base)", with: "(x+offx+base)")
 		return text.replacingOccurrences(of: "m0*N+n0,N", with: "m0*N+col,N")
 	}
@@ -858,8 +854,8 @@ const uint offx = PHASE == 0 || az ? 0u : 256u * K;
 		source: delayedColumns(directPanelSource), header: splitHeader, ensureRowContiguous: true)
 
 	// The second launch with threadgroup memory declared, so that a core holds fewer of its threadgroups at a time beside the recurrence.
-	// No result reads that memory. `DARKBLOOM_QWEN4_GDN_DELAY_Z_HOLD`: its bytes, 0 for none.
-	// The number is from `79ff5be7` (patternrecognition9-del); a core holds one of the launch's threadgroups fewer than with 22,912.
+	// No result reads that memory. `DARKBLOOM_QWEN4_GDN_DELAY_Z_HOLD`: its bytes, 0 for none. 28,672 with the border at 2048: 0.26 to
+	// 0.32 ms a prompt less inside one load than 22,912; the border at 1280 does not add to it.
 	private static let heldText: String = """
 threadgroup volatile uint held[HELD];
 if (thread_index_in_threadgroup == 0u) { const uint at = threadgroup_position_in_grid.x % uint(HELD); held[at] = threadgroup_position_in_grid.y; (void)held[at]; }
@@ -875,9 +871,9 @@ if (thread_index_in_threadgroup == 0u) { const uint at = threadgroup_position_in
 		name: "qwen4_gdn_delayed_z_lanes_held", inputNames: ["x", "w"], outputNames: ["y"],
 		source: heldText + delayedColumns(directPanelSource), header: heldHeader, ensureRowContiguous: true)
 
-	// The three launches with the addresses of a tile's rows and columns worked out once, before its loop, not in every step.
-	// The products and their order are the same. `DARKBLOOM_QWEN4_GDN_DELAY_Z_NEAR=0`: the text above.
-	static let nearZ: Bool = panelPinned && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_DELAY_Z_NEAR")
+	// From 0bb7ee1c (Meganpark980320). The three launches with the addresses of a tile's rows and columns worked out once, before its loop, not in every step.
+	// The products and their order are the same. `DARKBLOOM_QWEN4_GDN_DELAY_Z_NEAR=0`: disable.
+	static let nearZ: Bool = panelPinned && Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_DELAY_Z_NEAR"] != "0"
 	private static let nearLoop: String = """
 const uint lane = thread_index_in_simdgroup;
 const device vec<T, 4>* rows[SM / 16][2];

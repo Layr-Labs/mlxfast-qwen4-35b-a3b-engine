@@ -899,8 +899,12 @@ enum Qwen4ExpQSAQKKernel {
 					outputShapes: [[1, 16, length, 256], [1, 2, length, 256]], outputDTypes: [q.dtype, q.dtype])
 			}
 			let made = launch([rows.q, rows.k, qWeight, kWeight, epsArray, offsets, logBaseArray])
-			if made.count == 2 { return (made[0], made[1]) }
+			if made.count == 2 {
+				Qwen4ExpServedLog.note(.norm, "on the projections' own arrays", (qw, kw, length))
+				return (made[0], made[1])
+			}
 		}
+		Qwen4ExpServedLog.note(.norm, "on slices", (queryHeads * dimensions, keyHeads * dimensions, length))
 		let launch = cachedLaunch(for: LaunchKey(dtype: q.dtype, batch: batch, length: length, dimensions: dimensions, queryHeads: queryHeads, keyHeads: keyHeads, rotaryDim: rotaryDim, contract: contract, lanes: lanes, fastQG: fastQG)) {
 			let sh = [[batch, queryHeads, length, dimensions], [batch, keyHeads, length, dimensions]]
 			let base: [(String, any KernelTemplateArg)] = [("T", q.dtype), ("D", dimensions), ("HQ", queryHeads), ("HK", keyHeads), ("ROT", rotaryDim), ("CONTRACT", contract)]

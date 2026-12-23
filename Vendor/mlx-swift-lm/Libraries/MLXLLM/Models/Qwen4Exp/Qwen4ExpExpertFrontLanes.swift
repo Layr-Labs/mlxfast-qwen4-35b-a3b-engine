@@ -852,6 +852,8 @@ constexpr int QR = 4;
 	/// Headers and route source the grouped wide front reuses.
 	static func wideLanesHeader() -> String? { lanesHeader }
 	static func wideGroupedHeader() -> String? { lanesHeader + "\n" + pairHeader }
+	/// The header of the routed-only launch, lane sums included.
+	static var routedHeader: String? { Qwen4ExpLaneSums.on("front") && frontVecEnabled ? oneGroupKernelSpec.header : nil }
 	static func wideScalarRouteSource() -> String? { pairScalarRoute ? wideAllRanksRoute : nil }
 
 	/// `DARKBLOOM_QWEN4_MTP_PAIR_SPLIT_ROUTE=1` (off by default): route the eight rows once.

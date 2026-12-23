@@ -247,17 +247,6 @@ public final class PagedKVPool {
 	/// Defer segment buffer allocation until `allocatePage` for standalone
 	/// single-row stepper pools (no admission controller or native binding).
 	var lazyStepperSegments = false
-	/// From `8c968c8c` (akki-rock05): a standalone stepper pool has no admission and no physical lease, so its retirement gives no charge back that
-	/// would have to wait for the completion handlers. An unfinished command buffer keeps its own references to the segments it uses.
-	/// `DARKBLOOM_CBV2_STEPPER_RETIRE_SYNC=1`: wait as before.
-	static let stepperRetireSync: Bool = {
-		let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_STEPPER_RETIRE_SYNC"]?
-			.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-		return ["1", "true", "yes", "on"].contains(raw ?? "")
-	}()
-	private var retiresWithoutLedger: Bool {
-		lazyStepperSegments && nativeModelBinding == nil && memoryAdmission == nil && physicalLease == nil && !Self.stepperRetireSync
-	}
 	/// A lazy stepper pool's segment prefill not yet encoded: it waits for the
 	/// pool's first row bind (`CBv2LayerCacheBank.layerCaches`) or its first
 	/// page, whichever comes first (`flushLazyStepperPrefill`).
@@ -881,7 +870,7 @@ public final class PagedKVPool {
 		}
 		let remainingBytes = bytesMaterialized
 		if remainingBytes < previousBytes { retainedSegmentsTouchedNanos = Self.uptimeNanos() }
-		if previousBytes > 0 && remainingBytes == 0 && dropped && !retiresWithoutLedger {
+		if previousBytes > 0 && remainingBytes == 0 && dropped {
 			// Eval/readback can signal before Metal completion handlers drop
 			// their input-buffer owners. Drain after the pool's owners die,
 			// before refunding its last floor. Native kernels and retirement
@@ -941,9 +930,7 @@ public final class PagedKVPool {
 
 	/// `hint`: the page the same row layer allocated last, if any.
 	func allocatePage(group key: PagedKVGroupKey, after hint: Int32? = nil) -> Int32 {
-		if lazyStepperPrefillPending {
-			if Self.lateStepperSegment { lazyStepperPrefillPending = false } else { flushLazyStepperPrefill() }
-		}
+		if lazyStepperPrefillPending { flushLazyStepperPrefill() }
 		let g = group(key)
 		if lazyStepperSegments, !g.hasFreePage, g.segmentLayout != nil,
 			g.committedUsablePages < g.pagesReserved

@@ -132,6 +132,13 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
 			preconditionFailure(
 				"CBv2 recurrent forward reached a model without recurrent-state support")
 		}
+		// Outside an engine step no one reads a note. The process ends, as with any error that has no handler, before it passes on a wrong row.
+		let noted = CBv2SubmissionFaults.count
+		defer {
+			if CBv2SubmissionFaults.count != noted, !CBv2SubmissionFaults.engineReads, let fault = CBv2SubmissionFaults.last {
+				fatalError("prompt submission: \(fault)")
+			}
+		}
 		let kvCaches = asKVCaches(caches)
 		guard let pool = standalonePromptSubmissionPool(tokens: tokens, caches: caches) else {
 			return recurrent.cbv2Forward(tokens, caches: kvCaches, recurrentState: recurrentState)
@@ -148,7 +155,7 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
 					stride: 1,
 					mayEvaluate: { !pool.writeValidation.isFaulted },
 					ahead: Self.standalonePromptWritesAhead ? { pool.groups.values.map(\.writeFence) } : nil,
-					operations: Self.standalonePromptOperations, opening: Self.standalonePromptOpening,
+					operations: Self.standalonePromptOperations,
 					afterFailedSubmission: { Stream.gpu.synchronize() }
 				) {
 					let logits = recurrent.cbv2Forward(
@@ -226,19 +233,8 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
 	/// again when one is added or removed. Evaluation order only. From `d1c74287-5120-4238-9659-1276a1e9d8ea` (Meganpark980320). `0` or anything above 50: 50 throughout. Read once.
 	static let standalonePromptOperations: Int? = {
 		let value = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PREFILL_CB_OPS"]
-			.flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 25
+			.flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 26
 		return (1 ... 50).contains(value) ? value : nil
-	}()
-
-	/// `DARKBLOOM_QWEN4_PREFILL_FIRST_OPS`: operations a command buffer in such a prompt's first submissions, `_FIRST_SUBMISSIONS` of them. The host
-	/// needs 0.8 to 1.3 ms for each of these, most of it to make new memory present, and the GPU stood still until the last launch was encoded.
-	/// Now it begins behind the first few. Evaluation order only. The idea for the first two is from `977dcc56` (Meganpark980320). `0`: one buffer each.
-	static let standalonePromptOpening: (operations: Int, submissions: Int)? = {
-		func number(_ key: String, _ usual: Int) -> Int {
-			ProcessInfo.processInfo.environment[key].flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? usual
-		}
-		let operations = number("DARKBLOOM_QWEN4_PREFILL_FIRST_OPS", 8), submissions = number("DARKBLOOM_QWEN4_PREFILL_FIRST_SUBMISSIONS", 5)
-		return (1 ... 50).contains(operations) && submissions > 0 ? (operations, submissions) : nil
 	}()
 
 	/// `DARKBLOOM_QWEN4_PREFILL_UNLIMITED_CB_MB`: remove the 50 MB input-byte
