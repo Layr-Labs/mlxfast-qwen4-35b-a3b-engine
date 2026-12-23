@@ -225,6 +225,10 @@ enum Qwen4ExpWideGroupTail {
 			form: form, rows: rows)
 	}
 
+	/// At 24 rows a packet asks for the codes, scales and biases of its next two rows one step ahead, for the first two before the loop. The last step
+	/// asks for its own once more. No arithmetic changes. `DARKBLOOM_QWEN4_GT_AHEAD=0`: each step for its own. From `aade0cba`.
+	private static let codesAhead = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_AHEAD")
+
 	/// Split 0-spill wide-amortized shared down (`ST=4, R=2, NR=16`, `SG=8/12`) +
 	/// packet-specialized routed down (`C=1/2/3/4`, compact BF16 `xraw`, `R=4, NR=8`).
 	static func splitLaunches(
@@ -238,9 +242,16 @@ enum Qwen4ExpWideGroupTail {
 			r == 2 || r == 4, (1 ... 8).contains(s), nr >= 1, 2048 % (r * s * nr) == 0,
 			let base = Qwen4ExpExpertTail.wideGroupedHeader(sb20i: form == 2)
 		else { return nil }
-		let header = base + "\n#define GT_FORM \(form)\n" + groupHeader
-			+ (rotated ? "\n#define GT_ROTATE 1\n" : "\n#define GT_ROTATE 0\n") + (rowPairs ? "#define GT_ROW_PAIRS 1\n" : "")
-			+ (fraction ? "#define GT_FRACTION 1\n" : "") + splitPacketHeader
+		// From `8c968c8c` (akki-rock05): at 24 rows the codes are unpacked where they lie and the lanes rotated, as in the wider rotated packets. The bit
+		// check and the race at load are those of the shape. `DARKBLOOM_QWEN4_GT_OPEN_CODES=0`: as before.
+		let openCodes = rows == 24 && form == 1 && r == 2 && s == 4 && nr == 8 && packetBand && !rotated && !rowPairs && !fraction
+			&& Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_OPEN_CODES")
+		let openMark: String = openCodes ? "\n#define GT_OPEN_CODES 1\n" + (codesAhead ? "#define GT_AHEAD 1\n" : "") : ""
+		let openName: String = openCodes ? (codesAhead ? "_open_ahead" : "_open") : ""
+		let turn: String = rotated || openCodes ? "\n#define GT_ROTATE 1\n" : "\n#define GT_ROTATE 0\n"
+		let pairMark: String = rowPairs ? "#define GT_ROW_PAIRS 1\n" : "", fractionMark: String = fraction ? "#define GT_FRACTION 1\n" : ""
+		let formMark: String = "\n#define GT_FORM \(form)\n"
+		let header: String = base + formMark + groupHeader + openMark + turn + pairMark + fractionMark + splitPacketHeader
 		let routed: [String]
 		switch form {
 		case 0: routed = ["s_r", "b_r"]
@@ -263,7 +274,7 @@ enum Qwen4ExpWideGroupTail {
 		// MLX keys a custom kernel by name and template values, not by header: the rotated
 		// row-pair tile needs its own name.
 		let routedKernel = MLXFast.metalKernel(
-			name: "qwen4_wide_group_tail_routed_pkt" + (fraction ? "_frac" : "")
+			name: "qwen4_wide_group_tail_routed_pkt" + openName + (fraction ? "_frac" : "")
 				+ (rowPairs ? (rotated ? "_pairs_rot" : "_pairs") : (rotated ? "_rot" : "")) + suffix + (tall ? "_tall" : ""),
 			inputNames: ["xr", "w_r"] + routed + ["scores", "jobs", "slots", "job_count"],
 			outputNames: ["yp"], source: splitRoutedSource, header: header,
@@ -950,7 +961,7 @@ enum Qwen4ExpWideGroupTail {
 					return run(alt ? candidate : prior, a, packets: r.all, routed: r).map { [$0] } ?? []
 				}
 				try fault.check()
-				let shape = Qwen4ExpAccelFront.tailCut(rows: rows)
+				let shape = Qwen4ExpAccelFront.tailCut
 				var chosen = candidate
 				var orderNote = ""
 				if won, Qwen4ExpAccelTail.tilesFirst,
@@ -1769,9 +1780,25 @@ __attribute__((always_inline)) inline void gt_routed_packet(
   const uint owner = min(lane / uint(R), uint(C-1));
   const uint slot = sl[owner];
   const float gate = float(scores[slot]);
+  #if defined(GT_AHEAD)
+  uint2 pwn[R]; uint prn[R];
+  #define GT_ASK(from) \\
+    _Pragma("clang loop unroll(full)") \\
+    for (uint r = 0; r < uint(R); ++r) { \\
+      const uint row = (from) + (r ^ rowMask); \\
+      pwn[r] = uint2(*(const device packed_uint2*)(w_r + row * 64u + lane * 2u)); prn[r] = sb_r[row * 8u + (lane >> 2)]; \\
+    }
+  GT_ASK(ebase + nb)
+  #endif
   #pragma clang loop unroll(disable)
   for (uint i = 0; i < uint(NR); ++i) {
     const uint n0 = nb + i * uint(R), first = ebase + n0;
+    #if defined(GT_AHEAD)
+    uint2 pwc[R]; uint prc[R];
+    _Pragma("clang loop unroll(full)")
+    for (uint r = 0; r < uint(R); ++r) { pwc[r] = pwn[r]; prc[r] = prn[r]; }
+    GT_ASK(ebase + nb + min(i + 1u, uint(NR) - 1u) * uint(R))
+    #endif
 #if GT_FORM == 2
     const uint pw0 = lane < uint(R * 5) ? pk_r[(first + lane / 5u) * 5u + (lane % 5u)] : 0u;
 #endif
@@ -1787,6 +1814,8 @@ __attribute__((always_inline)) inline void gt_routed_packet(
     for (uint r = 0; r < uint(R); ++r) {
       #if defined(GT_ROW_PAIRS)
       const uint2 pw = (r ^ rowMask) == 0u ? weights.xy : weights.zw;
+      #elif defined(GT_AHEAD)
+      const uint2 pw = pwc[r];
       #else
       const uint2 pw = uint2(*(const device packed_uint2*)(w_r + (first + (r ^ rowMask)) * 64u + lane * 2u));
       #endif
@@ -1796,6 +1825,8 @@ __attribute__((always_inline)) inline void gt_routed_packet(
 #elif GT_FORM == 1
       #if defined(GT_ROW_PAIRS)
       const ushort2 pr = as_type<ushort2>(meta[r ^ rowMask]);
+      #elif defined(GT_AHEAD)
+      const ushort2 pr = as_type<ushort2>(prc[r]);
       #else
       const ushort2 pr = as_type<ushort2>(sb_r[(first + (r ^ rowMask)) * 8u + (lane >> 2)]);
       #endif
@@ -1808,6 +1839,14 @@ __attribute__((always_inline)) inline void gt_routed_packet(
       _Pragma("clang loop unroll(full)")
       for (uint widx = 0u; widx < 2u; ++widx) {
         const uint w = pw[widx];
+        #if defined(GT_OPEN_CODES)
+        // In a half, 1024 + c has unit spacing; at 64 the spacing is 1/16, so an upper code masked in place adds exactly itself.
+        const uint hi = w >> 8u;
+        const half2 da = as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+        const half2 db = as_type<half2>((w & 0x00F000F0u) | 0x54005400u) - half2(64.0h);
+        const half2 dc = as_type<half2>((hi & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+        const half2 dd = as_type<half2>((hi & 0x00F000F0u) | 0x54005400u) - half2(64.0h);
+        #else
         // A nibble in the low bits of a half represents code * 2^-24.
         // Restore its exponent once per scale, keeping dot order intact.
         const half2 da = FRACTION ? as_type<half2>(w & 0x000F000Fu)
@@ -1818,6 +1857,7 @@ __attribute__((always_inline)) inline void gt_routed_packet(
             : as_type<half2>(((w >> 8) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
         const half2 dd = FRACTION ? as_type<half2>((w >> 12u) & 0x000F000Fu)
             : as_type<half2>(((w >> 12) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+        #endif
         const float4 wd0(float(da.x), float(db.x), float(dc.x), float(dd.x));
         const float4 wd1(float(da.y), float(db.y), float(dc.y), float(dd.y));
         _Pragma("clang loop unroll(full)")

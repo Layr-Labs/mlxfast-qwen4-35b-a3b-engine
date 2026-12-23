@@ -188,6 +188,35 @@ enum Qwen4ExpHCPrefillDown {
 			outputShapes: [[rows, 256]], outputDTypes: [.bfloat16])
 	}
 
+	/// `project` for 512 rows whose halves are arrays of their own (`Qwen4ExpHCFused.mixerInHalves`): the stock joint launch, each tile reading its half.
+	static func projectHalves(_ x: (MLXArray, MLXArray), down: Linear, inject: Linear) -> (act: MLXArray, raw: MLXArray)? {
+		let state = lock.withLock { (verified, jointMode, useVecSilu) }
+		guard enabled, state.0, state.1 == 0 || state.1 == 4, let jointHalves,
+			x.0.shape == [1, 256, 8192], x.1.shape == x.0.shape, x.0.dtype == .bfloat16, x.1.dtype == .bfloat16,
+			let d = bank(down, outputs: 256), let i = bank(inject, outputs: 4)
+		else { return nil }
+		let made: [MLXArray] = jointHalves(
+			[x.0, x.1, d.weight, d.scales, d.biases, i.weight, i.scales, i.biases],
+			template: [("T", DType.bfloat16), ("P", 4), ("IP", 32), ("S", 4), ("KI", 8192), ("SB", state.1 == 4 || singleBuffer)],
+			grid: ((4 * 8 * 4 + 64) * 128, 1, 1), threadGroup: (128, 1, 1),
+			outputShapes: [[4, 512, 256], [512, 4]], outputDTypes: [.float32, .bfloat16])
+		guard made.count == 2, let act = runSumSilu(made[0], rows: 512, vecSilu: state.2).first else { return nil }
+		return (act, made[1])
+	}
+	private static let jointHalves: MLXFast.MLXFastKernel? = {
+		let pick: (String) -> String = { "\nconst device T* x = \($0) >= 256 ? x_b - size_t(256) * size_t(8192) : x_a;" }
+		let tile = "const int y_row = ((tg / (N / 64)) % mt) * 64;", row = "const bool live = row < M;"
+		var text: String = jointSource
+		for (old, new) in [("int(x_shape[0])", "512"), ("int(x_shape[1])", "8192"), (tile, tile + pick("y_row")), (row, row + pick("row"))] {
+			guard text.components(separatedBy: old).count == 2 else { return nil }
+			text = text.replacingOccurrences(of: old, with: new)
+		}
+		return MLXFast.metalKernel(
+			name: "qwen4_hc_down_inject_halves", inputNames: ["x_a", "x_b", "w", "scales", "biases", "iw", "iscales", "ibiases"],
+			outputNames: ["part", "raw"], source: text,
+			header: Qwen4ExpHCPrefillNax.header + loaderHeader, ensureRowContiguous: true)
+	}()
+
 	private static func launch(
 		_ normed: MLXArray, down: Linear, inject: Linear, mode: Int = 0, vecSilu: Bool = false
 	) -> (MLXArray, MLXArray)? {

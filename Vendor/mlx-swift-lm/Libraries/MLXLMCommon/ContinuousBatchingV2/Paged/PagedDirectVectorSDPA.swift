@@ -54,11 +54,23 @@ import MLXRandom
 /// given ones. Set only while that one graph is built, on the thread that builds it, and used for that very array.
 public struct CBv2LateGate: @unchecked Sendable {
 	@TaskLocal public static var current: CBv2LateGate?
+	/// The gate in two launches: its product behind given launches, the first of which it reads, so that a barrier stands ahead of it; then its last
+	/// pass, from what the product made, behind others.
+	public struct Steps: @unchecked Sendable {
+		let product: ([MLXArray]) -> [MLXArray]
+		let pass: ([MLXArray], [MLXArray]) -> MLXArray?
+		public init(product: @escaping ([MLXArray]) -> [MLXArray], pass: @escaping ([MLXArray], [MLXArray]) -> MLXArray?) {
+			self.product = product
+			self.pass = pass
+		}
+	}
 	let gate: MLXArray
 	let make: ([MLXArray]) -> MLXArray?
-	public init(gate: MLXArray, make: @escaping ([MLXArray]) -> MLXArray?) {
+	let steps: Steps?
+	public init(gate: MLXArray, steps: Steps? = nil, make: @escaping ([MLXArray]) -> MLXArray? = { _ in nil }) {
 		self.gate = gate
 		self.make = make
+		self.steps = steps
 	}
 }
 
@@ -1580,10 +1592,15 @@ inline float qk_probe_w(uint v, uint h, uint j) {
 		func callAsFunction(_ a: [MLXArray]) -> [MLXArray] {
 			guard let pack, let dot else { return finish(a) }
 			// Keep the previous page write as an explicit dependency of the first page read.
-			guard a.count == 11, let p = pack([a[0], a[1], a[10]]).first,
-				let s = dot([p, a[4], a[5], a[7], a[9]]).first
-			else { return [] }
+			guard a.count == 11, let p = pack([a[0], a[1], a[10]]).first else { return [] }
 			var inputs = a
+			// The gate's product beside `dot`, which does not read it, and its pass beside the weights, encoded behind them.
+			if let late = CBv2LateGate.current, late.gate === a[3], let steps = late.steps, let settled = values, let ready = settled.start(a) {
+				let made = steps.product([p] + ready.turned + ready.stored)
+				guard made.count == 2, let s = dot([depends(input: p, dependencies: made), a[4], a[5], a[7], a[9]]).first else { return [] }
+				return settled.finish(a, scores: s, ready) { steps.pass(made, $0)?.reshaped(a[3].shape) }
+			}
+			guard let s = dot([p, a[4], a[5], a[7], a[9]]).first else { return [] }
 			// The gate's last launch beside `dot`, which does not read it, instead of ahead of `pack`.
 			if let late = CBv2LateGate.current, late.gate === a[3], let gate = late.make([s]), gate.shape == a[3].shape { inputs[3] = gate }
 			if let out = values?(inputs, scores: s) { return out }
@@ -1619,18 +1636,25 @@ inline float qk_probe_w(uint v, uint h, uint j) {
 		let sizes: [Size]
 
 		/// nil: more keys than any of the sizes takes.
-		func callAsFunction(_ a: [MLXArray], scores: MLXArray) -> [MLXArray]? {
+		func callAsFunction(_ a: [MLXArray], scores: MLXArray) -> [MLXArray]? { start(a).map { finish(a, scores: scores, $0) } }
+
+		typealias Ready = (size: Size, turned: [MLXArray], stored: [MLXArray])
+		/// Neither launch reads the scores: they run beside `dot`, and the weights come behind all of them.
+		func start(_ a: [MLXArray]) -> Ready? {
 			let steps = (a[5].size * pageSize + 31) / 32
 			guard let z = sizes.first(where: { $0.steps >= steps }) else { return nil }
-			// Neither reads the scores: they run beside `dot`, and the weights come behind all of them.
-			let turned = z.turn([a[2], a[4], a[5], a[7], a[8], a[9]])
-			let stored = store([a[1], a[2], a[4], a[5], a[7], a[8], a[9]])
+			return (z, z.turn([a[2], a[4], a[5], a[7], a[8], a[9]]), store([a[1], a[2], a[4], a[5], a[7], a[8], a[9]]))
+		}
+
+		/// `late`: makes the gate behind the given launches, instead of `a[3]`.
+		func finish(_ a: [MLXArray], scores: MLXArray, _ ready: Ready, late: (([MLXArray]) -> MLXArray?)? = nil) -> [MLXArray] {
+			let (z, turned, stored) = ready
 			guard turned.count == 2, stored.count == 1 else { return [] }
-			let w = z.weights([depends(input: scores, dependencies: [a[3]] + turned + stored), a[7]])
-			guard w.count == 3 else { return [] }
-			let first = z.product([w[0], w[1]] + turned + [a[7], a[3]])
+			let w = z.weights([depends(input: scores, dependencies: (late == nil ? [a[3]] : []) + turned + stored), a[7]])
+			guard w.count == 3, let gate = late == nil ? a[3] : late?([w[0]]) else { return [] }
+			let first = z.product([w[0], w[1]] + turned + [a[7], gate])
 			guard first.count == 2 else { return [] }
-			return z.finish(first + [scores, w[2], turned[0], a[7], a[3], stored[0], a[6]])
+			return z.finish(first + [scores, w[2], turned[0], a[7], gate, stored[0], a[6]])
 		}
 	}
 
@@ -2013,8 +2037,13 @@ if (i < 4u) {
 packed[((hg * W + tok) * 32u + i) * 32u + lane] = as_type<uint>(bfloat2(x));
 """, header: "using namespace metal;\n", ensureRowContiguous: false)
 
-	private static let fragmentDot = MLXFast.metalKernel(
-		name: "cbv2_sdpa_fragment_dot",
+	/// `fragmentDot` with every read at a constant distance from two pointers: 234 operations a lane for 297, the same arithmetic. The plan's own check
+	/// runs with it; if that fails the plan is made without. `DARKBLOOM_QWEN4_SDPA_DOT_PLACES=0`: no.
+	nonisolated(unsafe) private static var dotPlaces =
+		!["0", "false", "off", "no"].contains(ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_SDPA_DOT_PLACES"] ?? "")
+	private static let fragmentDot = fragmentDotKernel(""), fragmentDotPlaces = fragmentDotKernel("#define DOT_PLACES 1\n")
+	private static func fragmentDotKernel(_ mark: String) -> MLXFast.MLXFastKernel { MLXFast.metalKernel(
+		name: "cbv2_sdpa_fragment_dot" + (mark.isEmpty ? "" : "_places"),
 		inputNames: ["packed", "segment", "table", "meta", "previous"], outputNames: ["scores"],
 		source: """
 // Each SIMD group covers eight causal keys by the eight heads sharing K.
@@ -2028,22 +2057,42 @@ const uint col = ((lane / 4u) & 2u) * 2u + (lane % 2u) * 2u;
 const uint key = base + row;
 // Keep all lanes active on the final tile. PV ignores the padding.
 const uint pos = min(key, end - 1u);
+#ifdef DOT_PLACES
+// Constant signed distances from two pointers: sums of unsigned indices would be formed again for each of the 64 reads.
+const device T* ptr; const device uint* const mine = packed + ((hg * W + tok) * 32u) * 32u + lane;
+#else
 const device T* ptr;
+#endif
 if (pos < frontier) {
   ptr = segment + (table[pos / 16u] - meta[3]) * 8192u + hg * 4096u + (pos % 16u) * 256u;
 } else {
   ptr = (const device T*)(packed + 2048u * W + (hg * W + pos - frontier) * 128u);
 }
+#ifdef DOT_PLACES
+ptr += col;
+#endif
 using Mat = simdgroup_matrix<float, 8, 8>;
 float2 parts[32];
 _Pragma("clang loop unroll(full)")
+#ifdef DOT_PLACES
+for (int i = 0; i < 32; ++i) {
+#else
 for (uint i = 0; i < 32; ++i) {
   const uint d = i * 8u + col;
+#endif
   Mat A, B, D;
+#ifdef DOT_PLACES
+  float2 x = float2(as_type<bfloat2>(ushort2(*((const device packed_ushort2*)(ptr + i * 8)))));
+#else
   float2 x = float2(as_type<bfloat2>(ushort2(*((const device packed_ushort2*)(ptr + d)))));
+#endif
   A.thread_elements()[0] = x.x;
   A.thread_elements()[1] = x.y;
+#ifdef DOT_PLACES
+  float2 y = float2(as_type<bfloat2>(mine[i * 32]));
+#else
   float2 y = float2(as_type<bfloat2>(packed[((hg * W + tok) * 32u + i) * 32u + lane]));
+#endif
   B.thread_elements()[0] = y.x;
   B.thread_elements()[1] = y.y;
   simdgroup_multiply_accumulate(D, A, B, make_filled_simdgroup_matrix<float, 8, 8>(0.0f));
@@ -2057,15 +2106,16 @@ for (uint j = 0; j < 8; ++j) {
 }
 float2 pair = ((x[0]+x[1]) + (x[2]+x[3])) + ((x[4]+x[5]) + (x[6]+x[7]));
 ((device float2*)scores)[((hg * 4u + col / 2u) * W + tok) * 1024u + key] = pair;
-""", header: "#include <metal_simdgroup_matrix>\nusing namespace metal;\n",
+""", header: mark + "#include <metal_simdgroup_matrix>\nusing namespace metal;\n",
 		ensureRowContiguous: false)
+	}
 
 	private static func fragmentPlan(width: Int) -> WidePlan {
 		let pack = fragmentPack.prepare(
 			template: [("T", DType.bfloat16), ("W", width)],
 			grid: (1024, width, 2), threadGroup: (128, 1, 1),
 			outputShapes: [[width * 2304]], outputDTypes: [.uint32])
-		let dot = fragmentDot.prepare(
+		let dot = (dotPlaces ? fragmentDotPlaces : fragmentDot).prepare(
 			template: [("T", DType.bfloat16), ("W", width)],
 			grid: (4096, width, 2), threadGroup: (128, 1, 1),
 			outputShapes: [[width * 16 * 1024]], outputDTypes: [.float32])
@@ -4322,7 +4372,11 @@ for (int h = 0; h < HPT; ++h) {
 							ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_SDPA_QK_FRAGMENTS"] != "0",
 							verifiedOrder()
 						{
-							let plan = fragmentPlan(width: width)
+							var plan = fragmentPlan(width: width)
+							if dotPlaces, !verifyAll(plan) {
+								dotPlaces = false
+								plan = fragmentPlan(width: width)
+							}
 							if verifyAll(plan) { verified.append(("qk_fragments", plan)) }
 						}
 					}

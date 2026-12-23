@@ -1509,18 +1509,7 @@ final class Qwen4ExpNGramEmbedding: Module {
 /// before the first layer of a wide copied round: 0.31 ms at 128 rows in which the host builds the first layer's experts, and for
 /// which the GPU otherwise waits. The same launches with the same inputs, only earlier.
 /// `DARKBLOOM_QWEN4_WIDE_FIRST_PLE=1`: ahead of the first layer; 2 (default): right behind its DeltaNet; 0: in its layer.
-/// A prompt window's first pass has the same wait: `DARKBLOOM_QWEN4_PROMPT_FIRST_PLE`, the same three values, here 1 as built, and 3: in
-/// the command buffer of the first layer's DeltaNet, without one of its own. It starts inside that pass, from that pass's own tokens.
 final class Qwen4ExpPLEHeadStart {
-	static let promptOrder = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PROMPT_FIRST_PLE"].flatMap { Int($0) } ?? 1
-	static var promptPlace: String {
-		switch promptOrder {
-		case 1: "ahead of layer 0"
-		case 2: "behind layer 0's DeltaNet"
-		case 3: "with layer 0's DeltaNet"
-		default: "in its layer"
-		}
-	}
     static let order = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_FIRST_PLE"].flatMap { Int($0) } ?? 2
 
     struct Held {
@@ -1665,7 +1654,7 @@ final class Qwen4ExpPLELayer: Module {
         let width = inputIds.dim(1)
         let fused = decode && chainsChecked && Qwen4ExpPLEFusedChains.applies(hidden, width: width)
         let started = headStart.take(inputIds, recurrentState)
-        let held = !decode && batch == 1 && hidden.dtype == .bfloat16 && hidden.dim(1) == width ? started : nil
+        let held = !fused && batch == 1 && hidden.dtype == .bfloat16 && hidden.dim(1) == width ? started : nil
         let tokens = inputIds.asType(.int64)
         let pleIndex = Qwen4ExpNGramGeometry.recurrentLayerIndex(modelLayerIndex)
         var previousRows: [MLXArray] = []
@@ -1836,6 +1825,54 @@ final class Qwen4ExpPLELayer: Module {
     }
 
     func dropStart() { headStart.held = nil }
+
+    /// `DARKBLOOM_QWEN4_PROMPT_PLE_BESIDE`: a 512-row prompt's part of this layer that reads tokens only runs in layer 0. That layer's
+    /// DeltaNet input is looked up (`Qwen4ExpLayerZeroTable`), so its two recurrences leave the matrix units idle: the n-gram rows go
+    /// before layer 0's recurrences, the key projection beside the first half's recurrence, the value projection beside the
+    /// second's. The same launches with the same inputs, only earlier. Default on, `0`: in its layer. Read once.
+    static let promptBeside = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PROMPT_PLE_BESIDE")
+
+    final class PromptStart {
+        fileprivate let layer: Qwen4ExpPLELayer
+        fileprivate let inputIds: MLXArray
+        fileprivate let evaluation: CBv2RecurrentStateEvaluation
+        fileprivate let history: MLXArray
+        let embeddings: MLXArray
+        private var rawKeys: MLXArray?
+        fileprivate init(
+            _ layer: Qwen4ExpPLELayer, _ inputIds: MLXArray, _ evaluation: CBv2RecurrentStateEvaluation,
+            history: MLXArray, embeddings: MLXArray
+        ) {
+            (self.layer, self.inputIds, self.evaluation) = (layer, inputIds, evaluation)
+            (self.history, self.embeddings) = (history, embeddings)
+        }
+        /// Each encoded behind `after`, without reading it.
+        func keys(after: MLXArray) -> MLXArray {
+            let y = Qwen4ExpAffineQMM.apply(layer.keyProj, depends(input: embeddings, dependencies: [after]))
+            rawKeys = y
+            return y
+        }
+        func values(after: MLXArray) -> MLXArray? {
+            guard let rawKeys else { return nil }
+            let y = Qwen4ExpAffineQMM.apply(layer.valueProj, depends(input: embeddings, dependencies: [after]))
+            layer.headStart.held = .init(
+                inputIds: inputIds, evaluation: evaluation, history: history, embeddings: embeddings,
+                rawKeys: rawKeys, values: y)
+            return y
+        }
+    }
+
+    func startPrompt(_ inputIds: MLXArray, evaluation: CBv2RecurrentStateEvaluation) -> PromptStart? {
+        headStart.held = nil
+        guard Self.promptBeside, inputIds.shape == [1, 512], CBv2DeferredHostFill.current == nil,
+            Qwen4ExpDecodeProfile.dumpDirectory == nil, Qwen4ExpStageRepeat.spec == nil
+        else { return nil }
+        let state = evaluation.inputState(modelLayerIndex: Qwen4ExpNGramGeometry.recurrentLayerIndex(modelLayerIndex))
+        let history = concatenated([contextFromSSM(state?.ssm), inputIds.asType(.int64)], axis: 1)
+        return PromptStart(
+            self, inputIds, evaluation, history: history,
+            embeddings: embedGPU(batch: 1, width: 512, dtype: .bfloat16, history: history))
+    }
 
     /// Per-position conv/SSM stacks for Lightning MTP rectangular verify.
     /// Same recurrence as `cbv2Forward`; commit picks the accepted column.
