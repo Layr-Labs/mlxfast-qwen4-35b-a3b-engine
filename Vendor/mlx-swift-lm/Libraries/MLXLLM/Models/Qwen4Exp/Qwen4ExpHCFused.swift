@@ -6322,6 +6322,21 @@ else {
 					Qwen4ExpHCFront.say("W=\(w): \(shape.name) " + (fault.map { "not used, " + $0 } ?? "bit-exact on \(banked.count) mixers, serves"))
 				}
 			}
+			// The front's closing with fixed reads (`fixedCloses`) on top of what serves: a planted fault has to show, then the bits of every mixer.
+			if let base = chosen?.set, let front = base.front, let next = Qwen4ExpHCFront.fixedCloses(front), let bad = Qwen4ExpHCFront.fixedCloses(front, wrong: true) {
+				var set = base
+				set.front = next
+				set.lateOnly = true
+				let probeInputs = [samples[0].0] + Qwen4ExpHCFront.probes(w)
+				let seen: String? = frontFault(bad, base, mixers: Array(banked.prefix(1)), inputs: probeInputs, branch: samples[0].1, inject: samples[0].2)
+				var fault: String? = "a planted fault went unnoticed"
+				if seen?.hasSuffix("differs") == true {
+					fault = frontFault(next, base, mixers: banked, inputs: probeInputs, branch: samples[0].1, inject: samples[0].2)
+						?? (exact(set) == nil ? "the whole mixer differs" : nil)
+				}
+				if fault == nil { chosen?.set.front = next }
+				Qwen4ExpHCFront.say("W=\(w): closing with fixed reads " + (fault.map { "not used, " + $0 } ?? "bit-exact on \(banked.count) mixers, serves"))
+			}
 			// The front's forms of `Qwen4ExpSpread`, each alone: on every mixer and every input of the front's own check, then whole mixers.
 			if let base = chosen?.set, let front = base.front, !front.spread.isEmpty {
 				var set = base

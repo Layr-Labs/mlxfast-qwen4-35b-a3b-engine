@@ -62,7 +62,8 @@ enum Qwen4ExpLaunchOrder {
 	}
 	/// `DARKBLOOM_QWEN4_ORDER_ROUTER=1...3`: what the routed front needs of `x` alone runs beside the router, not beside the route.
 	/// 2 inside one load against 0: 0.072 +- 0.025 ms less with 24 and 104 rows, no change at 128; 1 loses.
-	static let router = read("ROUTER", 2)
+	/// 0: `DARKBLOOM_QWEN4_FRONT_ROWS_BESIDE_ROUTER` (a120fdd5) serves the same order and more. Read only with that switch off.
+	static let router = read("ROUTER", 0)
 	/// `DARKBLOOM_QWEN4_ORDER_INJECT=1, 2`: the mixer's injection beside its product, not beside its closing.
 	/// Both lose: 0.11 to 0.18 ms.
 	static let inject = read("INJECT", 0)
@@ -273,6 +274,7 @@ enum Qwen4ExpHCFront {
 		/// Norm and product with their large outputs in arrays they are given (`Qwen4ExpRoundArrays`).
 		fileprivate var again: (norm: Launch, product: Launch)?
 		fileprivate var near = false  // `shortTurns`
+		fileprivate var fixed = false  // `fixedCloses`
 		fileprivate var pairs = false  // `pairedReads`: the closings take `Tables.Entry.rates` behind their other inputs
 		fileprivate var ordered = false  // `ordered`
 		fileprivate var within = false  // `within`
@@ -500,7 +502,7 @@ enum Qwen4ExpHCFront {
 	}
 
 	/// `group`: the tiles a threadgroup, of `candidateGroups` for form `pieces` and of `runsGroups` for form `runs`.
-	static func makePlan(rows w: Int, tables: Tables, group: TileGroup = TileGroup(tm: 1, tn: 1), pairedNorm: Bool = false, details: Set<Detail> = [], blind: Bool = false, joined: Bool = false, warm: Bool = false, pairs: Bool = false) -> Plan? {
+	static func makePlan(rows w: Int, tables: Tables, group: TileGroup = TileGroup(tm: 1, tn: 1), pairedNorm: Bool = false, details: Set<Detail> = [], blind: Bool = false, joined: Bool = false, warm: Bool = false, pairs: Bool = false, fixed: Bool = false, wrong: Bool = false) -> Plan? {
 		guard enabled, widths.contains(w), group.tm >= 1, group.tn >= 1, (n / tile.columns) % group.tn == 0,
 			let text = Qwen4ExpHCFused.frontNormSource else { return nil }
 		let split = tables.form == .pieces, blocks = (w + tile.rows - 1) / tile.rows, suffix = split ? "" : "_runs", sgs = group.sgs
@@ -526,7 +528,8 @@ enum Qwen4ExpHCFront {
 		let joinedName: String = joined ? "_joined" : ""
 		let joinedText: String = joined ? (joinedSource ?? "") : ""
 		// `warm`: closings whose texts serve a launch of a few threadgroups too.
-		let sparse: String? = warm ? sparing(closeSource) : closeSource
+		let closeOne: String? = fixed ? fixedCloseSource(wrong: wrong) : closeSource
+		let sparse: String? = closeOne.flatMap { warm ? sparing($0) : $0 }
 		guard !joined || (!split && !joinedText.isEmpty), !warm || (joined && wide && !blind), let closeText = sparse else { return nil }
 		let normKernel = MLXFast.metalKernel(
 			name: normName, inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv"],
@@ -627,7 +630,8 @@ enum Qwen4ExpHCFront {
 		let closeHalves: String = halves ? "_halves" : ""
 		let closeBlind: String = blind ? "_blind" : ""
 		let warmName: String = (warm ? "_warm" : "") + (pairs ? "_pairs" : "")
-		let closeName: String = "qwen4_hc_front_close" + suffix + joinedName + closeHalves + wideName + closeBlind + warmName
+		let fixedName: String = fixed ? (wrong ? "_fixed_wrong" : "_fixed") : ""
+		let closeName: String = "qwen4_hc_front_close" + suffix + joinedName + closeHalves + wideName + closeBlind + warmName + fixedName
 		let closeParts: [String] = split ? ["parts"] : ["sums", "sizes", "bounds"]
 		let closeInputs: [String] = ["x", "w", "sc", "bi"] + closeParts + octetNames + (pairs ? ["rates"] : [])
 		let halvesMark: String = halves ? "#define LIST_HALVES 1\n" : ""
@@ -672,7 +676,7 @@ enum Qwen4ExpHCFront {
 		if closeAlike.widths.contains(w), !split, halves, !blind, wide || w == 104, let text = alikeText {
 			let sgs: Int = shape?.groups ?? (inTwo ? 8 : strips), parts: Int = half ? 2 : 1
 			let sumsName: String = shape.map { "_sums\($0.take)" } ?? ""
-			let alikeName: String = "qwen4_hc_front_close" + (half ? "_two" : "") + "_alike" + sumsName + joinedName + wideName + warmName
+			let alikeName: String = "qwen4_hc_front_close" + (half ? "_two" : "") + "_alike" + sumsName + joinedName + wideName + warmName + fixedName
 			let alikeHeader: String = closeHeader.replacingOccurrences(of: "\ninline T ", with: "\n[[clang::always_inline]] inline T ")
 			let kernel = MLXFast.metalKernel(
 				name: alikeName, inputNames: closeInputs, outputNames: ["rest", "up_grp", "up_lim", "up_oct"], source: text, header: alikeHeader,
@@ -881,6 +885,45 @@ enum Qwen4ExpHCFront {
 	}
 	/// The text of `ordered` with its step for the allowance moved behind the barrier. nil where a line has moved.
 	/// By turns of 8 threadgroups for 40 cores the first two of each 8 have a fourth product to come: their allowance goes to the next node's.
+	/// The closing's loop over the open outputs with its reads at fixed distances from addresses that a lane works out once. The same values, products
+	/// and sums in the same order. After `b96c38af` (iwantaname21). At 104 and 128 rows. `DARKBLOOM_QWEN4_HC_CLOSE_TEXT=0`: as before.
+	/// `wrong`: a planted fault for the load check, every step with the bias of the first.
+	static func fixedCloses(_ base: Plan, wrong: Bool = false) -> Plan? {
+		guard Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_CLOSE_TEXT"), base.width == 104 || base.width == 128, base.form == .runs, !base.fixed, base.warm == nil
+		else { return nil }
+		guard let made = makePlan(
+			rows: base.width, tables: base.tables, group: base.group, pairedNorm: base.pairedNorm, details: base.details, joined: base.joined, fixed: true, wrong: wrong),
+			made.spread.count == base.spread.count
+		else {
+			say("W=\(base.width): closing with fixed reads not built")
+			return nil
+		}
+		var plan = base
+		plan.close = made.close
+		plan.fixed = true
+		return plan
+	}
+	private static func fixedCloseSource(wrong: Bool) -> String? {
+		Qwen4ExpWideWindows.edited(closeSource, fixedCloseEdits + (wrong ? [("sm * float(bl[r][i * 4])", "sm * float(bl[r][0])")] : []))
+	}
+	private static let fixedCloseEdits: [(String, String)] = [
+		("      _Pragma(\"clang loop unroll_count(4)\")\n      for (uint i = 0; i < P; ++i) {\n        const uint4 xw = xr[i * 32u + lane]; const bfloat4 a", """
+      const device uint4* const xl = xr + lane; const auto ol = octet + lane;
+      const device uint2* cl[TAKE]; const device bfloat* sl[TAKE]; const device bfloat* bl[TAKE];
+      _Pragma("clang loop unroll(full)")
+      for (uint r = 0; r < TAKE; ++r) {
+        cl[r] = (const device uint2*)((const device uchar*)w + (to[r] * uint(K) + lane * 8u));
+        sl[r] = sc + (to[r] * G + (lane >> 3u)); bl[r] = bi + (to[r] * G + (lane >> 3u));
+      }
+      _Pragma("clang loop unroll_count(4)")
+      for (int i = 0; i < int(P); ++i) {
+        const uint4 xw = xl[i * 32]; const bfloat4 a
+"""),
+		("        const float sm = octet[i * 32u + lane];\n", "        const float sm = ol[i * 32];\n"),
+		("          const uint2 ww = CODES(to[r] * uint(K) + i * 256u + lane * 8u);\n", "          const uint2 ww = cl[r][i * 32];\n"),
+		("          const uint c = to[r] * G + i * 4u + (lane >> 3u);\n          sum[r] += fma(float(sc[c]) * back, q, sm * float(bi[c]));",
+			"          sum[r] += fma(float(sl[r][i * 4]) * back, q, sm * float(bl[r][i * 4]));"),
+	]
 	private static func withinEdits(_ text: String, warm: Bool) -> String? {
 		let own: String = "own != 0u && task == (group % 8u < 2u ? 1u : 0u)", head: String = "if (task == TASKS) {\n  if (own != 0u || !here) return;\n"
 		guard let from = text.range(of: head), let to = text.range(of: "const uint node = task"), from.upperBound < to.lowerBound else { return nil }
