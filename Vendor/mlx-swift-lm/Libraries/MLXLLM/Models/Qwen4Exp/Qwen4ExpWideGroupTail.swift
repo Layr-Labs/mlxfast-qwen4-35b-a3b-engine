@@ -1127,8 +1127,8 @@ enum Qwen4ExpWideGroupTail {
 		return tables.count == blocks.count ? (banks, tables) : nil
 	}
 
-	/// `DARKBLOOM_QWEN4_TAIL_PAIRS_20`: the widths whose routed down reads 20 bits a pair, "104,128" by default; "0": none.
-	static let pairs20 = Set((Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_TAIL_PAIRS_20"] ?? "104,128").split(separator: ",")
+	/// `DARKBLOOM_QWEN4_TAIL_PAIRS_20`: the widths whose routed down reads 20 bits a pair, "24,104,128" by default; "0": none.
+	static let pairs20 = Set((Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_TAIL_PAIRS_20"] ?? "24,104,128").split(separator: ",")
 		.compactMap { Int($0.trimmingCharacters(in: .whitespaces)) })
 
 	/// The layers' tables in their order: both widths read them, 10 MB a layer. `shortTables` compares every pair with the layer's bank each time.
@@ -1160,8 +1160,39 @@ enum Qwen4ExpWideGroupTail {
 			note = wrong ?? "bit-exact on \(blocks.count) layers, serves"
 			return wrong == nil ? candidate : nil
 		}
-		if let made { lock.withLock { selected[rows] = made } }
+		if var made {
+			if Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_TAIL_LOCAL_LISTS"), let base = made.accel, let cut {
+				if let next = localLists(base, blocks, cut: cut) {
+					made.accel = next
+					note += ", local lists"
+				} else {
+					note += ", kept shared lists"
+				}
+			}
+			lock.withLock { selected[rows] = made }
+		}
 		report(rows, "routed down on 20-bit pairs: \(note)")
+	}
+
+	/// Compare every routed slot, before the final sum can hide a difference. On any failure the shared list still serves.
+	private static func localLists(_ base: Qwen4ExpAccelTail.Plan, _ blocks: [Qwen35SparseMoeBlock], cut: Launch) -> Qwen4ExpAccelTail.Plan? {
+		try? withError { fault -> Qwen4ExpAccelTail.Plan? in
+			guard let next = try Qwen4ExpAccelTail.Short.localPlan(base) else { return nil }
+			let rows = base.rows, hard = Qwen4ExpAccelTail.Counted.hardRows(base.rows * 8)
+			let routes: [Route] = [.uneven, .same, .mixed, .copy, .singles, .uneven]
+			for (i, block) in blocks.enumerated() {
+				guard let bank = bankInputs(block, form: 1) else { return nil }
+				for (j, route) in routes.enumerated() {
+					let a = tailInputs(bank, rows: rows, route: route, seed: 0x544C_0000 + 7 * i + j, scale: j == 1 ? 4 : 0.25)
+					let x = j == routes.count - 1 ? hard : a[4]
+					guard let r = Qwen4ExpAccelFront.routed(cut, a[5]),
+						let before = base(x, a[6], a[7], scores: a[8], r), let after = next(x, a[6], a[7], scores: a[8], r),
+						try Qwen4ExpExpertFront.matches([before], [after]) else { return nil }
+					try fault.check()
+				}
+			}
+			return next
+		}
 	}
 
 	/// The shared expert's down at 24 rows as `Qwen4ExpSettledDown.Whole`, which checks it on every layer. True if it serves now.

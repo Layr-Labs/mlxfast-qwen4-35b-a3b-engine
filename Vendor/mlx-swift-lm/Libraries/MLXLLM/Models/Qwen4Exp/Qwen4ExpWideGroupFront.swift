@@ -1679,8 +1679,9 @@ const float sc = coeff.x, bi = coeff.y;
 				return out
 			}
 			try fault.check()
-			let table = small ? "20-bit pairs (\(all.count * 256 * Qwen4ExpReplayFront.Small.bytesPerExpert >> 20) MB, \(kept) experts keep the full ones), " : ""
-			note = "\(table)\(checked), \(won ? "selected" : "slower")"
+			let table = small ? "20-bit pairs (\(all.count * 256 * Qwen4ExpReplayFront.Small.bytesPerExpert >> 20) MB, \(kept) experts keep the full ones)\(banks.held ? " from the prompt's panels" : ""), " : ""
+			let marks = small && banks.streamed && Qwen4ExpReplayFront.localMarks ? "local marks, " : ""
+			note = "\(table)\(marks)\(checked), \(won ? "selected" : "slower")"
 			return won ? candidate : nil
 		}
 		if let made { lock.withLock { selected[rows] = made } }

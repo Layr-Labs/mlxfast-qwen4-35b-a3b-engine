@@ -942,6 +942,9 @@ enum Qwen4ExpPairExperts {
 extension Qwen4ExpPairExperts {
 	static var wideWindows: Int { CBv2CopiedWide.widths.first.map { $0 / 4 } ?? 0 }
 	private static let wideLock = NSLock()
+	/// `DARKBLOOM_QWEN4_FRONT_PAIRS_20=0`: gate and up at 24 rows not on them.
+	private static let frontPairs20 = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FRONT_PAIRS_20")
+	nonisolated(unsafe) private static var shortFront: Qwen4ExpAccelTail.Short.Served?
 	nonisolated(unsafe) private static var wideSelected:
 		[Int: (front: Launch, tail: Launch, sb: Bool, sb20i: Bool, route: Launch?, sums: Launch?, sharedFour: Launch?, settled: Qwen4ExpSettledGateUp.Plan?)] = [:]
 	nonisolated(unsafe) static var wideServed = 0

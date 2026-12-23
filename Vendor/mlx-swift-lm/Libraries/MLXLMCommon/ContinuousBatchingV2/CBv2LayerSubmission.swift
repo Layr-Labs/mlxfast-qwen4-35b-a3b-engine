@@ -78,10 +78,10 @@ public final class CBv2LayerSubmission {
     private(set) var failed = false
 
     private init(stride: Int, mayEvaluate: @escaping () -> Bool, ahead: (() -> [MLXArray])?, operations: Int?) {
-        self.operations = operations
         self.stride = stride
         self.mayEvaluate = mayEvaluate
         self.ahead = ahead
+        self.operations = operations
     }
 
     /// Runs `body` with a scope open on this thread. Without a positive
