@@ -283,35 +283,28 @@ enum Qwen4ExpHCPrefillNax {
 
 	private static func runDirectUp(
 		_ act: MLXArray, wBF16: MLXArray, normed: MLXArray, injectRaw: MLXArray,
-		tokens: Int, hidden: Int, mlpMixer: Bool = false
+		tokens: Int, hidden: Int
 	) -> [MLXArray] {
 		// Four 16-row tiles per group of four SIMD groups at 512 rows (`residentBanded`).
-		let band = tokens == 512 ? (upSquares ? residentSquares ?? residentBanded : residentBanded) : nil
+		let band = tokens == 512 ? residentBanded : nil
 		let groups = band == nil ? 1 : 4
 		let gridX: Int = (hidden / 16) * 32
 		let gridY: Int = (tokens + 15) / 16
 		let tpl: [(String, any KernelTemplateArg)] = [
 			("T", DType.bfloat16), ("R", 256), ("H", hidden), ("INJECT", true),
 		]
-		return Qwen4ExpPromptLayout.apply(tokens == 512 && hidden == 2048 ? (mlpMixer ? Qwen4ExpPromptLayout.mlpUp : Qwen4ExpPromptLayout.attentionUp) : nil, [
+		return (band ?? directUpKernel)(
+			[
 				act.reshaped([tokens, 256]),
 				wBF16,
 				normed.reshaped([tokens, 4 * hidden]),
 				injectRaw.reshaped([tokens, 4]),
-			]) {
-			(band ?? directUpKernel)(
-				[
-					act.reshaped([tokens, 256]),
-					wBF16,
-					normed.reshaped([tokens, 4 * hidden]),
-					injectRaw.reshaped([tokens, 4]),
-				],
-				template: tpl,
-				grid: (gridX * groups, gridY / groups, 1),
-				threadGroup: (32 * groups, 1, 1),
-				outputShapes: [[1, tokens, hidden], [1, tokens, 4]],
-				outputDTypes: [.bfloat16, .bfloat16])
-		}
+			],
+			template: tpl,
+			grid: (gridX * groups, gridY / groups, 1),
+			threadGroup: (32 * groups, 1, 1),
+			outputShapes: [[1, tokens, hidden], [1, tokens, 4]],
+			outputDTypes: [.bfloat16, .bfloat16])
 	}
 
 	/// Load-time pre-decode, 0-ULP bit check on every accepted row count
@@ -701,10 +694,10 @@ enum Qwen4ExpHCPrefillNax {
 	/// normed streams `[1, T, hc*H]` and the raw inject rows `[1, T, hc]`
 	/// (nil: ones, the final mixer's).
 	static func upTail(
-		_ act: MLXArray, up: QuantizedLinear, normed: MLXArray, injectRaw: MLXArray?, hidden: Int, mlpMixer: Bool = false
+		_ act: MLXArray, up: QuantizedLinear, normed: MLXArray, injectRaw: MLXArray?, hidden: Int
 	) -> (MLXArray, MLXArray) {
 		let outputs = upTailOutputs(
-			act, up: up, normed: normed, injectRaw: injectRaw, hidden: hidden, mlpMixer: mlpMixer)
+			act, up: up, normed: normed, injectRaw: injectRaw, hidden: hidden)
 		Qwen4ExpHCPrefillNaxInvocation.record()
 		let injection =
 			injectRaw == nil ? MLXArray.ones([1, act.dim(1), 4], dtype: act.dtype) : outputs[1]
@@ -714,7 +707,7 @@ enum Qwen4ExpHCPrefillNax {
 	private static func upTailOutputs(
 		_ act: MLXArray, up: QuantizedLinear, normed: MLXArray, injectRaw: MLXArray?, hidden: Int,
 		stagedMode probe: Int? = nil, late lateProbe: Bool? = nil,
-		bankOverride: (MLXArray, MLXArray, MLXArray)? = nil, mlpMixer: Bool = false
+		bankOverride: (MLXArray, MLXArray, MLXArray)? = nil
 	) -> [MLXArray] {
 		let tokens = act.dim(1)
 		let rows = act.dim(2)
@@ -726,7 +719,7 @@ enum Qwen4ExpHCPrefillNax {
 			let wBF16 = residentUpWeight(for: up), let raw = injectRaw
 		{
 			return runDirectUp(
-				act, wBF16: wBF16, normed: normed, injectRaw: raw, tokens: tokens, hidden: hidden, mlpMixer: mlpMixer)
+				act, wBF16: wBF16, normed: normed, injectRaw: raw, tokens: tokens, hidden: hidden)
 		}
 		let eligible = stagedEnabled && rows == 256 && hidden == 2048 && up.bits == 8
 			&& up.groupSize == 64 && tokens >= 64 && tokens.isMultiple(of: 64)
@@ -823,36 +816,73 @@ out[3] = static_cast<T>(scale * float(bytes[3]) + bias);
 	/// and inject banks keep `DARKBLOOM_QWEN4_HC_PREFILL_RESIDENT`);
 	/// `DARKBLOOM_QWEN4_HC_RESIDENT_BANDS=0` turns it off. Off as well when a line it rewrites is
 	/// not in the direct source.
+	/// Since 364e3057 (iwantaname21) the group takes 32 rows of two neighbouring column tiles instead: 0.095 ms a prompt (standard error 0.011).
+	/// `DARKBLOOM_QWEN4_HC_UP_SQUARES=0`: 64 rows of one.
 	static let residentBandEnabled: Bool = {
 		let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_RESIDENT_BANDS"]?
 			.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 		return !["0", "off", "false", "no"].contains(raw ?? "")
 	}()
-	private static let residentBanded: MLXFast.MLXFastKernel? = makeBanded(squares: false)
-	/// From `364e3057` (iwantaname21): a group takes 32 rows of two adjacent column tiles instead of 64 rows of one, under the same check and race.
-	/// `DARKBLOOM_QWEN4_HC_UP_SQUARES=0`: no.
 	private static let upSquares = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_SQUARES")
-	private static let residentSquares: MLXFast.MLXFastKernel? = makeBanded(squares: true)
-	private static func makeBanded(squares: Bool) -> MLXFast.MLXFastKernel? {
+	private static let residentBanded: MLXFast.MLXFastKernel? = bandedText(squares: upSquares).map { text -> MLXFast.MLXFastKernel in
+		MLXFast.metalKernel(
+			name: upSquares ? "qwen4_hc_square_up_tail_nax_panel" : "qwen4_hc_band_up_tail_nax_panel",
+			inputNames: ["act", "w", "xn", "raw"],
+			outputNames: ["mixed", "inj"],
+			source: text,
+			header: header,
+			ensureRowContiguous: true)
+	}
+
+	/// The same launch with each half's normed streams in an array of its own (`Qwen4ExpHCFused.mixerInHalves`).
+	private static let halvesKernel: MLXFast.MLXFastKernel? = {
+		let start: String = "const device T* xa = act + size_t(m) * size_t(R);"
+		guard upSquares, let text = bandedText(squares: true), text.components(separatedBy: start).count == 2 else { return nil }
+		let pick: String = """
+const bool later = m >= 256;
+const device T* xn = later ? xn_b - 256 * 4 * H : xn_a;
+
+"""
+		return MLXFast.metalKernel(
+			name: "qwen4_hc_square_up_tail_halves", inputNames: ["act", "w", "xn_a", "xn_b", "raw"],
+			outputNames: ["mixed", "inj"],
+			source: text.replacingOccurrences(of: start, with: pick + start),
+			header: header, ensureRowContiguous: true)
+	}()
+	nonisolated(unsafe) private static let halvesLaunch: MLXFast.MLXFastKernel.Launch? = halvesKernel?.prepare(
+		template: [("T", DType.bfloat16), ("R", 256), ("H", 2048), ("INJECT", true)],
+		grid: (16384, 8, 1), threadGroup: (128, 1, 1),
+		outputShapes: [[1, 512, 2048], [1, 512, 4]], outputDTypes: [.bfloat16, .bfloat16])
+	static func upTailHalves(
+		_ act: MLXArray, up: Linear, normed: (MLXArray, MLXArray), raw: MLXArray
+	) -> (MLXArray, MLXArray)? {
+		guard let halvesLaunch, let q = up as? QuantizedLinear, let w = residentUpWeight(for: q) else { return nil }
+		let r: [MLXArray] = halvesLaunch([act, w, normed.0, normed.1, raw])
+		return r.count == 2 ? (r[0], r[1]) : nil
+	}
+
+	private static func bandedText(squares: Bool) -> String? {
 		guard residentBandEnabled else { return nil }
-		let place: String = squares ? """
-const int span = 4*(int(act_shape[0])/32);
-const int tg_x = (linear / span * 4 + linear % 4) * 2 + int(sg) % 2;
-const int y = (linear % span / 4) * 32;
-""" : """
+		let rows64 = """
 const int span = 4*(int(act_shape[0])/64);
 const int tg_x = linear / span * 4 + linear % 4;
 const int y = (linear % span / 4) * 64;
 """
+		let rows32 = """
+const int span = 4*(int(act_shape[0])/32);
+const int tg_x = (linear / span * 4 + linear % 4) * 2 + int(sg) % 2;
+const int y = (linear % span / 4) * 32;
+"""
+		let walk: String = squares ? rows32 : rows64
 		let row: String = squares ? "const int m = y + (int(sg) / 2) * 16;" : "const int m = y + int(sg) * 16;"
 		let edits: [(String, String)] = [
 			("const uint t = thread_index_in_threadgroup;\n", ""),
+			("const int m = y + int(sg) * 16;", row),
 			("""
 const int span = 2*(int(act_shape[0])/16);
 const int tg_x = linear / span * 2 + linear % 2;
 const int y = (linear % span / 2) * 16;
-""", place),
-			("const int m = y + int(sg) * 16;", row),
+""", walk),
 			("""
   for (int i = int(t); i < 16 * 4; i += 32) {
     const size_t idx = size_t(y) * 4u + uint(i);
@@ -869,13 +899,7 @@ const int y = (linear % span / 2) * 16;
 			}
 			text = text.replacingOccurrences(of: old, with: new)
 		}
-		return MLXFast.metalKernel(
-			name: squares ? "qwen4_hc_square_up_tail_nax_panel" : "qwen4_hc_band_up_tail_nax_panel",
-			inputNames: ["act", "w", "xn", "raw"],
-			outputNames: ["mixed", "inj"],
-			source: text,
-			header: header,
-			ensureRowContiguous: true)
+		return text
 	}
 
 	// Direct resident-BF16 up+tail: 0 B TGP, 0 barriers, ~58 live 32-bit GPRs.

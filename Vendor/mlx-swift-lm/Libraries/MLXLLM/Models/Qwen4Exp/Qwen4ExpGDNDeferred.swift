@@ -251,7 +251,7 @@ enum Qwen4ExpGDNDeferred {
 		}
 		/// [1, HV, 128, 128] fp32: the state after the last position.
 		let stateFinal: MLXArray
-		/// [1, S, 64, 128] with shared Q and K, or [1, P+S, 3, HV, 128] bf16: q (scaled), k, v after conv/SiLU/L2.
+		/// [1, P+S, 3, HV, 128] bf16: q (scaled), k, v after conv/SiLU/L2.
 		/// P is zero unless the previous accepted prefix was prepended.
 		let tape: MLXArray
 		/// [1, P+S, HV, 2] fp32: decay, beta.
@@ -1354,29 +1354,6 @@ for (uint r = 0; r < 4; ++r)
 		return bitEqual(stock, twin)
 	}
 
-	/// Load only: whether the next step reads another window's tape (`other` of its kept rows) as it reads `now`, for every prefix it replays in
-	/// registers, in both of its forms. The tapes are bound as in a decode.
-	static func replaysAlike(
-		_ gdn: Qwen35GatedDeltaNet, conv: MLXArray, base: MLXArray, _ now: (tape: MLXArray, gb: MLXArray), _ other: (Int) -> MLXArray, _ otherGB: (Int) -> MLXArray
-	) -> Bool {
-		let hv = gdn.numVHeads, scale = Qwen35DecodeFusions.qkScales(headDim: gdn.headKDim, dtype: .bfloat16).k
-		func normal(_ shape: [Int], _ seed: UInt64) -> MLXArray { MLXRandom.normal(shape, key: MLXRandom.key(0x5752_7100 + seed)).asType(.bfloat16) }
-		let qkv = normal([1, 4, gdn.convDim], 0), z = normal([1, 4, hv, 128], 1), a = normal([1, 4, hv], 2), b = normal([1, 4, hv], 3)
-		guard (try? checkedEval([qkv, z, a, b])) != nil else { return false }
-		for keep in 1 ... maxFusedReplayKeep {
-			for packed in [false, true] {
-				func next(_ tape: MLXArray, _ gb: MLXArray) -> Step? {
-					stepWithPrevReplay(
-						qkv: qkv, z: z, a: a, b: b, convState: conv, convWeight: gdn.conv1d.weight, baseSSM: base,
-						prevTape: tape, prevTapeGB: gb, prevKeep: keep, aLog: gdn.aLog, dtBias: gdn.dtBias, qScale: scale,
-						normWeight: gdn.norm.weight, eps: gdn.norm.eps, keyHeads: gdn.numKHeads, valueHeads: hv, vec: true, packed: packed)
-				}
-				guard let want = next(now.tape, now.gb), let got = next(other(keep), otherGB(keep)), bitEqual(want.outputs, got.outputs) else { return false }
-			}
-		}
-		return true
-	}
-
 	// Compare every element as an integer word. Schedule the predicates
 	// together so a probe needs one GPU wait instead of one per array.
 	private static func bitEqual(_ lhs: [MLXArray], _ rhs: [MLXArray]) -> Bool {
@@ -1832,7 +1809,7 @@ extension Qwen35GatedDeltaNet {
 		var wideSums: MLXArray?
 		if fused == nil, vec,
 			let wide = Qwen4ExpGDNDeferred.wideStep(
-				self, qkv: qkv, z: z, a: a, b: b, convState: convState, ssm: ssmOf(), apart: apart?.channels, verifying: true)
+				self, qkv: qkv, z: z, a: a, b: b, convState: convState, ssm: ssmOf(), apart: apart?.channels)
 		{
 			fused = wide.step
 			wideSums = wide.normedSums
@@ -1858,7 +1835,6 @@ extension Qwen35GatedDeltaNet {
 		let finalConv = sliding ? convStack[0..., (S - 1) ..< (S + 2), 0...]
 			: (replayConv == nil ? convStack[(S - 1) ..< S] : convStack)
 		let tape = fused.tape
-		let thin = tape.ndim == 4 && tape.dim(2) == 64
 		let tapeGB = fused.tapeGB
 		let carried = pending != nil && tape.dim(1) > S
 		let valueHeads = numVHeads
@@ -1891,9 +1867,7 @@ extension Qwen35GatedDeltaNet {
 		} ?? 0
 		let unbuiltBytes = pending != nil && state?.ssmUnbuilt == true ? pending!.base.nbytes : 0
 		let strictRoots = convRoots.isEmpty ? replayRoots : replayRoots + convRoots
-		// Allow both the gather and its dense copy at the longest strict prefix.
-		let expansion = thin ? (2 * (S - 1) * 96 * 128 * 2 + 96 * 4) : 0
-		let strictBytes = strictRoots.reduce(prefixBytes + unbuiltBytes + backing + expansion) { $0 + $1.nbytes }
+		let strictBytes = strictRoots.reduce(prefixBytes + unbuiltBytes + backing) { $0 + $1.nbytes }
 		let fullRetainedRoots = deferSSM ? strictRoots : [convStack]
 		let fullRetainedBytes = deferSSM ? strictBytes : convStack.nbytes
 		do {
@@ -1907,9 +1881,6 @@ extension Qwen35GatedDeltaNet {
 				fullAcceptanceRetainedRoots: fullRetainedRoots,
 				deferFinalSSM: deferSSM,
 				replay: { keep in
-					// Wide split has no carried rows. Fold and pending replay read only keep rows of both tapes.
-					let tape = thin ? Qwen4ExpGDNWideSplit.restoreHeads(tape, keep: keep) : tape
-					let tapeGB = thin ? tapeGB[0..., 0 ..< keep] : tapeGB
 					var nextReplay: CBv2RecurrentLayerState.PendingReplay?
 					let nextSSM: () -> MLXArray
 					if let pairBase {

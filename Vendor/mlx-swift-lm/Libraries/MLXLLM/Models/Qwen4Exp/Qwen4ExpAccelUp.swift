@@ -21,7 +21,7 @@
 // From `b9fef709` (iwantaname21): several small tiles below each other in a threadgroup, a SIMD group each, which wait for nobody and read the
 // same codes at about the same time. They race with the larger tiles: `DARKBLOOM_QWEN4_HC_UP_TOGETHER`.
 //
-// `DARKBLOOM_QWEN4_HC_UP_ACCEL=0` turns it off. `DARKBLOOM_QWEN4_HC_UP_COVER`: those small tiles leave the sizes to the factors, see `upCover`.
+// `DARKBLOOM_QWEN4_HC_UP_ACCEL=0` turns it off.
 //
 //   rows: act bf16 [1, W, 256] -> top int8 [W, 256], rest bf16 [W, 256], grp f32 [W, 4, 2], lim bf16 [W, 16]
 //   main: those, codes, pairs, caps, gate, combined, normed, act -> mixed bf16 [1, W, 2048], injection bf16 [1, W, 4]
@@ -70,13 +70,6 @@ enum Qwen4ExpAccelUp {
 	static func togetherTiles(_ w: Int) -> [Tile] {
 		guard !["0", "false", "off", "no"].contains(togetherMode) else { return [] }
 		return ([104: [7, 2], 128: [4, 2]][w] ?? []).map { Tile(rows: 16, columns: 32, groups: 1, together: $0) }
-	}
-
-	/// Seven small tiles at 104 rows and four at 128 serve once they passed the checks, whichever form the short races put first: the best of
-	/// those lie within 1 % of each other. `DARKBLOOM_QWEN4_HC_UP_PIN_104=0`, `..._128=0`: the fastest of the races, as at the other widths.
-	static func pinned(_ w: Int, among tiles: [Tile]) -> Int? {
-		guard let together = [104: 7, 128: 4][w], !togetherForced, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_PIN_\(w)") else { return nil }
-		return tiles.firstIndex(of: Tile(rows: 16, columns: 32, groups: 1, together: together))
 	}
 
 	static func say(_ text: String) {
@@ -134,6 +127,7 @@ enum Qwen4ExpAccelUp {
 					let table = try Qwen4ExpAccelQ8.makeTable(weight: ordered(trial[0]), scales: ordered(trial[1]), biases: ordered(trial[2]), k: k, n: n)
 				else { say("no trial bank"); return nil }
 				entries[key] = Entry(source: trial, table: table)
+				if Qwen4ExpAccelQ8.coverUp { say("the column factors carry the sizes of the sums") }
 				return Tables(entries: entries, gate: gate, trial: trial, stream: .default)
 			}
 		}
@@ -158,13 +152,21 @@ enum Qwen4ExpAccelUp {
 
 	// MARK: One width
 
+	/// Threadgroups of four tiles, from number `from` on of `tiles`. The GPU deals eight neighbouring ones at a time to the four clusters of ten cores
+	/// in turn (as in `Qwen4ExpSettledQ8.LightGroups`, from `b4bb7446`, iwantaname21); small ones at the end level what is left.
+	struct Light {
+		var from = 352, tiles = 3
+		func count(_ all: Int) -> Int { from + (all - 4 * from + tiles - 1) / tiles }
+	}
+
 	struct Plan {
 		let width: Int
 		let single: Bool
 		let tile: Tile
 		fileprivate let rows, main, probe, all: Launch
 		fileprivate let tables: Tables
-		private var form: String { tile.name + (Qwen4ExpAccelQ8.upCover && tile.together > 1 ? ", sizes in the factors" : "") }
+		fileprivate var twos = false  // `openPairs`
+		fileprivate var grid = false  // `sideBySide`
 
 		/// Several small tiles a threadgroup. Close the open values two at a time with the same tree for each sum.
 		/// `DARKBLOOM_QWEN4_HC_OPEN2=0` keeps four. Check the product's places and the all-open form with the same kernel.
@@ -173,6 +175,27 @@ enum Qwen4ExpAccelUp {
 			guard widths.contains(width), single, tile.together > 1, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_OPEN2"),
 				let two = togetherTwoKernel else { return nil }
 			return makePlan(rows: width, tables: tables, single: true, tile: tile, together: two)
+		}
+
+		/// This plan at 104 rows with the small tiles in threadgroups of four, counted straight through, the last ones with three (`Light`): 45 tiles on
+		/// the busiest core, not 49. Same tiles, same steps. On a recorded round 1.0 us a mixer less (M5 Max; fours alone 1.0 more).
+		/// `DARKBLOOM_QWEN4_HC_UP_LIGHT_GROUPS=0`: seven tiles of the same outputs a threadgroup.
+		func lighter() -> Plan? {
+			guard width == 104, !grid, single, tile.together > 1, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_LIGHT_GROUPS"),
+				let kernel = twos ? lightTwoKernel : lightKernel else { return nil }
+			return makePlan(
+				rows: width, tables: tables, single: true, tile: Tile(rows: tile.rows, columns: tile.columns, groups: 1, together: 4), together: kernel, light: Light())
+		}
+
+		/// From `7427d922` (patternrecognition9-del): the small tiles in two columns a threadgroup, not one below the other. At 128 rows two by two, and the
+		/// threadgroups run along the outputs first. Same tiles, same steps. `DARKBLOOM_QWEN4_HC_UP_GRID=0`: one column a threadgroup.
+		/// At 104 rows `lighter` serves; `DARKBLOOM_QWEN4_HC_UP_GRID_104=1`: four by two there in its place, one tile of the eight without rows.
+		func sideBySide() -> Plan? {
+			let wide = width == 128 && tile.together == 4, narrow = width == 104 && Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_UP_GRID_104"] == "1"
+			guard wide || narrow, !grid, single, tile.together > 1, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_GRID"),
+				let kernel = twos ? gridTwoKernel : gridKernel else { return nil }
+			return makePlan(
+				rows: width, tables: tables, single: true, tile: Tile(rows: tile.rows, columns: tile.columns, groups: 1, together: wide ? 4 : 8), together: kernel, grid: true)
 		}
 
 		/// `a`: combined, the up bank's weight, scales and biases, the normed streams, act; as the present up kernels take them.
@@ -185,7 +208,7 @@ enum Qwen4ExpAccelUp {
 			else { return nil }
 			let y = main([r[0], r[1], r[2], t.codes, t.pairs, t.singleCaps, tables.gate, a[0], a[4], r[0]])
 			guard y.count == 2 else { return nil }
-			Qwen4ExpServedLog.note(.hcUp, "matrix units, one product, late sums, \(form)", (k, n, width))
+			Qwen4ExpServedLog.note(.hcUp, "matrix units, one product, late sums, \(tile.name)", (k, n, width))
 			return y
 		}
 
@@ -197,7 +220,7 @@ enum Qwen4ExpAccelUp {
 			guard r.count == 4 else { return nil }
 			let y = launch((single ? Array(r[0 ..< 3]) : r) + [t.codes, t.pairs, single ? t.singleCaps : t.caps, tables.gate, a[0], a[4], a[5]])
 			guard y.count == 2 else { return nil }
-			Qwen4ExpServedLog.note(.hcUp, single ? "matrix units, one product, \(form)" : "matrix units", (k, n, width))
+			Qwen4ExpServedLog.note(.hcUp, single ? "matrix units, one product, \(tile.name)" : "matrix units", (k, n, width))
 			return y
 		}
 
@@ -252,7 +275,7 @@ enum Qwen4ExpAccelUp {
 	}
 
 	static func makePlan(
-		rows w: Int, tables: Tables, single: Bool = false, tile: Tile = .small, together: MLXFast.MLXFastKernel? = nil
+		rows w: Int, tables: Tables, single: Bool = false, tile: Tile = .small, together: MLXFast.MLXFastKernel? = nil, light: Light? = nil, grid: Bool = false
 	) -> Plan? {
 		guard enabled, widths.contains(w) else { return nil }
 		guard w >= tile.rows else { return nil }
@@ -266,6 +289,23 @@ enum Qwen4ExpAccelUp {
 		let own = single ? (singleEnabled ? Qwen4ExpAccelQ8.singleRowsLaunch(w: w, k: k) : nil) : Qwen4ExpAccelQ8.rowsLaunch(w: w, padded: w, k: k)
 		guard let own else { return nil }
 		func main(probe: Int = 0, all: Int = 0) -> Launch {
+			if several, let together, let light {
+				let blocks = (w + tile.rows - 1) / tile.rows, across = n / tile.columns
+				return together.prepare(
+					template: [("K", k), ("W", w), ("MT", tile.rows), ("NT", tile.columns), ("TOGETHER", tile.together), ("PROBE", probe), ("ALL", all),
+						("FROM", light.from), ("LAST", light.tiles), ("ACROSS", across)],
+					grid: (32 * tile.together * light.count(blocks * across), 1, 1), threadGroup: (32 * tile.together, 1, 1),
+					outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16])
+			}
+			if several, let together, grid {
+				let down = (w + tile.rows - 1) / tile.rows, high = tile.together / 2, across = n / tile.columns / 2, first = w == 128
+				let whole = (down + high - 1) / high
+				return together.prepare(
+					template: [("K", k), ("W", w), ("MT", tile.rows), ("NT", tile.columns), ("TOGETHER", tile.together), ("PROBE", probe), ("ALL", all),
+						("ACROSS_FIRST", first ? 1 : 0)],
+					grid: (32 * tile.together * (first ? across : whole), first ? whole : across, 1), threadGroup: (32 * tile.together, 1, 1),
+					outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16])
+			}
 			if several {
 				return (together ?? togetherKernel).prepare(
 					template: [("K", k), ("W", w), ("MT", tile.rows), ("NT", tile.columns), ("TOGETHER", tile.together), ("PROBE", probe), ("ALL", all)],
@@ -278,7 +318,7 @@ enum Qwen4ExpAccelUp {
 				outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16])
 		}
 		return Plan(
-			width: w, single: single, tile: tile, rows: own, main: main(), probe: main(probe: 1), all: main(all: 1), tables: tables)
+			width: w, single: single, tile: tile, rows: own, main: main(), probe: main(probe: 1), all: main(all: 1), tables: tables, twos: together != nil && light == nil, grid: grid)
 	}
 
 	// MARK: Kernels
@@ -305,16 +345,50 @@ enum Qwen4ExpAccelUp {
 		outputNames: ["mixed", "injection"], source: togetherSource,
 		header: "using namespace metal;\n" + Qwen4ExpLaneSums.header + own, ensureRowContiguous: true)
 
-	private static let togetherTwoKernel: MLXFast.MLXFastKernel? = Qwen4ExpWideWindows.edited(togetherSource, [
+	private static let togetherTwoSource: String? = Qwen4ExpWideWindows.edited(togetherSource, [
 		("for (uint k = 0; k < count; k += 4u) {", "for (uint k = 0; k < count; k += 2u) {"), ("float acc[4]; ushort to[4];", "float acc[2]; ushort to[2];"),
 		("for (uint i = 0; i < 4u; ++i) {", "for (uint i = 0; i < 2u; ++i) {"), ("qwen4_lane_sum<4>(acc, lane)", "qwen4_lane_sum<2>(acc, lane)"),
 		("if (lane < 4u && k + lane < count)", "if (lane < 2u && k + lane < count)"),
-	]).map { source in
-		MLXFast.metalKernel(
-			name: "qwen4_accel_up_together_two",
-			inputNames: ["rest", "grp", "lim", "codes", "pairs", "caps", "gate", "combined", "normed", "act"],
-			outputNames: ["mixed", "injection"], source: source,
-			header: "using namespace metal;\n" + Qwen4ExpLaneSums.header + own, ensureRowContiguous: true)
+	])
+	private static func smallTiles(_ name: String, _ source: String?) -> MLXFast.MLXFastKernel? {
+		source.map {
+			MLXFast.metalKernel(
+				name: name, inputNames: ["rest", "grp", "lim", "codes", "pairs", "caps", "gate", "combined", "normed", "act"],
+				outputNames: ["mixed", "injection"], source: $0,
+				header: "using namespace metal;\n" + Qwen4ExpLaneSums.header + own, ensureRowContiguous: true)
+		}
+	}
+	private static let togetherTwoKernel = smallTiles("qwen4_accel_up_together_two", togetherTwoSource)
+	private static let lightKernel = smallTiles("qwen4_accel_up_together_light", inOrder(togetherSource))
+	private static let lightTwoKernel = smallTiles("qwen4_accel_up_together_two_light", togetherTwoSource.flatMap(inOrder))
+	private static let gridKernel = smallTiles("qwen4_accel_up_together_grid", inColumns(togetherSource))
+	private static let gridTwoKernel = smallTiles("qwen4_accel_up_together_two_grid", togetherTwoSource.flatMap(inColumns))
+
+	/// The tiles counted down the rows, then along the outputs: TOGETHER a threadgroup, from group FROM on LAST. A SIMD group without one is done.
+	private static func inOrder(_ source: String) -> String? {
+		Qwen4ExpWideWindows.edited(source, [
+			("const uint from = (threadgroup_position_in_grid.x * uint(TOGETHER) + own_tile) * uint(MT), m0 = min(from, uint(W - MT)), n0 = threadgroup_position_in_grid.y * uint(NT);",
+				"""
+constexpr uint Blocks = uint(W + MT - 1) / uint(MT), From = uint(FROM);
+const uint group_at = threadgroup_position_in_grid.x;
+const uint tile_at = (group_at < From ? group_at * uint(TOGETHER) : From * uint(TOGETHER) + (group_at - From) * uint(LAST)) + own_tile;
+if ((group_at >= From && own_tile >= uint(LAST)) || tile_at >= Blocks * uint(ACROSS)) return;
+const uint from = (tile_at % Blocks) * uint(MT), m0 = min(from, uint(W - MT)), n0 = (tile_at / Blocks) * uint(NT);
+""")
+		])
+	}
+
+	/// Two columns of TOGETHER / 2 tiles a threadgroup. All barriers of the source are a SIMD group's own, so one whose rows lie past the end may leave.
+	private static func inColumns(_ source: String) -> String? {
+		Qwen4ExpWideWindows.edited(source, [
+			("const uint from = (threadgroup_position_in_grid.x * uint(TOGETHER) + own_tile) * uint(MT), m0 = min(from, uint(W - MT)), n0 = threadgroup_position_in_grid.y * uint(NT);",
+				"""
+constexpr uint High = uint(TOGETHER) / 2u;
+const uint2 at_group = ACROSS_FIRST != 0 ? threadgroup_position_in_grid.yx : threadgroup_position_in_grid.xy;
+const uint from = (at_group.x * High + own_tile % High) * uint(MT), m0 = min(from, uint(W - MT)), n0 = (at_group.y * 2u + own_tile / High) * uint(NT);
+if (from >= uint(W)) return;
+""")
+		])
 	}
 
 	private static let own = """
@@ -324,7 +398,7 @@ using namespace mpp::tensor_ops;
 typedef \(oneSize ? "float" : "float4") Size;
 #define LARGEST(v) \(oneSize ? "max(max(v.x, v.y), max(v.z, v.w))" : "v")
 inline bfloat4 up_gates(bfloat4 x, const device bfloat* gate) { const ushort4 u = as_type<ushort4>(x); return bfloat4(gate[u.x], gate[u.y], gate[u.z], gate[u.w]); }
-""" + Qwen4ExpAccelQ8.coverHeader
+""" + Qwen4ExpAccelQ8.coverMark
 
 	/// The single form as in `b9fef709`: nothing is shared between the SIMD groups of a threadgroup. Sizes and second pass as in `mainSource`.
 	private static let togetherSource = """
@@ -387,11 +461,11 @@ uint count = 0u; bool every = false;
       const float4 dg = float4(il[4 * c], il[4 * c + 1], il[4 * c + 2], il[4 * c + 3]);
       const float4 t = fma(dg, sv, gx.x * bp);
       tot[c] += t;
-#ifndef HC_UP_COVER
+      #if !UP_COVER   // else the small product has them (`coverUp`)
       float4 size = fma(abs(t), 5.0f, abs(tot[c]));
       size += gx.y * abs(sv);   // what the product itself can lose, from the rows pass
       run[c] += LARGEST(size);
-#endif
+      #endif
     }
   }
   bop.run(ps, zs, ib);
@@ -530,11 +604,13 @@ ushort where[MT * NT / (128 * SG)];
       #endif
       const float4 t = fma(dg, sv, gx.x * bp);
       tot[c] += t;
+      #if !(UP_COVER && SINGLE)
       float4 size = fma(abs(t), 5.0f, abs(tot[c]));
       #if SINGLE
       size += gx.y * abs(sv);   // what the product itself can lose, from the rows pass
       #endif
       run[c] += LARGEST(size);
+      #endif
     }
   }
   bop.run(ps, zs, ib);

@@ -1407,7 +1407,7 @@ if (lane < uint(TOKENS) * R && rr >= r0) y[(t0 + lane / R) * uint(N) + rr] = T(v
 			}
 		}
 		// A launch of 24 rows waits for one SIMD group's own chain of sums: tiles of 8 rows x 8 outputs, the loop two steps at a time. What serves
-		// is replaced without a race where every table gives the same bits. `DARKBLOOM_QWEN4_FRAG_SHORT=0`: the race's winner.
+		// is replaced without a race where every table gives the same bits. From `b4bb7446` (iwantaname21). `DARKBLOOM_QWEN4_FRAG_SHORT=0`: the race's winner.
 		if w == 24, k == 4096, n == 2048, flagOn("DARKBLOOM_QWEN4_FRAG_SHORT"), var trial = best, let old = trial.matrix,
 			let plan = old.bank.plan(w, p: 1, q: 1, short: true)
 		{
@@ -1960,20 +1960,20 @@ if (sid<Out) {
 	/// With `gate`, `query` holds the query's columns alone and `gate` the gate's; without, `query` holds both.
 	static func attentionProjections(
 		_ a: Qwen4ExpAttention, _ x: MLXArray
-	) -> (query: MLXArray, gate: MLXArray?, lateGate: Qwen4ExpAccelQ8.Late?, keys: [MLXArray])? {
+	) -> (query: MLXArray, gate: MLXArray?, lateGate: Qwen4ExpAccelQ8.Late?, gateSteps: CBv2LateGate.Steps?, keys: [MLXArray])? {
 		let w = rows
 		let (split, joint, parts) = stateLock.withLock { (splitQSA[w], qsaSet[w], splitParts.contains(w)) }
 		if parts, let split, let y = split.applyParts(a, x) {
 			Qwen4ExpServedLog.note(.q8, split.name + ", query and gate apart", (2048, 1152, w))
-			return (y.arrays[0], y.arrays[1], Qwen4ExpAccelQ8.lateEnabled ? y.late : nil, Array(y.arrays[2...]))
+			return (y.arrays[0], y.arrays[1], Qwen4ExpAccelQ8.lateEnabled ? y.late : nil, y.steps, Array(y.arrays[2...]))
 		}
 		if let split, let y = split.apply(a, x) {
 			Qwen4ExpServedLog.note(.q8, split.name, (2048, 1152, w))
-			return (y[0], nil, nil, [y[1], y[2], y[3]])
+			return (y[0], nil, nil, nil, [y[1], y[2], y[3]])
 		}
 		guard let joint, let y = joint.apply(a, x) else { return nil }
 		Qwen4ExpServedLog.note(.q8, "joint launch", (2048, 9344, w))
-		return (y[0], nil, nil, [y[1], y[2], y[3]])
+		return (y[0], nil, nil, nil, [y[1], y[2], y[3]])
 	}
 
 	/// The query on the matrix units and the three keys in a launch of their own, in place
@@ -2014,12 +2014,12 @@ if (sid<Out) {
 		/// The query's columns, the gate's, then the keys as in `apply`: rows, pack | query, key fragments | gate, the query's
 		/// recompute, and the gate's recompute beside what follows. `late`: the gate again, its recompute behind given launches.
 		/// Or both from one settled product, without `late`.
-		func applyParts(_ a: Qwen4ExpAttention, _ x: MLXArray) -> (arrays: [MLXArray], late: Qwen4ExpAccelQ8.Late?)? {
+		func applyParts(_ a: Qwen4ExpAttention, _ x: MLXArray) -> (arrays: [MLXArray], late: Qwen4ExpAccelQ8.Late?, steps: CBv2LateGate.Steps?)? {
 			guard find(a, x) != nil, let beside = keysBeside(a), a.headDim == 256, a.attentionHeads == 16,
 				let (q, qb, k, n) = asQ8(a.qProj), k == 2048, n == 8192 else { return nil }
 			guard let y = Qwen4ExpAccelQ8.queryApart(q, qb, x, k: k, n: n, beside: beside),
 				y.parts.count == 2, y.beside.count == 3 else { return nil }
-			return (y.parts + y.beside, y.late)
+			return (y.parts + y.beside, y.late, y.steps)
 		}
 
 		func apply(_ a: Qwen4ExpAttention, _ x: MLXArray) -> [MLXArray]? {
@@ -2591,8 +2591,8 @@ if (sid<Out) {
 					eval(eq); ok = eq.item(Bool.self)
 				}
 				var ratio = 0.0
-				// The accelerated plans at 104 and 128 rows are tried only where this kernel serves, and the race below has two sweeps a side. Fixing its
-				// choice after the bit check is the idea of bellum19's `db68308e`.
+				// From `db68308e` (bellum19): two sweeps decide whether the plans at 104 and 128 rows can serve at all, and one disturbed load left them out.
+				// The bit check above still decides.
 				let pinned = Qwen4ExpKernelChoice.fixed("wide Q8 32 \(k)x\(n) vs base") == true
 				if ok && wideQ8Mode == "race" && !pinned {
 					let xs = (0 ..< 2).map { (MLXRandom.normal([1, w, k], key: MLXRandom.key(UInt64(0x5751_4000 + w * 97 + k + n + $0))) * 0.25).asType(.bfloat16) }
@@ -3619,11 +3619,13 @@ if (sid < Out) {
 			func cost(_ w: Int) -> Double { (tot[w] ?? 0) * 0.5 + (sdpaAdd[w] ?? 0) }
 			let base = split.reduce(0.0) { $0 + cost($1) }
 			let ratio = base > 0 ? cost(128) / base : 9.9
-			let fixed = Qwen4ExpKernelChoice.fixed("wide round 128 vs split")
-			if !split.allSatisfy({ passed.contains($0) }) || !(ratio > 0 && (fixed ?? (ratio < 0.955))) {
+			// Fixed, as in bellum19's 63db8c18: 522 of our 522 loads took the round of 128, at 0.67 to 0.90. One disturbed race would cost a copied span
+			// two rounds for the whole run. `DARKBLOOM_QWEN4_WIDE_ROUND_PIN=0`: raced.
+			let fixed: Bool = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_ROUND_PIN")
+			if !split.allSatisfy({ passed.contains($0) }) || !(ratio > 0 && (fixed || ratio < 0.955)) {
 				passed.remove(128)
 			}
-			FileHandle.standardError.write(Data(String(format: "[qwen4-wide-race] 128 vs split %.4f -> %@%@\n", ratio, passed.contains(128) ? "used" : "split", fixed == nil ? "" : ", fixed").utf8))
+			FileHandle.standardError.write(Data(String(format: "[qwen4-wide-race] 128 vs split %.4f -> %@%@\n", ratio, passed.contains(128) ? "used" : "split", fixed ? ", fixed" : "").utf8))
 		}
 		stateLock.withLock { racedOK = passed }
 		planeHead.resetPair8State()

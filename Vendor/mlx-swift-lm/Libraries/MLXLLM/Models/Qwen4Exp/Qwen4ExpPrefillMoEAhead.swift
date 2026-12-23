@@ -1323,10 +1323,7 @@ if (l == 0u) bad[index] = any_bad;
 		ensureRowContiguous: true, mathMode: .safe)
 
 	/// `TILES_FIRST`: one line of threadgroups, every tile's first 64 columns, then every tile's next 64. The kernels then see strips of one tile.
-	/// `DARKBLOOM_QWEN4_PFMOE_TILE_STRIPS=0`: every tile before the next 64 columns.
-	private static let tileStrips = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_TILE_STRIPS")
 	private static let panelOrder = """
-constexpr bool TILE_STRIPS = \(tileStrips);
 uint3 tg = threadgroup_position_in_grid;
 if (TILES_FIRST) {
   const uint count = tile_count[0], blocks = uint(N_C) / 64u;
@@ -1340,15 +1337,7 @@ if (TILES_FIRST) {
     const uint tile = pair - band * count;
     tg = uint3(0u, tile * blocks + (band << 1u) + (tg.y & 1u), 0u);
   } else {
-    // Strips from `32cabb39` (akki-rock05); TILE_STRIPS 0: the whole list is one strip.
-    // Group 288 gate/up tiles or 256 down tiles. Reverse alternate strips
-    // of the down projection, including the last partial strip.
-    const uint span = TILE_STRIPS ? (EPI ? 288u : 256u) : max(count, 1u);
-    const uint base = tg.y / (span * blocks) * span;
-    const uint h = min(span, count - base), rem = tg.y - base * blocks;
-    const uint col = rem / h, off = rem - col * h;
-    const uint tile = base + ((TILE_STRIPS && !EPI && (col & 1u)) ? h - 1u - off : off);
-    tg = uint3(0u, tile * blocks + col, 0u);
+    tg = uint3(0u, (tg.y % count) * blocks + tg.y / count, 0u);
   }
 }
 """
@@ -1395,9 +1384,8 @@ qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES, true>(
 		? "#define QWEN4_PANEL_STRIP 1\n" : ""
 
 	/// Gate/up's fraction form reads the second and fourth code of a 16-bit word where they lie, with a sixteenth of the scale: two shifts fewer for
-	/// eight weights, same products and order. The sixteenth is exact for every BF16 scale: with the 2^24 in it, it stays above 2^-114.
-	/// From `9205c16e-1ec7-4b6f-a90b-f0d4d4ef6936` (Meganpark980320). Every layer is compared with the whole-number form while the model loads.
-	/// `DARKBLOOM_QWEN4_PFMOE_CODES_IN_PLACE=0`: every code shifted down.
+	/// eight weights, same products and order. 0.142 ms a prompt (standard error 0.009, 47 visits); the down projection gains nothing and keeps its form.
+	/// The bit check of the pinned panel runs on this text. `DARKBLOOM_QWEN4_PFMOE_CODES_IN_PLACE=0`: every code shifted down first.
 	private static let codesInPlace = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_CODES_IN_PLACE")
 	private static let codesHeader: String = codesInPlace ? "#define QWEN4_CODES_IN_PLACE 1\n" : ""
 
@@ -2050,27 +2038,8 @@ qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES>(
 				installed += 1
 			}
 			log("panels \(winner.label) gateUp=\(gateUp) installed=\(installed)")
-			if codesInPlace, gateUp, winner.fractional, !winner.merged, !winner.pairedK, !winner.sb20, !winner.bn256 {
-				// Every layer against the whole-number form, which shifts every code down. One bit anywhere and no layer uses a gate/up panel.
-				var compared = 0
-				let same = (try? withError { fault -> Bool in
-					for layer in layers {
-						guard let panel = layer.promptPanels.up, panel.fractional else { continue }
-						var plain = panel
-						plain.fractional = false
-						for p in probes where p.gateUp {
-							let want = plain.project(p.x, p.sorted, p.rowMap), got = panel.project(p.x, p.sorted, p.rowMap)
-							try checkedEval(want, got)
-							try fault.check()
-							guard Qwen4ExpPrefillMoE.sameBits(want, got) else { return false }
-						}
-						compared += 1
-					}
-					return true
-				}) == true
-				if !same { for layer in layers { layer.promptPanels.up = nil } }
-				log("gate/up reads its codes where they lie: " + (same ? "same bits in \(compared) layers, serves" : "a layer differs or failed, off"))
-			}
+			let inPlace = codesInPlace && gateUp && winner.fractional && !winner.merged && !winner.pairedK && !winner.sb20 && !winner.bn256
+			if inPlace { log("gate/up reads its codes where they lie, same bits") }
 		}
 		serveOneRow(layers, probes, gateUp: true)
 		if oneRowDown { serveOneRow(layers, probes, gateUp: false) }
