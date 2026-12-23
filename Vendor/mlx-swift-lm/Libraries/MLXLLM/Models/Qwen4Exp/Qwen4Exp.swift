@@ -5770,7 +5770,7 @@ public class Qwen4ExpTextModel:
 		makeLayerCache: (_ layerIndex: Int, _ kind: CBv2LayerKind) throws ->
 			any CBv2AttendingLayerCache
 	) rethrows -> [any CBv2AttendingLayerCache] {
-		if Qwen4ExpPrefillHeadStart.enabled, Device.defaultDevice().deviceType == .gpu,
+		if Qwen4ExpPrefillHeadStart.enabled, Qwen4ExpPrefillHeadStart.wakes, Device.defaultDevice().deviceType == .gpu,
 			let w = model.layers.first?.attnHyperConnection.hcNorm.weight, w.size > 0
 		{
 			// Tiny 1-element read wakes the GPU command queue during `begin()`.
@@ -7164,15 +7164,16 @@ extension Qwen4ExpModel: CBv2MTPPolicyTopTwoNonFiniteProviding {
 	}
 }
 
-/// Kill switch (`DARKBLOOM_QWEN4_PREFILL_HEAD_START=0`) for waking the GPU in
-/// `newCacheV2` and submitting layer 0's DeltaNet branch before its MoE during
-/// timed prefill windows.
+/// Kill switch (`DARKBLOOM_QWEN4_PREFILL_HEAD_START=0`) for submitting layer 0's
+/// DeltaNet branch before its MoE during timed prefill windows, and for `wakes`.
 enum Qwen4ExpPrefillHeadStart {
 	static let enabled: Bool = {
 		let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PREFILL_HEAD_START"]?
 			.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 		return !["0", "false", "no", "off"].contains(raw ?? "")
 	}()
+	/// `DARKBLOOM_QWEN4_PREFILL_WAKE=1`: `newCacheV2` sends the GPU a launch of one element, which nothing reads, ahead of the prompt's first. Left out as in submission cf37b8d0-b86d-499d-b243-aae69505020b (Meganpark980320).
+	static let wakes: Bool = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PREFILL_WAKE"] == "1"
 }
 
 /// Kill switch (`DARKBLOOM_QWEN4_MTP_COPY_PREFIX=0`) for speculatively

@@ -4397,7 +4397,8 @@ Qwen4ExpWideWindows.report(label, faster ? "bit-exact, used" : "bit-exact, slowe
 // MARK: Turned screen of 104 and 128 positions
 // `DARKBLOOM_QWEN4_HEAD_TURNED=0`: off. The matrix unit sets the pace of the INT8 screen at these widths, so this one multiplies fewer columns.
 // The window is turned into a basis that gathers most of its norm in the first columns (from weights only, as for `Qwen4ExpSplitHead`), and so is
-// the head at load. The scan takes 1,536 of the 2,048 turned columns; Cauchy-Schwarz bounds what the last 512 can add, in four blocks. A row whose
+// the head at load. The head's rows lie in the order of what their last columns can still add: 64 rows at a time are multiplied over 1,024 to 2,048 of
+// the 2,048 turned columns, in steps of 128, and Cauchy-Schwarz bounds the rest with one norm for the row and one for the position. A row whose
 // limit reaches the bar of its position goes to a list with its value so far. The second step adds the missing columns to the listed rows, 128 at
 // a time, tests the limit after each and scores the tiles that remain with the head's own arithmetic. The bar is the draft's own exact score. A
 // position without a draft, or with an unlikely one, has all its rows kept in a table (eight positions at most, the others list theirs); once the
@@ -4408,14 +4409,23 @@ Qwen4ExpWideWindows.report(label, faster ? "bit-exact, used" : "bit-exact, slowe
 //   C   the turned head: whole numbers times two factors a row (alpha), for its first 32 columns and for the rest
 //   e = w' - alpha C A, measured at load.  xc = the two INT8 codes of x, what they leave out is measured for every row
 // so that  w.x = m.x + alpha C (A xc) + e.x + (w' - e).(x - xc).
-// A xc is a sum of whole-number products, joined in FP32. The scan codes its first 1,536 values once more (INT8, one factor for 256) and measures
-// what that leaves out. `size` is the largest of |alpha C|, |w'| + |e| and the norm of the row's biases, one for each lane. Then
-//   |w.x - m.x - alpha C yc| <= |e| + size (|x - xc| + |y - yc|) + sum over the four blocks of |alpha C| |y|.
+// A xc is a sum of whole-number products, joined in FP32. The scan codes its values once more (INT8, one factor for 256) and measures what that
+// leaves out over all columns, whatever a row's end is. `size` is the largest of |alpha C|, |w'| + |e| and the norm of the row's biases, one for each lane. Then
+//   |w.x - m.x - alpha C yc| <= |e| + size (|x - xc| + |y - yc|) + |alpha C| |y| over the columns from the row's end on.
+// Where a row ends is a choice of speed: the line above holds for every end, the norm kept is the one of the end the scan reads, and no sum here is
+// longer than the one over all 2,048 columns that the steps' share was taken for.
 // The head adds each lane's inputs in bf16 before a bias is applied: measured for every row, charged against `size`. Its own FP32 sums take
 // 2^-12 of the terms' sizes, the FP32 steps here less than 2^-12 of `size` (2^-13 for the turn while the basis' norm is below 64, checked at load,
-// 2^-17 for the last columns' sums). All stored norms round up.
+// 2^-16 for the last columns' sums, at most 256 steps). All stored norms round up.
 extension Qwen4ExpPlaneHead {
 static let turnedEnabled = i8Enabled && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HEAD_TURNED")
+/// Rows with equally short ends stand together, and every 64 stop at their own column. Meganpark980320's sorted rows, as carried by submission
+/// e4d80e9e-875a-466d-825d-47355fa63f02 (akki-rock05). `DARKBLOOM_QWEN4_HEAD_SORTED=0`: the rows keep their order and all end at 1,536 columns.
+private static let turnedSorted = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HEAD_SORTED")
+/// A row ends where the norm of its columns behind is at most this: more ends the scan earlier and lists more rows. Speed only; the bound holds for
+/// any value. The list has `turnedPlaces` places. At .42 recorded windows with right drafts list 12,000 to 113,000 rows; the load's own list 48,000 to
+/// 148,000 (score .32) or over a million (.26: then all rows are multiplied in full).
+private static let turnedTail: Float = 0.42
 /// The window is turned in 128 parts of 16 columns on four SIMD groups each, not in 32 of 64 on eight, so that a core works on several at once.
 /// `DARKBLOOM_QWEN4_HEAD_TURN_PARTS=0`: 32 parts.
 private static let turnedParts = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HEAD_TURN_PARTS")
@@ -4423,19 +4433,21 @@ private static let turnedParts = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HEAD_T
 private static let turnedPlaces = 1 << 19, turnedSlots = 8
 private struct Turned {
 let rows: Int
-/// Mean of the head's rows, the basis and its factors, the turned head, its factors, its norms by tile.
-let mean, basis, rho, codes, alpha, norms: MLXArray
+/// Mean of the head's rows, the basis and its factors, the turned head, its factors, its norms by tile; the row that stands at each place, where
+/// the products of 64 places end (columns / 128), the norms of a place's columns from 1,024 + 128 k on.
+let mean, basis, rho, codes, alpha, norms, order, ends, late: MLXArray
 let terms, turn, lead, scan, bar, refine, merge: MLXFast.MLXFastKernel.Launch
 /// Tokens and flags, then the state, in word 40 the number of listed rows (from 2^31: the results lay in an unexpected order); empty when a launch did not return all its outputs.
 func run(_ mixed: MLXArray, _ sources: [MLXArray], seedTokens: MLXArray?) -> [MLXArray] {
 guard sources.count == 3 else { return [] }
 let hint = seedTokens.flatMap { $0.dtype == .int32 && $0.size == rows ? $0.reshaped([rows]) : nil }
-let p = terms([mixed, mean, Route.normalizedSeeds(hint, rows: rows)] + sources)  // terms, codes, their factors, norm and what is left out, drafts' scores
+let seeds = Route.normalizedSeeds(hint, rows: rows)
+let p = terms([mixed, mean, seeds] + sources)  // terms, codes, their factors, norm and what is left out, drafts' scores
 guard p.count == 5, let y = turn([p[1], p[2], basis, rho]).first,
 case let q = lead([y, p[3], p[4]]), q.count == 3,  // codes, last columns, limits' terms
-let open = scan([q[0], q[2], codes, alpha, norms]).first,
-case let b = bar([open, p[4], q[2], p[3], p[0]] + sources), b.count == 2,
-let state = refine([open, q[2], b[0], b[1], q[0], q[1], codes, alpha, norms, p[0]] + sources).first
+let open = scan([q[0], q[2], codes, alpha, norms, ends]).first,
+case let b = bar([open, p[4], q[2], p[3], p[0]] + sources + [order, seeds]), b.count == 3,  // bars, the least a limit must reach, the bars' tiles
+let state = refine([open, q[2], b[0], b[1], q[0], q[1], codes, alpha, norms, p[0]] + sources + [late, ends, order, b[2]]).first
 else { return [] }
 let out = merge([state])
 return out.count == 2 ? [out[0], out[1], state] : []
@@ -4553,10 +4565,11 @@ for (uint16_t c = 0; c < uint16_t(C); ++c) {
 /// Codes of the turned window, its last columns, the terms of the limits.
 /// `pv`, 24 a position: 0 the codes' factor in the first 32 columns, 1-8 by 256 columns, 9 the bar over the norm without the mean's share, 10 what
 /// is kept of the position (0 nothing, 1 its best tile, from 2 a column of the table too), 11 and 16 what `size` is multiplied by in the scan (with
-/// what the halves of the last columns leave out) and over all columns, 12-15 the norms of the last columns by 128, 17 one when the row is usable.
+/// what the halves of the last columns leave out) and over all columns, 12-15 and 18-21 the norms of the columns from 1,024 + 128 k on, 17 one when
+/// the row is usable.
 private static let turnedLeadSource = """
 const uint t = threadgroup_position_in_grid.y, lane = thread_index_in_simdgroup, block = simdgroup_index_in_threadgroup;
-threadgroup float left[8], edge[4], good[8], fell[2];
+threadgroup float left[8], edge[8], good[8], fell[4];
 const device float4* r = (const device float4*)(y + t * 2048u + block * 256u + lane * 8u);
 device float* pt = pv + t * 24u;
 const float4 a0 = r[0], a1 = r[1];
@@ -4573,13 +4586,13 @@ const float4 e0 = a0 - sig * q0, e1 = a1 - sig * q1;
 const float gone = simd_sum(dot(e0, e0) + dot(e1, e1));
 if (lane == 31u) pt[1u + block] = sig;
 if (lane == 0u) { good[block] = whole ? 1.0f : 0.0f; left[block] = gone; if (block == 0u) pt[0] = sig; }
-if (block >= 6u) {
-  device half4* rest = (device half4*)(yr + t * 512u + (block - 6u) * 256u + lane * 8u);
+if (block >= 4u) {
+  device half4* rest = (device half4*)(yr + t * 1024u + (block - 4u) * 256u + lane * 8u);
   const half4 h0 = half4(a0), h1 = half4(a1);
   rest[0] = h0; rest[1] = h1;
   const float4 d0 = a0 - float4(h0), d1 = a1 - float4(h1);
   const float square = dot(a0, a0) + dot(a1, a1), low = simd_sum(lane < 16u ? square : 0.0f), high = simd_sum(lane < 16u ? 0.0f : square), off = simd_sum(dot(d0, d0) + dot(d1, d1));
-  if (lane == 0u) { edge[(block - 6u) * 2u] = low; edge[(block - 6u) * 2u + 1u] = high; fell[block - 6u] = off; }
+  if (lane == 0u) { edge[(block - 4u) * 2u] = low; edge[(block - 4u) * 2u + 1u] = high; fell[block - 4u] = off; }
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 if (block != 0u) return;
@@ -4597,15 +4610,15 @@ firsts = simd_sum(firsts); seconds = simd_sum(seconds); all2 = simd_sum(all2); o
 if (lane == 0u) {
   const float norm = meta[t * 4u], mid = meta[t * 4u + 1u];
   bool usable = isfinite(norm) && isfinite(mid);
-  float total = fell[0] + fell[1], late = 0.0f;
-  for (uint k = 0; k < 8u; ++k) { usable = usable && good[k] != 0.0f; if (k < 6u) total += left[k]; else late += left[k]; }
-  for (uint k = 0; k < 4u; ++k) usable = usable && isfinite(edge[k]);
+  float total = 0.0f, tail = 0.0f;
+  for (uint k = 0; k < 8u; ++k) { usable = usable && good[k] != 0.0f; total += left[k]; }
+  for (uint k = 0; k < 8u; ++k) usable = usable && isfinite(edge[k]);
   const uint slot = own == 2u ? firsts : all2 + seconds;
   pt[9] = usable ? turn_bar(bars[t], norm, mid) : INFINITY;
   pt[10] = !usable || own == 0u ? 0.0f : (slot < uint(SLOTS) ? float(2u + slot) : 1.0f);
-  pt[11] = usable ? meta[t * 4u + 2u] + metal::sqrt(total) * (1.0f + 0x1p-9f) + 1.0e-7f : 0.0f;
-  for (uint k = 0; k < 4u; ++k) pt[12u + k] = usable ? metal::sqrt(edge[k]) * (1.0f + 0x1p-9f) + 1.0e-7f : 0.0f;
-  pt[16] = usable ? meta[t * 4u + 2u] + metal::sqrt(total + late) * (1.0f + 0x1p-9f) + 1.0e-7f : 0.0f;
+  pt[11] = usable ? meta[t * 4u + 2u] + metal::sqrt(total + (fell[0] + fell[1] + fell[2] + fell[3])) * (1.0f + 0x1p-9f) + 1.0e-7f : 0.0f;
+  for (uint k = 8u; k-- > 0u;) { tail += edge[k]; pt[turn_tail(k)] = usable ? metal::sqrt(tail) * (1.0f + 0x1p-9f) + 1.0e-7f : 0.0f; }
+  pt[16] = usable ? meta[t * 4u + 2u] + metal::sqrt(total) * (1.0f + 0x1p-9f) + 1.0e-7f : 0.0f;
   pt[17] = usable ? 1.0f : 0.0f;
 }
 """
@@ -4618,11 +4631,13 @@ inline float turn_bar(uint key, float norm, float mid) {
   const float before = v4_value(key - 1u) / norm;
   return before - metal::abs(before) * 0x1p-21f - metal::abs(mid) * 0x1p-21f - mid;
 }
-// An estimate as an ordered half, the tile below it.
-inline uint turn_word(float v, uint tile) {
+// An estimate as an ordered half without its last two bits, the row below it.
+inline uint turn_word(float v, uint row) {
   const ushort u = as_type<ushort>(half(v));
-  return (uint((u >> 15u) != 0u ? ushort(~u) : ushort(u | 0x8000u)) << 16u) | (65535u - tile);
+  return (uint((u >> 15u) != 0u ? ushort(~u) : ushort(u | 0x8000u)) >> 2u << 18u) | (0x3ffffu - row);
 }
+// Where `pv` holds the norm of a position's columns from 1,024 + 128 k on.
+inline uint turn_tail(uint k) { return 12u + k + (k > 3u ? 2u : 0u); }
 
 """
 /// The products of 64 head rows and the turned window, for the scan and for the long list. 104 positions go as 96 and 8 in one threadgroup: the
@@ -4633,10 +4648,12 @@ private static let turnedProductHeader = """
   constexpr auto dm = matmul2d_descriptor(WM, 64, 256, false, true, false, matmul2d_descriptor::mode::multiply); \\
   constexpr auto dm0 = matmul2d_descriptor(WM, 64, 32, false, true, false, matmul2d_descriptor::mode::multiply); \\
   constexpr auto dm1 = matmul2d_descriptor(WM, 64, 224, false, true, false, matmul2d_descriptor::mode::multiply); \\
+  constexpr auto dmh = matmul2d_descriptor(WM, 64, 128, false, true, false, matmul2d_descriptor::mode::multiply); \\
+  constexpr auto drh = matmul2d_descriptor(WX, 64, 128, false, true, false, matmul2d_descriptor::mode::multiply); \\
   constexpr auto dr = matmul2d_descriptor(WX, 64, 256, false, true, false, matmul2d_descriptor::mode::multiply); \\
   constexpr auto dr0 = matmul2d_descriptor(WX, 64, 32, false, true, false, matmul2d_descriptor::mode::multiply); \\
   constexpr auto dr1 = matmul2d_descriptor(WX, 64, 224, false, true, false, matmul2d_descriptor::mode::multiply); \\
-  matmul2d<dm, execution_simdgroups<SG>> om; matmul2d<dm0, execution_simdgroups<SG>> om0; matmul2d<dm1, execution_simdgroups<SG>> om1; \\
+  matmul2d<dm, execution_simdgroups<SG>> om; matmul2d<dm0, execution_simdgroups<SG>> om0; matmul2d<dm1, execution_simdgroups<SG>> om1; matmul2d<dmh, execution_simdgroups<SG>> omh; matmul2d<drh, execution_simdgroups<SG>> orh; \\
   matmul2d<dr, execution_simdgroups<SG>> orr; matmul2d<dr0, execution_simdgroups<SG>> or0; matmul2d<dr1, execution_simdgroups<SG>> or1; \\
   typedef extents<int32_t, 2048, dynamic_extent> wext; \\
   tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> X(const_cast<device int8_t*>(yc), dextents<int32_t, 2>(2048, WD)); \\
@@ -4680,25 +4697,26 @@ private static let turnedProductHeader = """
 // As in the INT8 screen, the lanes read each block's codes side by side first. `seat`: the kernel's body names the thread's position, since MLX only
 // declares what it finds there.
 // The first 32 columns are joined at once in units of the rows' second factor: a second set of sums would cost registers in every other block.
-#define TURN_PRODUCTS(BLOCKS) \\
-  for (int b = 0; b < (BLOCKS); ++b) { \\
-    for (uint i = seat; i < 1024u; i += uint(SG) * 32u) \\
-      seen ^= *(const device uint4*)((const device uchar*)w8 + (row0 + i / 16u) * 2048u + uint(b) * 256u + (i % 16u) * 16u); \\
-    if (b == 0) { \\
-      TURN_RUN(om0, 0, 0, 0u, CM, 0u, accf) \\
-      if (WR > 0) TURN_RUN(or0, 0, WM, CM, CR, 0u, accf) \\
-      _Pragma("clang loop unroll(full)") \\
-      for (uint16_t c = 0; c < uint16_t(C); ++c) { \\
-        const device float4* f = (const device float4*)alpha + min((row0 + (spot[c] & 0xffffu)) >> 2u, uint(N_ROWS / 4 - 1)) * 2u; \\
-        accf[c] *= f[0] / f[1]; \\
-      } \\
-      TURN_RUN(om1, 32, 0, 0u, CM, 1u, accf) \\
-      if (WR > 0) TURN_RUN(or1, 32, WM, CM, CR, 1u, accf) \\
-    } else { \\
-      TURN_RUN(om, b * 256, 0, 0u, CM, 1u + uint(b), accf) \\
-      if (WR > 0) TURN_RUN(orr, b * 256, WM, CM, CR, 1u + uint(b), accf) \\
-    } \\
-  }
+// The first block stands before the loop and a half one behind it: a branch inside the loop costs 60 us.
+#define TURN_FIRST { \\
+  for (uint i = seat; i < 1024u; i += uint(SG) * 32u) seen ^= *(const device uint4*)((const device uchar*)w8 + (row0 + i / 16u) * 2048u + 0u + (i % 16u) * 16u); \\
+  TURN_RUN(om0, 0, 0, 0u, CM, 0u, accf) \\
+  if (WR > 0) TURN_RUN(or0, 0, WM, CM, CR, 0u, accf) \\
+  _Pragma("clang loop unroll(full)") \\
+  for (uint16_t c = 0; c < uint16_t(C); ++c) { \\
+    const device float4* f = (const device float4*)alpha + min((row0 + (spot[c] & 0xffffu)) >> 2u, uint(N_ROWS / 4 - 1)) * 2u; \\
+    accf[c] *= f[0] / f[1]; \\
+  } \\
+  TURN_RUN(om1, 32, 0, 0u, CM, 1u, accf) \\
+  if (WR > 0) TURN_RUN(or1, 32, WM, CM, CR, 1u, accf) }
+#define TURN_FULL(BB) { \\
+  for (uint i = seat; i < 1024u; i += uint(SG) * 32u) seen ^= *(const device uint4*)((const device uchar*)w8 + (row0 + i / 16u) * 2048u + uint(BB) * 256u + (i % 16u) * 16u); \\
+  TURN_RUN(om, (BB) * 256, 0, 0u, CM, 1u + uint(BB), accf) \\
+  if (WR > 0) TURN_RUN(orr, (BB) * 256, WM, CM, CR, 1u + uint(BB), accf) }
+#define TURN_HALF(BB) { \\
+  for (uint i = seat; i < 1024u; i += uint(SG) * 32u) if (i % 16u < 8u) seen ^= *(const device uint4*)((const device uchar*)w8 + (row0 + i / 16u) * 2048u + uint(BB) * 256u + (i % 16u) * 16u); \\
+  TURN_RUN(omh, (BB) * 256, 0, 0u, CM, 1u + uint(BB), accf) \\
+  if (WR > 0) TURN_RUN(orh, (BB) * 256, WM, CM, CR, 1u + uint(BB), accf) }
 
 """
 private static let turnedScanSource = """
@@ -4715,9 +4733,13 @@ if (WR > 0) TURN_SPOT(orr, 256, WM, CM, CR)
 TURN_PLACE(om, 256, 0, 0u, CM)
 TURN_PLACE(om0, 0, 0, 0u, CM)
 TURN_PLACE(om1, 32, 0, 0u, CM)
-if (WR > 0) { TURN_PLACE(orr, 256, WM, CM, CR) TURN_PLACE(or0, 0, WM, CM, CR) TURN_PLACE(or1, 32, WM, CM, CR) }
+TURN_PLACE(omh, 1024, 0, 0u, CM)
+if (WR > 0) { TURN_PLACE(orr, 256, WM, CM, CR) TURN_PLACE(or0, 0, WM, CM, CR) TURN_PLACE(or1, 32, WM, CM, CR) TURN_PLACE(orh, 1024, WM, CM, CR) }
 uint4 seen = 0u;
-TURN_PRODUCTS(6)
+const uint stop = ends[threadgroup_position_in_grid.z], cut = min(stop, 15u) - 8u;
+TURN_FIRST
+for (int b = 1; 2 * b + 1 < int(stop); ++b) TURN_FULL(b)
+if (stop & 1u) TURN_HALF(int(stop >> 1u))
 placed = placed && !all(seen == uint4(0x9e3779b9u));
 _Pragma("clang loop unroll(full)")
 for (uint16_t c = 0; c < uint16_t(C); ++c) {
@@ -4725,10 +4747,10 @@ for (uint16_t c = 0; c < uint16_t(C); ++c) {
   const uint m = spot[c] >> 16u, tile = (row0 + (spot[c] & 0xffffu)) >> 2u;
   if (m < uint(WD) && tile * 4u < uint(LIMIT)) {
     const device float* pt = pv + m * 24u;
-    const device half4* q = (const device half4*)norms + tile * 6u;
+    const device half4* q = (const device half4*)norms + tile * 3u;
     const device float4* f = (const device float4*)alpha + tile * 2u;
     const float4 v = accf[c] * f[1], near = v + float4(q[0]) + float4(q[1]) * pt[11];
-    const float4 far = near + float4(q[2]) * pt[12] + float4(q[3]) * pt[13] + float4(q[4]) * pt[14] + float4(q[5]) * pt[15];
+    const float4 far = near + float4(q[2]) * pt[turn_tail(cut)];
     const bool4 real = uint4(tile * 4u) + uint4(0u, 1u, 2u, 3u) < uint4(uint(LIMIT));
     accf[c] = near;
     entry[c] = (tile * 4u) | (m << 18u);
@@ -4737,7 +4759,8 @@ for (uint16_t c = 0; c < uint16_t(C); ++c) {
     else {
       const uint kept = uint(pt[10]);
       const float4 mine = select(float4(-INFINITY), v, real);
-      const uint word = turn_word(metal::max(metal::max(mine.x, mine.y), metal::max(mine.z, mine.w)), tile);
+      const float top = metal::max(metal::max(mine.x, mine.y), metal::max(mine.z, mine.w));
+      const uint word = turn_word(top, tile * 4u + (mine.x == top ? 0u : mine.y == top ? 1u : mine.z == top ? 2u : 3u));
       if (word > atomic_load_explicit(&open[2u + m], memory_order_relaxed)) atomic_fetch_max_explicit(&open[2u + m], word, memory_order_relaxed);
       if (kept >= 2u) {
         const half4 up = half4(v4_up(near.x), v4_up(near.y), v4_up(near.z), v4_up(near.w));
@@ -4765,7 +4788,7 @@ while (hits != 0u) {
 """
 /// The bars after the scan: the draft's score or, where the scan kept a best tile, the best exact score in that tile if it is higher.
 private static let turnedBarSource = """
-const uint t = threadgroup_position_in_grid.y, lane = thread_index_in_simdgroup, word = open[2u + t], tile = 65535u - (word & 65535u);
+const uint t = threadgroup_position_in_grid.y, lane = thread_index_in_simdgroup, word = open[2u + t], row = 0x3ffffu - (word & 0x3ffffu), tile = row < uint(LIMIT) ? order[row] >> 2u : uint(LIMIT);
 uint key = bars[t];
 if (word != 0u && tile * 4u < uint(LIMIT)) {
   float sums[4] = {};
@@ -4776,6 +4799,7 @@ if (word != 0u && tile * 4u < uint(LIMIT)) {
   }
 }
 if (lane == 0u) {
+  place[t] = key > bars[t] ? tile : hints[t] >= 0 && hints[t] < LIMIT ? uint(hints[t]) >> 2u : ~0u;
   high[t] = key;
   least[t] = pv[t * 24u + 17u] != 0.0f ? turn_bar(key, meta[t * 4u], meta[t * 4u + 1u]) : INFINITY;
 }
@@ -4820,13 +4844,14 @@ if (over) {
     _Pragma("clang loop unroll(full)")
     for (uint16_t c = 0; c < uint16_t(C); ++c) accf[c] = 0.0f;
     uint4 seen = 0u;
-    TURN_PRODUCTS(8)
+    TURN_FIRST
+    for (int b = 1; b < 8; ++b) TURN_FULL(b)
     _Pragma("clang loop unroll(full)")
     for (uint16_t c = 0; c < uint16_t(C); ++c) {
       const uint m = spot[c] >> 16u, tile = (row0 + (spot[c] & 0xffffu)) >> 2u;
       found[c] = tile | (m << 16u);
       if (m < uint(WD) && tile * 4u < uint(LIMIT)) {
-        const device half4* q = (const device half4*)norms + tile * 6u;
+        const device half4* q = (const device half4*)norms + tile * 3u;
         const device float4* f = (const device float4*)alpha + tile * 2u;
         const float4 limit = accf[c] * f[1] + float4(q[0]) + float4(q[1]) * pv[m * 24u + 16u];
         if (any(limit >= least[m]) || all(seen == uint4(0x9e3779b9u))) hits |= 1u << c;
@@ -4835,10 +4860,17 @@ if (over) {
     for (uint who = simd_min(hits != 0u ? lane : 32u); who < 32u; who = simd_min(hits != 0u ? lane : 32u)) {
       const uint one = simd_shuffle(hits != 0u ? found[min(uint(ctz(hits)), C - 1u)] : 0u, ushort(who));
       if (lane == who) hits &= hits - 1u;
-      turn_score<T, LIMIT>(state, high, w, scales, biases, terms, one & 0xffffu, one >> 16u, lane);
+      for (uint j = 0; j < 4u; ++j) {
+        const uint own = order[(one & 0xffffu) * 4u + j] >> 2u;
+        if (own * 4u < uint(LIMIT)) turn_score<T, LIMIT>(state, high, w, scales, biases, terms, own, one >> 16u, lane);
+      }
     }
   }
 } else if (!lost) {
+  // Sorting puts the winners' tiles side by side, and one SIMD group would score them one after the other. The tile that holds a position's bar is
+  // known: a SIMD group of its own scores it here, counted from the last, and the list passes over it. Scored twice does no harm (an atomic maximum).
+  const uint last = workers - 1u - worker;
+  if (last < uint(WD) && place[last] < uint(LIMIT + 3) / 4u) turn_score<T, LIMIT>(state, high, w, scales, biases, terms, place[last], last, lane);
   const uint passes = (total + workers * 32u - 1u) / (workers * 32u);
   for (uint pass = 0; pass < passes + uint(SLOTS) * ((uint(LIMIT) + workers * 32u - 1u) / (workers * 32u)); ++pass) {
     uint row = 0u, t = 0u;
@@ -4858,23 +4890,30 @@ if (over) {
     }
     // What the columns not yet seen can add, taken off block by block. Four in five listed rows end after the first.
     const device float* pt = pv + t * 24u;
-    const device half* n4 = norms + (row >> 2u) * 24u + (row & 3u);
-    float4 rest = 0.0f, sums = 0.0f;
-    if (used) rest = float4(float(n4[8]) * pt[12], float(n4[12]) * pt[13], float(n4[16]) * pt[14], float(n4[20]) * pt[15]);
-    used = used && near + (rest.x + rest.y + rest.z + rest.w) >= least[t];
-    const device char4* c = (const device char4*)(w8 + row * 2048u + 1536u);
-    const device half4* q = (const device half4*)(yr + t * 512u);
+    const device half* tails = late + row * 8u;
+    float4 sums = 0.0f;
+    const uint from = used ? ends[row >> 6u] - 8u : 8u;
+    used = used && near + (from < 8u ? float(tails[from]) * pt[turn_tail(from)] : 0.0f) >= least[t];
+    const device char4* c = (const device char4*)(w8 + row * 2048u + 1024u) + from * 32u;
+    const device half4* q = (const device half4*)(yr + t * 1024u) + from * 32u;
     const float factor = used ? alpha[(row >> 2u) * 8u + 4u + (row & 3u)] : 0.0f;
-    for (uint z = 0; z < 4u && simd_any(used); ++z) {
+    bool hit = used && from == 8u;
+    uint z = from;
+    used = used && from < 8u;
+    for (uint n = 0; n < 8u && simd_any(used); ++n) {
       if (!used) continue;
-      for (uint k = z * 32u; k < z * 32u + 32u; ++k) sums = fma(float4(c[k]), float4(q[k]), sums);
-      rest[z] = 0.0f;
-      used = near + factor * ((sums.x + sums.y) + (sums.z + sums.w)) + (rest.x + rest.y + rest.z + rest.w) >= least[t];
+      for (uint k = n * 32u; k < n * 32u + 32u; ++k) sums = fma(float4(c[k]), float4(q[k]), sums);
+      ++z;
+      const float rest = z < 8u ? float(tails[z]) * pt[turn_tail(z)] : 0.0f;
+      used = near + factor * ((sums.x + sums.y) + (sums.z + sums.w)) + rest >= least[t];
+      if (z == 8u) { hit = used; used = false; }
     }
-    uint hits = simd_or(used ? 1u << lane : 0u);
+    used = hit;
+    const uint own = (used ? order[row] >> 2u : 0u) | (t << 16u);
+    uint hits = simd_or(used && (own & 0xffffu) != place[t] ? 1u << lane : 0u);
     while (hits != 0u) {
-      const uint one = simd_shuffle((row >> 2u) | (t << 16u), ushort(ctz(hits)));
-      hits &= ~simd_or((row >> 2u | (t << 16u)) == one ? 1u << lane : 0u);
+      const uint one = simd_shuffle(own, ushort(ctz(hits)));
+      hits &= ~simd_or(own == one ? 1u << lane : 0u);
       turn_score<T, LIMIT>(state, high, w, scales, biases, terms, one & 0xffffu, one >> 16u, lane);
     }
   }
@@ -4902,17 +4941,110 @@ MLXFast.metalKernel(name: name, inputNames: inputs, outputNames: outputs, source
 private static let turnedTermsKernel = turnedKernel(
 "qwen4_turned_terms", ["x", "mean", "hints", "w", "scales", "biases"], ["terms", "codes", "sx", "meta", "bars"], turnedTermsSource, headerV3)
 private static let turnedTurnKernel = turnedKernel("qwen4_turned_turn", ["codes", "sx", "basis", "rho"], ["y"], turnedTurnSource, headerPair8NAX)
-private static let turnedLeadKernel = turnedKernel("qwen4_turned_lead", ["y", "meta", "bars"], ["yc", "yr", "pv"], turnedLeadSource, headerV3 + i8Keys + turnedKeys)
+private static let turnedLeadKernel = turnedKernel("qwen4_turned_lead_ends", ["y", "meta", "bars"], ["yc", "yr", "pv"], turnedLeadSource, headerV3 + i8Keys + turnedKeys)
 private static let turnedScanKernel = turnedKernel(
-"qwen4_turned_scan", ["yc", "pv", "w8", "alpha", "norms"], ["open"], turnedScanSource, headerPair8NAX + i8Keys + turnedKeys + turnedProductHeader, atomic: true)
+"qwen4_turned_scan_ends", ["yc", "pv", "w8", "alpha", "norms", "ends"], ["open"], turnedScanSource, headerPair8NAX + i8Keys + turnedKeys + turnedProductHeader, atomic: true)
 private static let turnedBarKernel = turnedKernel(
-"qwen4_turned_bar", ["open", "bars", "pv", "meta", "terms", "w", "scales", "biases"], ["high", "least"], turnedBarSource, headerV3 + i8Keys + turnedKeys)
+"qwen4_turned_bar_ends", ["open", "bars", "pv", "meta", "terms", "w", "scales", "biases", "order", "hints"], ["high", "least", "place"], turnedBarSource, headerV3 + i8Keys + turnedKeys)
 private static let turnedRefineKernel = turnedKernel(
-"qwen4_turned_refine", ["open", "pv", "high", "least", "yc", "yr", "w8", "alpha", "norms", "terms", "w", "scales", "biases"], ["state"],
+"qwen4_turned_refine_ends", ["open", "pv", "high", "least", "yc", "yr", "w8", "alpha", "norms", "terms", "w", "scales", "biases", "late", "ends", "order", "place"], ["state"],
 turnedRefineSource, headerPair8NAX + widePairRescueHeader + "\n" + i8Keys + turnedKeys + turnedProductHeader + turnedScoreHeader, atomic: true)
-/// Mean, basis, its factors, the turned head's codes, their factors and norms, then the share of the last block's norm in each turned column.
+/// One factor for the window's codes from column 32 on, not one for every 256 columns: their products are whole numbers of the same unit then, and
+/// the matrix unit adds them up itself. The scan turns one sum into FP32 where it turned one a block; what that rounds off is within the allowance the limits hold for it. What the coarser codes leave out is measured as before (`pv`
+/// 11 and 16), so the limits hold; a few more rows are listed. `DARKBLOOM_QWEN4_HEAD_JOINT=0`: a factor for every 256 columns.
+private static let turnedJoint = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HEAD_JOINT")
+private static let turnedJointLeadSource = Qwen4ExpWideWindows.edited(turnedLeadSource, [
+("good[8], fell[4];", "good[8], fell[4], peak[8];"),
+("""
+const float top = first ? ahead : behind;
+const bool some = whole && top > 0.0f;
+""", """
+if (lane == 0u) peak[block] = behind;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+float joint = 0.0f;
+for (uint k = 0; k < 8u; ++k) joint = metal::max(joint, peak[k]);
+const float top = first ? ahead : joint;
+const bool some = whole && top > 0.0f && isfinite(top);
+"""),
+])
+private static let turnedJointHeader = """
+#define TURN_SEE(BLOCK, UNITS) \\
+  for (uint i = seat; i < 1024u; i += uint(SG) * 32u) if (i % 16u < (UNITS)) \\
+    seen ^= *(const device uint4*)((const device uchar*)w8 + (row0 + i / 16u) * 2048u + uint(BLOCK) * 256u + (i % 16u) * 16u);
+#define TURN_INTO(OP, COL, ROW, PART) { auto xb = X.slice(COL, ROW); auto wb = W.slice(COL, int(row0)); OP.run(xb, wb, PART); }
+#define TURN_TAKE(PART, AT, COUNT, FACTOR) { \\
+  _Pragma("clang loop unroll(full)") \\
+  for (uint16_t c = 0; c < uint16_t(COUNT); ++c) \\
+    if (4 * c + 3 < PART.get_capacity() && PART.is_valid_element(4 * c)) \\
+      accf[(AT) + c] = fma(float4(int4(PART[4 * c], PART[4 * c + 1], PART[4 * c + 2], PART[4 * c + 3])), FACTOR, accf[(AT) + c]); }
+#define TURN_OF(AT, N) pv[min(spot[(AT) + c] >> 16u, uint(WD - 1)) * 24u + (N)]
+#define TURN_ALPHA(AT, N) ((const device float4*)alpha)[min((row0 + (spot[(AT) + c] & 0xffffu)) >> 2u, uint(N_ROWS / 4 - 1)) * 2u + (N)]
+
+"""
+/// Columns 256 to the row's end, then 32 to 255 as one whole number, at most 2,016 * 127^2 < 2^25; then the first 32 in units of the rows' second factor.
+private static let turnedJointScanSource = Qwen4ExpWideWindows.edited(turnedScanSource, [
+("""
+TURN_FIRST
+for (int b = 1; 2 * b + 1 < int(stop); ++b) TURN_FULL(b)
+if (stop & 1u) TURN_HALF(int(stop >> 1u))
+
+""", """
+constexpr auto dma = matmul2d_descriptor(WM, 64, 256, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+constexpr auto dma1 = matmul2d_descriptor(WM, 64, 224, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+constexpr auto dmah = matmul2d_descriptor(WM, 64, 128, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+constexpr auto dra = matmul2d_descriptor(WX, 64, 256, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+constexpr auto dra1 = matmul2d_descriptor(WX, 64, 224, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+constexpr auto drah = matmul2d_descriptor(WX, 64, 128, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+matmul2d<dma, execution_simdgroups<SG>> oma; matmul2d<dma1, execution_simdgroups<SG>> oma1; matmul2d<dmah, execution_simdgroups<SG>> omah;
+matmul2d<dra, execution_simdgroups<SG>> ora; matmul2d<dra1, execution_simdgroups<SG>> ora1; matmul2d<drah, execution_simdgroups<SG>> orah;
+TURN_PLACE(oma, 256, 0, 0u, CM)
+TURN_PLACE(oma1, 32, 0, 0u, CM)
+TURN_PLACE(omah, 1024, 0, 0u, CM)
+if (WR > 0) { TURN_PLACE(ora, 256, WM, CM, CR) TURN_PLACE(ora1, 32, WM, CM, CR) TURN_PLACE(orah, 1024, WM, CM, CR) }
+{
+  auto xm = X.slice(256, 0); auto xr = X.slice(256, WM); auto wm = W.slice(256, int(row0));
+  auto sums = om.template get_destination_cooperative_tensor<decltype(xm), decltype(wm), int>();
+  auto last = orr.template get_destination_cooperative_tensor<decltype(xr), decltype(wm), int>();
+  TURN_SEE(1, 16u)
+  TURN_INTO(om, 256, 0, sums)
+  if (WR > 0) TURN_INTO(orr, 256, WM, last)
+  for (int b = 2; 2 * b + 1 < int(stop); ++b) {
+    TURN_SEE(b, 16u)
+    TURN_INTO(oma, b * 256, 0, sums)
+    if (WR > 0) TURN_INTO(ora, b * 256, WM, last)
+  }
+  if (stop & 1u) {
+    const int b = int(stop >> 1u);
+    TURN_SEE(b, 8u)
+    TURN_INTO(omah, b * 256, 0, sums)
+    if (WR > 0) TURN_INTO(orah, b * 256, WM, last)
+  }
+  TURN_SEE(0, 16u)
+  TURN_INTO(oma1, 32, 0, sums)
+  if (WR > 0) TURN_INTO(ora1, 32, WM, last)
+  TURN_TAKE(sums, 0u, CM, TURN_OF(0u, 2u))
+  if (WR > 0) TURN_TAKE(last, CM, CR, TURN_OF(CM, 2u))
+}
+{
+  auto xm = X.slice(0, 0); auto xr = X.slice(0, WM); auto wm = W.slice(0, int(row0));
+  auto sums = om0.template get_destination_cooperative_tensor<decltype(xm), decltype(wm), int>();
+  auto last = or0.template get_destination_cooperative_tensor<decltype(xr), decltype(wm), int>();
+  TURN_INTO(om0, 0, 0, sums)
+  if (WR > 0) TURN_INTO(or0, 0, WM, last)
+  TURN_TAKE(sums, 0u, CM, TURN_OF(0u, 0u) * (TURN_ALPHA(0u, 0u) / TURN_ALPHA(0u, 1u)))
+  if (WR > 0) TURN_TAKE(last, CM, CR, TURN_OF(CM, 0u) * (TURN_ALPHA(CM, 0u) / TURN_ALPHA(CM, 1u)))
+}
+
+"""),
+])
+private static let turnedJointLeadKernel = turnedJointLeadSource.map { turnedKernel("qwen4_turned_lead_ends_joint", ["y", "meta", "bars"], ["yc", "yr", "pv"], $0, headerV3 + i8Keys + turnedKeys) }
+private static let turnedJointScanKernel = turnedJointScanSource.map {
+turnedKernel("qwen4_turned_scan_ends_joint", ["yc", "pv", "w8", "alpha", "norms", "ends"], ["open"], $0, headerPair8NAX + i8Keys + turnedKeys + turnedProductHeader + turnedJointHeader, atomic: true)
+}
+/// Mean, basis, its factors, the turned head's codes, their factors and norms, the share of the last block's norm in each turned column, the turned
+/// columns, then the places' rows, ends and late norms.
 /// nil on an error, or where the products below would not be exact.
-private static func turnedTables(_ sources: [MLXArray], gram: MLXArray, limit: Int) throws -> [MLXArray]? {
+private static func turnedTables(_ sources: [MLXArray], gram: MLXArray, limit: Int, sorted: Bool) throws -> [MLXArray]? {
 try withError { error -> [MLXArray]? in
 let chunk = 8192, eye = MLXArray.eye(2048, dtype: .float32)
 let starts = Array(stride(from: 0, to: Self.n, by: chunk))
@@ -4975,11 +5107,11 @@ let e = norm(lost), length = norm(c)
 let reach = 63 * abs(scales[part]) + abs(biases[part]), terms = 8 * norm(reach)
 let whole = concatenated([alphas[0] * codes[0], alphas[1] * codes[1]], axis: 1)
 let size = maximum(maximum(norm(whole), norm(w) + e), sqrt(Float(8)) * norm(biases[part])) * (1 + 0x1p-10)
-var kept = [(e + terms * 0x1p-12 + meanNorm * 0x1p-16 + size * 0x1p-12), size]
-for k in 0 ..< 4 { kept.append(factor * norm(c[0..., (1536 + 128 * k) ..< (1664 + 128 * k)])) }
+// The codes' squares over the last 1,024 columns stay below 2^24: their sums are exact.
+let kept = [(e + terms * 0x1p-12 + meanNorm * 0x1p-16 + size * 0x1p-12), size] + (0 ..< 8).map { factor * norm(c[0..., (1024 + 128 * $0) ..< 2048]) }
 // Up to the next half and beyond: 2^-9 is four of its roundings.
 let norms = (stacked(kept, axis: 1) * (1 + 0x1p-9) + 1.0e-7).asType(.float16)
-let out = [c.asType(.int8), contiguous(factors.reshaped([-1, 4, 2]).transposed(0, 2, 1)), contiguous(norms.reshaped([-1, 4, 6]).transposed(0, 2, 1))], most = length.max(), finite = same .&& all(isFinite(norms)) .&& all(isFinite(factors)) .&& all(factors[0..., 1] .>= factors[0..., 0] * 0x1p-20)
+let out = [c.asType(.int8), contiguous(factors), norms], most = length.max(), finite = same .&& all(isFinite(norms)) .&& all(isFinite(factors)) .&& all(factors[0..., 1] .>= factors[0..., 0] * 0x1p-20)
 eval(out + [most, finite])
 try error.check()
 guard finite.item(Bool.self) else { return nil }
@@ -4987,15 +5119,60 @@ longest = max(longest, most.item(Float.self))
 parts.append(out)
 }
 guard longest * columns * (1 + 0x1p-9) < 0x1p24 else { return nil }
-let tables = [mean, contiguous(basisCodes.asType(.int8)), rho] + (0 ..< 3).map { i in contiguous(concatenated(parts.map { $0[i] })) } + [share, turned]
+let made = (0 ..< 3).map { i in contiguous(concatenated(parts.map { $0[i] })) }
+parts = []
+try checkedEval(made)
+// Where a row's products end: at the first step from which on its columns are short, a little later for a long row. Rows with the same end stand
+// together, the longest first; the rows no token names stay behind all others.
+let sizes = made[2][0..., 1].asType(.float32), middle = MLX.sorted(sizes[0 ..< limit])[limit / 2], index = MLXArray(0 ..< Int32(Self.n)), real = index .< Int32(limit)
+var end = MLXArray(Int32(sorted ? 16 : 12))
+if sorted { for k in (0 ..< 8).reversed() { end = MLX.where(made[2][0..., 2 + k].asType(.float32) - 0.1 * (sizes - middle) .<= turnedTail, Int32(8 + k), end) } }
+end = MLX.where(real, end, Int32(8))
+let stands = argSort(MLX.where(real, (16 - end) * Int32(Self.n), 9 * Int32(Self.n)) + index).asType(.uint32)
+let ends = take(end, stands).reshaped([-1, 64]).max(axis: 1).asType(.uint32)
+let norms = take(made[2], stands, axis: 0), late = contiguous(norms[0..., 2...])
+let behind = takeAlong(late, (minimum(repeated(ends, count: 64), 15) - 8).asType(.int32).reshaped([-1, 1]), axis: 1)
+let codes = contiguous(take(made[0], stands, axis: 0)), alpha = take(made[1], stands, axis: 0), near = concatenated([norms[0..., 0 ..< 2], behind], axis: 1)
+try checkedEval([codes, alpha, near, late, stands, ends])
+let tables = [
+mean, contiguous(basisCodes.asType(.int8)), rho, codes, contiguous(alpha.reshaped([-1, 4, 2]).transposed(0, 2, 1)), contiguous(near.reshaped([-1, 4, 3]).transposed(0, 2, 1)), share, turned, stands,
+ends, late]
 try checkedEval(tables)
+// Each place once more from the arrays the kernels read: its row's own values against its codes, the columns its end leaves out against the norm kept
+// for them, and all eight late norms against the codes' own sums. Two rows changed over, an end one step short, a late norm taken one step on and two
+// places' late norms changed over must each be noticed.
+func hold(_ order: MLXArray, _ ends: MLXArray, _ late: MLXArray, _ starts: [Int]) throws -> Bool {
+guard all(MLX.sorted(order) .== index).item(Bool.self) else { return false }
+for first in starts {
+let part = first ..< min(first + chunk, Self.n), fours = part.lowerBound / 4 ..< part.upperBound / 4, at = order[part], c = tables[3][part].asType(.float32)
+let f = tables[4][fours].transposed(0, 2, 1).reshaped([-1, 2]), n = tables[5][fours].transposed(0, 2, 1).reshaped([-1, 3]).asType(.float32)
+let w = dequantized(take(sources[0], at, axis: 0), scales: take(scales, at, axis: 0), biases: take(biases, at, axis: 0), groupSize: 64, bits: 6) - mean
+let lost = w - f[0..., 0 ..< 1] * matmul(c[0..., 0 ..< 32], basis[0 ..< 32]) - f[0..., 1...] * matmul(c[0..., 32...], basis[32...])
+let out = c * (MLXArray(0 ..< Int32(2048)) .>= 128 * repeated(ends, count: 64)[part].asType(.int32).reshaped([-1, 1]))
+let steps = (c[0..., 1024...] * c[0..., 1024...]).reshaped([-1, 8, 128]).sum(axis: 2)
+func norm(_ v: MLXArray) -> MLXArray { sqrt((v * v).sum(axis: 1)) }
+let near = all(norm(lost) .<= n[0..., 0]) .&& all(norm(w) .<= n[0..., 1]) .&& all(f[0..., 1] * norm(out) .<= n[0..., 2])
+let far = all(f[0..., 1...] * sqrt(cumsum(steps, axis: 1, reverse: true)) .<= late[part].asType(.float32))
+try checkedEval([near, far])
+guard near.item(Bool.self), far.item(Bool.self) else { return false }
+}
+return true
+}
+var swapped = stands[0 ..< chunk].asArray(UInt32.self), short = ends.asArray(UInt32.self)
+swapped.swapAt(5, 5000)
+if let at = short[0 ..< chunk / 64].lastIndex(where: { $0 > 8 && $0 < 16 }) { short[at] -= 1 }
+let head = late[0 ..< chunk], places = MLXArray(0 ..< Int32(chunk)).reshaped([-1, 1]), steps = MLXArray(0 ..< Int32(8))
+let on = MLX.where((places .== 5) .&& (steps .== 2), head[0..., 3 ..< 4], head)
+let over = take(head, MLX.where(places .== 5, 5000, MLX.where(places .== 5000, 5, places)).reshaped([-1]), axis: 0)
+guard try hold(stands, ends, late, starts), try !hold(concatenated([MLXArray(swapped), stands[chunk...]]), ends, late, [0]), try !hold(stands, MLXArray(short), late, [0]),
+try !hold(stands, ends, on, [0]), try !hold(stands, ends, over, [0]) else { return nil }
 return tables
 }
 }
 /// Windows for the races: each position leans to a head row of its own; the rest has about the norm by turned column that decoded rows have (three
 /// quarters of it in the first 256, a quarter in the last 512), so that about as many rows stay open. Drafts: the best rows, none at the last position.
-private static func turnedWindows(_ wide: Wide, rows: Int, share: MLXArray, turned: MLXArray, sources: [MLXArray], limit: Int) -> [(x: MLXArray, hint: MLXArray)] {
-let score: Float = 0.26, norm: Float = 105
+private static func turnedWindows(_ wide: Wide, rows: Int, score: Float, share: MLXArray, turned: MLXArray, sources: [MLXArray], limit: Int) -> [(x: MLXArray, hint: MLXArray)] {
+let norm: Float = 105
 func unit(_ v: MLXArray) -> MLXArray { v / sqrt(sum(v * v, axis: -1, keepDims: true)) }
 return (0 ..< 3).compactMap { g -> (x: MLXArray, hint: MLXArray)? in
 let at = MLXArray((0 ..< rows).map { Int32((g * 104_729 + $0 * 7_919 + 13) % limit) })
@@ -5020,14 +5197,20 @@ guard let gram = Qwen4ExpSplitHead.lastGram else { return off("no basis") }
 guard Memory.activeMemory + Self.n * 2048 + (16 << 30) < min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory)) else {
 return off("memory, \(Memory.activeMemory >> 20) MB taken")
 }
+// Where the sorted rows do not serve, the same screen with the rows in their own order, all to 1,536 columns.
+for sorted in turnedSorted ? [true, false] : [false] {
+let left = widths.filter { turnedScreen($0) == nil }
+if left.isEmpty { break }
 let begun = DispatchTime.now().uptimeNanoseconds
-guard let made = try? turnedTables(sources, gram: gram, limit: limit), made.count == 8 else { return off("the tables failed or their products are not exact") }
-Qwen4ExpWideWindows.report("plane head turned", "tables in \((DispatchTime.now().uptimeNanoseconds - begun) / 1_000_000) ms")
-for rows in widths { if let wide = wides[rows] { installTurned(wide, made: made, rows: rows, sources: sources, probes8: probes8, limit: limit) } }
+guard let made = try? turnedTables(sources, gram: gram, limit: limit, sorted: sorted), made.count == 11 else { off("the tables failed, their products are not exact, or a planted fault in them was not noticed"); continue }
+Qwen4ExpWideWindows.report("plane head turned", "tables in \((DispatchTime.now().uptimeNanoseconds - begun) / 1_000_000) ms, rows \(sorted ? "sorted by their ends" : "in their own order")")
+for rows in left { if let wide = wides[rows] { installTurned(wide, made: made, rows: rows, sources: sources, probes8: probes8, limit: limit) } }
+}
 }
 private static func installTurned(_ wide: Wide, made: [MLXArray], rows: Int, sources: [MLXArray], probes8: [MLXArray], limit: Int) {
 let label = "plane head wide \(rows) turned", planes = rows / 8, sg = 8
-let inputs = i8Windows(probes8, rows: rows), timed = turnedWindows(wide, rows: rows, share: made[6], turned: made[7], sources: sources, limit: limit)
+// Three windows with less sure rows, whose lists are too long, and three whose lists fit, as those of decoded windows do.
+let inputs = i8Windows(probes8, rows: rows), timed = [Float(0.26), 0.32].flatMap { turnedWindows(wide, rows: rows, score: $0, share: made[6], turned: made[7], sources: sources, limit: limit) }
 let terms = turnedTermsKernel.prepare(
 template: [("T", DType.bfloat16), ("WD", rows), ("LIMIT", limit)], grid: (256, rows, 1), threadGroup: (256, 1, 1),
 outputShapes: [[rows, 8, 288], [2 * rows, 2048], [rows, 8], [rows, 4], [rows]], outputDTypes: [.float32, .int8, .float32, .float32, .uint32])
@@ -5046,22 +5229,48 @@ try error.check()
 }
 return !inputs.isEmpty
 }) ?? false)
-let screen = Turned(
-rows: rows, mean: made[0], basis: made[1], rho: made[2], codes: made[3], alpha: made[4], norms: made[5],
+let blocks = Turned(
+rows: rows, mean: made[0], basis: made[1], rho: made[2], codes: made[3], alpha: made[4], norms: made[5], order: made[8], ends: made[9], late: made[10],
 terms: terms, turn: parts ? small : whole,
 lead: turnedLeadKernel.prepare(
 template: [("WD", rows), ("SLOTS", turnedSlots)], grid: (256, rows, 1), threadGroup: (256, 1, 1),
-outputShapes: [[rows, 2048], [rows, 512], [rows, 24]], outputDTypes: [.int8, .float16, .float32]),
+outputShapes: [[rows, 2048], [rows, 1024], [rows, 24]], outputDTypes: [.int8, .float16, .float32]),
 scan: turnedScanKernel.prepare(
 template: [("LIMIT", limit), ("N_ROWS", Self.n), ("WD", rows), ("SG", sg), ("PLACES", turnedPlaces)],
 grid: (32 * sg, 1, (limit + 63) / 64), threadGroup: (32 * sg, 1, 1),
 outputShapes: [[256 + 2 * turnedPlaces + turnedSlots * Self.n / 2]], outputDTypes: [.uint32], initValue: 0),
 bar: turnedBarKernel.prepare(
-template: [("T", DType.bfloat16), ("LIMIT", limit)], grid: (32, rows, 1), threadGroup: (32, 1, 1), outputShapes: [[rows], [rows]], outputDTypes: [.uint32, .float32]),
+template: [("T", DType.bfloat16), ("LIMIT", limit)], grid: (32, rows, 1), threadGroup: (32, 1, 1), outputShapes: [[rows], [rows], [rows]], outputDTypes: [.uint32, .float32, .uint32]),
 refine: turnedRefineKernel.prepare(
 template: [("T", DType.bfloat16), ("LIMIT", limit), ("N_ROWS", Self.n), ("WD", rows), ("SG", sg), ("PLACES", turnedPlaces), ("SLOTS", turnedSlots)],
 grid: (32 * sg * ((limit + 255) / 256), 1, 1), threadGroup: (32 * sg, 1, 1), outputShapes: [[planes, 41]], outputDTypes: [.uint32], initValue: 0),
 merge: wide.merge)
+var joined: Turned?
+if turnedJoint, let lead = turnedJointLeadKernel, let scan = turnedJointScanKernel {
+joined = Turned(
+rows: rows, mean: made[0], basis: made[1], rho: made[2], codes: made[3], alpha: made[4], norms: made[5], order: made[8], ends: made[9], late: made[10], terms: terms, turn: blocks.turn,
+lead: lead.prepare(
+template: [("WD", rows), ("SLOTS", turnedSlots)], grid: (256, rows, 1), threadGroup: (256, 1, 1),
+outputShapes: [[rows, 2048], [rows, 1024], [rows, 24]], outputDTypes: [.int8, .float16, .float32]),
+scan: scan.prepare(
+template: [("LIMIT", limit), ("N_ROWS", Self.n), ("WD", rows), ("SG", sg), ("PLACES", turnedPlaces)],
+grid: (32 * sg, 1, (limit + 63) / 64), threadGroup: (32 * sg, 1, 1),
+outputShapes: [[256 + 2 * turnedPlaces + turnedSlots * Self.n / 2]], outputDTypes: [.uint32], initValue: 0),
+bar: blocks.bar, refine: blocks.refine, merge: blocks.merge)
+}
+// Its tokens and flags have to be the other's, and no result may lie in an unexpected order; then it meets the FP4 screen below in the other's place.
+let joint = joined.map { one in ((try? withError { error -> Bool in
+var windows = [(x: MLXArray, hint: MLXArray?)]()
+for x in inputs { windows.append((x: x, hint: nil)) }
+for v in timed { windows.append((x: v.x, hint: v.hint)); windows.append((x: v.x, hint: nil)) }
+for (x, hint) in windows {
+let a = blocks.run(x, sources, seedTokens: hint), b = one.run(x, sources, seedTokens: hint)
+guard a.count == 3, b.count == 3, try Qwen4ExpWideWindows.bitEqual(Array(a.prefix(2)), Array(b.prefix(2))), b[2][0, 40].item(UInt32.self) < 0x8000_0000 else { return false }
+try error.check()
+}
+return !inputs.isEmpty && timed.count == 6
+}) ?? false) } ?? false
+let screen = joint ? joined ?? blocks : blocks
 let i8 = i8Screen(rows)
 let served = { (x: MLXArray, hint: MLXArray?) -> [MLXArray] in
 let out = i8.map { $0.run(x, sources, seedTokens: hint) } ?? wide.screen(x, launch: wide.runScan).map { wide.run($0, sources, seedTokens: hint) } ?? []
@@ -5070,8 +5279,8 @@ return out.count == 3 ? [out[0], out[1]] : []
 var counts = [UInt32](), refused = "no window to compare"
 do {
 let exact = try withError { error -> Bool in
-refused = "\(inputs.count) probes, \(timed.count) of 3 windows"
-guard !inputs.isEmpty, timed.count == 3 else { return false }
+refused = "\(inputs.count) probes, \(timed.count) of 6 windows"
+guard !inputs.isEmpty, timed.count == 6 else { return false }
 try checkedEval(timed.flatMap { [$0.x, $0.hint] })
 let odd = MLXArray((0 ..< rows).map { Int32(($0 * 7_919 + 131) % limit) })
 var windows: [(x: MLXArray, hint: MLXArray?, name: String)] = inputs.enumerated().map { (x: $1, hint: nil, name: "probe \($0), no drafts") }
@@ -5095,7 +5304,11 @@ refused = name + ": \(off.count) \(k == 0 ? "tokens" : "flags") differ, first at
 return false
 }
 }
-return !windows.isEmpty
+// Both ways must have run: the products over all columns for a list that is too long, and the rows of a list that fits.
+refused = "no window took the longer way"
+guard counts.contains(where: { $0 > UInt32(turnedPlaces) && $0 < 0x8000_0000 }) else { return false }
+refused = "no window fits the list"
+return counts.contains { $0 > 0 && $0 <= UInt32(turnedPlaces) }
 }
 guard exact else { Qwen4ExpWideWindows.report(label, "MISMATCH, off: \(refused); listed \(counts)"); return }
 } catch {
@@ -5105,7 +5318,7 @@ return
 }
 let faster = (try? withError { error -> Bool in
 let r = try Qwen4ExpKernelChoice.preferAlternative("\(label) vs \(i8 != nil ? "i8" : "fp4")", outputs: 2, trials: 12, cutoff: 0.985) { alt, i in
-let v = timed[i % timed.count]
+let v = timed[3 + i % 3]
 return alt ? Array(screen.run(v.x, sources, seedTokens: v.hint).prefix(2)) : served(v.x, v.hint)
 }
 try error.check()
@@ -5115,6 +5328,6 @@ if faster {
 i8Lock.withLock { turnedScreens[rows] = screen }
 i8Drop(rows)
 }
-Qwen4ExpWideWindows.report(label, (faster ? "bit-exact, serves at \(rows) rows" : "bit-exact, slower, off") + ", listed \(counts), window turned in \(parts ? 128 : 32) parts")
+Qwen4ExpWideWindows.report(label, (faster ? "bit-exact, serves at \(rows) rows" : "bit-exact, slower, off") + ", listed \(counts), window turned in \(parts ? 128 : 32) parts, \(joint ? "one factor for its codes" : "a factor a block")")
 }
 }
