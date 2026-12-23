@@ -670,6 +670,7 @@ enum Qwen4ExpHCFused {
 		let width = plan.hcCount * plan.hidden
 		let inverse = scalar(Float(1.0 / Double(plan.hidden)), key: "inv\(plan.hidden)")
 		let eps = scalar(norm.eps, key: "eps\(norm.eps.bitPattern)")
+		if let kept = keptNorm(plan, hyper: hyper, pending: pending, norm: norm, inverse: inverse, eps: eps) { return kept }
 		if let pending, tokens >= 128, plan.hidden == 2048, plan.hcCount == 4,
 			hyper.dtype == .bfloat16, pending.branch.dtype == .bfloat16,
 			pending.injection.dtype == .bfloat16,
@@ -693,6 +694,44 @@ enum Qwen4ExpHCFused {
 			outputShapes: [[1, tokens, residual ? width : 1], [1, tokens, width]],
 			outputDTypes: [hyper.dtype, hyper.dtype])
 		return (residual ? outputs[0] : hyper, outputs[1])
+	}
+
+	/// `normalize` for the first layers of a prompt, into arrays of our own (`Qwen4ExpKeptPrompt`); nil outside them.
+	private static func keptNorm(
+		_ plan: PrefillPlan, hyper: MLXArray, pending: (branch: MLXArray, injection: MLXArray)?, norm: Qwen4ExpRMSNorm, inverse: MLXArray, eps: MLXArray
+	) -> (MLXArray, MLXArray)? {
+		typealias Kept = Qwen4ExpKeptPrompt
+		let shape: [Int] = [1, hyper.dim(1), plan.hcCount * plan.hidden], type: DType = norm.weight.dtype
+		guard Kept.open != nil, hyper.dtype == .bfloat16, hyper.shape == shape else { return nil }
+		func launch(_ slot: Kept.Slot, _ residual: Bool) -> MLXFast.MLXFastKernel.Launch {
+			Kept.launch(slot) {
+				normKeptKernels[residual ? 1 : 0].prepare(
+					template: [("T", DType.bfloat16), ("WT", type), ("H", plan.hidden), ("RESIDUAL", residual)],
+					grid: (plan.hidden / 4, plan.hcCount, shape[1]), threadGroup: (plan.hidden / 4, 1, 1),
+					outputShapes: [[1]], outputDTypes: [residual ? .uint32 : .bfloat16])
+			}
+		}
+		guard let pending else {
+			guard let own = Kept.take(.firstNormed, shape) else { return nil }
+			let mark: [MLXArray] = launch(.firstNormed, false)([hyper, hyper, hyper, norm.weight, eps, inverse, own])
+			return (hyper, Qwen4ExpKept.written([own], mark[0])[0])
+		}
+		guard pending.branch.dtype == .bfloat16, pending.injection.dtype == .bfloat16,
+			let stream = Kept.take(.stream, shape), let normed = Kept.take(.normed, shape)
+		else { return nil }
+		let mark: [MLXArray] = launch(.stream, true)([hyper, pending.branch, pending.injection, norm.weight, eps, inverse, stream, normed])
+		let both: [MLXArray] = Qwen4ExpKept.written([stream, normed], mark[0])
+		return (both[0], both[1])
+	}
+
+	/// `normKernel` with its large outputs in arrays it is given: the normed stream alone, or both streams.
+	private static let normKeptKernels: [MLXFast.MLXFastKernel] = [false, true].map { residual in
+		let given: [String] = residual ? ["hidden", "normed"] : ["normed"]
+		let results: [String] = residual ? ["mark"] : ["hidden"]
+		return MLXFast.metalKernel(
+			name: residual ? "qwen4_hc_norm_kept" : "qwen4_hc_norm_only_kept",
+			inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv"] + given, outputNames: results,
+			source: normSource, header: "", ensureRowContiguous: true, mutableInputs: given)
 	}
 
 	private struct SharedBranchKey: Hashable {

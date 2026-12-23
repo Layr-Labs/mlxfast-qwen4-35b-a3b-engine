@@ -77,14 +77,29 @@ public final class CBv2LayerSubmission {
 
 	/// Operations a command buffer from the scope's third submission on, nil: the caller's limit.
 	private let operations: Int?
+	/// Operations a command buffer of the scope's first two submissions, nil: the caller's limit.
+	private let firstOperations: Int?
+	/// Submissions the host stays at most ahead of the GPU, 0: it does not wait.
+	private let pace: Int
+	/// One output of each submission in flight, oldest first.
+	private var inFlight: [MLXArray] = []
 
 	private init(
-		stride: Int, mayEvaluate: @escaping () -> Bool, ahead: (() -> [MLXArray])?, operations: Int?
+		stride: Int, mayEvaluate: @escaping () -> Bool, ahead: (() -> [MLXArray])?,
+		firstOperations: Int?, operations: Int?, pace: Int
 	) {
 		self.stride = stride
 		self.mayEvaluate = mayEvaluate
 		self.ahead = ahead
+		self.firstOperations = firstOperations
 		self.operations = operations
+		self.pace = pace
+	}
+
+	/// True when the open scope paces its submissions against the GPU.
+	public static var isPaced: Bool {
+		guard lock.withLock({ openScopes > 0 }), let scope = current else { return false }
+		return scope.pace > 0
 	}
 
 	/// Runs `body` with a scope open on this thread. Without a positive
@@ -94,13 +109,15 @@ public final class CBv2LayerSubmission {
 	/// attempted partial submission, before the error propagates.
 	static func withScope<R>(
 		stride: Int, mayEvaluate: @escaping () -> Bool,
-		ahead: (() -> [MLXArray])? = nil, operations: Int? = nil,
+		ahead: (() -> [MLXArray])? = nil, firstOperations: Int? = nil, operations: Int? = nil,
+		pace: Int = 0,
 		afterFailedSubmission: () -> Void,
 		_ body: () throws -> R
 	) rethrows -> R {
 		guard stride > 0, current == nil else { return try body() }
 		let scope = CBv2LayerSubmission(
-			stride: stride, mayEvaluate: mayEvaluate, ahead: ahead, operations: operations)
+			stride: stride, mayEvaluate: mayEvaluate, ahead: ahead,
+			firstOperations: firstOperations, operations: operations, pace: pace)
 		Thread.current.threadDictionary[threadKey] = scope
 		lock.withLock { openScopes += 1 }
 		defer {
@@ -150,10 +167,11 @@ public final class CBv2LayerSubmission {
 		guard mayEvaluate() else { return }
 		let start = CBv2StepProfiler.enabled ? CFAbsoluteTimeGetCurrent() : 0
 		attempts += 1
+		let limit = submissions >= 2 ? operations : firstOperations
 		do {
 			try withError { error in
-				if let operations, submissions >= 2 {
-					GPU.withCommandBufferLimits(.init(operations: operations, megabytes: 1 << 20)) { asyncEval(arrays) }
+				if let limit {
+					GPU.withCommandBufferLimits(.init(operations: limit, megabytes: 1 << 20)) { asyncEval(arrays) }
 				} else {
 					asyncEval(arrays)
 				}
@@ -161,6 +179,7 @@ public final class CBv2LayerSubmission {
 			}
 			submissions += 1
 			Self.lock.withLock { Self.submittedTotal += 1 }
+			stayNear(arrays)
 		} catch {
 			failed = true
 			CBv2SubmissionFaults.note(error)
@@ -169,6 +188,14 @@ public final class CBv2LayerSubmission {
 			CBv2StepProfiler.record(
 				"v2.layer.submit", seconds: CFAbsoluteTimeGetCurrent() - start)
 		}
+	}
+
+	private func stayNear(_ arrays: [MLXArray]) {
+		guard pace > 0, let mark = arrays.first else { return }
+		inFlight.append(mark)
+		guard inFlight.count > pace else { return }
+		let oldest = inFlight.removeFirst()
+		oldest.eval()
 	}
 }
 

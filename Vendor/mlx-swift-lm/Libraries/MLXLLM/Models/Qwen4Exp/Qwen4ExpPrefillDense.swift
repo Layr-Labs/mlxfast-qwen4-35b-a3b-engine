@@ -771,12 +771,15 @@ tile.store(y+m0*N+n0,N);
 		text = text.replacingOccurrences(of: "(x+base)", with: "(x+offx+base)")
 		return text.replacingOccurrences(of: "m0*N+n0,N", with: "m0*N+col,N")
 	}
-	private static let delayedKernel = MLXFast.metalKernel(
-		name: "qwen4_gdn_delayed_z", inputNames: ["x", "w"], outputNames: ["y"],
-		source: delayedColumns(directSource), header: splitHeader, ensureRowContiguous: true)
-	private static let delayedLaneKernel = MLXFast.metalKernel(
-		name: "qwen4_gdn_delayed_z_lanes", inputNames: ["x", "w"], outputNames: ["y"],
-		source: delayedColumns(directPanelSource), header: splitHeader, ensureRowContiguous: true)
+	private static func makeDelayedKernel(name: String, source: String, header: String, own: Bool = false) -> MLXFast.MLXFastKernel {
+		MLXFast.metalKernel(
+			name: name + (own ? "_kept" : ""), inputNames: ["x", "w"] + (own ? ["y"] : []), outputNames: [own ? "mark" : "y"],
+			source: source, header: header, ensureRowContiguous: true, mutableInputs: own ? ["y"] : [])
+	}
+	private static let delayedKernel = makeDelayedKernel(name: "qwen4_gdn_delayed_z", source: delayedColumns(directSource), header: splitHeader)
+	private static let delayedLaneKernel = makeDelayedKernel(name: "qwen4_gdn_delayed_z_lanes", source: delayedColumns(directPanelSource), header: splitHeader)
+	private static let delayedKeptKernel = makeDelayedKernel(name: "qwen4_gdn_delayed_z", source: delayedColumns(directSource), header: splitHeader, own: true)
+	private static let delayedLaneKeptKernel = makeDelayedKernel(name: "qwen4_gdn_delayed_z_lanes", source: delayedColumns(directPanelSource), header: splitHeader, own: true)
 
 	// The second launch with threadgroup memory declared, so that a core holds fewer of its threadgroups at a time beside the recurrence.
 	// No result reads that memory. `DARKBLOOM_QWEN4_GDN_DELAY_Z_HOLD`: its bytes, 0 for none.
@@ -788,12 +791,10 @@ if (thread_index_in_threadgroup == 0u) { const uint at = threadgroup_position_in
 	// The library's text with its loop over a tile's parts inlined, so that no function call stays in the launches that hold memory.
 	static let heldHeader: String = splitHeader.replacingOccurrences(
 		of: "constexpr void const_for_loop(F f) {", with: "[[clang::always_inline]] constexpr void const_for_loop(F f) {")
-	private static let heldKernel = MLXFast.metalKernel(
-		name: "qwen4_gdn_delayed_z_held", inputNames: ["x", "w"], outputNames: ["y"],
-		source: heldText + delayedColumns(directSource), header: heldHeader, ensureRowContiguous: true)
-	private static let heldLaneKernel = MLXFast.metalKernel(
-		name: "qwen4_gdn_delayed_z_lanes_held", inputNames: ["x", "w"], outputNames: ["y"],
-		source: heldText + delayedColumns(directPanelSource), header: heldHeader, ensureRowContiguous: true)
+	private static let heldKernel = makeDelayedKernel(name: "qwen4_gdn_delayed_z_held", source: heldText + delayedColumns(directSource), header: heldHeader)
+	private static let heldLaneKernel = makeDelayedKernel(name: "qwen4_gdn_delayed_z_lanes_held", source: heldText + delayedColumns(directPanelSource), header: heldHeader)
+	private static let heldKeptKernel = makeDelayedKernel(name: "qwen4_gdn_delayed_z_held", source: heldText + delayedColumns(directSource), header: heldHeader, own: true)
+	private static let heldLaneKeptKernel = makeDelayedKernel(name: "qwen4_gdn_delayed_z_lanes_held", source: heldText + delayedColumns(directPanelSource), header: heldHeader, own: true)
 
 	struct DelayedZ {
 		let w: MLXArray
@@ -805,7 +806,7 @@ if (thread_index_in_threadgroup == 0u) { const uint at = threadgroup_position_in
 		}()
 		/// Written while the model loads: every layer's product came out the same.
 		nonisolated(unsafe) fileprivate(set) static var heldServes = false
-		private static func launch(_ kernel: MLXFast.MLXFastKernel, _ phase: Int, held: Int = 0) -> MLXFast.MLXFastKernel.Launch {
+		private static func launch(_ kernel: MLXFast.MLXFastKernel, _ phase: Int, held: Int = 0, own: Bool = false) -> MLXFast.MLXFastKernel.Launch {
 			let n: Int = delayedWidths[phase]
 			let more: [(String, any KernelTemplateArg)] = held == 0 ? [] : [("HELD", held / 4)]
 			return kernel.prepare(
@@ -813,14 +814,26 @@ if (thread_index_in_threadgroup == 0u) { const uint at = threadgroup_position_in
 					("T", DType.bfloat16), ("K", 2048), ("N", n), ("PHASE", phase),
 					("SM", 32), ("SN", 32), ("SG", 4), ("BAND", 0),
 				] + more, grid: (4 * n, 2, 1), threadGroup: (128, 1, 1),
-				outputShapes: [[1, 256, n]], outputDTypes: [.bfloat16])
+				outputShapes: [own ? [1] : [1, 256, n]], outputDTypes: [own ? .uint32 : .bfloat16])
 		}
 		nonisolated(unsafe) private static let plain: [MLXFast.MLXFastKernel.Launch] = (0 ..< 3).map { launch(delayedKernel, $0) }
 		nonisolated(unsafe) private static let laned: [MLXFast.MLXFastKernel.Launch] = (0 ..< 3).map { launch(delayedLaneKernel, $0) }
 		nonisolated(unsafe) private static let plainHeld: MLXFast.MLXFastKernel.Launch = launch(heldKernel, 1, held: heldBytes)
 		nonisolated(unsafe) private static let lanedHeld: MLXFast.MLXFastKernel.Launch = launch(heldLaneKernel, 1, held: heldBytes)
+		nonisolated(unsafe) private static let plainKept: [MLXFast.MLXFastKernel.Launch] = (0 ..< 3).map { launch(delayedKeptKernel, $0, own: true) }
+		nonisolated(unsafe) private static let lanedKept: [MLXFast.MLXFastKernel.Launch] = (0 ..< 3).map { launch(delayedLaneKeptKernel, $0, own: true) }
+		nonisolated(unsafe) private static let plainHeldKept: MLXFast.MLXFastKernel.Launch = launch(heldKeptKernel, 1, held: heldBytes, own: true)
+		nonisolated(unsafe) private static let lanedHeldKept: MLXFast.MLXFastKernel.Launch = launch(heldLaneKeptKernel, 1, held: heldBytes, own: true)
 
 		func project(_ x: MLXArray, _ phase: Int) -> MLXArray {
+			let slots: [Qwen4ExpKeptPrompt.Slot] = [.input0, .input1, .input2], slot = slots[phase]
+			if let own = Qwen4ExpKeptPrompt.take(slot, slot.shape) {
+				let call: MLXFast.MLXFastKernel.Launch = phase == 1 && Self.heldServes
+					? (lanes ? Self.lanedHeldKept : Self.plainHeldKept)
+					: (lanes ? Self.lanedKept : Self.plainKept)[phase]
+				let mark: [MLXArray] = call([x, w, own])
+				return Qwen4ExpKept.written([own], mark[0])[0]
+			}
 			if phase == 1, Self.heldServes { return held(x) }
 			let calls: [MLXFast.MLXFastKernel.Launch] = lanes ? Self.laned : Self.plain
 			return calls[phase]([x, w])[0]

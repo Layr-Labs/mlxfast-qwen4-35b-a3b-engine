@@ -94,7 +94,8 @@ final class Qwen4ExpLayerZeroTable: @unchecked Sendable {
 	private func rows(_ ids: MLXArray) -> (projection: Qwen35GatedDeltaNet.PairedProjection, inject: MLXArray) {
 		let n = ids.dim(1)
 		let flat = ids.reshaped(-1)
-		let g = projection.take(flat, axis: 0).reshaped(1, n, -1)
+		let taken: MLXArray = Qwen4ExpKeptPrompt.rows(of: projection, flat) ?? projection.take(flat, axis: 0)
+		let g = taken.reshaped(1, n, -1)
 		let z0 = convDim
 		let b0 = z0 + valueDim
 		let a0 = b0 + numVHeads

@@ -1401,17 +1401,26 @@ qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES, true>(
 	private static let codesInPlace = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_CODES_IN_PLACE")
 	private static let codesHeader: String = codesInPlace ? "#define QWEN4_CODES_IN_PLACE 1\n" : ""
 
-	private static let panelKernel = MLXFast.metalKernel(
-		name: "qwen4_pfmoe_panels_nax",
-		inputNames: ["x", "panels", "tiles", "tile_count", "row_map"], outputNames: ["y"],
-		source: """
+	private static let panelKernel = plainPanel(own: false)
+	private static let keptPanelKernel = plainPanel(own: true)
+	/// `own`: the products go into an array the launch is given.
+	private static func plainPanel(own: Bool) -> MLXFast.MLXFastKernel {
+		let given: [String] = own ? ["y"] : []
+		let inputs: [String] = ["x", "panels", "tiles", "tile_count", "row_map"] + given
+		let results: [String] = own ? ["mark"] : ["y"]
+		let name: String = own ? "qwen4_pfmoe_panels_nax_kept" : "qwen4_pfmoe_panels_nax"
+		let source: String = """
 \(panelOrder)
 qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTES, false, false, FRACTION, ONE_ROW>(
     x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y,
     tg, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
-""",
-		header: MiMoV26NAXMetalSources.mlxHeader + "\n" + stripHeader + codesHeader + header,
-		ensureRowContiguous: true, mathMode: .safe)
+"""
+		let hdr: String = MiMoV26NAXMetalSources.mlxHeader + "\n" + stripHeader + codesHeader + header
+		return MLXFast.metalKernel(
+			name: name, inputNames: inputs, outputNames: results,
+			source: source, header: hdr,
+			ensureRowContiguous: true, mutableInputs: given, mathMode: .safe)
+	}
 
 	// Scale and bias in 20 bits (`Qwen4ExpPanelPairs`): a SIMD group unpacks the pairs of its 32 outputs once, in front of its loop, and never reads the
 	// panel's own 32-bit pairs. Same weights, same products, same order. nil when the text above has moved: the launch is then not offered.
@@ -1684,13 +1693,22 @@ qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES>(
 			let small = pairs != nil && !sb20 && !merged && !pairedK ? (rowsAhead ? pairsAheadKernel ?? pairsKernel : pairsKernel) : nil
 			let groups = (sorted.maxTiles + gx - 1) / gx * (n / 64)
 			let kernel = small ?? (sb20 ? (merged ? panelMergedSB20Kernel : panelSB20Kernel) : (merged ? panelMergedKernel : (pairedK ? pairedKKernel : panelKernel)))
-			return kernel(
-				inputs + (small == nil ? [] : pairs.map { [$0.pairs, $0.keys] } ?? []),
-				template: [
+			let template: [(String, any KernelTemplateArg)] = [
 				("T", DType.bfloat16), ("ROW_MAP", rowMap != nil), ("EPI", gateUp),
 				("N_C", n), ("K_C", k), ("AHEAD", ahead), ("GX", gx), ("BYTES", bytePairs),
 				("FRACTION", fractional), ("TILES_FIRST", tilesFirst), ("TILE_PAIRS", tilePairs), ("ONE_ROW", oneRow),
-				],
+			]
+			// A prompt's first layer writes into arrays of ours, if a set is open (`Qwen4ExpKeptPrompt`).
+			if small == nil, !sb20, !merged, !pairedK, let own = Qwen4ExpKeptPrompt.take(gateUp ? .gateUp : .down, outShape[0]) {
+				let given: [MLXArray] = inputs + [own]
+				let mark: [MLXArray] = keptPanelKernel(
+					given, template: template, grid: (gx * 32, groups * 2, 1), threadGroup: (32, 2, 1),
+					outputShapes: [[1]], outputDTypes: [.uint32])
+				return Qwen4ExpKept.written([own], mark[0])[0]
+			}
+			return kernel(
+				inputs + (small == nil ? [] : pairs.map { [$0.pairs, $0.keys] } ?? []),
+				template: template,
 				grid: (gx * 32, groups * 2, 1), threadGroup: (32, 2, 1),
 				outputShapes: outShape, outputDTypes: [.bfloat16])[0]
 		}

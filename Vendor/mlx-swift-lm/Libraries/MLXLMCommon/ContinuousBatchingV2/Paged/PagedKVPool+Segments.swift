@@ -284,6 +284,15 @@ extension PagedKVPool {
 		return !["0", "false", "no", "off"].contains(raw ?? "")
 	}()
 
+	/// A lazy stepper pool's segment wraps zero-fill-on-demand pages of the host (`cbv2ZeroFilledPages`, as `hostZeroedSegments`
+	/// does) when the first page is asked for, at a prompt's first attention layer. From `977dcc56` (Meganpark980320).
+	/// Kill: `DARKBLOOM_CBV2_STEPPER_HOST_PAGES=0`.
+	static let lazyStepperWrapsHostPages: Bool = {
+		let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_STEPPER_HOST_PAGES"]?
+			.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+		return !["0", "false", "no", "off"].contains(raw ?? "")
+	}()
+
 	func prefillLazyStepperSegments() {
 		guard Self.lazyStepperPrefill, lazyStepperSegments, !config.hostZeroedSegments,
 			segmentGrant != nil
@@ -352,7 +361,7 @@ extension PagedKVPool {
 		}
 		let prepared = try g.prepareGrowth(
 			plan, evaluate: slabEval, admission: memoryAdmission,
-			hostZeroed: config.hostZeroedSegments)
+			hostZeroed: config.hostZeroedSegments || lazyStepperHostPages)
 		let actual = otherPhysical + prepared.segments.values.reduce(0) { $0 + $1.allocatedBytes }
 		let accepted = segmentGrant.publish(
 			expected: grant, physicalBytes: actual, existingPhysicalBytes: bytesMaterialized

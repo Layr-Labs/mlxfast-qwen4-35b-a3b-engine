@@ -155,7 +155,9 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
 					stride: 1,
 					mayEvaluate: { !pool.writeValidation.isFaulted },
 					ahead: Self.standalonePromptWritesAhead ? { pool.groups.values.map(\.writeFence) } : nil,
+					firstOperations: Self.standalonePromptFirstOperations,
 					operations: Self.standalonePromptOperations,
+					pace: Self.standalonePromptPace,
 					afterFailedSubmission: { Stream.gpu.synchronize() }
 				) {
 					let logits = recurrent.cbv2Forward(
@@ -235,6 +237,22 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
 		let value = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PREFILL_CB_OPS"]
 			.flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 25
 		return (1 ... 50).contains(value) ? value : nil
+	}()
+
+	/// `DARKBLOOM_QWEN4_PREFILL_FIRST_OPS`: operations a command buffer of the prompt's first two submissions.
+	/// From `977dcc56` (Meganpark980320). `0` or above 50: 50. Default 8.
+	static let standalonePromptFirstOperations: Int? = {
+		let value = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PREFILL_FIRST_OPS"]
+			.flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 8
+		return (1 ... 50).contains(value) ? value : nil
+	}()
+
+	/// `DARKBLOOM_QWEN4_PREFILL_PACE`: submissions the host stays at most ahead of the GPU during a standalone prompt.
+	/// From `977dcc56` (Meganpark980320). `0`: off. Default 2.
+	static let standalonePromptPace: Int = {
+		let value = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PREFILL_PACE"]
+			.flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 2
+		return max(0, value)
 	}()
 
 	/// `DARKBLOOM_QWEN4_PREFILL_UNLIMITED_CB_MB`: remove the 50 MB input-byte

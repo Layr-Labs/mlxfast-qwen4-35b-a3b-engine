@@ -247,6 +247,8 @@ public final class PagedKVPool {
 	/// Defer segment buffer allocation until `allocatePage` for standalone
 	/// single-row stepper pools (no admission controller or native binding).
 	var lazyStepperSegments = false
+	/// Such a pool's segments wrap zero pages of the host (`lazyStepperWrapsHostPages`).
+	var lazyStepperHostPages = false
 	/// A lazy stepper pool's segment prefill not yet encoded: it waits for the
 	/// pool's first row bind (`CBv2LayerCacheBank.layerCaches`) or its first
 	/// page, whichever comes first (`flushLazyStepperPrefill`).
