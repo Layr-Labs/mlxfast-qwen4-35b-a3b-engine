@@ -1164,6 +1164,13 @@ enum Qwen4ExpWideGroupTail {
 					let next = localLists(base, blocks, cut: cut, staged: staged, tickets: true) {
 					made.accel = next
 					note += staged ? ", local lists, staged pairs, tickets" : ", local lists, tickets"
+					if Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_TAIL_FIXED_READS"] != "0",
+						let fixed = localLists(next, blocks, cut: cut, staged: staged, tickets: true, fixed: true) {
+						made.accel = fixed
+						note += ", fixed reads"
+					} else if Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_TAIL_FIXED_READS"] == "1" {
+						note += ", FIXED READS REFUSED"
+					}
 				} else if staged, let next = localLists(base, blocks, cut: cut, staged: true) {
 					made.accel = next
 					note += ", local lists, staged pairs"
@@ -1180,9 +1187,9 @@ enum Qwen4ExpWideGroupTail {
 	}
 
 	/// Compare every routed slot, before the final sum can hide a difference. On any failure the shared list still serves.
-	private static func localLists(_ base: Qwen4ExpAccelTail.Plan, _ blocks: [Qwen35SparseMoeBlock], cut: Launch, staged: Bool, tickets: Bool = false) -> Qwen4ExpAccelTail.Plan? {
+	private static func localLists(_ base: Qwen4ExpAccelTail.Plan, _ blocks: [Qwen35SparseMoeBlock], cut: Launch, staged: Bool, tickets: Bool = false, fixed: Bool = false) -> Qwen4ExpAccelTail.Plan? {
 		try? withError { fault -> Qwen4ExpAccelTail.Plan? in
-			guard let next = try Qwen4ExpAccelTail.Short.localPlan(base, staged: staged, tickets: tickets) else { return nil }
+			guard let next = try Qwen4ExpAccelTail.Short.localPlan(base, staged: staged, tickets: tickets, fixed: fixed) else { return nil }
 			let rows = base.rows, hard = Qwen4ExpAccelTail.Counted.hardRows(base.rows * 8)
 			let routes: [Route] = [.uneven, .same, .mixed, .copy, .singles, .uneven]
 			for (i, block) in blocks.enumerated() {
