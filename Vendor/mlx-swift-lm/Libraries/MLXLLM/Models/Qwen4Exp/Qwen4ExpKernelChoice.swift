@@ -469,7 +469,7 @@ enum Qwen4ExpKernelChoice {
 		"wide32 front sep_route_sh4 vs sep_route_sums": true,
 		"wide32 front sep_route_sh4 vs sep_route_shared8": true,
 		"wide32 front sep_route_sh4 vs sep_route_sums_shared8": true,
-		// After akki-rock05: the race's rows are random, nearly every one with experts of its own, and the launch waits for memory; a copied
+		// From `b804bd2a` (akki-rock05): the race's rows are random, nearly every one with experts of its own, and the launch waits for memory; a copied
 		// passage shares them. There, over 24 prompts with such a round, switched from prompt to prompt in one load: 0.27 ms less each.
 		"wide32 front sep_route_sums_sh4 vs sep_route_sh4": false,
 		"wide32 front sep_route_sh4_small vs sep_route_sh4": true,
