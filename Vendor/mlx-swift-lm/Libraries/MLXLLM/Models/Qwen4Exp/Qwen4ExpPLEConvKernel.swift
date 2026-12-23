@@ -133,16 +133,6 @@ enum Qwen4ExpPLEConvKernel {
 		let batch = hidden.dim(0)
 		let width = hidden.dim(1)
 		let tScalar = cachedWidth(width)
-		// A prompt's rows go into an array of ours, if a set is open (`Qwen4ExpKeptPrompt`).
-		if !captured, let own = Qwen4ExpKeptPrompt.take(.convolved, [batch, width, channels]) {
-			let kept = Qwen4ExpKeptPrompt.launch(.convolved) {
-				keptForwardKernel.prepare(
-					template: [("C", channels), ("ADD_RES", addResidual)], grid: (channels, width, batch), threadGroup: (256, 1, 1),
-					outputShapes: [[batch, stateLen, channels]], outputDTypes: [.bfloat16])
-			}
-			let state: [MLXArray] = kept([convState, normed, weight, gated, hidden, tScalar, own])
-			return Qwen4ExpKept.written([own], state[0]) + state
-		}
 		let key = LaunchKey(
 			channels: channels, batch: batch, width: width,
 			addResidual: addResidual, captured: captured)
@@ -284,15 +274,10 @@ inline bfloat16_t qwen4_ple_conv_silu_elem(
 }
 """
 
-	private static let forwardKernel = forward(own: false)
-	private static let keptForwardKernel = forward(own: true)
-	/// `own`: the rows go into an array the launch is given.
-	private static func forward(own: Bool) -> MLXFast.MLXFastKernel {
-		let given: [String] = own ? ["out"] : [], results: [String] = own ? ["new_conv"] : ["out", "new_conv"]
-		return MLXFast.metalKernel(
-		name: own ? "qwen4_ple_conv_forward_kept" : "qwen4_ple_conv_forward",
-		inputNames: ["state", "normed", "weight", "gated", "hidden", "t_in"] + given,
-		outputNames: results,
+	private static let forwardKernel = MLXFast.metalKernel(
+		name: "qwen4_ple_conv_forward",
+		inputNames: ["state", "normed", "weight", "gated", "hidden", "t_in"],
+		outputNames: ["out", "new_conv"],
 		source: """
 constexpr uint CH = uint(C);
 constexpr uint STATE_LEN = 9u;
@@ -318,8 +303,7 @@ if (t + 1u == T_LEN) {
 }
 """,
 		header: sharedHeader,
-		ensureRowContiguous: true, mutableInputs: given)
-	}
+		ensureRowContiguous: true)
 
 	private static let capturedKernel = MLXFast.metalKernel(
 		name: "qwen4_ple_conv_captured",
