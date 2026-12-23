@@ -2564,7 +2564,11 @@ if (sid<Out) {
 					eval(eq); ok = eq.item(Bool.self)
 				}
 				var ratio = 0.0
-				if ok && wideQ8Mode == "race" {
+				// The matrix-unit plans at 104 and 128 rows rest on these three, and this race has two sweeps: bellum19 (`db68308e`) saw one of 69 loads lose
+				// it, and copied rounds then took 13 to 20 % longer. The bit check above still decides. `DARKBLOOM_QWEN4_WIDE_Q8_BASE_PINNED=0`: the race.
+				let shapesPinned: [[Int]] = [[4096, 2048], [2048, 12_352], [2048, 8192]]
+				let pinned: Bool = shapesPinned.contains([k, n]) && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_Q8_BASE_PINNED")
+				if ok && wideQ8Mode == "race" && !pinned {
 					let xs = (0 ..< 2).map { (MLXRandom.normal([1, w, k], key: MLXRandom.key(UInt64(0x5751_4000 + w * 97 + k + n + $0))) * 0.25).asType(.bfloat16) }
 					eval(xs)
 					func sweep(_ f: Bool) -> Double {
@@ -2582,7 +2586,7 @@ if (sid<Out) {
 					ratio = bt > 0 ? ft / bt : 9.9; ok = ratio < 0.985
 				}
 				if ok { kept[q8Key(w, k, n)] = fn }
-				FileHandle.standardError.write(Data(String(format: "[qwen4-wide-q8] W=%d %dx%d: ratio=%.4f -> %@\n", w, k, n, ratio, ok ? "ENABLED" : "off").utf8))
+				FileHandle.standardError.write(Data(String(format: "[qwen4-wide-q8] W=%d %dx%d: ratio=%.4f -> %@\n", w, k, n, ratio, ok ? (pinned ? "ENABLED, fixed" : "ENABLED") : "off").utf8))
 				// Only where stock passed its check and serves: the pair kernels replace stock.
 				if wideQ8PairMode != "off", ok {
 					switch pairCandidates(w: w, k: k, n: n, all: all, banks: banks, stock: fn, base: base) {
@@ -3589,10 +3593,11 @@ if (sid < Out) {
 			func cost(_ w: Int) -> Double { (tot[w] ?? 0) * 0.5 + (sdpaAdd[w] ?? 0) }
 			let base = split.reduce(0.0) { $0 + cost($1) }
 			let ratio = base > 0 ? cost(128) / base : 9.9
-			if !split.allSatisfy({ passed.contains($0) }) || !(ratio > 0 && ratio < 0.955) {
+			let fixed = Qwen4ExpKernelChoice.fixed("wide round 128 vs split")
+			if !split.allSatisfy({ passed.contains($0) }) || !(ratio > 0 && (fixed ?? (ratio < 0.955))) {
 				passed.remove(128)
 			}
-			FileHandle.standardError.write(Data(String(format: "[qwen4-wide-race] 128 vs split %.4f -> %@\n", ratio, passed.contains(128) ? "used" : "split").utf8))
+			FileHandle.standardError.write(Data(String(format: "[qwen4-wide-race] 128 vs split %.4f -> %@%@\n", ratio, passed.contains(128) ? "used" : "split", fixed == nil ? "" : ", fixed").utf8))
 		}
 		stateLock.withLock { racedOK = passed }
 		planeHead.resetPair8State()

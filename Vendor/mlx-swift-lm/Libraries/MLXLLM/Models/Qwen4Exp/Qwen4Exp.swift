@@ -6007,6 +6007,8 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
 				}
 			}
 		}
+		// The last to take memory: it stands down first.
+		Qwen4ExpPromptTailHead.prepareLanes()
 	}
 
 	/// The fast paged verify attention's self-check (`Qwen4PagedVerifySDPA`;
