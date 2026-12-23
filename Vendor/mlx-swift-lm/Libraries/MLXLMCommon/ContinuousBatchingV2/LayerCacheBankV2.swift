@@ -251,7 +251,7 @@ public final class CBv2LayerCacheBank: CBv2LayerCacheProvider, CBv2CompositionIn
 			// A standalone stepper pool's deferred segment prefill, encoded
 			// here at its first forward (`PagedKVPool.flushLazyStepperPrefill`).
 			for cache in caches {
-				if let paged = cache as? PagedLayerCache, paged.pool.lazyStepperPrefillPending {
+				if let paged = cache as? PagedLayerCache, paged.pool.lazyStepperPrefillPending, !PagedKVPool.lateStepperSegment {
 					paged.pool.flushLazyStepperPrefill()
 				}
 			}

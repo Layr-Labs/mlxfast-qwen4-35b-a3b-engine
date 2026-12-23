@@ -338,8 +338,10 @@ if (p < 4u) {
     list[at++] = ((top + mi[c]) << 16u) | (nt * 32u + ni[c] + (b & 3u));
   }
 }
-threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);  // the scores written above come first
+threadgroup_barrier(mem_flags::mem_threadgroup);
 const uint e0 = COUNT(0u), e1 = e0 + COUNT(1u), e2 = e1 + COUNT(2u), total = e2 + COUNT(3u);
+if (total == 0u) return;
+threadgroup_barrier(mem_flags::mem_device);  // the scores written above come first
 for (uint j = p; j < total; j += uint(PARTS)) {
   const uint which = list[j < e0 ? j : j < e1 ? j - e0 + 128u : j < e2 ? j - e1 + 256u : j - e2 + 384u];
 
