@@ -815,7 +815,15 @@ const float sc = coeff.x, bi = coeff.y;
 		var early: (scaled: [MLXArray], packed: [MLXArray])?
 		func makeEarly(_ behind: MLXArray?) -> Bool {
 			guard replaySharedLast, let settled = matrix.settled else { return false }
-			let scaled = replay.prep([behind.map { after([$0]) } ?? x])
+			let input: MLXArray = behind.map { after([$0]) } ?? x
+			if let joint = replay.combinedRows {
+				let made: [MLXArray] = joint([input])
+				if made.count == 8 {
+					early = (Array(made.prefix(3)), Array(made.dropFirst(3)))
+					return true
+				}
+			}
+			let scaled: [MLXArray] = replay.prep([input])
 			guard scaled.count == 3, let packed = settled.prep(after([scaled[0]])), !packed.isEmpty else { return false }
 			early = (scaled, packed); return true
 		}
@@ -836,13 +844,22 @@ const float sc = coeff.x, bi = coeff.y;
 		}
 		guard rs.count == 2 else { return nil }
 		let late = replaySharedLast && matrix.settled != nil, cutLate = replayCutLate && late && early != nil
-		let cutFirst: Qwen4ExpAccelFront.Routed? = cutLate ? nil : Qwen4ExpAccelFront.routed(l.tailRoute ?? replay.tail, rs[0])
-		guard cutLate || cutFirst != nil else { return nil }
-		let route = replay.route([rs[0]]), scaled = early?.scaled ?? replay.prep([x])
+		let route: [MLXArray], cutFirst: Qwen4ExpAccelFront.Routed?
+		if cutLate, let combined = replay.combined {
+			let r: [MLXArray] = combined([rs[0]])
+			guard r.count == 13 else { return nil }
+			cutFirst = .init(all: Array(r[0 ..< 3]), left: Array(r[3 ..< 6]), tiles32: r[6], tiles16: r[7], count: r[8], place: r[9])
+			route = Array(r[10...])
+		} else {
+			cutFirst = cutLate ? nil : Qwen4ExpAccelFront.routed(l.tailRoute ?? replay.tail, rs[0])
+			guard cutLate || cutFirst != nil else { return nil }
+			route = replay.route([rs[0]])
+		}
+		let scaled: [MLXArray] = early?.scaled ?? replay.prep([x])
 		guard route.count == 3, scaled.count == 3 else { return nil }
 		// One barrier each: route, the tail's cut, prep and the packing of the shared expert's activations side by side; then its product and `tiles`.
 		// MLX places a launch by its longest way to the output, so without the dependency `prep` would come beside the product, and `tiles` behind both.
-		let ids: MLXArray = cutFirst.map { depends(input: route[0], dependencies: [$0.place]) } ?? route[0]
+		let ids: MLXArray = cutLate ? route[0] : (cutFirst.map { depends(input: route[0], dependencies: [$0.place]) } ?? route[0])
 		let cut = (ids, route[1], route[2])  // `early`: it stands behind both already
 		var frags = cut.0, ready = [MLXArray](), shared = [MLXArray]()
 		let first = !late && sharedPlace(rows: l.rows) == .first
@@ -869,7 +886,8 @@ const float sc = coeff.x, bi = coeff.y;
 		// `cutLate`: the cut stands behind `tiles` in the order and shares its barrier; the shared expert's product comes behind the cut.
 		guard let tail = cutFirst ?? Qwen4ExpAccelFront.routed(l.tailRoute ?? replay.tail, depends(input: rs[0], dependencies: [yr])) else { return nil }
 		if late, let settled = matrix.settled {
-			let behind: [MLXArray] = cutLate ? [tail.place] : [yr]
+			// With both layouts already available, keep the shared product behind replay tiles.
+			let behind: [MLXArray] = cutLate && cutFirst == nil ? [tail.place] : [yr]
 			let before = depends(inputs: ready, dependencies: behind)
 			if let closing = l.closing, let table = matrix.settledBound ?? settled.table(a[1], a[2], a[3]), let y = closing.open(ready: before, a, table: table) {
 				open = y.open
@@ -1723,6 +1741,32 @@ const float sc = coeff.x, bi = coeff.y;
 		report(rows, "replay front: \(note)")
 		if made == nil, small { return serveReplay(blocks, rows: rows, panels: panels, small: false, stock: stock) }
 		return made != nil
+	}
+
+	/// Each replacement is qualified separately on the active pair.
+	static func combineRows(_ rows: Int) {
+		guard replaySharedLast, Qwen4ExpLaunchOrder.router != 0,
+			Qwen4ExpRoundFusion.enabled("REPLAY_JOINT_ROWS"), let current = served(rows: rows),
+			let replay = current.replay, let shared = current.matrix?.settled,
+			let joint = Qwen4ExpReplayFront.jointRows(rows, small: replay.small, tile: shared.tile, steps: shared.steps)
+		else { return }
+		let ok: Bool = Qwen4ExpRoundFusion.check("REPLAY_JOINT_ROWS", rows) {
+			try Qwen4ExpReplayFront.rowMatches(rows, joint, replay: replay.prep, shared: shared.rows)
+		}
+		if ok { lock.withLock { selected[rows]?.replay?.combinedRows = joint } }
+	}
+
+	static func combineRoutes(_ rows: Int, verify: () -> Bool) {
+		guard replayCutLate, replaySharedLast, Qwen4ExpLaunchOrder.router != 0,
+			Qwen4ExpRoundFusion.enabled("REPLAY_JOINT_ROUTE"), let current = served(rows: rows),
+			current.replay != nil, current.matrix?.settled != nil,
+			let combined = Qwen4ExpReplayFront.jointRoute(rows) else { return }
+		let ok: Bool = Qwen4ExpRoundFusion.check("REPLAY_JOINT_ROUTE", rows) {
+			guard try Qwen4ExpReplayFront.jointMatches(rows, combined) else { return false }
+			lock.withLock { selected[rows]?.replay?.combined = combined }
+			return verify()
+		}
+		if !ok { lock.withLock { selected[rows]?.replay?.combined = nil } }
 	}
 
 	/// Back to the front beside it.

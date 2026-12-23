@@ -5978,6 +5978,8 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
 		Qwen4ExpGDNDeferred.prepareRow(model.layers.compactMap(\.linearAttn))
 		Qwen4ExpGDNWideSplit.prepareRow(model.layers.compactMap(\.linearAttn))
 		Qwen4ExpSettledQ8.prepare(model.layers)
+		Qwen4ExpGDNWideSplit.prepareGatedRows()
+		Qwen4ExpGDNDeferred.prepareCompactFold()
 		Qwen4ExpHCPrefillNax.preCheckStaged(model.layers.first?.attnHyperConnection)
 		Qwen4ExpHCPrefillNax.preCheckLate(model.layers.first?.attnHyperConnection)
 		Qwen4ExpHCPrefillNax.prepareResident(model.layers)

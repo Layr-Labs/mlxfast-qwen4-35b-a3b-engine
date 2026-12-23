@@ -1439,7 +1439,15 @@ extension Qwen4ExpPairExperts {
 						})
 					if replays {
 						for l in model.layers { l.wideExperts.reset(windows: n) }
-						if attempt({ try wideMatches(layers, windows: n) ? true : nil }) != true { Qwen4ExpWideGroupFront.dropReplay(rows: rows) }
+						if attempt({ try wideMatches(layers, windows: n) ? true : nil }) != true {
+							Qwen4ExpWideGroupFront.dropReplay(rows: rows)
+						} else {
+							Qwen4ExpWideGroupFront.combineRows(rows)
+							Qwen4ExpWideGroupFront.combineRoutes(rows) {
+								for layer in model.layers { layer.wideExperts.reset(windows: n) }
+								return attempt { try wideMatches(layers, windows: n) ? true : nil } == true
+							}
+						}
 					}
 					if Qwen4ExpWideGroupFront.served(rows: rows) != nil {
 						for l in model.layers { l.wideExperts.reset(windows: n) }

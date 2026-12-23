@@ -544,6 +544,7 @@ enum Qwen4ExpGDNWideSplit {
 		var whole: Launch? = nil
 		let final, thin: Bool
 		let values: Launch?
+		var gated: (plain: Launch, kept: Launch)? = nil
 		/// `read` with y, and `values`, in an array of `Qwen4ExpKept`.
 		let ownRead: Launch?, ownValues: Launch?
 		/// `read`'s code brought in behind the tape (`Qwen4ExpWarmCode`), and the constant arrays that launch reads.
@@ -688,6 +689,35 @@ const device T* const vv = front + 4160;
 		return (produce, read(kept: false), read(kept: true), Brief(plain: read(kept: false, few: true), kept: read(kept: true, few: true), still: still, spare: spare), whole)
 	}
 
+	static let valuesSource: String? = {
+		guard let normalize = nearSource(), let end = normalize.range(of: "    float s0 = 0.0f;") else { return nil }
+		return String(normalize[..<end.lowerBound]) + "  }\n}"
+	}()
+
+	/// `kept`: y is an array given behind the inputs.
+	static func valuesLaunch(_ w: Int, tag: String, kept: Bool = false) -> MLXFast.MLXFastKernel.Launch? {
+		guard let source = valuesSource else { return nil }
+		let given: [String] = kept ? ["y"] : [], shape: [Int] = kept ? [1] : [1, w, 32, 128]
+		return MLXFast.metalKernel(
+			name: "qwen4_gdn_norm_values_\(tag)" + (kept ? "_kept" : ""), inputNames: ["yr", "zg", "nw", "eps"] + given, outputNames: [kept ? "filled" : "y"],
+			source: source, header: header, ensureRowContiguous: true, mutableInputs: given
+		).prepare(
+			template: [("T", DType.bfloat16), ("S", w)], grid: (32, 32, w), threadGroup: (32, 16, 1), outputShapes: [shape], outputDTypes: [kept ? .uint32 : .bfloat16])
+	}
+
+	static func prepareGatedRows() {
+		typealias Fusion = Qwen4ExpRoundFusion
+		for w in [104, 128] {
+			lock.withLock { launches[w]?.0.choices[1]?.gated = nil }
+			guard Fusion.enabled("GDN_GATED_ROWS"), let values = lock.withLock({ launches[w]?.0.choices[1]?.values }),
+				let plan = Qwen4ExpSettledQ8.outputPlan(w), let launch = Fusion.gatedRows(w, steps: plan.steps),
+				let kept = Fusion.gatedRows(w, steps: plan.steps, kept: true) else { continue }
+			if Fusion.check("GDN_GATED_ROWS", w, { try Fusion.gatedMatches(w, launch, values: values, rows: plan.rows, kept: kept) }) {
+				lock.withLock { launches[w]?.0.choices[1]?.gated = (launch, kept) }
+			}
+		}
+	}
+
 	private static func prepareVariant(_ layers: [Qwen35GatedDeltaNet], _ w: Int, key: Int, thin: Bool, history: Bool, bare: Bool) -> Bool {
 		let base = launch(w)
 		let change = history && w == 104 && !base.0.finalOnly && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_CONV_REPLAY")
@@ -715,19 +745,10 @@ const device T* const vv = front + 4160;
 		}
 		var values: Launch?, ownValues: Launch?
 		if bare {
-			guard base.0.nearNorm != nil, let normalize = nearSource(), let end = normalize.range(of: "    float s0 = 0.0f;") else { return false }
-			let source: String = String(normalize[..<end.lowerBound]) + "  }\n}"
-			/// `kept`: y is an array given behind the inputs.
-			func rows(kept: Bool) -> Launch {
-				let given: [String] = kept ? ["y"] : [], shape: [Int] = kept ? [1] : [1, w, 32, 128]
-				return MLXFast.metalKernel(
-					name: "qwen4_gdn_norm_values_\(tag)" + (kept ? "_kept" : ""), inputNames: ["yr", "zg", "nw", "eps"] + given, outputNames: [kept ? "filled" : "y"],
-					source: source, header: header, ensureRowContiguous: true, mutableInputs: given
-				).prepare(
-					template: template, grid: (32, 32, w), threadGroup: (32, 16, 1), outputShapes: [shape], outputDTypes: [kept ? .uint32 : .bfloat16])
-			}
-			values = rows(kept: false)
-			ownValues = rows(kept: true)
+			guard base.0.nearNorm != nil, let plain = valuesLaunch(w, tag: tag),
+				let kept = valuesLaunch(w, tag: tag, kept: true) else { return false }
+			values = plain
+			ownValues = kept
 		}
 		let trial = Variant(produce: produce, read: read, whole: whole, final: final, thin: thin, values: values, ownRead: ownRead, ownValues: ownValues, warm: warm)
 		let began = ContinuousClock.now
@@ -881,7 +902,7 @@ const device T* const vv = front + 4160;
 		}
 	}
 
-	private static let header = Qwen4ExpGDNPackedWindow.header
+	static let header: String = Qwen4ExpGDNPackedWindow.header
 		+ (Qwen4ExpLaneSums.on("gdn") ? "" : Qwen4ExpLaneSums.header)
 	private static let producer = MLXFast.metalKernel(
 		name: "qwen4_gdn_wide_split_rows",
@@ -1354,7 +1375,13 @@ const device T* const vv = front + 4160;
 		let args = [state[0], one == nil ? own ?? late ?? z : row!, gdn.norm.weight, ResidualRMSNorm.Constants.shared.epsilon(gdn.norm.eps)]
 		let values = late == nil ? nil : variant?.values
 		let out: [MLXArray]
-		if let values {
+		var settledRows: [MLXArray]?
+		if values != nil, let gated = variant?.gated, Qwen4ExpSettledQ8.sink != nil,
+			args[2].dtype == .bfloat16,
+			case let packed = Qwen4ExpKept.launch(gated.kept, args, into: memory?.normed, else: gated.plain), packed.count == 6 {
+			out = [packed[0], normalize(args)[1]]
+			settledRows = Array(packed.dropFirst())
+		} else if let values {
 			// The settled projection computes its own sums. Other projections can still evaluate the original ones.
 			let normed: [MLXArray] = Qwen4ExpKept.launch(variant?.ownValues, args, into: memory?.normed, else: values)
 			out = [normed[0], normalize(args)[1]]
@@ -1364,7 +1391,7 @@ const device T* const vv = front + 4160;
 		let history = p.finalOnly
 			? Qwen4ExpGDNDeferred.ConvReplay(previous: convState, projected: two?.qk ?? qkv, rest: two?.v) : nil
 		return (.init(normed: out[0], storedConv: rows[0], stateFinal: state[1], tape: rows[1],
-					  tapeGB: rows[2], replayConv: history), out[1], state[0], values != nil)
+					  tapeGB: rows[2], replayConv: history, settledRows: settledRows), out[1], state[0], values != nil)
 	}
 
 	private static let producerSource = """

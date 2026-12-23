@@ -262,6 +262,7 @@ enum Qwen4ExpGDNDeferred {
 		var pairBase: (base: MLXArray, tape8: MLXArray, tapeGB8: MLXArray)? = nil
 
 		var replayConv: ConvReplay? = nil
+		var settledRows: [MLXArray]? = nil
 		var outputs: [MLXArray] { [normed, convStack, stateFinal, tape, tapeGB] }
 	}
 
@@ -450,6 +451,7 @@ const device T* const ga = fused + 12320;
 		let valueHeads: Int
 		let rowsPerSimdgroup: Int
 		let keep: Int
+		let thin: Bool
 	}
 
 	// 14 ordinary and 42 replay descriptors, plus 21 packed probes.
@@ -459,6 +461,9 @@ const device T* const ga = fused + 12320;
 	private static let launchCacheLock = NSLock()
 	nonisolated(unsafe) private static var stepLaunchCache:
 		[StepLaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+	// Compact descriptors must not evict the ordinary ones during qualification.
+	nonisolated(unsafe) private static var compactLaunchCache:
+		[FoldLaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
 	nonisolated(unsafe) private static var foldLaunchCache:
 		[FoldLaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
 
@@ -479,6 +484,12 @@ const device T* const ga = fused + 12320;
 		for key: FoldLaunchKey, build: () -> MLXFast.MLXFastKernel.Launch
 	) -> MLXFast.MLXFastKernel.Launch {
 		launchCacheLock.withLock {
+			if key.thin {
+				if let cached = compactLaunchCache[key] { return cached }
+				let launch: MLXFast.MLXFastKernel.Launch = build()
+				if compactLaunchCache.count < foldLaunchCacheLimit { compactLaunchCache[key] = launch }
+				return launch
+			}
 			if let cached = foldLaunchCache[key] { return cached }
 			let launch = build()
 			if foldLaunchCache.count < foldLaunchCacheLimit {
@@ -805,8 +816,8 @@ for (int r = 0; r < RPS; ++r) {
 for (int s = 0; s < KEEP; ++s) {
   const float g_v = gb[(size_t(s) * HV + hv) * 2];
   const float beta_v = gb[(size_t(s) * HV + hv) * 2 + 1];
-  const device T* k_ = tape + ((size_t(s) * 3 + 1) * HV + hv) * D;
-  const device T* v_ = tape + ((size_t(s) * 3 + 2) * HV + hv) * D;
+  const device T* k_ = tape + (THIN ? size_t(s) * 64 + 16 + hv / 2 : (size_t(s) * 3 + 1) * HV + hv) * D;
+  const device T* v_ = tape + (THIN ? size_t(s) * 64 + 32 + hv : (size_t(s) * 3 + 2) * HV + hv) * D;
   const device T* keys = k_ + 4 * dk_idx;
   T k_reg[4];
   if ((reinterpret_cast<ulong>(keys) & 7ul) == 0) {
@@ -909,8 +920,8 @@ for (int r = 0; r < RPS; ++r) {
 for (int s = 0; s < KEEP; ++s) {
   const float g_v = gb[(size_t(s) * HV + hv) * 2];
   const float beta_v = gb[(size_t(s) * HV + hv) * 2 + 1];
-  const device T* k_ = tape + ((size_t(s) * 3 + 1) * HV + hv) * D;
-  const device T* v_ = tape + ((size_t(s) * 3 + 2) * HV + hv) * D;
+  const device T* k_ = tape + (THIN ? size_t(s) * 64 + 16 + hv / 2 : (size_t(s) * 3 + 1) * HV + hv) * D;
+  const device T* v_ = tape + (THIN ? size_t(s) * 64 + 32 + hv : (size_t(s) * 3 + 2) * HV + hv) * D;
   const device T* keys = k_ + 4 * dk_idx;
   T k_reg[4];
   if ((reinterpret_cast<ulong>(keys) & 7ul) == 0) {
@@ -959,18 +970,18 @@ for (int r = 0; r < RPS; ++r) {
 """,
 		ensureRowContiguous: true)
 
-	private static func splitFold(
-		base: MLXArray, tape: MLXArray, tapeGB: MLXArray, keep: Int, valueHeads: Int, split: Int
+	static func splitFold(
+		base: MLXArray, tape: MLXArray, tapeGB: MLXArray, keep: Int, valueHeads: Int, split: Int, thin: Bool = false
 	) -> MLXArray {
 		let launch = cachedFoldLaunch(
 			for: FoldLaunchKey(
 				kernel: ObjectIdentifier(foldSplitKernel), valueHeads: valueHeads,
-				rowsPerSimdgroup: 8 / split, keep: keep)
+				rowsPerSimdgroup: 8 / split, keep: keep, thin: thin)
 		) {
 			foldSplitKernel.prepare(
 				template: [
 					("T", MLX.DType.bfloat16), ("HV", valueHeads), ("RPS", 8 / split),
-					("KEEP", keep), ("SPLIT", split),
+					("KEEP", keep), ("THIN", thin), ("SPLIT", split),
 				],
 				grid: (32, 16, valueHeads * split),
 				threadGroup: (32, 16, 1),
@@ -1001,14 +1012,14 @@ for (uint r = 0; r < 4; ++r) {
   if ((reinterpret_cast<ulong>(p) & 15ul) == 0) st[r] = *(const device float4*)p;
   else st[r] = float4(p[0], p[1], p[2], p[3]);
 }
-const device T* key = tape + (HV + hv) * D + 4u * lane;
-const device T* val = tape + (2 * HV + hv) * D + row + (lane & 3u);
+const device T* key = tape + (THIN ? 16u + hv / 2u : HV + hv) * D + 4u * lane;
+const device T* val = tape + (THIN ? HV + hv : 2 * HV + hv) * D + row + (lane & 3u);
 
 _Pragma("clang loop unroll_count(8)")
 for (uint i = 0; i < uint(KEEP); ++i) {
   const uint b = (i * HV + hv) * 2u;
   const float2 gate = float2(gb[b], gb[b + 1u]);
-  const uint off = i * (3 * HV * D);
+  const uint off = i * ((THIN ? 2 : 3) * HV * D);
   const float4 k = float4(key[off], key[off + 1u], key[off + 2u], key[off + 3u]);
   const T v = val[off];
 
@@ -1040,16 +1051,16 @@ for (uint r = 0; r < 4; ++r)
 		header: "using namespace metal;\n" + Qwen4ExpLaneSums.header,
 		ensureRowContiguous: true)
 
-	private static func quadFold(
-		base: MLXArray, tape: MLXArray, tapeGB: MLXArray, keep: Int
+	static func quadFold(
+		base: MLXArray, tape: MLXArray, tapeGB: MLXArray, keep: Int, thin: Bool = false
 	) -> MLXArray {
 		let launch = cachedFoldLaunch(
 			for: FoldLaunchKey(
 				kernel: ObjectIdentifier(quadFoldKernel), valueHeads: 32,
-				rowsPerSimdgroup: 4, keep: keep)
+				rowsPerSimdgroup: 4, keep: keep, thin: thin)
 		) {
 			quadFoldKernel.prepare(
-				template: [("T", MLX.DType.bfloat16), ("HV", 32), ("KEEP", keep), ("G", 2)],
+				template: [("T", MLX.DType.bfloat16), ("HV", 32), ("KEEP", keep), ("THIN", thin), ("G", 2)],
 				grid: (32, 32, 32), threadGroup: (32, 2, 1),
 				outputShapes: [[1, 32, 128, 128]], outputDTypes: [.float32])
 		}
@@ -1109,7 +1120,7 @@ for (uint r = 0; r < 4; ++r)
 	}
 
 	/// A normal-scale probe: random state, tape and gates in their live ranges.
-	private static func foldProbe(keep: Int, valueHeads hv: Int, seed: Int)
+	static func foldProbe(keep: Int, valueHeads hv: Int, seed: Int)
 		-> (base: MLXArray, tape: MLXArray, gb: MLXArray)
 	{
 		let ks = MLXRandom.split(key: MLXRandom.key(UInt64(0x4653_0000 + seed)), into: 4)
@@ -1173,25 +1184,25 @@ for (uint r = 0; r < 4; ++r)
 	/// The state after the first `keep` window positions, from the base state
 	/// the window started from.
 	static func fold(
-		base: MLXArray, tape: MLXArray, tapeGB: MLXArray, keep: Int, valueHeads: Int
+		base: MLXArray, tape: MLXArray, tapeGB: MLXArray, keep: Int, valueHeads: Int, thin: Bool = false
 	) -> MLXArray {
 		if valueHeads == 32, quadFoldBuckets & quadFoldBit(keep) != 0 {
-			return quadFold(base: base, tape: tape, tapeGB: tapeGB, keep: keep)
+			return quadFold(base: base, tape: tape, tapeGB: tapeGB, keep: keep, thin: thin)
 		}
 		let rps = foldRPS
 		if foldSplitVerified, foldVecEnabled, rps == 8, case let split = foldSplit(keep: keep), split > 1 {
 			return splitFold(
-				base: base, tape: tape, tapeGB: tapeGB, keep: keep, valueHeads: valueHeads, split: split)
+				base: base, tape: tape, tapeGB: tapeGB, keep: keep, valueHeads: valueHeads, split: split, thin: thin)
 		}
 		let k = foldVecEnabled ? foldVecKernel : foldKernel
 		let launch = cachedFoldLaunch(
 			for: FoldLaunchKey(
 				kernel: ObjectIdentifier(k), valueHeads: valueHeads,
-				rowsPerSimdgroup: rps, keep: keep)
+				rowsPerSimdgroup: rps, keep: keep, thin: thin)
 		) {
 			k.prepare(
 				template: [
-					("T", MLX.DType.bfloat16), ("HV", valueHeads), ("RPS", rps), ("KEEP", keep),
+					("T", MLX.DType.bfloat16), ("HV", valueHeads), ("RPS", rps), ("KEEP", keep), ("THIN", thin),
 				],
 				grid: (32, 128 / rps, valueHeads),
 				threadGroup: (32, 128 / rps, 1),
@@ -1200,6 +1211,44 @@ for (uint r = 0; r < 4; ++r)
 		}
 		return launch([base.reshaped(valueHeads, 128, 128), tape, tapeGB])[0]
 	}
+
+	// The wide tape already stores each shared key once. Read its native head
+	// and timestep directly in the winning fold, with exactly the original grid.
+	// Short windows that can carry a pending replay still need the expanded tape.
+	nonisolated(unsafe) private static var compactWidths = Set<Int>()
+
+	static func prepareCompactFold() {
+		compactWidths = []
+		guard foldVecEnabled, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_COMPACT_FOLD"),
+			Device.defaultDevice().deviceType == .gpu else { return }
+		for w in [104, 128] where CBv2CopiedWide.widths.contains(w) {
+			let ok: Bool = (try? withError { fault -> Bool in
+				let same: Bool = try compactMatches(w)
+				try fault.check()
+				return same
+			}) ?? false
+			if ok { compactWidths.insert(w) }
+			Qwen4ExpWideWindows.report("compact fold W=\(w)", ok ? "all prefixes bit-exact" : "kept expansion")
+		}
+	}
+
+	static func compactMatches(_ w: Int) throws -> Bool {
+		let p: (base: MLXArray, tape: MLXArray, gb: MLXArray) = foldProbe(keep: w, valueHeads: 32, seed: 9930 + w)
+		let compact: MLXArray = MLXRandom.normal([1, w, 64, 128], key: MLXRandom.key(UInt64(w))).asType(.bfloat16)
+		try checkedEval([compact, p.base, p.gb])
+		for start in stride(from: 1, to: w, by: 8) {
+			var want = [MLXArray](), got = [MLXArray]()
+			for keep in start ..< min(start + 8, w) {
+				let full: MLXArray = Qwen4ExpGDNWideSplit.restoreHeads(compact, keep: keep)
+				want.append(fold(base: p.base, tape: full, tapeGB: p.gb[0..., 0 ..< keep], keep: keep, valueHeads: 32))
+				got.append(fold(base: p.base, tape: compact, tapeGB: p.gb, keep: keep, valueHeads: 32, thin: true))
+			}
+			guard try Qwen4ExpWideWindows.bitEqual(want, got) else { return false }
+		}
+		return true
+	}
+
+	static func usesCompactFold(_ width: Int) -> Bool { compactWidths.contains(width) }
 
 	// MARK: two windows in one launch
 
@@ -2015,8 +2064,10 @@ extension Qwen35GatedDeltaNet {
 				deferFinalSSM: deferSSM,
 				replay: { keep in
 					// Wide split has no carried rows. Fold and pending replay read only keep rows of both tapes.
-					let tape = thin ? Qwen4ExpGDNWideSplit.restoreHeads(tape, keep: keep) : tape
-					let tapeGB = thin ? tapeGB[0..., 0 ..< keep] : tapeGB
+					let direct: Bool = thin && !useFusedReplay && pending == nil && pairBase == nil
+						&& valueHeads == 32 && Qwen4ExpGDNDeferred.usesCompactFold(S)
+					let tape: MLXArray = thin && !direct ? Qwen4ExpGDNWideSplit.restoreHeads(tape, keep: keep) : tape
+					let tapeGB: MLXArray = thin && !direct ? tapeGB[0..., 0 ..< keep] : tapeGB
 					var nextReplay: CBv2RecurrentLayerState.PendingReplay?
 					let nextSSM: () -> MLXArray
 					if let pairBase {
@@ -2054,7 +2105,7 @@ extension Qwen35GatedDeltaNet {
 						nextSSM = {
 							Qwen4ExpGDNDeferred.fold(
 								base: base, tape: tape, tapeGB: tapeGB, keep: keep,
-								valueHeads: valueHeads)
+								valueHeads: valueHeads, thin: direct)
 						}
 						if useFusedReplay, keep <= Qwen4ExpGDNDeferred.maxFusedReplayKeep {
 							nextReplay = .init(
@@ -2089,7 +2140,8 @@ extension Qwen35GatedDeltaNet {
 		// wideStep has already checked these groups of eight values against
 		// referenceLaneSums when qualifying this width.
 		if let wideSums, S >= 24, B == 1, Qwen4ExpWideWindow.rows >= 16,
-			let y = Qwen4ExpWideWindow.applyWideQ8(outProj, projectionOutInput, plain: true, sums: wideSums)
+			let y: MLXArray = Qwen4ExpWideWindow.applyWideQ8(
+				outProj, projectionOutInput, plain: true, sums: wideSums, settledRows: fused.settledRows)
 		{ return y }
 		return Qwen4ExpAffineQMM.apply(outProj, projectionOutInput, tile: qwen4Tile ? true : nil)
 	}
