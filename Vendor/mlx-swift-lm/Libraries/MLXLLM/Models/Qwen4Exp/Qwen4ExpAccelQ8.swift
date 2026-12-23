@@ -364,7 +364,7 @@ enum Qwen4ExpAccelQ8 {
 	}
 
 	/// The attention query and its gate apart, with the launches beside them. The caller has compared them (`SplitQSA`). No `late`: the gate
-	/// was finished with the query.
+	/// was finished with the query, or `steps` make it.
 	static func queryApart(
 		_ q: QuantizedLinear, _ biases: MLXArray, _ x: MLXArray, k: Int, n: Int, beside: Beside
 	) -> (parts: [MLXArray], late: Late?, beside: [MLXArray], steps: CBv2LateGate.Steps?)? {
@@ -886,6 +886,8 @@ for (uint16_t j = 0; j < C; ++j) {
 	/// What the rows pass of the mixers' up projection charges for each loss: half a spacing, or a whole one where the units fail the check
 	/// or with `DARKBLOOM_QWEN4_HC_UP_HALF_LOSS=0`. `upLoss`: the same for Metal.
 	static let halfUpLoss = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_HALF_LOSS") && nearest64
+	/// The mixers' up projection leaves the sizes of the groups' terms to the factors. From submission
+	/// 7427d922-1402-4e12-9fdc-936f59fb3e10 (patternrecognition9-del). `DARKBLOOM_QWEN4_HC_UP_COVER=0`: to the loop over the groups.
 	static let coverHeader = block == 64 && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_COVER") ? "\n#define HC_UP_COVER 1\n" : ""
 	static let upLoss = "#define UP_LOSS \(halfUpLoss ? "0.5f" : "1.0f")\n" + coverHeader
 

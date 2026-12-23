@@ -68,7 +68,8 @@ enum Qwen4ExpAccelUp {
 	static let togetherForced = togetherMode == "force"
 	private static let pairedTiles = !togetherForced && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_GRID")
 
-	// Two neighboring column tiles per group. The 128-row grid walks columns first.
+	// Two neighboring column tiles per group. The 128-row grid walks columns first. From submission
+	// 7427d922-1402-4e12-9fdc-936f59fb3e10 (patternrecognition9-del). `DARKBLOOM_QWEN4_HC_UP_GRID=0`: tiles of one column.
 	private static func togetherGrid(_ w: Int, _ tile: Tile) -> (Int, Int, Int) {
 		if pairedTiles && w == 128 && tile.together == 4 { return (32 * 4 * (n / 64), 4, 1) }
 		if pairedTiles && w == 104 && tile.together == 8 { return (32 * 8 * 2, n / 64, 1) }
@@ -82,10 +83,12 @@ enum Qwen4ExpAccelUp {
 	}
 
 	/// At 128 rows the four small tiles serve once they passed the checks, whichever form the short races put first: those lie within 1 % of each
-	/// other. `DARKBLOOM_QWEN4_HC_UP_PIN_128=0`: the fastest of the races, as at the other widths.
+	/// other. At 104 rows the same for the eight small tiles in pairs. `DARKBLOOM_QWEN4_HC_UP_PIN_128=0`, `DARKBLOOM_QWEN4_HC_UP_PIN_104=0`: the
+	/// fastest of the races, as at the other widths.
 	static func pinned(_ w: Int, among tiles: [Tile]) -> Int? {
-		guard w == 128, !togetherForced, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_PIN_128") else { return nil }
-		return tiles.firstIndex(of: Tile(rows: 16, columns: 32, groups: 1, together: 4))
+		let four = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_PIN_128"), pairs = pairedTiles && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_PIN_104")
+		guard !togetherForced, let together = w == 128 && four ? 4 : (w == 104 && pairs ? 8 : nil) else { return nil }
+		return tiles.firstIndex(of: Tile(rows: 16, columns: 32, groups: 1, together: together))
 	}
 
 	static func say(_ text: String) {
@@ -173,14 +176,6 @@ enum Qwen4ExpAccelUp {
 		let tile: Tile
 		fileprivate let rows, main, probe, all: Launch
 		fileprivate let tables: Tables
-		/// A few threadgroups of one tile, for `Qwen4ExpWarmCode`.
-		fileprivate let brief: Launch?
-
-		/// `main`'s code brought in: `still` as `Qwen4ExpHCFront.Plan.warmed` gives them, `bank`: the up projection's weight, scales and biases.
-		func warm(_ still: [MLXArray], _ bank: [MLXArray]) -> [MLXArray] {
-			guard let brief, still.count == 5, bank.count == 3, let t = tables.lookup(bank[0], bank[1], bank[2]) else { return [] }
-			return brief([still[0], still[1], still[2], t.codes, t.pairs, t.singleCaps, tables.gate, still[3], still[4], still[0]])
-		}
 
 		/// Several small tiles a threadgroup. Close the open values two at a time with the same tree for each sum.
 		/// `DARKBLOOM_QWEN4_HC_OPEN2=0` keeps four. Check the product's places and the all-open form with the same kernel.
@@ -189,6 +184,20 @@ enum Qwen4ExpAccelUp {
 			guard widths.contains(width), single, tile.together > 1, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_OPEN2"),
 				let two = togetherTwoKernel else { return nil }
 			return makePlan(rows: width, tables: tables, single: true, tile: tile, together: two)
+		}
+
+		/// `openPairs` with other steps around the same ones. A turn's 64 columns went through one product whose own loop reads 32, waits and multiplies,
+		/// twice; here both halves are read together. `DARKBLOOM_QWEN4_HC_UP_TEXT=0`: as before. Same checks.
+		func shorter() -> Plan? {
+			guard single, pairedTiles, oneSize, !Qwen4ExpAccelQ8.coverHeader.isEmpty,
+				(width == 104 && tile.together == 8) || (width == 128 && tile.together == 4),
+				Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_TEXT"), Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_OPEN2"),
+				let kernel = togetherShortKernel else { return nil }
+			guard shortLayout() else {
+				say("W=\(width), short turns unavailable, incompatible fragment layout")
+				return nil
+			}
+			return makePlan(rows: width, tables: tables, single: true, tile: tile, together: kernel)
 		}
 
 		/// `a`: combined, the up bank's weight, scales and biases, the normed streams, act; as the present up kernels take them.
@@ -281,16 +290,12 @@ enum Qwen4ExpAccelUp {
 		else { return nil }
 		let own = single ? (singleEnabled ? Qwen4ExpAccelQ8.singleRowsLaunch(w: w, k: k) : nil) : Qwen4ExpAccelQ8.rowsLaunch(w: w, padded: w, k: k)
 		guard let own else { return nil }
-		let few = Qwen4ExpWarmCode.groups
-		func main(probe: Int = 0, all: Int = 0, brief: Bool = false) -> Launch {
+		func main(probe: Int = 0, all: Int = 0) -> Launch {
 			if several {
-				let across: Bool = pairedTiles && w == 128 && tile.together == 4
-				let part: (Int, Int, Int) = across ? (32 * few, 1, 1) : (32, few, 1)
-				let shapes: [[Int]] = brief ? [[0], [0]] : [[1, w, 2048], [1, w, 4]]  // stores nothing then
 				return (together ?? togetherKernel).prepare(
 					template: [("K", k), ("W", w), ("MT", tile.rows), ("NT", tile.columns), ("TOGETHER", tile.together), ("PROBE", probe), ("ALL", all)],
-					grid: brief ? part : togetherGrid(w, tile), threadGroup: (brief ? 32 : 32 * tile.together, 1, 1),
-					outputShapes: shapes, outputDTypes: [.bfloat16, .bfloat16])
+					grid: togetherGrid(w, tile), threadGroup: (32 * tile.together, 1, 1),
+					outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16])
 			}
 			return (single ? singleKernel : mainKernel).prepare(
 				template: [("K", k), ("W", w), ("MT", tile.rows), ("NT", tile.columns), ("SG", tile.groups), ("PROBE", probe), ("ALL", all)],
@@ -298,8 +303,7 @@ enum Qwen4ExpAccelUp {
 				outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16])
 		}
 		return Plan(
-			width: w, single: single, tile: tile, rows: own, main: main(), probe: main(probe: 1), all: main(all: 1), tables: tables,
-			brief: several && tile.together > 1 && Qwen4ExpWarmCode.enabled ? main(brief: true) : nil)
+			width: w, single: single, tile: tile, rows: own, main: main(), probe: main(probe: 1), all: main(all: 1), tables: tables)
 	}
 
 	// MARK: Kernels
@@ -326,17 +330,168 @@ enum Qwen4ExpAccelUp {
 		outputNames: ["mixed", "injection"], source: togetherSource,
 		header: "using namespace metal;\n" + Qwen4ExpLaneSums.header + own, ensureRowContiguous: true)
 
-	private static let togetherTwoKernel: MLXFast.MLXFastKernel? = Qwen4ExpWideWindows.edited(togetherSource, [
+	private static let togetherTwoSource: String? = Qwen4ExpWideWindows.edited(togetherSource, [
 		("for (uint k = 0; k < count; k += 4u) {", "for (uint k = 0; k < count; k += 2u) {"), ("float acc[4]; ushort to[4];", "float acc[2]; ushort to[2];"),
 		("for (uint i = 0; i < 4u; ++i) {", "for (uint i = 0; i < 2u; ++i) {"), ("qwen4_lane_sum<4>(acc, lane)", "qwen4_lane_sum<2>(acc, lane)"),
 		("if (lane < 4u && k + lane < count)", "if (lane < 2u && k + lane < count)"),
-	]).map { source in
+	])
+	private static let togetherTwoKernel: MLXFast.MLXFastKernel? = togetherTwoSource.map { source in
 		MLXFast.metalKernel(
 			name: "qwen4_accel_up_together_two",
 			inputNames: ["rest", "grp", "lim", "codes", "pairs", "caps", "gate", "combined", "normed", "act"],
 			outputNames: ["mixed", "injection"], source: source,
 			header: "using namespace metal;\n" + Qwen4ExpLaneSums.header + own, ensureRowContiguous: true)
 	}
+
+	/// At load check both halves, including the accumulator's fragment order and the slice used for the bound.
+	private static func shortLayout() -> Bool {
+		(try? withError { fault -> Bool in
+			let probe = MLXFast.metalKernel(
+				name: "qwen4_accel_up_near_layout", inputNames: ["marker", "pad"], outputNames: ["checked"], source: #"""
+constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
+matmul2d<desc, execution_simdgroup> op;
+auto ca = op.template get_left_input_cooperative_tensor<bfloat, half, float>();
+auto cb = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
+auto d = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ca)>, metal::remove_addrspace_t<decltype(cb)>, float>();
+constexpr auto next = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+matmul2d<next, execution_simdgroup> add;
+auto ca2 = add.template get_left_input_cooperative_tensor<bfloat, half, float>();
+auto cb2 = add.template get_right_input_cooperative_tensor<bfloat, half, float>();
+auto d2 = add.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ca)>, metal::remove_addrspace_t<decltype(cb)>, float>();
+tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> P(const_cast<device bfloat*>(pad), dextents<int32_t, 2>(F, 16));
+tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> Z(const_cast<device bfloat*>(pad), dextents<int32_t, 2>(F, 32));
+constexpr auto small = matmul2d_descriptor(16, 32, F, false, true, false, matmul2d_descriptor::mode::multiply);
+matmul2d<small, execution_simdgroup> bop;
+auto ps = P.template slice<F, 16>(0, 0); auto zs = Z.template slice<F, 32>(0, 0);
+auto e = bop.template get_destination_cooperative_tensor<decltype(ps), decltype(zs), float>();
+const uint lane = thread_position_in_grid.x;
+checked[lane] = 0u;
+if (ca.get_capacity() != 16 || cb.get_capacity() != 32 || d.get_capacity() != 16 || e.get_capacity() != 16) return;
+const auto a = ca.get_multidimensional_index(uint16_t(0)), b = cb.get_multidimensional_index(uint16_t(0));
+const auto v = d.get_multidimensional_index(uint16_t(0));
+if (lane != thread_index_in_simdgroup || ca2.get_capacity() != 16 || cb2.get_capacity() != 32 || d2.get_capacity() != 16) return;
+if ((uint(a[0]) | uint(b[0]) | uint(v[0])) & 3u) return;
+if (uint(a[0]) > 12u || uint(b[0]) > 12u || uint(v[0]) > 12u ||
+    uint(a[1]) > 7u || uint(b[1]) > 7u || uint(v[1]) > 7u) return;
+for (uint16_t j = 0; j < 32; ++j) {
+  const auto y = cb.get_multidimensional_index(j);
+  const auto y2 = cb2.get_multidimensional_index(j);
+  if (!cb2.is_valid_element(j) || y[0] != y2[0] || y[1] != y2[1]) return;
+  if (!cb.is_valid_element(j) || y[0] != b[0] + (j & 3) + (j & 16) || y[1] != b[1] + 2 * (j & 12)) return;
+  if (j >= 16) continue;
+  const auto x = ca.get_multidimensional_index(j);
+  const auto x2 = ca2.get_multidimensional_index(j);
+  if (!ca2.is_valid_element(j) || x[0] != x2[0] || x[1] != x2[1]) return;
+  if (!ca.is_valid_element(j) || x[0] != a[0] + (j & 3) + 2 * (j & 8) || x[1] != a[1] + 2 * (j & 4)) return;
+  const auto o = d.get_multidimensional_index(j), r = e.get_multidimensional_index(j);
+  const auto o2 = d2.get_multidimensional_index(j);
+  if (!d2.is_valid_element(j) || o[0] != o2[0] || o[1] != o2[1]) return;
+  if (!d.is_valid_element(j) || !e.is_valid_element(j) || o[0] != r[0] || o[1] != r[1] ||
+      o[0] != v[0] + (j & 3) + 2 * (j & 8) || o[1] != v[1] + 2 * (j & 4)) return;
+}
+checked[lane] = marker[lane];
+"""#, header: Qwen4ExpSettledQ8.matrixHeader, ensureRowContiguous: true)
+			let markers = (1 ... 32).map { UInt32($0) }
+			let made = probe([MLXArray(markers), MLXArray.zeros([512], dtype: .bfloat16)], template: [("F", 16)], grid: (32, 1, 1), threadGroup: (32, 1, 1),
+				outputShapes: [[32]], outputDTypes: [.uint32])
+			guard made.count == 1 else { return false }
+			try checkedEval(made)
+			try fault.check()
+			return made[0].asArray(UInt32.self) == markers
+		}) ?? false
+	}
+
+	private static let togetherShortKernel: MLXFast.MLXFastKernel? = togetherTwoSource.flatMap { Qwen4ExpWideWindows.edited($0, shortEdits) }.map { source in
+		MLXFast.metalKernel(
+			name: "qwen4_accel_up_together_two_near",
+			inputNames: ["rest", "grp", "lim", "codes", "pairs", "caps", "gate", "combined", "normed", "act"],
+			outputNames: ["mixed", "injection"], source: source,
+			header: "using namespace metal;\n" + Qwen4ExpLaneSums.header + own, ensureRowContiguous: true)
+	}
+	private static let shortEdits: [(String, String)] = [
+		(#"""
+uint count = 0u; bool every = false;
+{
+  tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> L(const_cast<device bfloat*>(rest) + m0 * uint(K), dextents<int32_t, 2>(K, MT));
+  tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> Y(const_cast<device int8_t*>(codes) + n0 * uint(K), dextents<int32_t, 2>(K, NT));
+  constexpr auto desc = matmul2d_descriptor(MT, NT, 64, false, true, false, matmul2d_descriptor::mode::multiply);
+  matmul2d<desc, metal::execution_simdgroup> op;
+  auto l0 = L.template slice<64, MT>(0, 0); auto y0 = Y.template slice<64, NT>(0, 0);
+  auto il = op.template get_destination_cooperative_tensor<decltype(l0), decltype(y0), float>();
+"""#, #"""
+uint count = 0u; bool every = ALL != 0;
+{
+  constexpr auto first_ = matmul2d_descriptor(MT, NT, 32, false, true, false, matmul2d_descriptor::mode::multiply), next_ = matmul2d_descriptor(MT, NT, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<first_, metal::execution_simdgroup> op1; matmul2d<next_, metal::execution_simdgroup> op2;
+  auto ca = op1.template get_left_input_cooperative_tensor<bfloat, half, float>(); auto cb = op1.template get_right_input_cooperative_tensor<bfloat, half, float>();
+  auto il = op1.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ca)>, metal::remove_addrspace_t<decltype(cb)>, float>();
+constexpr int AV = 4, BV = 8;
+struct Half { ushort4 a[AV]; uint b[BV]; };
+#define READ(to, x_, c_) { \
+  _Pragma("clang loop unroll(full)") for (int c = 0; c < AV; ++c) to.a[c] = *(const device ushort4*)((x_) + (c & 1) * 8 * K + ((c >> 1) & 1) * 16); \
+  _Pragma("clang loop unroll(full)") for (int c = 0; c < BV; ++c) to.b[c] = *(const device uint*)((c_) + (c & 1) * 8 * K + (c >> 2) * 16 + ((c >> 1) & 1) * 16 * K); }
+#define TIMES(op, of) { \
+  _Pragma("clang loop unroll(full)") for (int c = 0; c < AV; ++c) { const bfloat4 v_ = as_type<bfloat4>(of.a[c]); ca[uint16_t(4 * c)] = v_.x; ca[uint16_t(4 * c + 1)] = v_.y; ca[uint16_t(4 * c + 2)] = v_.z; ca[uint16_t(4 * c + 3)] = v_.w; } \
+  _Pragma("clang loop unroll(full)") for (int c = 0; c < BV; ++c) { const uint v_ = of.b[c]; \
+    const half2 e_ = as_type<half2>((v_ & 0x00ff00ffu) ^ 0x64806480u) - half2(1152.0h), o_ = as_type<half2>(((v_ >> 8u) & 0x00ff00ffu) ^ 0x64806480u) - half2(1152.0h); \
+    cb[uint16_t(4 * c)] = e_.x; cb[uint16_t(4 * c + 1)] = o_.x; cb[uint16_t(4 * c + 2)] = e_.y; cb[uint16_t(4 * c + 3)] = o_.y; } \
+  op.run(ca, cb, il); }
+const auto a0_ = ca.get_multidimensional_index(uint16_t(0)), b0_ = cb.get_multidimensional_index(uint16_t(0));
+"""#),
+		(#"""
+  bool placed = simd_all(uint(il.get_capacity()) == C && uint(ib.get_capacity()) == C);
+  if (placed) _Pragma("clang loop unroll(full)")
+"""#, #"""
+  _Pragma("clang loop unroll(full)")
+"""#),
+		(#"""
+    placed = placed && (ni[c] & 3u) == 0u && ni[c] < uint(NT) && mi[c] < uint(MT);
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t j = 0; j < 4; ++j) {
+      const uint16_t i = 4 * c + j;
+      placed = placed && il.is_valid_element(i) && ib.is_valid_element(i);
+      const auto a = il.get_multidimensional_index(i), d = ib.get_multidimensional_index(i);
+      placed = placed && uint(a[0]) == uint(ni[c]) + j && uint(a[1]) == uint(mi[c])
+        && uint(d[0]) == uint(a[0]) && uint(d[1]) == uint(a[1]);
+    }
+  }
+  // Results in other places: nothing below reads or stores them, and every value goes through the reference's order.
+  every = ALL != 0 || !simd_all(placed);
+  if (PROBE != 0) { if (lane == 0u && from == 0u && n0 == 0u) injection[0] = bfloat(every ? 1.0f : 0.0f); return; }
+  uint marks = 0u;
+"""#, #"""
+  }
+  every = ALL != 0;
+  if (PROBE != 0) { if (lane == 0u && from == 0u && n0 == 0u) injection[0] = bfloat(every ? 1.0f : 0.0f); return; }
+  uint marks = 0u;
+  const device bfloat* xl = rest + (m0 + uint(a0_[1])) * uint(K) + uint(a0_[0]);
+  const device int8_t* cl = codes + (n0 + uint(b0_[1])) * uint(K) + uint(b0_[0]);
+  const device bfloat* kl = pairs + (n0 >> 5u) * uint(K) + ni[0];
+  const device float2* gl = (const device float2*)grp + (m0 + mi[0]) * uint(K / 64);
+"""#),
+		(#"""
+    auto ls = L.template slice<64, MT>(g * 64, 0); auto ys = Y.template slice<64, NT>(g * 64, 0);
+    op.run(ls, ys, il);
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t c = 0; c < C / 4; ++c) {
+      const uint n = n0 + ni[c], at = ((n >> 5u) * uint(K / 64) + uint(g)) * 64u + (n & 31u);
+      const float4 sv = float4(*(const device bfloat4*)(pairs + at)), bv = float4(*(const device bfloat4*)(pairs + at + 32u));
+      const float2 gx = ((const device float2*)grp)[(m0 + mi[c]) * uint(K / 64) + uint(g)];
+"""#, #"""
+    Half h0, h1; READ(h0, xl + g * 64, cl + g * 64) READ(h1, xl + g * 64 + 32, cl + g * 64 + 32)
+    TIMES(op1, h0) TIMES(op2, h1)
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t c = 0; c < C / 4; ++c) {
+      const device bfloat* k_ = kl + g * 64 + int(c >> 1) * 16;
+      const float4 sv = float4(*(const device bfloat4*)k_), bv = float4(*(const device bfloat4*)(k_ + 32));
+      const float2 gx = gl[g + int(c & 1) * 8 * (K / 64)];
+"""#),
+		(#"""
+    const bool4 same = (all(one) ? one : ga == up_gates(b, gate)) && isfinite(d) && isfinite(a) && isfinite(b) && abs(tot[c]) > 0x1p-60f;
+"""#, #"""
+    const bool4 same = (all(one) ? one : ga == up_gates(b, gate)) && abs(tot[c]) + d < 0x1.ffp127f && abs(tot[c]) > 0x1p-60f;
+"""#),
+	]
 
 	private static let own = """
 #include <metal_tensor>
@@ -350,7 +505,6 @@ inline bfloat4 up_gates(bfloat4 x, const device bfloat* gate) { const ushort4 u 
 	/// The single form as in `b9fef709`: nothing is shared between the SIMD groups of a threadgroup. Sizes and second pass as in `mainSource`.
 	private static let togetherSource = """
 const uint lane = thread_index_in_simdgroup, own_tile = simdgroup_index_in_threadgroup;
-const bool keep = TOGETHER == 1 || threads_per_threadgroup.x != 32u;   // `Plan.brief` has one tile a group and stores nothing
 // 104 rows are no whole number of tiles: the last one starts eight rows early and leaves the rows before `from` to its neighbour.
 constexpr bool swap_axes = \(pairedTiles ? "true" : "false") && W == 128 && TOGETHER == 4;
 constexpr bool beside = swap_axes || (\(pairedTiles ? "true" : "false") && W == 104 && TOGETHER == 8);
@@ -473,7 +627,7 @@ simdgroup_barrier(mem_flags::mem_threadgroup);
 // three additions as the reference has them. Four columns of one row a lane.
 static_assert(MT * NT / 16 <= 32, "a lane for every piece");
 const uint r = lane % uint(MT), m = m0 + r, part = lane / uint(MT);
-if (keep && lane < uint(MT * NT / 16) && m >= from) {
+if (lane < uint(MT * NT / 16) && m >= from) {
   const uint col = (n0 >> 2u) + part * 4u, base = r * uint(NT) + (part >> 1u) * 32u + (part & 1u) * 4u;
   bfloat4 g[4];
   _Pragma("clang loop unroll(full)")
@@ -483,7 +637,7 @@ if (keep && lane < uint(MT * NT / 16) && m >= from) {
 }
 if (n0 == 0u) for (uint a = lane; a < uint(MT * 4); a += 32u) {
   const uint t = m0 + a / 4u;
-  if (keep && t >= from) injection[t * 4u + a % 4u] = bfloat(2.0f) * gate[as_type<ushort>(combined[t * 260u + 256u + a % 4u] / bfloat(4.0f))];
+  if (t >= from) injection[t * 4u + a % 4u] = bfloat(2.0f) * gate[as_type<ushort>(combined[t * 260u + 256u + a % 4u] / bfloat(4.0f))];
 }
 """
 
