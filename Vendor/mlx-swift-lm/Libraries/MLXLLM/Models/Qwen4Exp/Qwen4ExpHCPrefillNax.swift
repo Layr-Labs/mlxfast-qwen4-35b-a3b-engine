@@ -293,19 +293,14 @@ enum Qwen4ExpHCPrefillNax {
 		let tpl: [(String, any KernelTemplateArg)] = [
 			("T", DType.bfloat16), ("R", 256), ("H", hidden), ("INJECT", true),
 		]
-		return Qwen4ExpPromptLayout.apply(tokens == 512 && hidden == 2048 ? (mlpMixer ? Qwen4ExpPromptLayout.mlpUp : Qwen4ExpPromptLayout.attentionUp) : nil, [
-				act.reshaped([tokens, 256]),
-				wBF16,
-				normed.reshaped([tokens, 4 * hidden]),
-				injectRaw.reshaped([tokens, 4]),
-			]) {
+		let inputs: [MLXArray] = [
+			act.reshaped([tokens, 256]), wBF16, normed.reshaped([tokens, 4 * hidden]), injectRaw.reshaped([tokens, 4]),
+		]
+		let plan: Qwen4ExpPromptLayout.Plan? =
+			tokens == 512 && hidden == 2048 ? (mlpMixer ? Qwen4ExpPromptLayout.mlpUp : Qwen4ExpPromptLayout.attentionUp) : nil
+		return Qwen4ExpPromptLayout.apply(plan, inputs) {
 			(band ?? directUpKernel)(
-				[
-					act.reshaped([tokens, 256]),
-					wBF16,
-					normed.reshaped([tokens, 4 * hidden]),
-					injectRaw.reshaped([tokens, 4]),
-				],
+				inputs,
 				template: tpl,
 				grid: (gridX * groups, gridY / groups, 1),
 				threadGroup: (32 * groups, 1, 1),
@@ -834,6 +829,46 @@ out[3] = static_cast<T>(scale * float(bytes[3]) + bias);
 	private static let upSquares = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_SQUARES")
 	private static let residentSquares: MLXFast.MLXFastKernel? = makeBanded(squares: true)
 	private static func makeBanded(squares: Bool) -> MLXFast.MLXFastKernel? {
+		guard let text = bandedText(squares: squares) else { return nil }
+		return MLXFast.metalKernel(
+			name: squares ? "qwen4_hc_square_up_tail_nax_panel" : "qwen4_hc_band_up_tail_nax_panel",
+			inputNames: ["act", "w", "xn", "raw"],
+			outputNames: ["mixed", "inj"],
+			source: text,
+			header: header,
+			ensureRowContiguous: true)
+	}
+
+	/// The same launch with each half's normed streams in an array of its own.
+	private static let halvesKernel: MLXFast.MLXFastKernel? = {
+		let start: String = "const device T* xa = act + size_t(m) * size_t(R);"
+		guard upSquares, let text = bandedText(squares: true), text.components(separatedBy: start).count == 2 else { return nil }
+		let pick: String = """
+const bool later = m >= 256;
+const device T* xn = later ? xn_b - 256 * 4 * H : xn_a;
+
+"""
+		return MLXFast.metalKernel(
+			name: "qwen4_hc_square_up_tail_halves", inputNames: ["act", "w", "xn_a", "xn_b", "raw"],
+			outputNames: ["mixed", "inj"],
+			source: text.replacingOccurrences(of: start, with: pick + start),
+			header: header, ensureRowContiguous: true)
+	}()
+	nonisolated(unsafe) private static let halvesLaunch: MLXFast.MLXFastKernel.Launch? = halvesKernel?.prepare(
+		template: [("T", DType.bfloat16), ("R", 256), ("H", 2048), ("INJECT", true)],
+		grid: (16384, 8, 1), threadGroup: (128, 1, 1),
+		outputShapes: [[1, 512, 2048], [1, 512, 4]], outputDTypes: [.bfloat16, .bfloat16])
+	static func upTailHalves(
+		_ act: MLXArray, up: Linear, normed: (MLXArray, MLXArray), raw: MLXArray
+	) -> (MLXArray, MLXArray)? {
+		guard let halvesLaunch, let q = up as? QuantizedLinear, let w = residentUpWeight(for: q) else { return nil }
+		let r: [MLXArray] = Qwen4ExpPromptLayout.apply(Qwen4ExpPromptLayout.mlpUpHalves, [act, w, normed.0, normed.1, raw]) {
+			halvesLaunch([act, w, normed.0, normed.1, raw])
+		}
+		return r.count == 2 ? (r[0], r[1]) : nil
+	}
+
+	private static func bandedText(squares: Bool) -> String? {
 		guard residentBandEnabled else { return nil }
 		let place: String = squares ? """
 const int span = 4*(int(act_shape[0])/32);
@@ -869,13 +904,7 @@ const int y = (linear % span / 2) * 16;
 			}
 			text = text.replacingOccurrences(of: old, with: new)
 		}
-		return MLXFast.metalKernel(
-			name: squares ? "qwen4_hc_square_up_tail_nax_panel" : "qwen4_hc_band_up_tail_nax_panel",
-			inputNames: ["act", "w", "xn", "raw"],
-			outputNames: ["mixed", "inj"],
-			source: text,
-			header: header,
-			ensureRowContiguous: true)
+		return text
 	}
 
 	// Direct resident-BF16 up+tail: 0 B TGP, 0 barriers, ~58 live 32-bit GPRs.

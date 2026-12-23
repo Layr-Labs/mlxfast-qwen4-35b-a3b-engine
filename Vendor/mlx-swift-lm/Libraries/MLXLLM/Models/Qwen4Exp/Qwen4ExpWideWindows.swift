@@ -362,6 +362,7 @@ enum Qwen4ExpGDNWideSplit {
 		}
 		Qwen4ExpAccelQ8.serveParts([])
 		lock.withLock { fusedInputs.removeAll() }
+		prepareOpening(layers)
 		guard Qwen4ExpAccelQ8.partsEnabled, !layers.isEmpty else { return }
 		for gdn in layers where gdn.prepareFusedInputProjection() {
 			guard let linear = Mirror(reflecting: gdn).children.first(where: { $0.label == "fusedInProj" })?.value as? Linear,
@@ -464,7 +465,14 @@ enum Qwen4ExpGDNWideSplit {
 			]), update.components(separatedBy: "tp + HV * D").count == 3 else { return nil }
 		update = update.replacingOccurrences(of: "tp + HV * D", with: "tp + 16 * D")
 		// This variant never uses the two-step prefetch.
-		let heads = w == 104 && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_HEADS_SECOND")
+		// It serves in place of the recurrence that `prepareHeads` chose, so the two unrolled steps of `aade0cba` (Meganpark980320,
+		// `DARKBLOOM_QWEN4_GDN_TWO_STEPS`) have to stand here too; `=0`: the heads on the second axis at 104 rows, eight steps at 128.
+		let two: Bool = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_TWO_STEPS")
+		if two {
+			guard let shorter = Qwen4ExpWideWindows.edited(update, [("clang loop unroll_count(8)", "clang loop unroll_count(2)")]) else { return nil }
+			update = shorter
+		}
+		let heads = !two && w == 104 && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_HEADS_SECOND")
 		if heads {
 			guard let reordered = Qwen4ExpWideWindows.edited(update, [
 				("hv = threadgroup_position_in_grid.z;", "hv = threadgroup_position_in_grid.y;"),
@@ -486,8 +494,8 @@ enum Qwen4ExpGDNWideSplit {
 			outputShapes: [[1, final ? 3 : w + 2, 8192], [1, w, 64, 128], [1, w, 32, 2]],
 			outputDTypes: [.bfloat16, .bfloat16, .float32])
 		let next = MLXFast.metalKernel(
-			name: "qwen4_gdn_read_single_qk_\(tag)", inputNames: ["state_in", "tape", "tape_gb"], outputNames: ["y", "state_final"],
-			source: update, header: header + "\n#define QWEN4_GDN_PAIR_ROTATED 1\n" + (w == 128 ? "#define QWEN4_PAIR_STORE 1\n" : ""),
+			name: "qwen4_gdn_read_single_qk_\(tag)" + (two ? "_two" : ""), inputNames: ["state_in", "tape", "tape_gb"], outputNames: ["y", "state_final"],
+			source: update, header: header + "\n#define QWEN4_GDN_PAIR_ROTATED 1\n" + (two || w == 128 ? "#define QWEN4_PAIR_STORE 1\n" : ""),
 			ensureRowContiguous: true
 		).prepare(
 			template: template, grid: (64, heads ? 32 : 16, heads ? 16 : 32), threadGroup: (64, 1, 1),
@@ -544,7 +552,8 @@ enum Qwen4ExpGDNWideSplit {
 			return true
 		}) ?? false
 		if same { lock.withLock { launches[w]?.0.choices[key] = trial } }
-		Qwen4ExpWideWindows.report("gdn \(tag)", same ? "bit-exact, \(layers.count) layers, all prefixes, \((ContinuousClock.now - began) / .milliseconds(1)) ms" : "MISMATCH, off")
+		let steps: String = thin && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_TWO_STEPS") ? ", read in two steps" : ""
+		Qwen4ExpWideWindows.report("gdn \(tag)\(steps)", same ? "bit-exact, \(layers.count) layers, all prefixes, \((ContinuousClock.now - began) / .milliseconds(1)) ms" : "MISMATCH, off")
 		return same
 	}
 
@@ -947,24 +956,99 @@ enum Qwen4ExpGDNWideSplit {
 		}
 	}
 
+	/// From `aade0cba` (Meganpark980320): the opening round's step with shorter chains, each part only if it gives every layer the same bits as what serves.
+	/// `DARKBLOOM_QWEN4_GDN_OPENING_TAPE` (on by default): the tape with one row a threadgroup.
+	/// `DARKBLOOM_QWEN4_GDN_OPENING_STEPS` (on by default): the recurrence with two steps unrolled and two SIMD groups a threadgroup, as at 104 rows.
+	private static func prepareOpening(_ layers: [Qwen35GatedDeltaNet]) {
+		let w = 24
+		guard covers(w), !layers.isEmpty else { return }
+		let template: [(String, any KernelTemplateArg)] = [("T", DType.bfloat16), ("S", w)]
+		let steps: [(String, String)] = [("clang loop unroll_count(8)", "clang loop unroll_count(2)")]
+		if Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_OPENING_TAPE") {
+			let (producer, update, norm) = launch(w)
+			let short: Bool = producer.finalOnly
+			let single: [(String, any KernelTemplateArg)] = [("CHUNK", 1), ("FINAL_ONLY", short ? 1 : 0)]
+			let taps: Int = short ? 3 : w + 2
+			let run = rolling.prepare(
+				template: template + single, grid: (32, 65, w), threadGroup: (32, 1, 1),
+				outputShapes: [[1, taps, 8192], [1, w, 3, 32, 128], [1, w, 32, 2]],
+				outputDTypes: [.bfloat16, .bfloat16, .float32])
+			let next = Produce(run: run, width: w, finalOnly: short)
+			let served = producer.width == w && producer.apart == nil
+			let same = served && agrees(layers, w) { inputs, _ in (producer(inputs), next(inputs)) }
+			if same { lock.withLock { launches[w] = (next, update, norm) } }
+			Qwen4ExpWideWindows.report("gdn opening tape", same ? "bit-exact on \(layers.count) layers, used" : "off")
+		}
+		if Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_OPENING_STEPS"), let source = Qwen4ExpWideWindows.edited(pairSource, steps) {
+			let (producer, current, norm) = launch(w)
+			let next = MLXFast.metalKernel(
+				name: "qwen4_gdn_wide_two_steps", inputNames: ["state_in", "tape", "tape_gb"], outputNames: ["y", "state_final"], source: source,
+				header: header + "\n#define QWEN4_GDN_PAIR_ROTATED 1\n" + "#define QWEN4_PAIR_STORE 1\n", ensureRowContiguous: true
+			).prepare(
+				template: template, grid: (32, 32, 32), threadGroup: (32, 2, 1),
+				outputShapes: [[1, w, 32, 128], [1, 32, 128, 128]], outputDTypes: [.bfloat16, .float32])
+			let same = agrees(layers, w) { inputs, state in
+				let rows = producer(inputs)
+				guard rows.count == 3 else { return ([], []) }
+				let args = [state, rows[1], rows[2]]
+				return (current(args), next(args))
+			}
+			if same { lock.withLock { launches[w] = (producer, next, norm) } }
+			Qwen4ExpWideWindows.report("gdn opening steps", same ? "bit-exact on \(layers.count) layers, used" : "off")
+		}
+	}
+
+	/// Two forms of one launch on the inputs of every layer, three windows each; both get the tape kernel's inputs and the recurrence's state.
+	private static func agrees(
+		_ layers: [Qwen35GatedDeltaNet], _ w: Int, _ pair: ([MLXArray], MLXArray) -> ([MLXArray], [MLXArray])
+	) -> Bool {
+		(try? withError { error -> Bool in
+			let xs = Array(Qwen4ExpAccelQ8.probes(w: w, k: 2048).prefix(3))
+			let conv = (MLXRandom.normal([1, 3, 8192], key: MLXRandom.key(0x5752_5100)) * 0.1).asType(.bfloat16)
+			let state = (MLXRandom.normal([1, 32, 128, 128], key: MLXRandom.key(0x5752_6100)) * 0.05).asType(.float32)
+			try checkedEval(xs + [conv, state])
+			for gdn in layers {
+				let scale = Qwen35DecodeFusions.qkScales(headDim: gdn.headKDim, dtype: .bfloat16).k.reshaped([1])
+				for x in xs {
+					let p = Qwen4ExpWideWindow.$rows.withValue(w) { gdn.projectInputs(x, B: 1, S: w) }
+					let inputs = [p.qkv, p.a, p.b, conv, gdn.conv1d.weight, gdn.aLog, gdn.dtBias, scale]
+					let (want, got) = pair(inputs, state)
+					try error.check()
+					guard !want.isEmpty, try Qwen4ExpWideWindows.bitEqual(want, got) else { return false }
+					try error.check()
+				}
+			}
+			return true
+		}) ?? false
+	}
+
 	/// Give the second grid axis to heads and the last to pairs of groups, with four steps unrolled in the same order.
 	/// Compare both the rows and the final state with the chosen recurrence. `DARKBLOOM_QWEN4_GDN_HEADS_SECOND=0` keeps that choice.
+	/// `DARKBLOOM_QWEN4_GDN_TWO_STEPS` (on by default) puts another text of the same operations before it, at 104 and 128 rows: the paired store
+	/// with two steps unrolled in place of eight. From `aade0cba` (Meganpark980320), timed there in whole decodes on an M5 Max.
 	private static func prepareHeads(_ layers: [Qwen35GatedDeltaNet], _ w: Int) {
-		let widths = [104]
-		guard widths.contains(w), Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_HEADS_SECOND"),
-			let update = Qwen4ExpWideWindows.edited(pairSource, [
-				("hv = threadgroup_position_in_grid.z;", "hv = threadgroup_position_in_grid.y;"),
-				("const uint row = (threadgroup_position_in_grid.y * 2u + simdgroup", "const uint row = (threadgroup_position_in_grid.z * 2u + simdgroup"),
-				("clang loop unroll_count(8)", "clang loop unroll_count(4)"),
-			])
+		let two: Bool = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_TWO_STEPS")
+		let widths: [Int] = two ? [104, 128] : [104]
+		let steps: [(String, String)] = [("clang loop unroll_count(8)", "clang loop unroll_count(2)")]
+		let heads: [(String, String)] = [
+			("hv = threadgroup_position_in_grid.z;", "hv = threadgroup_position_in_grid.y;"),
+			("const uint row = (threadgroup_position_in_grid.y * 2u + simdgroup", "const uint row = (threadgroup_position_in_grid.z * 2u + simdgroup"),
+			("clang loop unroll_count(8)", "clang loop unroll_count(4)"),
+		]
+		guard widths.contains(w), two || Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_HEADS_SECOND"),
+			let update = Qwen4ExpWideWindows.edited(pairSource, two ? steps : heads)
 		else { return }
 		let (producer, current, norm) = launch(w)
 		let template: [(String, any KernelTemplateArg)] = [("T", DType.bfloat16), ("S", w)]
+		let name: String = two ? "qwen4_gdn_wide_two_steps" : "qwen4_gdn_wide_heads_second_\(w)"
+		let stored: String = two || w == 128 ? "#define QWEN4_PAIR_STORE 1\n" : ""
+		let grid: (Int, Int, Int) = two ? (32, 32, 32) : (64, 32, 16)
+		let threads: (Int, Int, Int) = two ? (32, 2, 1) : (64, 1, 1)
 		let next = MLXFast.metalKernel(
-			name: "qwen4_gdn_wide_heads_second_\(w)", inputNames: ["state_in", "tape", "tape_gb"], outputNames: ["y", "state_final"], source: update,
-			header: header + "\n#define QWEN4_GDN_PAIR_ROTATED 1\n" + (w == 128 ? "#define QWEN4_PAIR_STORE 1\n" : ""), ensureRowContiguous: true
+			name: name, inputNames: ["state_in", "tape", "tape_gb"], outputNames: ["y", "state_final"], source: update,
+			header: header + "\n#define QWEN4_GDN_PAIR_ROTATED 1\n" + stored, ensureRowContiguous: true
 		).prepare(
-			template: template, grid: (64, 32, 16), threadGroup: (64, 1, 1),
+			template: template, grid: grid, threadGroup: threads,
 			outputShapes: [[1, w, 32, 128], [1, 32, 128, 128]], outputDTypes: [.bfloat16, .float32])
 		let same = (try? withError { error -> Bool in
 			let xs = Array(Qwen4ExpAccelQ8.probes(w: w, k: 2048).prefix(3))
@@ -988,7 +1072,7 @@ enum Qwen4ExpGDNWideSplit {
 			return true
 		}) ?? false
 		if same { lock.withLock { launches[w] = (producer, next, norm) } }
-		Qwen4ExpWideWindows.report("gdn heads W=\(w)", same ? "bit-exact on \(layers.count) layers, used" : "MISMATCH, off")
+		Qwen4ExpWideWindows.report(two ? "gdn two steps W=\(w)" : "gdn heads W=\(w)", same ? "bit-exact on \(layers.count) layers, used" : "MISMATCH, off")
 	}
 
 	private static func launch(_ w: Int) -> (Produce, Launch, Launch) {

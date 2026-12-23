@@ -54,11 +54,23 @@ import MLXRandom
 /// given ones. Set only while that one graph is built, on the thread that builds it, and used for that very array.
 public struct CBv2LateGate: @unchecked Sendable {
 	@TaskLocal public static var current: CBv2LateGate?
+	/// The gate in two launches: its product behind given launches, of which it reads the first, so that a barrier stands ahead of it; then its last
+	/// pass, from what the product made, behind others.
+	public struct Steps: @unchecked Sendable {
+		let product: ([MLXArray]) -> [MLXArray]
+		let pass: ([MLXArray], [MLXArray]) -> MLXArray?
+		public init(product: @escaping ([MLXArray]) -> [MLXArray], pass: @escaping ([MLXArray], [MLXArray]) -> MLXArray?) {
+			self.product = product
+			self.pass = pass
+		}
+	}
 	let gate: MLXArray
 	let make: ([MLXArray]) -> MLXArray?
-	public init(gate: MLXArray, make: @escaping ([MLXArray]) -> MLXArray?) {
+	let steps: Steps?
+	public init(gate: MLXArray, steps: Steps? = nil, make: @escaping ([MLXArray]) -> MLXArray? = { _ in nil }) {
 		self.gate = gate
 		self.make = make
+		self.steps = steps
 	}
 }
 
@@ -1580,10 +1592,17 @@ inline float qk_probe_w(uint v, uint h, uint j) {
 		func callAsFunction(_ a: [MLXArray]) -> [MLXArray] {
 			guard let pack, let dot else { return finish(a) }
 			// Keep the previous page write as an explicit dependency of the first page read.
-			guard a.count == 11, let p = pack([a[0], a[1], a[10]]).first,
-				let s = dot([p, a[4], a[5], a[7], a[9]]).first
-			else { return [] }
+			guard a.count == 11, let p = pack([a[0], a[1], a[10]]).first else { return [] }
 			var inputs = a
+			// The gate's product ahead of `dot` in its stage: neither reads the other. Its pass goes ahead of the weights.
+			if let late = CBv2LateGate.current, late.gate === a[3], let steps = late.steps, let settled = values, let ready = settled.start(a) {
+				let made = steps.product([p] + ready.turned + ready.stored)
+				guard made.count == 2, let s = dot([depends(input: p, dependencies: made), a[4], a[5], a[7], a[9]]).first,
+					let gate = steps.pass(made, [s]) else { return [] }
+				inputs[3] = gate.reshaped(a[3].shape)
+				return settled.finish(inputs, scores: s, ready)
+			}
+			guard let s = dot([p, a[4], a[5], a[7], a[9]]).first else { return [] }
 			// The gate's last launch beside `dot`, which does not read it, instead of ahead of `pack`.
 			if let late = CBv2LateGate.current, late.gate === a[3], let gate = late.make([s]), gate.shape == a[3].shape { inputs[3] = gate }
 			if let out = values?(inputs, scores: s) { return out }
@@ -1619,12 +1638,18 @@ inline float qk_probe_w(uint v, uint h, uint j) {
 		let sizes: [Size]
 
 		/// nil: more keys than any of the sizes takes.
-		func callAsFunction(_ a: [MLXArray], scores: MLXArray) -> [MLXArray]? {
+		func callAsFunction(_ a: [MLXArray], scores: MLXArray) -> [MLXArray]? { start(a).map { finish(a, scores: scores, $0) } }
+
+		typealias Ready = (size: Size, turned: [MLXArray], stored: [MLXArray])
+		/// Neither launch reads the scores: they run beside `dot` or ahead of it, and the weights come behind all of them.
+		func start(_ a: [MLXArray]) -> Ready? {
 			let steps = (a[5].size * pageSize + 31) / 32
 			guard let z = sizes.first(where: { $0.steps >= steps }) else { return nil }
-			// Neither reads the scores: they run beside `dot`, and the weights come behind all of them.
-			let turned = z.turn([a[2], a[4], a[5], a[7], a[8], a[9]])
-			let stored = store([a[1], a[2], a[4], a[5], a[7], a[8], a[9]])
+			return (z, z.turn([a[2], a[4], a[5], a[7], a[8], a[9]]), store([a[1], a[2], a[4], a[5], a[7], a[8], a[9]]))
+		}
+
+		func finish(_ a: [MLXArray], scores: MLXArray, _ ready: Ready) -> [MLXArray] {
+			let (z, turned, stored) = ready
 			guard turned.count == 2, stored.count == 1 else { return [] }
 			let w = z.weights([depends(input: scores, dependencies: [a[3]] + turned + stored), a[7]])
 			guard w.count == 3 else { return [] }

@@ -1248,7 +1248,7 @@ const float sc = coeff.x, bi = coeff.y;
 			// independent routing. Retain the common cut for shared routes.
 			let initial = Qwen4ExpAccelFront.frontCut
 			let canLower = lowCut && rows == 128 && initial.least == 14 && initial.split == 16
-				&& initial != Qwen4ExpAccelFront.tailCut(rows: rows)
+				&& initial != Qwen4ExpAccelFront.tailCut
 				&& Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_FRONT_TILE_LEAST"] == nil
 			let cut = canLower ? Qwen4ExpAccelFront.Cut(least: 12, split: 16) : initial
 			guard let tables, let plan = Qwen4ExpAccelFront.makePlan(rows: rows, tables: tables, cut: cut) else {
@@ -1578,9 +1578,9 @@ const float sc = coeff.x, bi = coeff.y;
 	/// from the machine (`machineFault`); every layer's panel against its weights; on every layer two whole fronts, all outputs, bit for bit, into memory
 	/// filled beforehand: `tellingInputs` against the present front, the packets alone and the stock front, and one of 36 pairs of route and size against
 	/// the present and the stock front. Then the race, one run behind the other as in a round. True if it serves. `stock`: the layer's number, x and the
-	/// router's logits. `stream`: with the codes in the order of the steps, if there is room.
+	/// router's logits.
 	static func serveReplay(
-		_ blocks: [Qwen35SparseMoeBlock], rows: Int, panels: [Qwen4ExpPrefillMoEAhead.Panel?], small asked: Bool? = nil, stream: Bool = true,
+		_ blocks: [Qwen35SparseMoeBlock], rows: Int, panels: [Qwen4ExpPrefillMoEAhead.Panel?], small asked: Bool? = nil,
 		stock: (_ layer: Int, _ x: MLXArray, _ logits: MLXArray) -> [MLXArray]?
 	) -> Bool {
 		let small = asked ?? Qwen4ExpReplayFront.smallWidths.contains(rows)
@@ -1597,14 +1597,13 @@ const float sc = coeff.x, bi = coeff.y;
 		var packets = prior
 		packets.accel = nil
 		packets.tailRoute = nil
-		var note = "a launch failed", streamed = false
+		var note = "a launch failed"
 		let made = try? withError { fault -> Launches? in
 			let known = Qwen4ExpReplayFront.widths.compactMap { served(rows: $0)?.replay }.first { $0.small }?.banks
-			guard let banks = try Qwen4ExpReplayFront.Banks.make(all, panels: panels, tables: tables, small: small, stream: stream, known: known),
+			guard let banks = try Qwen4ExpReplayFront.Banks.make(all, panels: panels, tables: tables, small: small, known: known),
 				let plan = Qwen4ExpReplayFront.makePlan(rows: rows, banks: banks, small: small),
 				let filled = Qwen4ExpReplayFront.makePlan(rows: rows, banks: banks, filled: true, small: small)
 			else { note = "a panel has another layout or differs\(small ? ", or no room for the 20-bit pairs" : "")"; return nil }
-			streamed = plan.stream
 			try fault.check()
 			func input(_ x: [UInt16]) -> MLXArray { MLXArray(x, [1, rows, 2048]).view(dtype: .bfloat16) }
 			func logits(_ ids: [UInt32]) -> MLXArray {
@@ -1680,14 +1679,13 @@ const float sc = coeff.x, bi = coeff.y;
 				return out
 			}
 			try fault.check()
-			let table = small ? "20-bit pairs (\((all.count * 256 * Qwen4ExpReplayFront.Small.bytesPerExpert) >> 20) MB, \(kept) experts keep the full ones), \(banks.order), " : ""
+			let table = small ? "20-bit pairs (\(all.count * 256 * Qwen4ExpReplayFront.Small.bytesPerExpert >> 20) MB, \(kept) experts keep the full ones), " : ""
 			note = "\(table)\(checked), \(won ? "selected" : "slower")"
 			return won ? candidate : nil
 		}
 		if let made { lock.withLock { selected[rows] = made } }
 		report(rows, "replay front: \(note)")
-		// The codes' second order goes first, then the 20-bit pairs.
-		if made == nil, small { return serveReplay(blocks, rows: rows, panels: panels, small: streamed, stream: false, stock: stock) }
+		if made == nil, small { return serveReplay(blocks, rows: rows, panels: panels, small: false, stock: stock) }
 		return made != nil
 	}
 

@@ -121,10 +121,8 @@ enum Qwen4ExpLayerSubmission {
             guard !failed else { return false }
             layersSinceSubmit += 1
             guard layersSinceSubmit >= every else { return false }
-            var isLast = false
             if verifyLayersLeft > 0 {
                 verifyLayersLeft -= 1
-                isLast = verifyLayersLeft == 0
                 // Keep the first four submissions and the final one. If even
                 // the oldest of four submitted branches is unfinished, three
                 // newer submissions are queued behind it. Check once per
@@ -162,9 +160,6 @@ enum Qwen4ExpLayerSubmission {
                         asyncEval([hidden])
                     }
                     try error.check()
-                }
-                if isLast, paired == nil, sequenceWidth >= 24, CBv2EdgeCuts.wake {
-                    CBv2MTPCopyPrefixScope.adjacent?.lastLayer = hidden
                 }
             } catch {
                 // Stop early submissions on this plan. The engine retains the

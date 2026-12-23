@@ -4,7 +4,7 @@ import Foundation
 import MLX
 import MLXLMCommon
 
-/// Fixed prompt launches. The existing launch remains in use until preparation
+/// From iwantaname21's 562ab6d4. Fixed prompt launches. The existing launch remains in use until preparation
 /// compares every output and the surrounding operation on this stream.
 ///
 /// The sums and their order are those of the launch before. Each threadgroup declares
@@ -91,6 +91,23 @@ enum Qwen4ExpPromptLayout {
 			template: [("T", DType.bfloat16), ("R", 256), ("H", 2048), ("INJECT", true), ("XS", 2), ("YS", 2), ("BAND", 4), ("PAD", 4096)],
 			grid: (16384, 8, 1), threadGroup: (128, 1, 1), outputShapes: [[1, 512, 2048], [1, 512, 4]], outputDTypes: [.bfloat16, .bfloat16])
 	}
+
+	/// The same launch where each half's normed streams lie in an array of its own (`Qwen4ExpHCPrefillNax.upTailHalves`, patternrecognition9-del's
+	/// 64d21c0c): of the mixers behind a DeltaNet layer that run in halves.
+	static let mlpUpHalves = Plan("MLP_UP_HALVES", 30, standard: true) {
+		k_holdmixHalves.prepare(
+			template: [("T", DType.bfloat16), ("R", 256), ("H", 2048), ("INJECT", true), ("XS", 2), ("YS", 2), ("BAND", 4), ("PAD", 4096)],
+			grid: (16384, 8, 1), threadGroup: (128, 1, 1), outputShapes: [[1, 512, 2048], [1, 512, 4]], outputDTypes: [.bfloat16, .bfloat16])
+	}
+
+	private static let halvesStart: String = "const device T* xa = act + size_t(m) * size_t(R);"
+	private static let k_holdmixHalves = MLXFast.metalKernel(
+		name: "pt_holdmix_halves", inputNames: ["act", "w", "xn_a", "xn_b", "raw"], outputNames: ["mixed", "inj"],
+		source: source2.replacingOccurrences(of: halvesStart, with: """
+const bool later = m >= 256;
+const device T* xn = later ? xn_b - 256 * 4 * H : xn_a;
+
+""" + halvesStart), header: source3, ensureRowContiguous: true, mathMode: .safe)
 
 	private static let k_holdmix = MLXFast.metalKernel(
 		name: "pt_holdmix", inputNames: ["act", "w", "xn", "raw"], outputNames: ["mixed", "inj"],
@@ -407,6 +424,7 @@ enum Qwen4ExpPromptLayoutCheck {
 	private static let plans: [Layout.Plan] = [
 		Layout.attentionUp,
 		Layout.mlpUp,
+		Layout.mlpUpHalves,
 	]
 
 	static func reset() {
@@ -473,11 +491,14 @@ enum Qwen4ExpPromptLayoutCheck {
 		}
 		let halves = Qwen4ExpGDNPrefill.OutputHalves(
 			first: x[0..., ..<256, 0...], second: x[0..., 256..., 0...])
-		try block {
-			guard let m = layer.mlpHyperConnection.injectTwoThenProject(
-				firstBranch: branch, firstInjection: i1, secondBranch: x, secondInjection: i2,
-				hyper: h, outputHalves: layer.linearAttn == nil ? nil : halves) else { return [] }
-			return [m.0, m.1, m.2]
+		// A DeltaNet layer's mixer runs in halves only behind a deferred first injection, so its weights are compared in both launches.
+		for parts in layer.linearAttn == nil ? [nil] : [nil, halves] {
+			try block {
+				guard let m = layer.mlpHyperConnection.injectTwoThenProject(
+					firstBranch: branch, firstInjection: i1, secondBranch: x, secondInjection: i2,
+					hyper: h, outputHalves: parts) else { return [] }
+				return [m.0, m.1, m.2]
+			}
 		}
 	}
 }

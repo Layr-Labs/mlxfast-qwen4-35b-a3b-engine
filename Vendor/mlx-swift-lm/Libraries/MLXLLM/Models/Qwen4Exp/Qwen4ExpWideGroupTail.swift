@@ -225,6 +225,11 @@ enum Qwen4ExpWideGroupTail {
 			form: form, rows: rows)
 	}
 
+	/// From `ad6fb563`: at 24 rows a packet asks for the codes, scales and biases of its next two rows one step ahead, for the first two before the loop.
+	/// The last step asks for its own once more, so that no read leaves the bank. No arithmetic changes. Compared and raced at load like every shape.
+	/// `DARKBLOOM_QWEN4_GT_AHEAD=0`: each step for its own.
+	private static let codesAhead = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_AHEAD")
+
 	/// Split 0-spill wide-amortized shared down (`ST=4, R=2, NR=16`, `SG=8/12`) +
 	/// packet-specialized routed down (`C=1/2/3/4`, compact BF16 `xraw`, `R=4, NR=8`).
 	static func splitLaunches(
@@ -238,9 +243,10 @@ enum Qwen4ExpWideGroupTail {
 			r == 2 || r == 4, (1 ... 8).contains(s), nr >= 1, 2048 % (r * s * nr) == 0,
 			let base = Qwen4ExpExpertTail.wideGroupedHeader(sb20i: form == 2)
 		else { return nil }
+		let ahead = codesAhead && rows == 24 && form == 1 && r == 2 && s == 4 && nr == 8 && packetBand && !rotated && !rowPairs && !fraction
 		let header = base + "\n#define GT_FORM \(form)\n" + groupHeader
 			+ (rotated ? "\n#define GT_ROTATE 1\n" : "\n#define GT_ROTATE 0\n") + (rowPairs ? "#define GT_ROW_PAIRS 1\n" : "")
-			+ (fraction ? "#define GT_FRACTION 1\n" : "") + splitPacketHeader
+			+ (fraction ? "#define GT_FRACTION 1\n" : "") + (ahead ? "#define GT_AHEAD 1\n" : "") + splitPacketHeader
 		let routed: [String]
 		switch form {
 		case 0: routed = ["s_r", "b_r"]
@@ -263,7 +269,7 @@ enum Qwen4ExpWideGroupTail {
 		// MLX keys a custom kernel by name and template values, not by header: the rotated
 		// row-pair tile needs its own name.
 		let routedKernel = MLXFast.metalKernel(
-			name: "qwen4_wide_group_tail_routed_pkt" + (fraction ? "_frac" : "")
+			name: "qwen4_wide_group_tail_routed_pkt" + (ahead ? "_ahead" : "") + (fraction ? "_frac" : "")
 				+ (rowPairs ? (rotated ? "_pairs_rot" : "_pairs") : (rotated ? "_rot" : "")) + suffix + (tall ? "_tall" : ""),
 			inputNames: ["xr", "w_r"] + routed + ["scores", "jobs", "slots", "job_count"],
 			outputNames: ["yp"], source: splitRoutedSource, header: header,
@@ -950,7 +956,7 @@ enum Qwen4ExpWideGroupTail {
 					return run(alt ? candidate : prior, a, packets: r.all, routed: r).map { [$0] } ?? []
 				}
 				try fault.check()
-				let shape = Qwen4ExpAccelFront.tailCut(rows: rows)
+				let shape = Qwen4ExpAccelFront.tailCut
 				var chosen = candidate
 				var orderNote = ""
 				if won, Qwen4ExpAccelTail.tilesFirst,
@@ -1769,9 +1775,25 @@ __attribute__((always_inline)) inline void gt_routed_packet(
   const uint owner = min(lane / uint(R), uint(C-1));
   const uint slot = sl[owner];
   const float gate = float(scores[slot]);
+  #if defined(GT_AHEAD)
+  uint2 pwn[R]; uint prn[R];
+  #define GT_ASK(from) \\
+    _Pragma("clang loop unroll(full)") \\
+    for (uint r = 0; r < uint(R); ++r) { \\
+      const uint row = (from) + (r ^ rowMask); \\
+      pwn[r] = uint2(*(const device packed_uint2*)(w_r + row * 64u + lane * 2u)); prn[r] = sb_r[row * 8u + (lane >> 2)]; \\
+    }
+  GT_ASK(ebase + nb)
+  #endif
   #pragma clang loop unroll(disable)
   for (uint i = 0; i < uint(NR); ++i) {
     const uint n0 = nb + i * uint(R), first = ebase + n0;
+    #if defined(GT_AHEAD)
+    uint2 pwc[R]; uint prc[R];
+    _Pragma("clang loop unroll(full)")
+    for (uint r = 0; r < uint(R); ++r) { pwc[r] = pwn[r]; prc[r] = prn[r]; }
+    GT_ASK(ebase + nb + min(i + 1u, uint(NR) - 1u) * uint(R))
+    #endif
 #if GT_FORM == 2
     const uint pw0 = lane < uint(R * 5) ? pk_r[(first + lane / 5u) * 5u + (lane % 5u)] : 0u;
 #endif
@@ -1787,6 +1809,8 @@ __attribute__((always_inline)) inline void gt_routed_packet(
     for (uint r = 0; r < uint(R); ++r) {
       #if defined(GT_ROW_PAIRS)
       const uint2 pw = (r ^ rowMask) == 0u ? weights.xy : weights.zw;
+      #elif defined(GT_AHEAD)
+      const uint2 pw = pwc[r];
       #else
       const uint2 pw = uint2(*(const device packed_uint2*)(w_r + (first + (r ^ rowMask)) * 64u + lane * 2u));
       #endif
@@ -1796,6 +1820,8 @@ __attribute__((always_inline)) inline void gt_routed_packet(
 #elif GT_FORM == 1
       #if defined(GT_ROW_PAIRS)
       const ushort2 pr = as_type<ushort2>(meta[r ^ rowMask]);
+      #elif defined(GT_AHEAD)
+      const ushort2 pr = as_type<ushort2>(prc[r]);
       #else
       const ushort2 pr = as_type<ushort2>(sb_r[(first + (r ^ rowMask)) * 8u + (lane >> 2)]);
       #endif
