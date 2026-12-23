@@ -1581,8 +1581,11 @@ inline float qk_probe_w(uint v, uint h, uint j) {
 		let pack: Launch?
 		let dot: Launch?
 		let values: SettledValues?
+		/// `dot` over the first 32, 64 ... keys: `dots[i]` has the threadgroups of i + 1 times 32. Empty: always all of them.
+		let dots: [Launch]
 
-		init(_ finish: Launch, pack: Launch? = nil, dot: Launch? = nil, values: SettledValues? = nil) {
+		init(_ finish: Launch, pack: Launch? = nil, dot: Launch? = nil, values: SettledValues? = nil, dots: [Launch] = []) {
+			self.dots = dots
 			self.finish = finish
 			self.pack = pack
 			self.dot = dot
@@ -1590,7 +1593,10 @@ inline float qk_probe_w(uint v, uint h, uint j) {
 		}
 
 		func callAsFunction(_ a: [MLXArray]) -> [MLXArray] {
-			guard let pack, let dot else { return finish(a) }
+			guard let pack, let whole = dot else { return finish(a) }
+			// No key lies behind the table's last page: a threadgroup from there on would return at once.
+			let blocks: Int = a.count == 11 ? (a[5].size * pageSize + 31) / 32 : 0
+			let dot: Launch = blocks > 0 && blocks <= dots.count ? dots[blocks - 1] : whole
 			// Keep the previous page write as an explicit dependency of the first page read.
 			guard a.count == 11, let p = pack([a[0], a[1], a[10]]).first else { return [] }
 			var inputs = a
@@ -1631,7 +1637,11 @@ inline float qk_probe_w(uint v, uint h, uint j) {
 	// t + e are FP32 numbers around the original sum over S >= 1, so its rounded quotient lies between them, and rounding to bf16 is
 	// monotone. A value of 2^64 or more leaves what it reaches open, so neither chain can overflow unseen.
 	private struct SettledValues {
-		struct Size { let steps: Int, turn, weights, product, finish: MLXFast.MLXFastKernel.Launch }
+		struct Size {
+			let steps: Int, turn, weights, product, finish: MLXFast.MLXFastKernel.Launch
+			/// `finish` writes its outputs into the product's array and gives the fence and the offsets only.
+			var place = false
+		}
 		let store: MLXFast.MLXFastKernel.Launch
 		let sizes: [Size]
 
@@ -1654,7 +1664,10 @@ inline float qk_probe_w(uint v, uint h, uint j) {
 			guard w.count == 3, let gate = late == nil ? a[3] : late?([w[0]]) else { return [] }
 			let first = z.product([w[0], w[1]] + turned + [a[7], gate])
 			guard first.count == 2 else { return [] }
-			return z.finish(first + [scores, w[2], turned[0], a[7], gate, stored[0], a[6]])
+			let made = z.finish(first + [scores, w[2], turned[0], a[7], gate, stored[0], a[6]])
+			guard z.place else { return made }
+			// The product's array itself, for readers behind this launch: MLX knows it as an array that the launch writes.
+			return made.count == 2 ? [depends(input: first[0], dependencies: [made[0]])] + made : []
 		}
 	}
 
@@ -1749,7 +1762,8 @@ using namespace mpp::tensor_ops;
 	}) ?? false
 
 	/// `allOpen`, for the load check: the last launch makes every output.
-	private static func settledPlan(width: Int, allOpen: Bool = false) -> WidePlan {
+	/// `short`: `dot` without the threadgroups behind the last key, and `settledFinishRow` for `settledFinish`.
+	private static func settledPlan(width: Int, allOpen: Bool = false, short: Bool = false) -> WidePlan {
 		let plan = fragmentPlan(width: width), rows = 16 * width
 		let store = settledStore.prepare(
 			template: [("T", DType.bfloat16)], grid: (64 * width, 1, 1), threadGroup: (64, 1, 1),
@@ -1768,12 +1782,23 @@ using namespace mpp::tensor_ops;
 				product: settledProduct.prepare(
 					template: common + [("ALL_OPEN", allOpen)], grid: (64 * (width / 2), 4, 2), threadGroup: (64, 1, 1),
 					outputShapes: [[1, width, 16 * headDim], [rows, headDim / 4]], outputDTypes: [.bfloat16, .uint8]),
-				finish: settledFinish.prepare(
-					template: [("T", DType.bfloat16)] + common, grid: (128 * width, 16, 1), threadGroup: (128, 1, 1),
-					outputShapes: [[1, width, 16 * headDim], [1], [1]], outputDTypes: [.bfloat16, .int32, .int32]))
+				finish: short ? settledFinishRow.prepare(
+					template: common, grid: (32 * width, 16, 1), threadGroup: (128, 1, 1),
+					outputShapes: [[1], [1]], outputDTypes: [.int32, .int32])
+					: settledFinish.prepare(
+						template: [("T", DType.bfloat16)] + common, grid: (128 * width, 16, 1), threadGroup: (128, 1, 1),
+						outputShapes: [[1, width, 16 * headDim], [1], [1]], outputDTypes: [.bfloat16, .int32, .int32]),
+				place: short)
 		}
-		return WidePlan(plan.finish, pack: plan.pack, dot: plan.dot, values: SettledValues(store: store, sizes: sizes))
+		let dots: [WidePlan.Launch] = short ? (1 ... 32).map { fragmentDots(width: width, blocks: $0) } : []
+		return WidePlan(plan.finish, pack: plan.pack, dot: plan.dot, values: SettledValues(store: store, sizes: sizes), dots: dots)
 	}
+
+	/// The plan with less work around the same arithmetic: at 640 keys 12 of 32 threadgroups of `dot` have no key, four SIMD groups of the last launch
+	/// each form the same factors, and that launch copies every closed output. At 104 and 128 rows, after the checks of the settled plan and only if it is
+	/// faster than that in a chain. `DARKBLOOM_QWEN4_SDPA_SHORT_FORM=0`: not built.
+	private static let shortForm =
+		!["0", "false", "off", "no"].contains(ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_SDPA_SHORT_FORM"] ?? "")
 
 	/// The window's new keys and values into the pages, as `finish` writes them.
 	private static let settledStore = pageKernel(
@@ -2016,6 +2041,72 @@ for (uint i = 0; i < 4u; ++i) {
 }
 """, header: "using namespace metal;\n" + kernelHeader, ensureRowContiguous: false)
 
+	/// `settledFinish` with one SIMD group for a token and head, all 256 components: the factors once, and only open outputs, written into the product's array.
+	/// The chain, the tree and the division are the same text.
+	private static let settledFinishRow = MLXFast.metalKernel(
+		name: "cbv2_sdpa_settled_finish_row",
+		inputNames: ["first", "open", "scores", "sums", "vt", "meta", "gate", "stored", "offsets"],
+		outputNames: ["fence", "next_offsets"],
+		source: """
+const uint g = thread_index_in_simdgroup, head = threadgroup_position_in_grid.y;
+const uint tok = threadgroup_position_in_grid.x * 4u + simdgroup_index_in_threadgroup, base = (tok * 16u + head) * 256u, kvh = head / 8u;
+if (all(thread_position_in_grid == 0)) {
+  fence[0] = stored[0];
+  next_offsets[0] = offsets[0] + W;
+}
+const device uint4* words = (const device uint4*)(open + base / 4u);      // 4 bits in a byte for each four
+const uint4 marks[4] = {words[0], words[1], words[2], words[3]};
+if (!any((marks[0] | marks[1] | marks[2] | marks[3]) != 0u)) return;
+const uint n = (uint(meta[1]) + tok + 32u - g) / 32u;
+const device float* sr = scores + ((head / 2u) * uint(W) + tok) * 2048u + (head & 1u) + 2u * g;
+float ms = -metal::numeric_limits<float>::max(), f[ST], sc[ST];
+_Pragma("clang loop unroll(full)")
+for (uint j = 0; j < uint(ST); ++j) sc[j] = sr[64u * j];
+_Pragma("clang loop unroll(full)")
+for (uint j = 0; j < uint(ST); ++j) {
+  const float x = metal::fast::exp(-metal::abs(ms - sc[j]));
+  f[j] = select(x, -x, sc[j] > ms);
+  ms = select(ms, max(ms, sc[j]), j < n);
+}
+const float fac = metal::fast::exp(ms - simd_max(ms)), total_sum = sums[kvh * uint(W * 8) + tok * 8u + (head & 7u)];
+_Pragma("clang loop unroll(disable)")
+for (uint i = 0; i < 16u; ++i) {
+  uint m = marks[i / 4u][i & 3u];
+  while (m != 0u) {
+    const uint t = ctz(m), d = i * 16u + (t >> 3u) * 4u + (t & 7u);
+    m &= m - 1u;
+    const device bfloat* vp = vt + (kvh * 8u + (d >> 5u)) * uint(ST) * 1024u + (d & 31u) * 32u + g;
+    bfloat v[ST];
+    _Pragma("clang loop unroll(full)")
+    for (uint j = 0; j < uint(ST); ++j) v[j] = vp[1024u * j];
+    float o = 0.0f;
+    _Pragma("clang loop unroll(full)")
+    for (uint j = 0; j < uint(ST); ++j) {
+      const float x = float(v[j]), over = o * metal::abs(f[j]) + x;
+      float under;
+      {
+        #pragma clang fp contract(off)
+        under = o + f[j] * x;
+      }
+      o = select(o, select(under, over, signbit(f[j])), j < n);
+    }
+    float acc;
+    {
+      #pragma clang fp contract(off)
+      acc = fac * o;
+    }
+    _Pragma("clang loop unroll(full)")
+    for (ushort bit = 1; bit < 32; bit *= 2) acc += simd_shuffle_xor(acc, bit);
+    if (g == 0u) {
+      const float val = total_sum == 0.0f ? acc : metal::precise::divide(acc, total_sum);
+      PagedDirectSigmoid sig;
+      first[base + d] = static_cast<bfloat>(val)
+          * sig(gate[int64_t(tok) * gate_strides[1] + int64_t(head) * gate_strides[2] + int64_t(d) * gate_strides[3]]);
+    }
+  }
+}
+""", header: "using namespace metal;\n" + kernelHeader, ensureRowContiguous: false, mutableInputs: ["first"])
+
 	private static let fragmentPack = MLXFast.metalKernel(
 		name: "cbv2_sdpa_fragment_pack", inputNames: ["q", "k", "scale"], outputNames: ["packed"],
 		source: """
@@ -2127,6 +2218,14 @@ float2 pair = ((x[0]+x[1]) + (x[2]+x[3])) + ((x[4]+x[5]) + (x[6]+x[7]));
 			outputShapes: [[1, width, 16 * headDim], [1], [1]],
 			outputDTypes: [.bfloat16, .int32, .int32])
 		return WidePlan(finish, pack: pack, dot: dot)
+	}
+
+	/// `dot` with threadgroups for the first `blocks` times 32 keys. The scores keep their places.
+	private static func fragmentDots(width: Int, blocks: Int) -> WidePlan.Launch {
+		(dotPlaces ? fragmentDotPlaces : fragmentDot).prepare(
+			template: [("T", DType.bfloat16), ("W", width)],
+			grid: (128 * blocks, width, 2), threadGroup: (128, 1, 1),
+			outputShapes: [[width * 16 * 1024]], outputDTypes: [.float32])
 	}
 
 	/// `DARKBLOOM_QWEN4_SDPA_PV_TOKEN_FIRST=0`: the fragment plan's value pass keeps the head
@@ -4469,6 +4568,20 @@ for (int h = 0; h < HPT; ++h) {
 								}.sorted()[3]
 								raceNotes.append(String(format: "qk_settled bit-exact, chained %.4f of qk_fragments", ratio))
 								if settledMode == "force" || ratio < 0.97 { picked = plan; pickName = "qk_settled" }
+								if pickName == "qk_settled", shortForm {
+									let short = settledPlan(width: width, short: true)
+									if verifyAll(settledPlan(width: width, allOpen: true, short: true)), verifyAll(short), vastRight(short) {
+										_ = timeChain(plan); _ = timeChain(short)
+										let ratios = (0 ..< 15).map { i -> Double in
+											let a = timeChain(i % 2 == 0 ? plan : short), b = timeChain(i % 2 == 0 ? short : plan)
+											return i % 2 == 0 ? b / max(a, 1) : a / max(b, 1)
+										}.sorted()
+										raceNotes.append(String(format: "short form bit-exact, chained %.4f of qk_settled", ratios[7]))
+										if ratios[7] < 0.98 { picked = short }
+									} else {
+										raceNotes.append("short form MISMATCH, off")
+									}
+								}
 							} else {
 								raceNotes.append("qk_settled MISMATCH, off")
 							}

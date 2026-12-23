@@ -146,6 +146,7 @@ enum Qwen4ExpPrefillDense {
 		if let expanded {
 			if let panel {
 				let wide = besideRecurrence && eightBesideRecurrence && kind == .gdnOut && rows == 256 && panel == .rows64
+				if wide, case let bytes = lock.withLock({ besideHeld }), bytes > 0 { return projectBeside(x, expanded, held: bytes) }
 				return project(panel, kind, x, expanded, groups: wide ? 8 : panel.sg)
 			}
 			let sm = 32
@@ -281,6 +282,7 @@ enum Qwen4ExpPrefillDense {
 		lock.withLock { table = next }
 		preparePhases(inputs, banks: next)
 		if delayZ { prepareDelayedZ(inputs, banks: next) }
+		offerBesideHold(Array(next.values))
 		let cached = next.values.filter { $0.expanded != nil }.count
 		FileHandle.standardError.write(Data("[qwen4-prefill-dense] resident BF16 \(cached)/\(next.count)\n".utf8))
 		let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
@@ -763,6 +765,45 @@ tile.store(y+m0*N+n0,N);
 		source: directPanelSource, header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n",
 		ensureRowContiguous: true)
 
+	/// The first output beside the second half's recurrence, with threadgroup memory declared that no result reads: a core then holds fewer of
+	/// its threadgroups. In bytes; 0 serves unless the rehearsal chooses another one.
+	nonisolated(unsafe) private static var besideHeld = 0
+	private static func projectBeside(_ x: MLXArray, _ w: MLXArray, held: Int) -> MLXArray {
+		besidePanel(
+			[x, w], template: [
+				("T", x.dtype), ("K", 4096), ("N", 2048), ("SM", 32), ("SN", 32), ("SG", 8), ("BAND", 0), ("HELD", held / 4),
+			], grid: (256 * 64, 1, 1), threadGroup: (256, 1, 1),
+			outputShapes: [[256, 2048]], outputDTypes: [x.dtype])[0]
+	}
+	private static let besidePanel = MLXFast.metalKernel(
+		name: "qwen4_prompt_dense_panel_beside_held", inputNames: ["x", "w"], outputNames: ["y"],
+		source: heldText + directPanelSource, header: heldHeader, ensureRowContiguous: true)
+
+	/// Offers the sizes that give the same bits on every bank to the rehearsal.
+	private static func offerBesideHold(_ banks: [Bank]) {
+		lock.withLock { besideHeld = 0 }
+		let list = banks.filter { $0.kind == .gdnOut && $0.expanded != nil && $0.panel == .rows64 }
+		guard Qwen4ExpRehearsal.enabled, eightBesideRecurrence, !list.isEmpty,
+			list.count == banks.filter({ $0.kind == .gdnOut }).count
+		else { return }
+		let sizes = [0] + [24576, 31744].filter { bytes in
+			let same = try? withError { fault -> Bool in
+				for (i, bank) in list.enumerated() {
+					let x = MLXRandom.normal([256, Kind.gdnOut.k], key: MLXRandom.key(UInt64(9900 + i))).asType(.bfloat16)
+					let want = project(.rows64, .gdnOut, x, bank.expanded!, groups: 8)
+					guard try Qwen4ExpGDNPrefill.sameBits([projectBeside(x, bank.expanded!, held: bytes)], [want]) else { return false }
+				}
+				try fault.check()
+				return true
+			}
+			return same == true
+		}
+		FileHandle.standardError.write(Data("[qwen4-prefill-dense] first output with memory held: \(sizes.dropFirst()) bytes bit-identical on \(list.count) banks\n".utf8))
+		Qwen4ExpRehearsal.offer("first output beside the recurrence, threadgroup memory", on: .prompt, sizes.map { $0 == 0 ? "none" : "\($0 / 1024) KB" }, ordered: true) { i in
+			lock.withLock { besideHeld = sizes[i] }
+		}
+	}
+
 	/// Only the second output runs alone. Keep 240 tiles whole and give the last 16 to two
 	/// groups each. Their 16-row fragments have the same K loop and the same final store.
 	private static let splitLastTiles = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_OUT_B_SPLIT")
@@ -912,6 +953,31 @@ for (uint off = 0; off < uint(K); off += 16u) {
 		name: "qwen4_gdn_delayed_z_lanes_near_held", inputNames: ["x", "w"], outputNames: ["y"],
 		source: heldText + near(delayedColumns(directPanelSource)), header: heldHeader, ensureRowContiguous: true)
 
+	// The first launch dealt evenly. The GPU hands its four clusters of ten cores eight neighbouring threadgroups in turn, and the launch's 560 are 70
+	// such runs: two clusters get 144, two 136, and the busiest core 15 where 14 would do. The first 544 stay as they are, the last 16 go four to a cluster,
+	// with 12 empty places between them. No tile is cut, so the reads, the products and their order are those of `near`. Serves after its bit check in
+	// every layer, a planted fault, if whole prompts are faster with it (`offerDealt`). `DARKBLOOM_QWEN4_GDN_DELAY_Z_DEAL=0`: not tried.
+	private static let dealFirst: Bool = nearZ && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_DELAY_Z_DEAL")
+	private static let dealtPlaces: String = """
+constexpr uint Across = uint(N / SN), All = 2u * Across, Whole = All / 32u * 32u, Each = (All - Whole) / 4u;
+static_assert(Each > 0u && All == Whole + 4u * Each, "an even rest");
+uint tile_at = threadgroup_position_in_grid.x;
+if (tile_at >= Whole) {
+  const uint rest = tile_at - Whole;
+  if (rest % 8u >= Each) return;
+  tile_at = Whole + (WRONG ? 0u : rest / 8u * Each) + rest % 8u;
+}
+uint gx = tile_at % Across, gy = tile_at / Across;
+"""
+	private static let dealtKernel: MLXFast.MLXFastKernel? = {
+		let source: String = near(delayedColumns(directPanelSource))
+		let places: String = "uint gx=threadgroup_position_in_grid.x, gy=threadgroup_position_in_grid.y;"
+		guard source.components(separatedBy: places).count == 2 else { return nil }
+		return MLXFast.metalKernel(
+			name: "qwen4_gdn_delayed_z_lanes_near_dealt", inputNames: ["x", "w"], outputNames: ["y"],
+			source: source.replacingOccurrences(of: places, with: dealtPlaces), header: splitHeader, ensureRowContiguous: true)
+	}()
+
 	struct DelayedZ {
 		let w: MLXArray
 		/// The bank is in the lane order of `Panel`.
@@ -944,7 +1010,38 @@ for (uint off = 0; off < uint(K); off += 16u) {
 			return launch(held ? nearHeldKernel : nearLaneKernel, phase, held: held ? heldBytes : 0)
 		}
 
+		/// `dealtKernel` serves: the rehearsal's choice.
+		nonisolated(unsafe) static var dealtServes = false
+		/// nil: off, or the launch's threadgroups are dealt evenly as they are or leave a rest that four clusters cannot share. `wrong`: a planted fault,
+		/// all four runs of the rest on the first one's tiles.
+		private static func dealtLaunch(wrong: Bool) -> MLXFast.MLXFastKernel.Launch? {
+			let n: Int = delayedWidths[0]
+			let groups: Int = n / 32 * 2
+			let rest: Int = groups % 32
+			guard dealFirst, rest != 0, rest % 4 == 0, let kernel = dealtKernel else { return nil }
+			let places: Int = groups - rest + 24 + rest / 4
+			return kernel.prepare(
+				template: [
+					("T", DType.bfloat16), ("K", 2048), ("N", n), ("PHASE", 0),
+					("SM", 32), ("SN", 32), ("SG", 4), ("BAND", 0), ("WRONG", wrong),
+				], grid: (128 * places, 1, 1), threadGroup: (128, 1, 1),
+				outputShapes: [[1, 256, n]], outputDTypes: [.bfloat16])
+		}
+		nonisolated(unsafe) private static let dealtFirst: MLXFast.MLXFastKernel.Launch? = dealtLaunch(wrong: false)
+		/// The first launch dealt evenly.
+		func dealt(_ x: MLXArray) -> MLXArray? { Self.dealtFirst.map { $0([x, w])[0] } }
+		/// The comparison sees a launch that leaves tiles out. The product that ought to come is alive beside it, so no array of it can be handed out again.
+		func dealtFaultSeen() throws -> Bool {
+			guard let launch = Self.dealtLaunch(wrong: true) else { return false }
+			let x: MLXArray = MLXRandom.normal([1, 512, 2048], key: MLXRandom.key(8069)).asType(.bfloat16)
+			let want: MLXArray = near(x, 0)
+			let got: MLXArray = launch([x, w])[0]
+			try checkedEval([want, got])
+			return try !Qwen4ExpGDNPrefill.sameBits([got], [want])
+		}
+
 		func project(_ x: MLXArray, _ phase: Int) -> MLXArray {
+			if phase == 0, lanes, Self.dealtServes, let y = dealt(x) { return y }
 			if lanes, Self.nearServes { return near(x, phase) }
 			if phase == 1, Self.heldServes { return held(x) }
 			let calls: [MLXFast.MLXFastKernel.Launch] = lanes ? Self.laned : Self.plain
@@ -958,6 +1055,12 @@ for (uint off = 0; off < uint(K); off += 16u) {
 		}
 	}
 
+	/// The dealt launch gave the same bits in every layer and its planted fault was seen.
+	nonisolated(unsafe) private static var dealtPassed = false
+	static func offerDealt() {
+		guard dealtPassed else { return }
+		Qwen4ExpRehearsal.offer("recurrence's first input launch", on: .prompt, ["as it comes", "in even shares"]) { DelayedZ.dealtServes = $0 == 1 }
+	}
 	nonisolated(unsafe) private static var delayedBanks = [ObjectIdentifier: (Qwen35GatedDeltaNet, DelayedZ)]()
 
 	static func delayedZ(_ layer: Qwen35GatedDeltaNet) -> DelayedZ? {
@@ -969,7 +1072,9 @@ for (uint off = 0; off < uint(K); off += 16u) {
 		defer { lock.withLock { delayedBanks = ready } }
 		DelayedZ.heldServes = false
 		DelayedZ.nearServes = false
-		var equal = 0, nearEqual = 0
+		DelayedZ.dealtServes = false
+		dealtPassed = false
+		var equal = 0, nearEqual = 0, dealtEqual = 0
 		for (i, pair) in inputs.enumerated() {
 			let (layer, linear) = pair
 			guard layer.keyDim == 2048, layer.valueDim == 4096, layer.numVHeads == 32, layer.headVDim == 128,
@@ -992,6 +1097,7 @@ for (uint off = 0; off < uint(K); off += 16u) {
 				guard try Qwen4ExpGDNPrefill.sameBits(got, ref) else { return false }
 				if DelayedZ.heldBytes > 0, try Qwen4ExpGDNPrefill.sameBits([plan.held(x)], [b]) { equal += 1 }
 				if nearZ, plan.lanes, try Qwen4ExpGDNPrefill.sameBits((0 ..< 3).map { plan.near(x, $0) }, [a, b, c]) { nearEqual += 1 }
+				if dealFirst, plan.lanes, let y = plan.dealt(x), try Qwen4ExpGDNPrefill.sameBits([y], [a]) { dealtEqual += 1 }
 				try fault.check()
 				return true
 			}
@@ -1006,6 +1112,18 @@ for (uint off = 0; off < uint(K); off += 16u) {
 			DelayedZ.nearServes = !inputs.isEmpty && nearEqual == inputs.count && ready.count == inputs.count
 			let verdict: String = DelayedZ.nearServes ? "served" : "off"
 			FileHandle.standardError.write(Data("[qwen4-gdn-delay-z] addresses once a tile: same bits in \(nearEqual) of \(inputs.count) layers, \(verdict)\n".utf8))
+		}
+		if dealFirst {
+			let layers: [(Qwen35GatedDeltaNet, DelayedZ)] = inputs.compactMap { ready[ObjectIdentifier($0.0)] }
+			let same: Bool = DelayedZ.nearServes && dealtEqual == inputs.count && layers.count == inputs.count
+			let seen: Bool = same && ((try? withError { fault -> Bool in
+				let seen: Bool = try layers[0].1.dealtFaultSeen()
+				try fault.check()
+				return seen
+			}) ?? false)
+			dealtPassed = seen
+			let verdict: String = seen ? "a planted fault seen, to be offered" : (same ? "a planted fault not seen, off" : "off")
+			FileHandle.standardError.write(Data("[qwen4-gdn-delay-z] first launch dealt evenly: same bits in \(dealtEqual) of \(inputs.count) layers, \(verdict)\n".utf8))
 		}
 		FileHandle.standardError.write(Data("[qwen4-gdn-delay-z] projections \(ready.count)/\(inputs.count), \(delayedWidths) columns\n".utf8))
 	}

@@ -499,7 +499,10 @@ enum Qwen4ExpGDNPrefill {
 						}
 						return true
 					}
-					if passed == true { schedule = .delayed }
+					if passed == true {
+						schedule = .delayed
+						Qwen4ExpPrefillDense.offerDealt()
+					}
 					FileHandle.standardError.write(Data("[qwen4-gdn-delay-z] windows \(passed == true ? "same, on" : "failed, off")\n".utf8))
 				}
 			}

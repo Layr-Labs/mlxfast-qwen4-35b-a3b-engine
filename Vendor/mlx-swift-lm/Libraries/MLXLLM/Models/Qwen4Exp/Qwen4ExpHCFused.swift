@@ -4331,6 +4331,12 @@ for (int half_idx = 0; half_idx < 2; ++half_idx) {
 		// sums before the existing complete HC checks and timing comparison.
 		func agrees(_ mixers: [Qwen4ExpGatedResidual], inputs: [MLXArray],
 					using scalar: MLXFast.MLXFastKernel.Launch) -> Bool {
+			compared(mixers, inputs: inputs, using: scalar) == true
+		}
+
+		/// nil: the launch could not run.
+		func compared(_ mixers: [Qwen4ExpGatedResidual], inputs: [MLXArray],
+					using scalar: MLXFast.MLXFastKernel.Launch) -> Bool? {
 			guard !inputs.isEmpty,
 				let sample = mixers.compactMap({ $0.blockInjectWeight as? QuantizedLinear }).first
 			else { return false }
@@ -4364,7 +4370,7 @@ for (int half_idx = 0; half_idx < 2; ++half_idx) {
 				}
 				return true
 			}
-			return pass == true
+			return pass
 		}
 
 		static let injectKernel = MLXFast.metalKernel(
@@ -4414,6 +4420,101 @@ for (int half_idx = 0; half_idx < 2; ++half_idx) {
 			).prepare(
 				template: [("T", DType.bfloat16), ("W", w), ("K", 8192), ("N", 256), ("P", 1), ("Q", 1)],
 				grid: (32, (tiles + injects) * 8, 1), threadGroup: (32, 8, 1),
+				outputShapes: [[1, w, 260], [1, w, 256], [w, 32]],
+				outputDTypes: [.bfloat16, .bfloat16, .float32])
+			return WideDown(bank: bank, width: w, shape: [1, 1], launch: launch)
+		}
+
+		/// `makeShort` with both chains cut: sixteen SIMD groups a tile, two of the four partial sums each, and eight to a row of the injection, which form
+		/// its terms before the first adds them. The same terms in the same order. `DARKBLOOM_QWEN4_HC_DOWN_FINE=0`: not tried.
+		static let fineEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_DOWN_FINE")
+		private static let fineSource = """
+constexpr uint Tiles = uint(W/8) * 32u;
+const uint group = threadgroup_position_in_grid.y, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+const uint half_ = sg/8u, sid = sg%8u;
+threadgroup float2 held[56*32];
+if (group >= Tiles) {
+ threadgroup float* terms = (threadgroup float*)held + half_*1792u;
+ const uint task = (group-Tiles)*2u + half_, row = task%4u, token = task/4u;
+ float acc = 0.0f;
+ #pragma clang loop unroll(full)
+ for (uint turn=0; turn<8u; turn++) {
+  const uint at = sid*8u+turn, col = at*128u+lane*4u, grp = col>>6u;
+  const float4 a = float4(as_type<vec<T,4>>(ushort4(*(const device packed_ushort4*)(x+token*8192u+col))));
+  float s = 0.0f;
+  for (int i=0; i<4; ++i) s += a[i];
+  const uint pw = inject_w[row*2048u+(col>>2u)];
+  const half2 ev = as_type<half2>((pw & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+  const half2 od = as_type<half2>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+  const float4 c = float4(ev.x, od.x, ev.y, od.y);
+  const float sc = float(inject_s[row*128u+grp]), bi = float(inject_b[row*128u+grp]);
+  float q = 0.0f;
+  for (int i=0; i<4; ++i) q += a[i] * c[i];
+  const float term = sc * q + s * bi;
+  if (sid == 0u) acc += term; else terms[(at-8u)*32u+lane] = term;
+ }
+ threadgroup_barrier(mem_flags::mem_threadgroup);
+ if (sid != 0u) return;
+ #pragma clang loop unroll_count(8)
+ for (uint at=0; at<56u; at++) acc += terms[at*32u+lane];
+ const T v = T(HCLaneHalve<1, 1>::run(&acc, lane));
+ if (lane == 0u) combined[token*260u+256u+row] = v;
+ return;
+}
+const uint xi = group%uint(W/8), wi = group/uint(W/8);
+const uint i = ((lane/4)&4)+((lane/2)%4);
+const uint j = ((lane/4)&2)*2+(lane%2)*2;
+using Mat = simdgroup_matrix<float,8,8>;
+float2 acc[2] = {};
+#pragma clang loop unroll_count(2)
+for (uint k=0; k<128u; k+=4u) {
+ const uint base = (xi*8u+i)*8192u+k*64u+sid*32u, b = (wi*128u+k)*2u+sid;
+ uint2 aa;
+ _Pragma("clang loop unroll(full)")
+ for (uint r=0; r<2; r++) aa[r] = *(const device uint*)(x+base+(half_*2u+r)*8u+j);
+ const float2 sm = *(const device float2*)(sums+base/8u+half_*2u);
+ const uint bb = *(const device uint*)(w+(b*32u+lane)*2u+half_);
+ const float4 coeff = float4(as_type<bfloat4>(*(const device uint2*)(params+(b/2u)*8u+j)));
+ _Pragma("clang loop unroll(full)")
+ for (uint r=0; r<2; r++) {
+  Mat A, B, D;
+  const float2 ax = float2(as_type<bfloat2>(aa[r]));
+  A.thread_elements()[0] = ax.x; A.thread_elements()[1] = ax.y;
+  const float2 wv = float2(as_type<half2>(((bb >> (r*8u)) & 0x00ff00ffu) | 0x64006400u) - half(1024));
+  B.thread_elements()[0] = wv.x; B.thread_elements()[1] = wv.y;
+  simdgroup_multiply_accumulate(D,A,B,make_filled_simdgroup_matrix<float,8,8>(0.0f));
+  const float2 part = float2(D.thread_elements()[0],D.thread_elements()[1]);
+  acc[r] += coeff.xz*part + sm[r]*coeff.yw;
+ }
+}
+held[sg*32u+lane] = acc[0]+acc[1];
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (sg != 0u) return;
+float2 a[8];
+#pragma clang loop unroll(full)
+for (uint g=0; g<8u; g++) a[g] = held[g*32u+lane]+held[(g+8u)*32u+lane];
+const float2 lo = (a[0]+a[1]) + (a[2]+a[3]);
+const float2 hi = (a[4]+a[5]) + (a[6]+a[7]);
+const uint row = xi*8u+i, col = wi*8u+j;
+"""
+		/// `wrong`, for the load check: 1 a tile's sums from the wrong columns, 2 the injection without a term.
+		static func makeFine(bank: Bank, wrong: Int = 0) -> WideDown? {
+			let text: String = Bank.dotSource  // its end of a tile is taken over
+			guard fineEnabled, bank.k == 8192, bank.n == 256, let from = text.range(of: "        const bfloat2 value = bfloat2(lo+hi);\n"),
+				let to = text.range(of: "    #elif defined(Q8_ORDERED_MIX)", range: from.upperBound ..< text.endIndex)
+			else { return nil }
+			var source: String = fineSource + String(text[from.lowerBound ..< to.lowerBound])
+			if wrong == 1 { source = source.replacingOccurrences(of: "sums+base/8u+half_*2u", with: "sums+base/8u") }
+			if wrong == 2 { source = source.replacingOccurrences(of: "uint at=0; at<56u", with: "uint at=1; at<56u") }
+			let w = 24, groups = (w / 8) * 32 + w * 2
+			let launch = MLXFast.metalKernel(
+				name: wrong == 0 ? "qwen4_hc_down_fine" : "qwen4_hc_down_fine_wrong\(wrong)",
+				inputNames: ["x", "w", "params", "inject_w", "inject_s", "inject_b", "sums"],
+				outputNames: ["combined", "act", "act_sums"], source: source,
+				header: "#include <metal_simdgroup_matrix>\n" + sumsDefine + frontLaneHeader, ensureRowContiguous: true
+			).prepare(
+				template: [("T", DType.bfloat16), ("W", w), ("N", 256)],
+				grid: (32, groups * 16, 1), threadGroup: (32, 16, 1),
 				outputShapes: [[1, w, 260], [1, w, 256], [w, 32]],
 				outputDTypes: [.bfloat16, .bfloat16, .float32])
 			return WideDown(bank: bank, width: w, shape: [1, 1], launch: launch)
@@ -4988,6 +5089,8 @@ if ((lane&1u)==0u) mixed[row*2048u+col]=(peer.y+(peer.x+(b+a)))*T(0.25f);
 	}
 
 	nonisolated(unsafe) private static var wideHCSets: [Int: WideSet] = [:]
+	/// By width: `true` serves the compared INT8 forms, `false` the others. For whole rounds to choose.
+	nonisolated(unsafe) static var codesAsBytes: [Int: (Bool) -> Void] = [:]
 	/// `DARKBLOOM_QWEN4_HC_SMALL_FRAGMENTS=0` drops the extra `small_fragments` candidate; the
 	/// original fragment candidates are built either way.
 	static let smallFragmentsEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_SMALL_FRAGMENTS")
@@ -5561,6 +5664,28 @@ else {
 		return same == true ? nil : fault
 	}
 
+	/// Load only: `next`'s closings against those of `present` on eight mixers, behind norm and product of a stream like a recorded one each.
+	private static func closesFaster(
+		_ next: Qwen4ExpHCFront.Plan, than present: Qwen4ExpHCFront.Plan, mixers: [Qwen4ExpGatedResidual], x: MLXArray
+	) -> Bool {
+		let some: [Qwen4ExpGatedResidual] = stride(from: 0, to: mixers.count, by: max(1, mixers.count / 8)).prefix(8).map { mixers[$0] }
+		let won: Bool? = try? withError { error -> Bool in
+			var read = [(x: MLXArray, made: [MLXArray], down: [MLXArray])]()
+			for m in some {
+				guard let q = m.inputMixWeightDown as? QuantizedLinear, let b = q.biases, let stream = Qwen4ExpHCFront.recordedLike(m, x) else { return false }
+				let (inv, eps) = decodeConstants(hidden: 2048, eps: m.hcNorm.eps, short: false)
+				let down: [MLXArray] = [q.weight, q.scales, b]
+				guard let made = present.closing([stream, stream, stream, m.hcNorm.weight, eps, inv], down: down) else { return false }
+				read.append((made.x, made.made, down))
+			}
+			try checkedEval(read.flatMap { [$0.x] + $0.made })
+			let faster = try next.closesFaster(than: present, read)
+			try error.check()
+			return faster
+		}
+		return won == true
+	}
+
 	/// `DARKBLOOM_QWEN4_WIDE_HC_CHAINED=0`: the down launch stays with the set that won the race of whole sets.
 	static let wideHCChained = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_HC_CHAINED")
 
@@ -5607,6 +5732,7 @@ else {
 		finalMixer: Qwen4ExpGatedResidual? = nil
 	) {
 		launchCacheLock.withLock { wideHCSets = [:] }
+		codesAsBytes = [:]
 		guard wideHCMode != "off", !CBv2CopiedWide.widths.isEmpty, Qwen4ExpWideWindow.raceMode != "off",
 			Device.defaultDevice().deviceType == .gpu, let hc4 = hcWindow.window(rows: 4)
 		else { return }
@@ -6248,8 +6374,8 @@ else {
 				let shapes: [(name: String, rows: Int, make: (Qwen4ExpHCFront.Plan) -> Qwen4ExpHCFront.Plan?)] = [
 					("tiles 1x2", 104, Qwen4ExpHCFront.columnTiles),
 					("joined runs", 128, Qwen4ExpHCFront.joinedRuns),
-					("short turns", 104, Qwen4ExpHCFront.shortTurns),
-					("short turns", 128, Qwen4ExpHCFront.shortTurns),
+					("short turns", 104, { Qwen4ExpHCFront.shortTurns($0) }),
+					("short turns", 128, { Qwen4ExpHCFront.shortTurns($0) }),
 				]
 				let probeInputs = [samples[0].0] + Qwen4ExpHCFront.probes(w)
 				for shape in shapes where shape.rows == w {
@@ -6262,6 +6388,19 @@ else {
 					if fault == nil { chosen?.set.front = next }
 					Qwen4ExpHCFront.say("W=\(w): \(shape.name) " + (fault.map { "not used, " + $0 } ?? "bit-exact on \(banked.count) mixers, serves"))
 				}
+			}
+			// The front's closing with scale and bias in one read, on every mixer and against the present closing's time on streams like recorded ones.
+			if w == 104 || w == 128, let base = chosen?.set, let front = base.front, let next = Qwen4ExpHCFront.pairedReads(front) {
+				var set = base
+				set.front = next
+				set.lateOnly = true
+				let probeInputs: [MLXArray] = [samples[0].0] + Qwen4ExpHCFront.probes(w)
+				let fault: String? = frontFault(next, base, mixers: banked, inputs: probeInputs, branch: samples[0].1, inject: samples[0].2)
+					?? (exact(set) == nil ? "the whole mixer differs" : nil)
+				let faster: Bool = fault == nil && closesFaster(next, than: front, mixers: cold, x: mk(w, 1, 0x5748_5100)[0].0)
+				if faster { chosen?.set.front = next }
+				let verdict: String = fault.map { "not used, " + $0 } ?? "bit-exact on \(banked.count) mixers, " + (faster ? "serves" : "not faster, the present closing stays")
+				Qwen4ExpHCFront.say("W=\(w): closing with paired reads " + verdict)
 			}
 			// The front's forms of `Qwen4ExpSpread`, each alone: on every mixer and every input of the front's own check, then whole mixers.
 			if let base = chosen?.set, let front = base.front, !front.spread.isEmpty {
@@ -6297,7 +6436,146 @@ else {
 				}
 				Qwen4ExpHCFront.say("W=\(w): warm code " + (wrong.map { "not used, " + $0 } ?? "bit-exact on \(banked.count) mixers, serves"))
 			}
+			// Last, on the launches as they serve: threadgroup memory of the product and of the up projection, one size after the other against what serves.
+			// Whole mixers in a chain as above, twice; then the checks every other form went through.
+			if w == 104 || w == 128, let front = chosen?.set.front, front.form == .runs {
+				typealias HeldMemory = Qwen4ExpHCFront.HeldMemory
+				let xs = mk(w, 2, 0x5748_5000)
+				let streams = cold.enumerated().compactMap { i, m in
+					Qwen4ExpHCFront.recordedLike(m, xs[i % 2].0).map { ($0, xs[i % 2].1, xs[i % 2].2) }
+				}
+				eval(streams.map { $0.0 })
+				let probeInputs = [samples[0].0] + Qwen4ExpHCFront.probes(w)
+				// The up projection that asks for a turn's operands ahead of its products (`Qwen4ExpAccelUp.Plan.earlier`), before the sizes, which then stand on
+				// the text that won.
+				if streams.count == cold.count, let base = chosen?.set, let tiles = base.tiles, let next = tiles.earlier() {
+					var set = base
+					set.lateOnly = true
+					set.tiles = next
+					var ratios = [Double]()
+					for _ in 0 ..< 2 where ratios.allSatisfy({ $0 < HeldMemory.limit }) {
+						guard let times = chainedTimes([base, set], mixers: cold, inputs: streams), times[0] > 0 else { ratios.append(.infinity); break }
+						ratios.append(times[1] / times[0])
+					}
+					var fault: String? = ratios.count == 2 && ratios.allSatisfy { $0 < HeldMemory.limit } ? nil : "not faster twice"
+					if fault == nil {
+						fault = "nothing to compare with"
+						if let plain = passed.first(where: { !$0.set.sums })?.set.up, let bad = tiles.earlier(wrong: true), let first = banked.first {
+							let inputs: [MLXArray] = samples.map { $0.0 }
+							let seen: String? = bad.differs([first], inputs: inputs, reference: plain)
+							fault = seen?.hasSuffix("differs") == true ? next.differs(banked, inputs: inputs, reference: plain) : "a planted fault went unnoticed"
+						}
+						if fault == nil, exact(set) == nil { fault = "the whole mixer differs" }
+					}
+					if fault == nil { chosen?.set.tiles = next }
+					let parts: String = ratios.map { String(format: "%.4f", $0) }.joined(separator: ", ")
+					let said: String = fault.map { "\($0), not used" } ?? "bit-exact on \(banked.count) mixers, faster twice, serves"
+					Qwen4ExpHCFront.say("W=\(w), up with its operands asked for early: \(said) (of a mixer's time \(parts))")
+				}
+				for ups in [false, true] where streams.count == cold.count && (ups ? HeldMemory.up : HeldMemory.product) {
+					for bytes in HeldMemory.mixerSizes {
+						guard let base = chosen?.set, let front = base.front, let tiles = base.tiles else { continue }
+						var set = base
+						set.lateOnly = true
+						if ups {
+							guard let next = tiles.holding(bytes) else { continue }
+							set.tiles = next
+						} else {
+							guard let next = Qwen4ExpHCFront.holding(front, bytes) else { continue }
+							set.front = next
+						}
+						var ratios = [Double]()
+						for _ in 0 ..< 2 where ratios.allSatisfy({ $0 < HeldMemory.limit }) {
+							guard let times = chainedTimes([base, set], mixers: cold, inputs: streams), times[0] > 0 else { ratios.append(.infinity); break }
+							ratios.append(times[1] / times[0])
+						}
+						let quicker: Bool = ratios.count == 2 && ratios.allSatisfy { $0 < HeldMemory.limit }
+						var fault: String? = quicker ? nil : "not faster twice"
+						if quicker {
+							if ups {
+								fault = "nothing to compare with"
+								if let next = set.tiles, let plain = passed.first(where: { !$0.set.sums })?.set.up {
+									fault = next.differs(banked, inputs: samples.map { $0.0 }, reference: plain)
+								}
+							} else if let next = set.front {
+								fault = frontFault(next, base, mixers: banked, inputs: probeInputs, branch: samples[0].1, inject: samples[0].2)
+							}
+							if fault == nil, exact(set) == nil { fault = "the whole mixer differs" }
+						}
+						if fault == nil {
+							if ups { chosen?.set.tiles = set.tiles } else { chosen?.set.front = set.front }
+						}
+						let parts: String = ratios.map { String(format: "%.4f", $0) }.joined(separator: ", ")
+						let said: String = fault.map { "\($0), not used" } ?? "bit-exact on \(banked.count) mixers, faster twice, serves"
+						Qwen4ExpHCFront.say("W=\(w), \(ups ? "up" : "product"), \(bytes) bytes of threadgroup memory: \(said) (of a mixer's time \(parts))")
+					}
+				}
+				// Then the product with the next turn's first half read a product ahead (`Qwen4ExpHCFront.stepAhead`), on top of what serves now: the same
+				// race of whole mixers in a chain, twice, then the front's and the whole mixer's bits.
+				if streams.count == cold.count, let base = chosen?.set, let front = base.front, let next = Qwen4ExpHCFront.stepAhead(front) {
+					var set = base
+					set.lateOnly = true
+					set.front = next
+					var ratios = [Double]()
+					for _ in 0 ..< 2 where ratios.allSatisfy({ $0 < HeldMemory.limit }) {
+						guard let times = chainedTimes([base, set], mixers: cold, inputs: streams), times[0] > 0 else { ratios.append(.infinity); break }
+						ratios.append(times[1] / times[0])
+					}
+					let quicker: Bool = ratios.count == 2 && ratios.allSatisfy { $0 < HeldMemory.limit }
+					var fault: String? = quicker ? nil : "not faster twice"
+					if quicker {
+						fault = frontFault(next, base, mixers: banked, inputs: probeInputs, branch: samples[0].1, inject: samples[0].2)
+						if fault == nil, exact(set) == nil { fault = "the whole mixer differs" }
+					}
+					if fault == nil { chosen?.set.front = next }
+					let parts: String = ratios.map { String(format: "%.4f", $0) }.joined(separator: ", ")
+					let said: String = fault.map { "\($0), not used" } ?? "bit-exact on \(banked.count) mixers, faster twice, serves"
+					Qwen4ExpHCFront.say("W=\(w), product with the next turn read ahead: \(said) (of a mixer's time \(parts))")
+				}
+			}
 			launchCacheLock.withLock { wideHCSets[w] = chosen?.set }
+			if let set = chosen?.set { set.front?.offerWarm { exact(set) != nil } }
+			// Shorter chains in the down of 24 rows (`WideDown.makeFine`): bits on every mixer here, whole rounds choose.
+			if w == 24, let matrix, let base = chosen?.set, let present = base.down, let fine = WideDown.makeFine(bank: matrix) {
+				var set = base
+				set.down = fine
+				let inputs: [MLXArray] = samples.map { $0.0 }, one = Array(banked.prefix(1))
+				// A wrong launch has to run and to differ. One that cannot run shows nothing.
+				let seen: Bool = [1, 2].allSatisfy { WideDown.makeFine(bank: matrix, wrong: $0)?.compared(one, inputs: inputs, using: base.proj) == false }
+				let good: Bool = seen && fine.agrees(banked, inputs: inputs, using: base.proj) && exact(set) != nil
+				Qwen4ExpHCFront.say("W=24, shorter chains in the down: " + (good ? "bit-exact on \(banked.count) mixers, offered" : seen ? "differs, not used" : "a planted fault went unnoticed, not used"))
+				if good {
+					Qwen4ExpRehearsal.offer("mixers' down", on: .rounds([w, w, w, w]), ["as it is", "shorter chains"]) { i in
+						launchCacheLock.withLock { wideHCSets[w]?.down = i == 0 ? present : fine }
+					}
+				}
+			}
+			// Codes as INT8 in the product and the up projection (`Qwen4ExpHCFront.inBytes`): bits on every mixer.
+			if w > 24, Qwen4ExpHCFront.bytesTried, let base = chosen?.set, let front = base.front, let tiles = base.tiles, let plain = passed.first(where: { !$0.set.sums })?.set.up {
+				var set = base
+				set.lateOnly = true
+				let probes = [samples[0].0] + Qwen4ExpHCFront.probes(w)
+				func wrong(_ kind: Int, _ some: [Qwen4ExpGatedResidual]) -> [String?] {
+					guard let next = Qwen4ExpHCFront.inBytes(front, kind), let up = tiles.holding(tiles.held, codes: kind) else { return ["no text", nil] }
+					(set.front, set.tiles) = (next, up)
+					return [
+						frontFault(next, base, mixers: some, inputs: probes, branch: samples[0].1, inject: samples[0].2),
+						up.differs(some, inputs: samples.map { $0.0 }, reference: plain),
+					]
+				}
+				let seen = wrong(2, Array(banked.prefix(1))), left = wrong(1, banked).compactMap { $0 }
+				let good: Bool = seen[0]?.hasSuffix("otherwise") == true && seen[1]?.hasSuffix("differs") == true && left.isEmpty && exact(set) != nil
+				Qwen4ExpHCFront.say("W=\(w), codes as bytes: \(good ? "bit-exact, held" : "not held") \(left)")
+				let next = set
+				if good {
+					codesAsBytes[w] = { on in
+						launchCacheLock.withLock {
+							wideHCSets[w]?.front = on ? next.front : front
+							wideHCSets[w]?.tiles = on ? next.tiles : tiles
+						}
+					}
+				}
+			}
 			FileHandle.standardError.write(Data("[qwen4-wide-hc] W=\(w): \(report.joined(separator: ", ")) -> \(chosen.map { "\($0.name) ENABLED" } ?? "off")\n".utf8))
 		}
 	}

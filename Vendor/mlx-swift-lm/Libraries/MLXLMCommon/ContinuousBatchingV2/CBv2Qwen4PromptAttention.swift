@@ -72,7 +72,7 @@ public enum CBv2Qwen4PromptAttention {
 				normal([1, rows, keyHeads, headDim], 2, 1).transposed(0, 2, 1, 3), gates,
 			]
 		}
-		var probes = 0, same = 0
+		var probes = 0, same = 0, races = [Double]()
 		let result = try? withError { fault -> (won: Bool, ratio: Double) in
 			for (i, size) in [Float(0.25), 1, 1, 2, 6].enumerated() {
 				let x = inputs(UInt64(i), size)
@@ -95,22 +95,31 @@ public enum CBv2Qwen4PromptAttention {
 				try checkedEval(last)
 				return DispatchTime.now().uptimeNanoseconds - t
 			}
-			var ratios = [Double]()
-			for i in 0 ..< 12 {
-				let one = i % 2 == 0, a = try pass(one), b = try pass(!one)
-				if i >= 2 { ratios.append(one ? Double(a) / Double(b) : Double(b) / Double(a)) }
+			func race() throws -> Double {
+				var ratios = [Double]()
+				for i in 0 ..< 12 {
+					let one = i % 2 == 0, a = try pass(one), b = try pass(!one)
+					if i >= 2 { ratios.append(one ? Double(a) / Double(b) : Double(b) / Double(a)) }
+				}
+				try fault.check()
+				return ratios.sorted()[ratios.count / 2]
 			}
-			try fault.check()
-			let ratio = ratios.sorted()[ratios.count / 2]
+			// A lost race runs again, twice at most: some loads disturb the first one. From `22a7fb05` (bellum19).
+			var ratio = try race()
+			races.append(ratio)
+			while ratio > 0.97, races.count < 3 {
+				races.append(try race())
+				ratio = min(ratio, races[races.count - 1])
+			}
 			return (ratio <= 0.97, ratio)
 		}
 		lock.withLock { chosen = result?.won == true }
 		FileHandle.standardError.write(
 			Data(
 				String(
-					format: "[qwen4-prompt-attention] %d of %d probes same bits, one launch against the blocks %.4f: %@, %.0f ms\n", same, probes,
+					format: "[qwen4-prompt-attention] %d of %d probes same bits, one launch against the blocks %.4f: %@, %.0f ms, races %@\n", same, probes,
 					result?.ratio ?? 0, result == nil ? "launch error, blocks kept" : (isServed ? "served" : "blocks kept"),
-					Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+					Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6, races.map { String(format: "%.3f", $0) }.joined(separator: " ")
 				).utf8))
 	}
 

@@ -46,7 +46,10 @@ enum Qwen4ExpSettledGateUp {
 
 	struct Plan {
 		let w: Int
-		fileprivate let rows: Launch, product: Launch
+		fileprivate let rows: Launch
+		fileprivate var product: Launch
+		/// The product with its codes as bytes (`Qwen4ExpCodeBytes`).
+		fileprivate(set) var bytes: Launch? = nil
 		fileprivate let tables: Table
 
 		func table(_ w: MLXArray, _ s: MLXArray, _ b: MLXArray) -> [MLXArray]? { Bank.key(w, s, b).flatMap { tables[$0] } }
@@ -69,13 +72,14 @@ enum Qwen4ExpSettledGateUp {
 		func apply(ready r: [MLXArray], _ a: [MLXArray], bound: [MLXArray]? = nil) -> [MLXArray]? {
 			guard r.count == 5, a.count >= 10, let t = bound ?? table(a[1], a[2], a[3]), t.count == 3 else { return nil }
 			Qwen4ExpServedLog.note(.q8, "settled, shared expert's gate and up", (k, n, w))
-			let y = product([r[0], r[1], r[2]] + t + [r[3], r[4], a[0], a[7], a[8], a[9]])
+			let one: Launch = bytes.flatMap { Qwen4ExpCodeBytes.on(w, .experts) ? $0 : nil } ?? product
+			let y = one([r[0], r[1], r[2]] + t + [r[3], r[4], a[0], a[7], a[8], a[9]])
 			return y.count == 2 ? y : nil
 		}
 	}
 
 	/// `tile`: its rows.
-	static func makePlan(w: Int, tables: Table, tile: Int = 16, steps: Int = Qwen4ExpSettledQ8.roundingSteps(), short: Bool = false, text: String? = nil) -> Plan? {
+	static func makePlan(w: Int, tables: Table, tile: Int = 16, steps: Int = Qwen4ExpSettledQ8.roundingSteps(), short: Bool = false, text: String? = nil, tag: String = "_near") -> Plan? {
 		guard w % 8 == 0, tile == 16 || (!short && tile == 24), let base = Qwen4ExpExpertFront.wideGroupedHeader() else { return nil }
 		let across = (w + tile - 1) / tile, padded = across * tile, packs = Qwen4ExpAffineQMV.packsPerThread(inputDim: k, outputDim: 1, bits: 8)
 		let header = short ? base.replacingOccurrences(of: "\ninline ", with: "\n[[clang::always_inline]] inline ")
@@ -90,7 +94,7 @@ enum Qwen4ExpSettledGateUp {
 				outputShapes: [[padded * k], [padded * 32], [padded * 128], [padded * 256], [padded * 8]],
 				outputDTypes: [.bfloat16, .float32, .bfloat16, .float32, .uint8]),
 			product: MLXFast.metalKernel(
-				name: (short ? "qwen4_settled_gate_up_whole_short" : "qwen4_settled_gate_up_whole") + (text == nil ? "" : "_near"),
+				name: (short ? "qwen4_settled_gate_up_whole_short" : "qwen4_settled_gate_up_whole") + (text == nil ? "" : tag),
 				inputNames: ["xp0", "gx0", "lim0", "cs", "co", "caps", "sp0", "wild0", "x", "w_l", "s_l", "b_l"], outputNames: ["act", "yl"],
 				source: text ?? productSource,
 				header: header + "\n#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
@@ -190,7 +194,48 @@ enum Qwen4ExpSettledGateUp {
 			say("W=\(w): short list \(compact == nil ? "unavailable" : "bit-exact on all layers")")
 		}
 		if other != nil { say("W=\(w): short turns \(last == nil || compact == nil ? "not used" : "bit-exact on all layers, serves")") }
-		return compact == nil ? plan : last ?? compact
+		guard compact != nil, var serving = last else { return compact ?? plan }
+		// In a scope of its own: an error there leaves the plan as it is.
+		let own: Plan = serving
+		let made: Launch?? = try? withError { fault -> Launch? in
+			let launch: Launch? = try inBytes(own, fronts, kinds)
+			try fault.check()
+			return launch
+		}
+		serving.bytes = made ?? nil
+		return serving
+	}
+
+	/// The product of `serving`, which has the fixed reads, with its codes as bytes, once a planted fault has been noticed and every layer has the same bits.
+	private static func inBytes(_ serving: Plan, _ fronts: [[MLXArray]], _ kinds: [MLXArray]) throws -> Launch? {
+		guard Qwen4ExpCodeBytes.enabled else { return nil }
+		let w = serving.w, name = "shared gate and up", fixed: String? = Qwen4ExpWideWindows.edited(productSource, shortEdits)
+		guard let text = Qwen4ExpCodeBytes.text(fixed), let bad = Qwen4ExpCodeBytes.text(fixed, 2), shortLayout(bytes: true),
+			Qwen4ExpAccelQ8.checkNearest(16, 16, 32, fed: true, bytes: true),
+			let next = makePlan(w: w, tables: serving.tables, short: true, text: text, tag: "_bytes"),
+			let planted = makePlan(w: w, tables: serving.tables, short: true, text: bad, tag: "_bytes_wrong")
+		else {
+			Qwen4ExpCodeBytes.say(w, name, "another layout or rounding, not held")
+			return nil
+		}
+		func differs(_ plan: Plan, _ x: MLXArray, _ bank: [MLXArray]) throws -> Bool? {
+			guard let want = serving.apply(x, [x] + bank), let got = plan.apply(x, [x] + bank), want.count == got.count else { return nil }
+			let equal = zip(want, got).map { ($0.view(dtype: .uint16) .== $1.view(dtype: .uint16)).all() }
+			try checkedEval(equal)
+			return !equal.allSatisfy { $0.item(Bool.self) }
+		}
+		guard try differs(planted, kinds[0], fronts[0]) == true else {
+			Qwen4ExpCodeBytes.say(w, name, "a planted fault was not noticed, not held")
+			return nil
+		}
+		for (layer, bank) in fronts.enumerated() {
+			for x in kinds where try differs(next, x, bank) != false {
+				Qwen4ExpCodeBytes.say(w, name, "layer \(layer) differs, not held")
+				return nil
+			}
+		}
+		Qwen4ExpCodeBytes.say(w, name, "bit-exact on \(fronts.count) layers, held")
+		return next.product
 	}
 
 	/// Whether two bf16 arrays have the same bits, or NaN in the same places.
@@ -336,10 +381,8 @@ if (lane == 0u) wild[m * uint(K / 256) + i] = odd ? 1 : 0;
 """#
 
 	/// The shared pair has 16 columns. Both inputs have 16 elements per lane, the result has two quartets.
-	private static func shortLayout() -> Bool {
-		(try? withError { fault -> Bool in
-			let probe = MLXFast.metalKernel(
-				name: "qwen4_shared_near_layout", inputNames: ["marker"], outputNames: ["checked"], source: #"""
+	private static func shortLayout(bytes: Bool = false) -> Bool {
+		Qwen4ExpCodeBytes.placed("qwen4_shared_near_layout", 32, bytes: bytes, #"""
 constexpr auto desc = matmul2d_descriptor(16, 16, 32, false, true, false, matmul2d_descriptor::mode::multiply);
 matmul2d<desc, execution_simdgroup> op;
 auto ca = op.template get_left_input_cooperative_tensor<bfloat, half, float>();
@@ -370,15 +413,7 @@ for (uint16_t j = 0; j < 16; ++j) {
       o[0] != v[0] + (j & 3) || o[1] != v[1] + 2 * (j & 4)) return;
 }
 checked[lane] = marker[lane];
-"""#, header: Qwen4ExpSettledQ8.matrixHeader, ensureRowContiguous: true)
-			let markers = (1 ... 32).map { UInt32($0) }
-			let made = probe([MLXArray(markers)], template: [("F", 32)], grid: (32, 1, 1), threadGroup: (32, 1, 1),
-				outputShapes: [[32]], outputDTypes: [.uint32])
-			guard made.count == 1 else { return false }
-			try checkedEval(made)
-			try fault.check()
-			return made[0].asArray(UInt32.self) == markers
-		}) ?? false
+"""#)
 	}
 
 	private static let shortEdits: [(String, String)] = [

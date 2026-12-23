@@ -77,10 +77,18 @@ public final class CBv2LayerSubmission {
 
 	/// Operations a command buffer from the scope's third submission on, nil: the caller's limit.
 	private let operations: Int?
+	/// The same for the scope's first two submissions.
+	private let firstOperations: Int?
+	/// Submissions the host stays ahead of the GPU, 0: as far as the scheduler allows. A block is free again only once its command buffer is
+	/// done: near the GPU, the next layers get the memory of the finished ones. From `977dcc56` (Meganpark980320), as `firstOperations`.
+	private let pace: Int
+	private var inFlight: [MLXArray] = []
 
 	private init(
-		stride: Int, mayEvaluate: @escaping () -> Bool, ahead: (() -> [MLXArray])?, operations: Int?
+		stride: Int, mayEvaluate: @escaping () -> Bool, ahead: (() -> [MLXArray])?, operations: Int?, firstOperations: Int?, pace: Int
 	) {
+		self.firstOperations = firstOperations
+		self.pace = pace
 		self.stride = stride
 		self.mayEvaluate = mayEvaluate
 		self.ahead = ahead
@@ -94,13 +102,13 @@ public final class CBv2LayerSubmission {
 	/// attempted partial submission, before the error propagates.
 	static func withScope<R>(
 		stride: Int, mayEvaluate: @escaping () -> Bool,
-		ahead: (() -> [MLXArray])? = nil, operations: Int? = nil,
+		ahead: (() -> [MLXArray])? = nil, operations: Int? = nil, firstOperations: Int? = nil, pace: Int = 0,
 		afterFailedSubmission: () -> Void,
 		_ body: () throws -> R
 	) rethrows -> R {
 		guard stride > 0, current == nil else { return try body() }
 		let scope = CBv2LayerSubmission(
-			stride: stride, mayEvaluate: mayEvaluate, ahead: ahead, operations: operations)
+			stride: stride, mayEvaluate: mayEvaluate, ahead: ahead, operations: operations, firstOperations: firstOperations, pace: pace)
 		Thread.current.threadDictionary[threadKey] = scope
 		lock.withLock { openScopes += 1 }
 		defer {
@@ -130,6 +138,27 @@ public final class CBv2LayerSubmission {
 		guard lock.withLock({ openScopes > 0 }), let scope = current else { return }
 		guard !scope.failed, scope.mayEvaluate() else { return }
 		scope.enqueue(arrays())
+		scope.stayNear()
+	}
+
+	/// The open scope stays near the GPU (`pace`): the model then submits every layer by itself.
+	public static var isPaced: Bool {
+		guard lock.withLock({ openScopes > 0 }), let scope = current else { return false }
+		return scope.pace > 0
+	}
+
+	/// Waits for the submission `pace` places before the last one. All of it is submitted: nothing is evaluated here.
+	private func stayNear() {
+		guard pace > 0, !failed, inFlight.count > pace else { return }
+		do {
+			try withError { error in
+				eval([inFlight.removeFirst()])
+				try error.check()
+			}
+		} catch {
+			failed = true
+			CBv2SubmissionFaults.note(error)
+		}
 	}
 
 	private func boundary(layer: Int, _ arrays: [MLXArray]) {
@@ -152,14 +181,15 @@ public final class CBv2LayerSubmission {
 		attempts += 1
 		do {
 			try withError { error in
-				if let operations, submissions >= 2 {
-					GPU.withCommandBufferLimits(.init(operations: operations, megabytes: 1 << 20)) { asyncEval(arrays) }
+				if let limit = submissions >= 2 ? operations : firstOperations {
+					GPU.withCommandBufferLimits(.init(operations: limit, megabytes: 1 << 20)) { asyncEval(arrays) }
 				} else {
 					asyncEval(arrays)
 				}
 				try error.check()
 			}
 			submissions += 1
+			if pace > 0, let last = arrays.last { inFlight.append(last) }
 			Self.lock.withLock { Self.submittedTotal += 1 }
 		} catch {
 			failed = true

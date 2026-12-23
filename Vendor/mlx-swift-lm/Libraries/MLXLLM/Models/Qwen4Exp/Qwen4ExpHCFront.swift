@@ -56,13 +56,14 @@ import MLXLMCommon
 import MLXNN
 
 /// The order of launches that do not read each other, in the rounds of 104 and 128 rows. No bits depend on it. 0: as built before.
+/// The rehearsal may choose other places; no order changes a value.
 enum Qwen4ExpLaunchOrder {
 	private static func read(_ name: String, _ standard: Int) -> Int {
 		Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_ORDER_" + name].flatMap { Int($0) } ?? standard
 	}
 	/// `DARKBLOOM_QWEN4_ORDER_ROUTER=1...3`: what the routed front needs of `x` alone runs beside the router, not beside the route.
 	/// 2 inside one load against 0: 0.072 +- 0.025 ms less with 24 and 104 rows, no change at 128; 1 loses.
-	static let router = read("ROUTER", 2)
+	nonisolated(unsafe) static var router = read("ROUTER", 2)
 	/// `DARKBLOOM_QWEN4_ORDER_INJECT=1, 2`: the mixer's injection beside its product, not beside its closing.
 	/// Both lose: 0.11 to 0.18 ms.
 	static let inject = read("INJECT", 0)
@@ -70,7 +71,7 @@ enum Qwen4ExpLaunchOrder {
 	/// Inside one load: 0.165 +- 0.018 ms less with 24 and 104 rows, 0.201 +- 0.027 at 128.
 	static let sharedDown = read("SHARED_DOWN", 1)
 	/// `DARKBLOOM_QWEN4_ORDER_KEYS=1`: the attention's keys ahead of its query.
-	static let keys = read("KEYS", 0)
+	nonisolated(unsafe) static var keys = read("KEYS", 0)
 }
 
 enum Qwen4ExpHCFront {
@@ -153,6 +154,10 @@ enum Qwen4ExpHCFront {
 	/// 1.3 us a mixer faster there.
 	private static let pairSteps = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_PAIR_STEPS")
 	private static let closeFour = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_CLOSE_FOUR")
+	/// The closing of form `runs` with scale and bias of an open output's four next groups in one read, the scale already times 2^24 (`pairedReads`):
+	/// eight reads of 16 bytes a lane and output where there were 64 of two, and a product less an octet. The same sums in the same order. Serves
+	/// after its check on every mixer and a race of the closings. `DARKBLOOM_QWEN4_HC_CLOSE_PAIRS=0`: two reads a group. 128 KiB a mixer.
+	private static let closePairs = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_CLOSE_PAIRS")
 	/// From `aae7e4d9` (spariev): the norm of form `runs` with one owner for every octet of the bound. 256 threads do two of the old norm's groups
 	/// each; with 512, both lanes of a pair build the same octet. It races with every tile group of the form.
 	/// `DARKBLOOM_QWEN4_HC_RUNS_PAIRED_NORM=0` leaves it out.
@@ -169,7 +174,7 @@ enum Qwen4ExpHCFront {
 	// MARK: Tables
 
 	struct Tables {
-		fileprivate struct Entry { let source: [MLXArray], table: [MLXArray] }  // the source is held, so that its key stays its own
+		fileprivate struct Entry { let source: [MLXArray], table: [MLXArray], rates: MLXArray? }  // `rates`: for `pairedReads`; the source is held, so that its key stays its own
 		fileprivate let entries: [Bank.Key: Entry]
 		fileprivate let gains: DType  // of the norms' weights
 		let form: Form  // read by the race in Qwen4ExpHCFused.swift
@@ -206,14 +211,22 @@ enum Qwen4ExpHCFront {
 							[q.weight, q.scales, b], template: [("K", k)], grid: (k / 256, n, 1), threadGroup: (k / 256, 1, 1),
 							outputShapes: [[n, wideFactors]], outputDTypes: [.bfloat16])
 					}
-					try checkedEval(table + inside)
+					let rates: MLXArray? = form == .runs && closePairs ? paired(q.scales, b) : nil
+					try checkedEval(table + inside + (rates.map { [$0] } ?? []))
 					try fault.check()
 					guard inside.allSatisfy({ $0.item(Bool.self) }) else { say("a mixer is outside the checked range"); return nil }
-					entries[key] = Entry(source: [q.weight, q.scales, b], table: table)
+					entries[key] = Entry(source: [q.weight, q.scales, b], table: table, rates: rates)
 				}
 				return Tables(entries: entries, gains: gains, form: form)
 			}
 		}
+	}
+
+	/// Scale times 2^24 beside its bias, bf16 [N, steps / 4, 4 nodes, 4 steps, 2]. Exact: a scale in use is 0 or 2^-40 ... 2^8 in size.
+	private static func paired(_ scales: MLXArray, _ biases: MLXArray) -> MLXArray {
+		let raised: MLXArray = (scales.asType(.float32) * Float(0x1p24)).asType(.bfloat16)
+		let both: MLXArray = stacked([raised, biases], axis: -1).reshaped([n, groups / 16, 4, 4, 2])
+		return contiguous(both.transposed(0, 1, 3, 2, 4))
 	}
 
 	// MARK: One width
@@ -224,10 +237,13 @@ enum Qwen4ExpHCFront {
 	/// `DARKBLOOM_QWEN4_WARM_MIXERS=0`: none. The layer of `CBv2PromptLead` goes without.
 	struct Warm: @unchecked Sendable {
 		static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WARM_MIXERS")
-		static let groups = 20
-		fileprivate var product: Launch?
-		fileprivate var again: Launch?  // of `Plan.again`'s product
-		fileprivate let close: Qwen4ExpSpread.Twin
+		/// Threadgroups of such a launch. Twenty may not reach every core; whole rounds choose (`offerWarm`).
+		static let sizes = [20, 40, 80]
+		nonisolated(unsafe) static var size = 0
+		/// One for every size; none, or as many as `sizes`.
+		fileprivate var product = [Launch]()
+		fileprivate var again = [Launch]()  // of `Plan.again`'s product
+		fileprivate let close: [Qwen4ExpSpread.Twin]
 		fileprivate let hyper: MLXArray  // the normed streams
 		fileprivate let made: [MLXArray]  // group sums and row factors
 		fileprivate let parts: [MLXArray]  // sums, sizes and bounds with two open outputs a row
@@ -256,6 +272,9 @@ enum Qwen4ExpHCFront {
 		/// Norm and product with their large outputs in arrays they are given (`Qwen4ExpRoundArrays`).
 		fileprivate var again: (norm: Launch, product: Launch)?
 		fileprivate var near = false  // `shortTurns`
+		fileprivate var pairs = false  // `pairedReads`
+		fileprivate var ahead = false  // `stepAhead`
+		fileprivate var heldText = "", heldName = ""  // `holding`: the text in front of the product and its name
 		fileprivate var warm: Warm?  // `warmed`
 		fileprivate var wide: Bool { before != nil }
 
@@ -264,7 +283,23 @@ enum Qwen4ExpHCFront {
 			guard wide else { return Array(table.prefix(3)) }
 			return table.count == 4 ? [table[0], table[1], table[3]] : nil
 		}
+		/// Scales and biases as the closing reads them.
+		private func closingRates(_ entry: Tables.Entry, _ down: [MLXArray]) -> [MLXArray]? {
+			guard pairs else { return [down[1], down[2]] }
+			return entry.rates.map { [$0] }
+		}
 		var form: Form { tables.form }
+		/// Offers the sizes of `Warm` with which `same` holds to the rehearsal.
+		func offerWarm(_ same: () -> Bool) {
+			guard warm != nil, Qwen4ExpRehearsal.enabled else { return }
+			defer { Warm.size = 0 }
+			let good = Warm.sizes.indices.filter { i in
+				Warm.size = i
+				return i == 0 || same()
+			}
+			Qwen4ExpHCFront.say("W=\(width), warm code in \(good.map { Warm.sizes[$0] }) threadgroups: bit-exact, offered")
+			Qwen4ExpRehearsal.offer("threadgroups of the mixers' warm code", on: .rounds([width]), good.map { "\(Warm.sizes[$0])" }, ordered: true) { Warm.size = good[$0] }
+		}
 		/// The forms of `Qwen4ExpSpread` that this plan holds.
 		var spread: [Qwen4ExpSpread.Form] { close.forms }
 
@@ -293,8 +328,8 @@ enum Qwen4ExpHCFront {
 			-> (hidden: MLXArray, normed: MLXArray, combined: MLXArray, rows: [MLXArray])?
 		{
 			guard a.count == 6, a[0].shape == [1, width, k], a[0].dtype == .bfloat16, a[3].dtype == tables.gains, a[3].size == k,
-				down.count == 3, injection.count == 3, let key = Bank.key(down[0], down[1], down[2]), let table = tables.entries[key]?.table,
-				let t = served(table)
+				down.count == 3, injection.count == 3, let key = Bank.key(down[0], down[1], down[2]), let entry = tables.entries[key],
+				let t = served(entry.table), let rates = closingRates(entry, down)
 			else { return nil }
 			let kept = residual ? round : nil
 			let x: [MLXArray]  // hidden, normed, group sums and losses, row factors, octet sums (not with wide factors)
@@ -310,8 +345,8 @@ enum Qwen4ExpHCFront {
 			let i2 = ahead, warm = CBv2PromptLead.building ? nil : self.warm
 			// In the round's array the product is another pipeline, which has a launch of a few threadgroups of its own.
 			let inRound: Bool = again != nil && kept?.arrays.holds(.sums) == true
-			if let warm, let brief = inRound ? warm.again : warm.product {
-				ahead += brief(Warm.behind(x[1], [warm.hyper] + warm.made) + t + (inRound ? [warm.sums] : []))
+			if let warm, case let brief = inRound ? warm.again : warm.product, !brief.isEmpty {
+				ahead += brief[Warm.size](Warm.behind(x[1], [warm.hyper] + warm.made) + t + (inRound ? [warm.sums] : []))
 			}
 			let factored: [MLXArray] = [ahead.isEmpty ? x[1] : depends(input: x[1], dependencies: ahead), x[2], x[3]] + t
 			var p: [MLXArray]
@@ -328,9 +363,9 @@ enum Qwen4ExpHCFront {
 			let codes: MLXArray = form == .pieces ? t[0] : down[0]
 			if let warm {
 				let still: [MLXArray] = Warm.behind(p[0], [warm.hyper] + warm.parts)
-				p = depends(inputs: p, dependencies: warm.close([still[0], codes, down[1], down[2]] + Array(still[1...])))
+				p = depends(inputs: p, dependencies: warm.close[Warm.size]([still[0], codes] + rates + Array(still[1...])))
 			}
-			let given: [MLXArray] = [x[1], codes, down[1], down[2]] + p + octets
+			let given: [MLXArray] = [x[1], codes] + rates + p + octets
 			let r = close(given)
 			guard r.count == 4 else { return nil }
 			Qwen4ExpServedLog.note(.hcDown, "matrix units \(label), closed by rows", (k, n, width))
@@ -360,6 +395,37 @@ enum Qwen4ExpHCFront {
 			let least: MLXArray = concatenated([root, rest], axis: 2) * Float(1 - 0x1p-6)
 			let enough: MLXArray = new .>= least
 			return (enough .|| isNaN(new)).all()
+		}
+
+		/// Load only. What the closing reads: the normed streams, the product's outputs and, without wide factors, the octets' sums.
+		func closing(_ a: [MLXArray], down: [MLXArray]) -> (x: MLXArray, made: [MLXArray])? {
+			guard let key = Bank.key(down[0], down[1], down[2]), let entry = tables.entries[key], let t = served(entry.table) else { return nil }
+			let x: [MLXArray] = plain(a)
+			guard form == .runs, x.count == (wide ? 4 : 5) else { return nil }
+			let p: [MLXArray] = product([x[1], x[2], x[3]] + t)
+			return p.count == 3 ? (x[1], p + (wide ? [] : [x[4]])) : nil
+		}
+		/// Load only. The closing alone on what `closing` gave.
+		func close(_ x: MLXArray, _ made: [MLXArray], down: [MLXArray]) -> MLXArray? {
+			guard let key = Bank.key(down[0], down[1], down[2]), let entry = tables.entries[key], let rates = closingRates(entry, down) else { return nil }
+			let given: [MLXArray] = [x, down[0]] + rates + made
+			return close(given).first
+		}
+		/// Load only. Whether this plan's closings take at least 2 % less time than those of `present`, one behind the other as in a round, with the
+		/// same outputs left out where `alike` is wanted. `samples`: what `closing` gave and the mixer's weight, scales and biases.
+		func closesFaster(than present: Plan, _ samples: [(x: MLXArray, made: [MLXArray], down: [MLXArray])]) throws -> Bool {
+			guard !samples.isEmpty else { return false }
+			return try closeAlike.forced {
+				try Qwen4ExpKernelChoice.preferAlternative("hc close pairs \(width)", outputs: samples.count, trials: 24, cutoff: 0.98) { other, _ in
+					var out = [MLXArray]()
+					for s in samples {
+						let x: MLXArray = out.last.map { depends(input: s.x, dependencies: [$0]) } ?? s.x
+						guard let y = (other ? self : present).close(x, s.made, down: s.down) else { return [] }
+						out.append(y)
+					}
+					return out
+				}
+			}
 		}
 
 		/// Load only. With wide factors: whether each of them covers the narrow ones (`factorsCover`), and whether no output's allowance is below the
@@ -459,7 +525,7 @@ enum Qwen4ExpHCFront {
 	}
 
 	/// `group`: the tiles a threadgroup, of `candidateGroups` for form `pieces` and of `runsGroups` for form `runs`.
-	static func makePlan(rows w: Int, tables: Tables, group: TileGroup = TileGroup(tm: 1, tn: 1), pairedNorm: Bool = false, details: Set<Detail> = [], blind: Bool = false, joined: Bool = false, warm: Bool = false) -> Plan? {
+	static func makePlan(rows w: Int, tables: Tables, group: TileGroup = TileGroup(tm: 1, tn: 1), pairedNorm: Bool = false, details: Set<Detail> = [], blind: Bool = false, joined: Bool = false, warm: Bool = false, pairs: Bool = false) -> Plan? {
 		guard enabled, widths.contains(w), group.tm >= 1, group.tn >= 1, (n / tile.columns) % group.tn == 0,
 			let text = Qwen4ExpHCFused.frontNormSource else { return nil }
 		let split = tables.form == .pieces, blocks = (w + tile.rows - 1) / tile.rows, suffix = split ? "" : "_runs", sgs = group.sgs
@@ -485,7 +551,8 @@ enum Qwen4ExpHCFront {
 		let joinedName: String = joined ? "_joined" : ""
 		let joinedText: String = joined ? (joinedSource ?? "") : ""
 		// `warm`: closings whose texts serve a launch of a few threadgroups too.
-		let sparse: String? = warm ? sparing(closeSource) : closeSource
+		let closeBase: String? = pairs ? closePairsSource : closeSource, closeAlikeBase: String? = pairs ? closePairsAlikeSource : closeAlikeSource
+		let sparse: String? = warm ? sparing(closeBase) : closeBase
 		guard !joined || (!split && !joinedText.isEmpty), !warm || (joined && wide && !blind), let closeText = sparse else { return nil }
 		let normKernel = MLXFast.metalKernel(
 			name: normName, inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv"],
@@ -586,9 +653,11 @@ enum Qwen4ExpHCFront {
 		let closeHalves: String = halves ? "_halves" : ""
 		let closeBlind: String = blind ? "_blind" : ""
 		let warmName: String = warm ? "_warm" : ""
-		let closeName: String = "qwen4_hc_front_close" + suffix + joinedName + closeHalves + wideName + closeBlind + warmName
+		let pairsName: String = pairs ? "_pairs" : ""
+		let closeName: String = "qwen4_hc_front_close" + suffix + joinedName + closeHalves + wideName + closeBlind + warmName + pairsName
 		let closeParts: [String] = split ? ["parts"] : ["sums", "sizes", "bounds"]
-		let closeInputs: [String] = ["x", "w", "sc", "bi"] + closeParts + octetNames
+		let rateNames: [String] = pairs ? ["rates"] : ["sc", "bi"]
+		let closeInputs: [String] = ["x", "w"] + rateNames + closeParts + octetNames
 		let halvesMark: String = halves ? "#define LIST_HALVES 1\n" : ""
 		let runsMark: String = split ? "" : "#define HC_FRONT_RUNS \(left)\n"
 		let blindMark: String = blind ? "#define HC_BLIND 1\n" : ""
@@ -603,14 +672,14 @@ enum Qwen4ExpHCFront {
 			template: [("K", k), ("N", n), ("W", w), ("STRIPS", strips)], grid: (32 * strips * w, 1, 1), threadGroup: (32 * strips, 1, 1),
 			outputShapes: [[1, w, n], [w, 4, 2], [w, 16], [w, 36]], outputDTypes: [.bfloat16, .float32, .bfloat16, .float32])
 		/// A few threadgroups of a closing, their threads in two rows, by which the text knows that it stores nothing.
-		func few(_ kernel: MLXFast.MLXFastKernel) -> Launch {
+		func few(_ kernel: MLXFast.MLXFastKernel, _ count: Int) -> Launch {
 			kernel.prepare(
-				template: [("K", k), ("N", n), ("W", w), ("STRIPS", strips)], grid: (16 * strips * Warm.groups, 2, 1), threadGroup: (16 * strips, 2, 1),
+				template: [("K", k), ("N", n), ("W", w), ("STRIPS", strips)], grid: (16 * strips * count, 2, 1), threadGroup: (16 * strips, 2, 1),
 				outputShapes: [[0], [0], [0], [0]], outputDTypes: [.bfloat16, .float32, .bfloat16, .float32])
 		}
-		var closeFew: Qwen4ExpSpread.Twin? = warm ? Qwen4ExpSpread.Twin(few(closeKernel), closeInTwo, width: w, other: nil) : nil
+		var closeFew: [Qwen4ExpSpread.Twin] = warm ? Warm.sizes.map { Qwen4ExpSpread.Twin(few(closeKernel, $0), closeInTwo, width: w, other: nil) } : []
 		// Eight SIMD groups for each half of the outputs.
-		var closeTwo = Qwen4ExpSpread.Twin(close, closeInTwo, width: w, other: split || !halves || blind || wide ? nil : closeTwoSource.map {
+		var closeTwo = Qwen4ExpSpread.Twin(close, closeInTwo, width: w, other: split || !halves || blind || wide || pairs ? nil : closeTwoSource.map {
 			MLXFast.metalKernel(
 				name: "qwen4_hc_front_close_two" + joinedName, inputNames: closeInputs, outputNames: ["rest", "up_grp", "up_lim", "up_oct"], source: $0, header: closeHeader,
 				ensureRowContiguous: true
@@ -620,9 +689,9 @@ enum Qwen4ExpHCFront {
 		})
 		// The same closing, in two threadgroups a row where that is wanted, with fewer outputs formed again.
 		let inTwo: Bool = closeTwo.other != nil
-		if closeAlike.widths.contains(w), !split, halves, !blind, wide || w == 104, let text = inTwo ? closeTwoAlikeSource : (warm ? sparing(closeAlikeSource) : closeAlikeSource) {
+		if closeAlike.widths.contains(w), !split, halves, !blind, wide || w == 104, let text = inTwo ? closeTwoAlikeSource : (warm ? sparing(closeAlikeBase) : closeAlikeBase) {
 			let sgs: Int = inTwo ? 8 : strips, parts: Int = inTwo ? 2 : 1
-			let alikeName: String = "qwen4_hc_front_close" + (inTwo ? "_two" : "") + "_alike" + joinedName + wideName + warmName
+			let alikeName: String = "qwen4_hc_front_close" + (inTwo ? "_two" : "") + "_alike" + joinedName + wideName + warmName + pairsName
 			let alikeHeader: String = closeHeader.replacingOccurrences(of: "\ninline T ", with: "\n[[clang::always_inline]] inline T ")
 			let kernel = MLXFast.metalKernel(
 				name: alikeName, inputNames: closeInputs, outputNames: ["rest", "up_grp", "up_lim", "up_oct"], source: text, header: alikeHeader,
@@ -631,7 +700,7 @@ enum Qwen4ExpHCFront {
 				template: [("K", k), ("N", n), ("W", w), ("STRIPS", sgs)], grid: (32 * sgs * parts * w, 1, 1), threadGroup: (32 * sgs, 1, 1),
 				outputShapes: [[1, w, n], [w, 4, 2], [w, 16], [w, 36]], outputDTypes: [.bfloat16, .float32, .bfloat16, .float32])
 			closeTwo.first = (launch: launch, form: closeAlike)
-			closeFew?.first = (launch: few(kernel), form: closeAlike)
+			for (i, count) in Warm.sizes.enumerated() where warm { closeFew[i].first = (launch: few(kernel, count), form: closeAlike) }
 		}
 		var before: (norm: Launch, product: Launch)?
 		if wide {
@@ -641,8 +710,9 @@ enum Qwen4ExpHCFront {
 		var plan = Plan(
 			width: w, group: group, norm: norm(true), plain: norm(false), product: product(probe: false), probe: split ? product(probe: true) : nil,
 			inject: inject, close: closeTwo, tables: tables, pairedNorm: one, details: details, before: before, joined: joined)
+		plan.pairs = pairs
 		if one, !blind, Qwen4ExpRoundArrays.enabled { plan.again = (norm: normAgain(), product: productAgain()) }
-		if let closeFew {
+		if !closeFew.isEmpty {
 			let packed: Int = blocks * tile.rows
 			func normal(_ shape: [Int], _ seed: Int) -> MLXArray { MLXRandom.normal(shape, key: MLXRandom.key(UInt64(seed))).asType(.bfloat16) }
 			let hyper: MLXArray = normal([1, w, k], 0x4846_2000), rest: MLXArray = normal([1, w, n], 0x4846_2100)
@@ -656,7 +726,7 @@ enum Qwen4ExpHCFront {
 			]
 			let sums: MLXArray = MLXArray.zeros([w * 4, n], dtype: .float32)
 			eval([hyper, sums] + made + parts + up)
-			plan.warm = Warm(product: nil, close: closeFew, hyper: hyper, made: made, parts: parts, sums: sums, up: up)
+			plan.warm = Warm(close: closeFew, hyper: hyper, made: made, parts: parts, sums: sums, up: up)
 		}
 		return plan
 	}
@@ -664,8 +734,8 @@ enum Qwen4ExpHCFront {
 	/// The plan that serves at 128 rows, with `Warm`. Its launches keep their threadgroups; the texts tell a launch of a few by the shape of these.
 	static func warmed(_ base: Plan) -> Plan? {
 		guard Warm.enabled, base.width == 128, base.joined, base.wide, base.near, base.warm == nil,
-			let same = makePlan(rows: base.width, tables: base.tables, group: base.group, pairedNorm: base.pairedNorm, details: base.details, joined: true, warm: true),
-			var plan = shortTurns(same), plan.warm?.product != nil, plan.spread.count == base.spread.count
+			let same = makePlan(rows: base.width, tables: base.tables, group: base.group, pairedNorm: base.pairedNorm, details: base.details, joined: true, warm: true, pairs: base.pairs),
+			var plan = shortTurns(same), plan.warm?.product.isEmpty == false, plan.spread.count == base.spread.count
 		else { return nil }
 		plan.apart = base.apart
 		return plan
@@ -719,25 +789,77 @@ enum Qwen4ExpHCFront {
 		return plan
 	}
 
+	/// `base` with the closing of `closePairsSource`; norm, product and injection stay. Not beside `HC_CLOSE_TWO`, which has a text of its own.
+	static func pairedReads(_ base: Plan) -> Plan? {
+		guard closePairs, base.form == .runs, !base.pairs, base.warm == nil, !base.spread.contains(where: { $0 === closeInTwo }),
+			let other = makePlan(
+				rows: base.width, tables: base.tables, group: base.group, pairedNorm: base.pairedNorm, details: base.details, joined: base.joined, pairs: true),
+			other.spread.count == base.spread.count
+		else { return nil }
+		var plan = base
+		plan.close = other.close
+		plan.pairs = true
+		return plan
+	}
+
 	private static let tasksFirstSource: String? = Qwen4ExpWideWindows.edited(runsProductSource, [
 		("const uint tile = threadgroup_position_in_grid.x * uint(TOGETHER)", "const uint tile = threadgroup_position_in_grid.z * uint(TOGETHER)"),
 		("task = threadgroup_position_in_grid.z;", "task = threadgroup_position_in_grid.x;"),
 	])
 
+	/// Threadgroup memory that a mixer's product or up projection declares in all, in bytes, as candidates of a race at load. The unit-bound launches
+	/// of the prompt hold fewer threadgroups a core that way (`Qwen4ExpPromptLayout`), and nobody has chosen it for a round's.
+	/// `DARKBLOOM_QWEN4_HC_MEMORY=0`, `DARKBLOOM_QWEN4_HC_UP_MEMORY=0`: what the arrays of the launch come to.
+	enum HeldMemory {
+		static let product = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_MEMORY"), up = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_MEMORY")
+		static let sizes = [16_384, 24_576]
+		/// The mixers try one size, to keep the load short: their product and up own next to nothing, so 16,384 is the step that adds something. The
+		/// shared expert keeps both: its gate and up own more than the first.
+		static let mixerSizes = [16_384]
+		/// Of a whole mixer's time, twice in a row. The product is about a quarter of it, so 5 % less of the product are enough.
+		static let limit = 0.99
+		/// In front of a kernel's text: one word written and read, whose value goes nowhere. nil where the launch has as much by itself.
+		static func declared(_ all: Int, own: Int) -> String? {
+			guard all > own, all < 32_768, all % 4 == 0 else { return nil }
+			let words: Int = (all - own) / 4
+			return """
+threadgroup volatile uint occupancy[\(words)];
+if (thread_index_in_threadgroup == 0u) {
+  const uint slot = threadgroup_position_in_grid.x % \(words)u;
+  occupancy[slot] = threadgroup_position_in_grid.y;
+  (void)occupancy[slot];
+}
+
+"""
+		}
+	}
+
+	/// The product of `shortTurns` with `bytes` of threadgroup memory in all. The same steps.
+	static func holding(_ base: Plan, _ bytes: Int) -> Plan? {
+		guard base.near else { return nil }
+		// `joinedSource`: a node's sums and their sizes, 20 bytes a lane and four outputs. The tiles of 104 rows have no array.
+		let own: Int = base.joined ? runs * 2 * 4 * 32 * 20 : 0
+		return HeldMemory.declared(bytes, own: own).flatMap { shortTurns(base, memory: ($0, "_memory\(bytes)"), ahead: base.ahead) }
+	}
+
 	/// The product of `columnTiles` or `joinedRuns` with other steps around the same ones: codes decoded by hand, a turn's reads at fixed distances from
 	/// four addresses a lane works out once. Same products, sums and sizes. `DARKBLOOM_QWEN4_HC_FRONT_TEXT=0`: as before.
-	static func shortTurns(_ base: Plan) -> Plan? {
+	/// `memory`: a text in front of it and the name for that (`holding`).
+	/// `ahead`: `aheadEdits` on top (`stepAhead`).
+	static func shortTurns(_ base: Plan, memory: (text: String, name: String)? = nil, ahead: Bool = false, bytes: Int = 0) -> Plan? {
 		let w = base.width, blocks = (w + tile.rows - 1) / tile.rows
 		guard Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_TEXT"), base.form == .runs, base.joined ? (w == 128 && base.wide) : (w == 104 && !base.wide && base.group == TileGroup(tm: 1, tn: 2)),
 			let turns = (base.joined ? joinedSource : tasksFirstSource).flatMap({ Qwen4ExpWideWindows.edited($0, shortEdits) }),
-			let source = base.warm == nil ? turns : Qwen4ExpWideWindows.edited(turns, fewEdits)
+			let stepped = ahead ? Qwen4ExpWideWindows.edited(turns, aheadEdits) : turns,
+			let plain = base.warm == nil ? stepped : Qwen4ExpWideWindows.edited(stepped, fewEdits), let body = inBytes(plain, bytes)
 		else { return nil }
-		guard Qwen4ExpSettledQ8.nearLayout(3 * groups / 4) else {
+		let source: String = (memory?.text ?? "") + body, held: String = (ahead ? "_ahead" : "") + (memory?.name ?? "") + (bytes > 0 ? "_b\(bytes)" : "")
+		guard Qwen4ExpSettledQ8.nearLayout(3 * groups / 4, bytes: bytes > 0) else {
 			say("W=\(w), short turns unavailable, incompatible fragment layout")
 			return nil
 		}
 		let kernel = MLXFast.metalKernel(
-			name: "qwen4_hc_front_product_runs" + (base.joined ? "_joined" : "_tasks_first") + (base.wide ? "_wide" : "") + "_near" + (base.warm == nil ? "" : "_warm"),
+			name: "qwen4_hc_front_product_runs" + (base.joined ? "_joined" : "_tasks_first") + (base.wide ? "_wide" : "") + "_near" + (base.warm == nil ? "" : "_warm") + held,
 			inputNames: ["x", "grp", "lim", "codes", "co", "cl"], outputNames: ["sums", "sizes", "bounds"],
 			source: source, header: matrixHeader + (base.wide ? "#define HC_WIDE_FACTORS 1\n" : ""), ensureRowContiguous: true)
 		let left: Int = base.joined ? 1 : runs, columns: Int = n / tile.columns
@@ -748,22 +870,65 @@ enum Qwen4ExpHCFront {
 			[("K", k), ("N", n), ("W", w), ("RUNS", runs), ("TOGETHER", base.joined ? 2 : 1), ("BESIDE", base.joined ? 1 : 2), ("BLOCKS", blocks)]
 		plan.product = kernel.prepare(
 			template: template, grid: grid, threadGroup: (base.joined ? 64 * runs : 64, 1, 1), outputShapes: shapes, outputDTypes: [.float32, .float32, .float32])
-		plan.warm?.product = kernel.prepare(
-			template: template, grid: (32, 1, Warm.groups), threadGroup: (32, 1, 1), outputShapes: [[0], [0], [0]], outputDTypes: [.float32, .float32, .float32])
+		plan.warm?.product = Warm.sizes.map {
+			kernel.prepare(
+				template: template, grid: (32, 1, $0), threadGroup: (32, 1, 1), outputShapes: [[0], [0], [0]], outputDTypes: [.float32, .float32, .float32])
+		}
 		// The same behind the first mixer of a round, whose sums go to an array it is given (`Qwen4ExpRoundArrays`).
 		let own = MLXFast.metalKernel(
-			name: "qwen4_hc_front_product_runs" + (base.joined ? "_joined" : "_tasks_first") + (base.wide ? "_wide" : "") + "_near" + (base.warm == nil ? "" : "_warm") + "_again",
+			name: "qwen4_hc_front_product_runs" + (base.joined ? "_joined" : "_tasks_first") + (base.wide ? "_wide" : "") + "_near" + (base.warm == nil ? "" : "_warm") + held + "_again",
 			inputNames: ["x", "grp", "lim", "codes", "co", "cl", "sums"], outputNames: ["sizes", "bounds"],
 			source: source, header: matrixHeader + (base.wide ? "#define HC_WIDE_FACTORS 1\n" : ""), ensureRowContiguous: true, mutableInputs: ["sums"])
 		plan.again?.product = own.prepare(
 			template: template, grid: grid, threadGroup: (base.joined ? 64 * runs : 64, 1, 1), outputShapes: Array(shapes.dropFirst()), outputDTypes: [.float32, .float32])
 		if plan.again != nil {
-			plan.warm?.again = own.prepare(
-				template: template, grid: (32, 1, Warm.groups), threadGroup: (32, 1, 1), outputShapes: [[0], [0]], outputDTypes: [.float32, .float32])
+			plan.warm?.again = Warm.sizes.map {
+				own.prepare(template: template, grid: (32, 1, $0), threadGroup: (32, 1, 1), outputShapes: [[0], [0]], outputDTypes: [.float32, .float32])
+			}
 		}
 		plan.near = true
+		plan.ahead = ahead
+		(plan.heldText, plan.heldName) = (memory?.text ?? "", memory?.name ?? "")
 		return plan
 	}
+
+	/// `DARKBLOOM_QWEN4_HC_FRONT_AHEAD=0`: no. The product of `shortTurns` reads a turn's rows and codes at the turn's start, and its first product waits
+	/// for them. Here the first half of the next turn is read between the two products of this one, so that it arrives while the second runs
+	/// (`aheadEdits`); the last turn reads its own once more. The same reads from the same places, the same products and sums in the same order:
+	/// only when a read is asked for changes. On top of what serves, declared memory and warm launches included, behind a chain race and the bit
+	/// checks every other form went through.
+	static let stepsAhead = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FRONT_AHEAD")
+	static func stepAhead(_ base: Plan) -> Plan? {
+		guard stepsAhead, base.near, !base.ahead else { return nil }
+		return shortTurns(base, memory: base.heldName.isEmpty ? nil : (base.heldText, base.heldName), ahead: true)
+	}
+	/// The product's text, or the up projection's, with its codes as INT8, which a stored byte is already: 112 steps a turn less. 2: a planted fault, two
+	/// change places. `DARKBLOOM_QWEN4_HC_BYTES=0`: no.
+	static let bytesTried = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_BYTES") && Qwen4ExpAccelQ8.nearest32 && Qwen4ExpAccelQ8.checkNearest(16, 32, 32, fed: true, bytes: true)
+	static func inBytes(_ text: String, _ kind: Int) -> String? {
+		kind == 0 ? text : Qwen4ExpWideWindows.edited(Qwen4ExpAccelQ8.int8(true, text), [(
+			"const half2 e_ = as_type<half2>((v_ & 0x00ff00ffu) ^ 0x64806480u) - half2(1152.0h), o_ = as_type<half2>(((v_ >> 8u) & 0x00ff00ffu) ^ 0x64806480u) - half2(1152.0h);",
+			"const char4 u_ = as_type<char4>(v_); const char2 e_ = u_.\(kind == 1 ? "xz, o_ = u_.yw" : "yz, o_ = u_.xw");"
+		)])
+	}
+	static func inBytes(_ base: Plan, _ kind: Int) -> Plan? {
+		base.near ? shortTurns(base, memory: (base.heldText, base.heldName), ahead: base.ahead, bytes: kind) : nil
+	}
+	/// On the text behind `shortEdits`: `ahead_` holds the first half of the turn to come. Before the loop it takes the first turn's; inside, between the
+	/// two products, the next turn's, or the last turn's own again, which lies inside the banks as every turn does.
+	private static let aheadEdits: [(String, String)] = [
+		(
+			"float4 tot[C]; float most[C]; EACH { tot[c] = 0.0f; most[c] = 0.0f; }\n",
+			"float4 tot[C]; float most[C]; EACH { tot[c] = 0.0f; most[c] = 0.0f; }\n"
+				+ "Half ahead_; { const int g_ = int(4u * from + node); READ(ahead_, xl + g_ * 64, yl + g_ * 2048) }\n"
+		),
+		("  Half h0, h1; READ(h0, x_, c_) READ(h1, x_ + 32, c_ + 1024)\n", "  Half h0 = ahead_, h1; READ(h1, x_ + 32, c_ + 1024)\n"),
+		(
+			"  TIMES(op, h0)\n  EACH tot[c] = fma(FOUR(d), s[c >> 1u], tot[c]);\n  TIMES(op, h1)\n",
+			"  TIMES(op, h0)\n  EACH tot[c] = fma(FOUR(d), s[c >> 1u], tot[c]);\n"
+				+ "  { const int g_ = int(4u * min(i + 1u, from + STEPS - 1u) + node); READ(ahead_, xl + g_ * 64, yl + g_ * 2048) }\n  TIMES(op, h1)\n"
+		),
+	]
 	/// A product's text that serves `Warm.product` too, whose threadgroups are one SIMD group: one step of the first run or the bounds, nothing stored.
 	private static let fewEdits: [(String, String)] = [
 		("const uint sid = simdgroup_index_in_threadgroup;\n", "const uint sid = simdgroup_index_in_threadgroup;\nconst bool few = threads_per_threadgroup.x == 32u;\n"),
@@ -1418,6 +1583,43 @@ EACH {
 			])
 		}
 	}
+	/// `closeSource` with `Tables.Entry.rates` in place of sc and bi: 16 bytes hold scale and bias of four steps of a lane's node.
+	private static let closePairsSource: String? = Qwen4ExpWideWindows.edited(closeSource, [
+		("    constexpr float back = 0x1p24f;\n", ""),
+		("      _Pragma(\"clang loop unroll_count(4)\")\n      for (uint i = 0; i < P; ++i) {\n", """
+      for (uint four = 0; four < P; four += 4u) {
+      uint4 rate[TAKE];
+      _Pragma("clang loop unroll(full)")
+      for (uint r = 0; r < TAKE; ++r) rate[r] = ((const device uint4*)rates)[to[r] * P + four + (lane >> 3u)];
+      _Pragma("clang loop unroll(full)")
+      for (uint i = four; i < four + 4u; ++i) {
+
+"""),
+		("""
+          const uint c = to[r] * G + i * 4u + (lane >> 3u);
+          sum[r] += fma(float(sc[c]) * back, q, sm * float(bi[c]));
+        }
+      }
+
+""", """
+          const bfloat2 both = as_type<bfloat2>(rate[r][i - four]);
+          sum[r] += fma(float(both.x), q, sm * float(both.y));
+        }
+      }
+      }
+
+"""),
+		("""
+        const uint c = to * G + i * 4u + (lane >> 3u);
+        sum += fma(float(sc[c]), q, octet[i * 32u + lane] * float(bi[c]));
+
+""", """
+        const bfloat2 both = as_type<bfloat2>(((const device uint4*)rates)[to * P + (i & ~3u) + (lane >> 3u)][i & 3u]);
+        sum += fma(float(both.x) * 0x1p-24f, q, octet[i * 32u + lane] * float(both.y));
+
+"""),
+	])
+	private static let closePairsAlikeSource: String? = alike(closePairsSource, "me")
 	private static let closeAlikeSource: String? = alike(closeSource, "me"), closeTwoAlikeSource: String? = alike(closeTwoSource, "lane")
 
 	/// x bf16 [1, W, K], codes int8 [N, K], sc bi bf16 [N, G], parts, octets f32 [W, K / 8 + G] -> the activations, and what

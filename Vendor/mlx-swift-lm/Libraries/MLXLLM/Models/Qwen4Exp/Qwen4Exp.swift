@@ -3995,7 +3995,7 @@ final class Qwen4ExpTextModelInner: Module {
 			layerSubmission == nil && inputs.dim(0) == 1
 				&& inputs.dim(1) >= Qwen4ExpGDNPrefill.minimumTokens
 				&& inputEmbeddings == nil && positionIds == nil && !captureRecurrentWindow
-			? Qwen4ExpPrefillLayerSubmit.earlyLayers : 0
+			? (CBv2LayerSubmission.isPaced ? layers.count : Qwen4ExpPrefillLayerSubmit.earlyLayers) : 0
 		var submitFirstMixer: ((MLXArray) -> Void)?
 		let led = startLayer == 1 && adoptedLead == nil && adjacent == nil && CBv2CopiedWide.widths.contains(inputs.dim(1))
 			? Self.ledWideFirst : 0
@@ -5902,6 +5902,8 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
 	public func prepare() throws {
 		Qwen4ExpPromptLayoutCheck.reset()
 		Qwen4ExpHCFused.resetMixerHalves()
+		Qwen4ExpRehearsal.reset()
+		Qwen4ExpCodeBytes.reset()
 		for layer in model.layers {
 			layer.ple?.prepareResidentGather()
 		}
@@ -6073,6 +6075,11 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
 		Qwen4ExpPromptLayoutCheck.prepare(model.layers)
 		// Behind the check above, whose launch it uses.
 		Qwen4ExpHCFused.preCheckMixerHalves(model.layers.filter { $0.linearAttn != nil }.map(\.mlpHyperConnection))
+		// After every check: whole prompts and rounds choose among what passed.
+		if configuration.modelType.hasPrefix("qwen4_moe") {
+			Qwen4ExpByteGroup.offer(model.layers)
+			Qwen4ExpRehearsal.run(self)
+		}
 	}
 
 	/// The fast paged verify attention's self-check (`Qwen4PagedVerifySDPA`;

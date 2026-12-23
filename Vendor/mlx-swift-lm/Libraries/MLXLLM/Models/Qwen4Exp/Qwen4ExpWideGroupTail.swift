@@ -1027,6 +1027,20 @@ enum Qwen4ExpWideGroupTail {
 				try fault.check()
 				return wrong
 			}
+			if wrong == nil, let twin = product.inBytes {
+				var other = candidate
+				other.matrix?.settled?.product = twin
+				// In a scope of its own: an error there leaves the plan as it is.
+				let text: String? = try? withError { fault -> String in
+					let text: String? = try residualDiffers(other, prior, all, rows: rows, cut: cut)
+					try fault.check()
+					return text ?? ""
+				}
+				if text != "" {
+					candidate.matrix?.settled?.product = Qwen4ExpSettledDown.alone(product)
+					Qwen4ExpCodeBytes.say(rows, "shared down", "in the closing sum: \(text ?? "a launch failed"), not held")
+				}
+			}
 			if wrong == nil { lock.withLock { selected[rows] = candidate } }
 			report(rows, "shared down closed in the sum: \(wrong ?? "the residual is bit-exact on \(all.count) layers, selected")")
 		} catch {
@@ -1171,6 +1185,20 @@ enum Qwen4ExpWideGroupTail {
 					} else if Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_TAIL_FIXED_READS"] == "1" {
 						note += ", FIXED READS REFUSED"
 					}
+					// The tile's rows and codes by hand, raced against whatever serves now. DARKBLOOM_QWEN4_TAIL_TILE_HAND=0: through tensors.
+					if Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_TAIL_TILE_HAND") {
+						let found = handTile(base, group: made, blocks, cut: cut, staged: staged)
+						if let plan = found.plan { made.accel = plan }
+						note += ", " + found.note
+					}
+					// The tile by hand with its codes as bytes, beside whatever serves now.
+					if Qwen4ExpCodeBytes.enabled {
+						let found = handTile(base, group: made, blocks, cut: cut, staged: staged, bytes: true)
+						if let short = found.plan?.short {
+							made.accel?.short?.bytes = (rows, short.launch)
+						}
+						note += ", " + found.note
+					}
 				} else if staged, let next = localLists(base, blocks, cut: cut, staged: true) {
 					made.accel = next
 					note += ", local lists, staged pairs"
@@ -1186,10 +1214,81 @@ enum Qwen4ExpWideGroupTail {
 		report(rows, "routed down on 20-bit pairs: \(note)")
 	}
 
+	/// `localLists` with the tile of `Qwen4ExpAccelTail.Short.Hand`, once a tile with a planted fault has been noticed, every layer has the same bits and the
+	/// round's group is faster with it than `group` is. nil: `group` serves as it is.
+	/// `bytes`: the same tile with its codes as INT8 (`Hand.bytes`), checked alike and not raced.
+	private static func handTile(
+		_ base: Qwen4ExpAccelTail.Plan, group: Launches, _ blocks: [Qwen35SparseMoeBlock], cut: Launch, staged: Bool, bytes: Bool = false
+	) -> (plan: Qwen4ExpAccelTail.Plan?, note: String) {
+		let what: String = bytes ? "codes as bytes" : "rows and codes by hand"
+		let layout: Qwen4ExpAccelTail.Short.Hand?? = try? withError { fault -> Qwen4ExpAccelTail.Short.Hand? in
+			let found = try Qwen4ExpAccelTail.Short.Hand.found(bytes: bytes)
+			try fault.check()
+			return found
+		}
+		guard let hand = layout.flatMap({ $0 }) else { return (nil, "\(what): another layout, not used") }
+		var bad = hand
+		bad.wrong = true
+		let noticed: Bool = (try? withError { fault -> Bool in
+			guard let plan = try Qwen4ExpAccelTail.Short.localPlan(base, staged: staged, tickets: true, hand: bad), let block = blocks.first,
+				let bank = bankInputs(block, form: 1) else { return false }
+			let a = tailInputs(bank, rows: base.rows, route: .same, seed: 0x544C_4000, scale: 0.25)
+			guard let r = Qwen4ExpAccelFront.routed(cut, a[5]), let before = base(a[4], a[6], a[7], scores: a[8], r),
+				let after = plan(a[4], a[6], a[7], scores: a[8], r) else { return false }
+			let same: Bool = try Qwen4ExpExpertFront.matches([before], [after])
+			try fault.check()
+			return !same
+		}) ?? false
+		guard noticed else { return (nil, "\(what): a planted fault was not noticed, not used") }
+		guard let plan = localLists(base, blocks, cut: cut, staged: staged, tickets: true, hand: hand) else { return (nil, "\(what): differ, not used") }
+		if bytes { return (plan, "\(what), held") }
+		// The routed experts' group as in a round: beside the shared expert's product, then the closing into the residual, each behind the one before.
+		var other = group
+		other.accel = plan
+		let won: Bool = (try? withError { fault -> Bool in
+			var cases: [(a: [MLXArray], r: Qwen4ExpAccelFront.Routed, sink: Qwen4ExpSettledQ8.Sink)] = []
+			for i in 0 ..< 8 {
+				guard let bank = bankInputs(blocks[(2 * i + 1) * blocks.count / 16], form: 1) else { return false }
+				let a = tailInputs(bank, rows: base.rows, route: .uneven, seed: 0x544C_5000 + i, scale: 0.25)
+				guard let r = Qwen4ExpAccelFront.routed(cut, a[5]), let branch = run(group, a, packets: r.all, routed: r) else { return false }
+				let sink = Qwen4ExpSettledQ8.sink(for: branch.reshaped(1, base.rows, 2048), size: MLXArray(Float(4)), one: true, i)
+				try checkedEval(a + r.all + [sink.hyper, sink.injection])
+				cases.append((a: a, r: r, sink: sink))
+			}
+			let zero = MLXArray(Float(0)).asType(.bfloat16)
+			var calls = 0
+			let faster = try Qwen4ExpKernelChoice.preferAlternative(
+				"routed tail rows and codes by hand \(base.rows)", outputs: 1, timeGraphConstruction: false, trials: 24, cutoff: 0.985
+			) { alt, i in
+				let first = calls / 6 * 3 + i
+				calls += 1
+				var last: MLXArray?
+				for k in 0 ..< 4 {
+					let one = cases[(first + k) % cases.count]
+					var a: [MLXArray] = one.a
+					if let last {
+						let behind: MLXArray = last.flattened()[0] * zero
+						a[0] = a[0] + behind
+						a[4] = a[4] + behind
+					}
+					guard let out = run(alt ? other : group, a, packets: one.r.all, routed: one.r, sink: one.sink) else { return [] }
+					last = out
+				}
+				return last.map { [$0] } ?? []
+			}
+			try fault.check()
+			return faster
+		}) ?? false
+		return won ? (plan, "\(what), faster") : (nil, "\(what): bit-exact, not faster, not used")
+	}
+
 	/// Compare every routed slot, before the final sum can hide a difference. On any failure the shared list still serves.
-	private static func localLists(_ base: Qwen4ExpAccelTail.Plan, _ blocks: [Qwen35SparseMoeBlock], cut: Launch, staged: Bool, tickets: Bool = false, fixed: Bool = false) -> Qwen4ExpAccelTail.Plan? {
+	private static func localLists(
+		_ base: Qwen4ExpAccelTail.Plan, _ blocks: [Qwen35SparseMoeBlock], cut: Launch, staged: Bool, tickets: Bool = false, fixed: Bool = false,
+		hand: Qwen4ExpAccelTail.Short.Hand? = nil
+	) -> Qwen4ExpAccelTail.Plan? {
 		try? withError { fault -> Qwen4ExpAccelTail.Plan? in
-			guard let next = try Qwen4ExpAccelTail.Short.localPlan(base, staged: staged, tickets: tickets, fixed: fixed) else { return nil }
+			guard let next = try Qwen4ExpAccelTail.Short.localPlan(base, staged: staged, tickets: tickets, fixed: fixed, hand: hand) else { return nil }
 			let rows = base.rows, hard = Qwen4ExpAccelTail.Counted.hardRows(base.rows * 8)
 			let routes: [Route] = [.uneven, .same, .mixed, .copy, .singles, .uneven]
 			for (i, block) in blocks.enumerated() {

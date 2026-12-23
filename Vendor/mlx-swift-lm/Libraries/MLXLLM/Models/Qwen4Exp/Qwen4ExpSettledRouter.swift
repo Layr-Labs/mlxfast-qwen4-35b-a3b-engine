@@ -38,12 +38,16 @@ enum Qwen4ExpSettledRouter {
 	private static let lock = NSLock()
 	nonisolated(unsafe) private static var sites = [ObjectIdentifier: Site]()
 	nonisolated(unsafe) private static var plans = [Int: Plan]()
+	/// By width: `handSource`, compared. In the place of `plans` once the rehearsal has chosen it.
+	nonisolated(unsafe) private static var byHand = [Int: Plan]()
+	nonisolated(unsafe) private static var handServes = false
 
 	/// The scores of a wide window. nil: `Qwen4ExpRouterGEMV.applyWide` serves.
 	static func serve(_ linear: Linear, _ x: MLXArray) -> MLXArray? {
 		guard x.ndim == 3, x.dtype == .bfloat16, x.shape == [1, x.dim(1), k],
 			let (site, plan) = lock.withLock({ () -> (Site, Plan)? in
-				guard let site = sites[ObjectIdentifier(linear)], let plan = plans[x.dim(1)] else { return nil }
+				guard let site = sites[ObjectIdentifier(linear)], let served = plans[x.dim(1)] else { return nil }
+				let plan: Plan = handServes ? byHand[x.dim(1)] ?? served : served
 				return (site, plan)
 			}) else { return nil }
 		return plan(x, linear.weight, site.caps)
@@ -52,20 +56,25 @@ enum Qwen4ExpSettledRouter {
 	/// `dealtSource` serves at each width where it gives the bits of `source` on every layer. `DARKBLOOM_QWEN4_ROUTER_DEAL=0`: no.
 	private static let deal = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_ROUTER_DEAL"]?.trimmingCharacters(in: .whitespacesAndNewlines) != "0"
 
-	private static func makePlan(_ w: Int, dealt: String? = nil) -> Plan {
+	/// `handSource` beside it, by the same comparison and behind a planted fault, offered to the rehearsal. `DARKBLOOM_QWEN4_SETTLED_ROUTER_NEAR=0`: not offered.
+	private static let near = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_ROUTER_NEAR")
+
+	private static func makePlan(_ w: Int, dealt: String? = nil, tag: String = "") -> Plan {
 		Plan(
 			product: MLXFast.metalKernel(
-				name: dealt == nil ? "qwen4_settled_router" : "qwen4_settled_router_deal", inputNames: ["w", "caps", "x"], outputNames: ["y"], source: dealt ?? source,
+				name: dealt == nil ? "qwen4_settled_router" : "qwen4_settled_router_deal" + tag, inputNames: ["w", "caps", "x"], outputNames: ["y"], source: dealt ?? source,
 				header: Qwen4ExpSettledQ8.matrixHeader, ensureRowContiguous: true
 			).prepare(
 				template: [("K", k), ("N", n), ("W", w), ("PARTS", 8)], grid: (32 * 8 * ((w + 15) / 16), n / 32, 1),
 				threadGroup: (32 * 8, 1, 1), outputShapes: [[w, n]], outputDTypes: [.bfloat16]))
 	}
 
-	/// The dealt form at `w` rows, once it gives the bits of `plain` on every layer and every kind of input. nil: `plain` stays.
-	private static func dealtPlan(_ w: Int, beside plain: Plan, _ own: [Site]) -> (plan: Plan?, note: String) {
-		guard let text = dealtSource else { return (nil, "the text has moved, not used") }
-		let next = makePlan(w, dealt: text)
+	/// The dealt form at `w` rows, or with `near` that of `handSource`, once it gives the bits of `plain` on every layer and every kind of input. nil: `plain` stays.
+	private static func dealtPlan(_ w: Int, near: Bool = false, wrong: Bool = false, beside plain: Plan, _ own: [Site]) -> (plan: Plan?, note: String) {
+		guard var text = near ? handSource : dealtSource else { return (nil, "the text has moved, not used") }
+		// The second product of a turn on the first one's operands.
+		if wrong { text = text.replacingOccurrences(of: "  TIMES(h1)\n", with: "  TIMES(h0)\n") }
+		let next = makePlan(w, dealt: text, tag: (near ? "_near" : "") + (wrong ? "_wrong" : ""))
 		var note = "a launch failed, not used"
 		let same: Bool = (try? withError { fault -> Bool in
 			let kinds = Qwen4ExpSettledQ8.probes(w: w, Qwen4ExpSettledQ8.query)
@@ -88,7 +97,7 @@ enum Qwen4ExpSettledRouter {
 	/// Every layer against the launch that serves now, on every kind of `Qwen4ExpSettledQ8.probes`, then the time of the two.
 	/// `gates`: all layers. After `Qwen4ExpRouterGEMV.prepareFoldedRouter`, before anything that traces the block.
 	static func prepare(_ gates: [Linear]) {
-		lock.withLock { sites.removeAll(); plans.removeAll() }
+		lock.withLock { sites.removeAll(); plans.removeAll(); byHand.removeAll(); handServes = false }
 		let widths = Qwen4ExpSettledQ8.widths.filter { CBv2CopiedWide.widths.contains($0) }, shape = Qwen4ExpSettledQ8.query
 		guard Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_ROUTER"), !gates.isEmpty,
 			!widths.isEmpty, Device.defaultDevice().deviceType == .gpu,
@@ -115,12 +124,12 @@ enum Qwen4ExpSettledRouter {
 			return made
 		}
 		guard let own = made ?? nil else { return say("a layer is outside the range of the bound") }
-		var kept = [Int: Plan]()
+		var kept = [Int: Plan](), hands = [Int: Plan]()
 		for w in widths {
-			var plan = makePlan(w)
+			var plan = makePlan(w), isDealt = false
 			if deal {
 				let dealt = dealtPlan(w, beside: plan, own)
-				if let next = dealt.plan { plan = next }
+				if let next = dealt.plan { (plan, isDealt) = (next, true) }
 				say("W=\(w), open scores dealt: \(dealt.note)")
 			}
 			var note = "a launch failed"
@@ -167,11 +176,27 @@ enum Qwen4ExpSettledRouter {
 			}) ?? false
 			if won { kept[w] = plan }
 			say("W=\(w): " + note + (won ? ", serves" : ", present launch stays"))
+			if won, isDealt, near, Qwen4ExpRehearsal.enabled {
+				var said = "other places, not offered"
+				if Qwen4ExpSettledQ8.nearLayout(shape.factors) {
+					let seen: Bool = dealtPlan(w, near: true, wrong: true, beside: plan, own).note.contains("differs")
+					let hand = dealtPlan(w, near: true, beside: plan, own)
+					if seen, let next = hand.plan { hands[w] = next }
+					said = !seen ? "a planted fault was not noticed, not offered" : hand.plan == nil ? hand.note : "bit-exact on \(own.count) layers, offered"
+				}
+				say("W=\(w), operands taken by hand: \(said)")
+			}
 		}
 		guard !kept.isEmpty else { return }
 		lock.withLock {
 			sites = Dictionary(uniqueKeysWithValues: own.map { (ObjectIdentifier($0.linear), $0) })
 			plans = kept
+			byHand = hands
+		}
+		if !hands.isEmpty {
+			Qwen4ExpRehearsal.offer("router's operands", on: .rounds(hands.keys.sorted()), ["the tensors' reads", "taken by hand"]) { i in
+				lock.withLock { handServes = i == 1 }
+			}
 		}
 	}
 
@@ -337,4 +362,53 @@ for (uint j = p; j < total; j += uint(PARTS)) {
 
 """),
 	])
+
+	/// `dealtSource` with both operands of a product taken by hand at fixed distances from two addresses, a turn's two products read before the first runs.
+	/// The same products and sums. After the attention's query in `b96c38af` (iwantaname21). The distances need the places that `nearLayout` checks.
+	private static let handSource: String? = dealtSource.flatMap { Qwen4ExpWideWindows.edited($0, [
+		(#"""
+#define RUN(q) { \
+  const uint i = p * Runs + r + q; \
+  AT as(const_cast<device bfloat*>(x) + top * uint(K) + i * 32u, extents<int32_t, 32, 16>(), array<int32_t, 2>{1, K}); \
+  YT ys(const_cast<device bfloat*>(w) + nt * 32u * uint(K) + i * 32u, extents<int32_t, 32, 32>(), array<int32_t, 2>{1, K}); \
+  op.run(as, ys, d##q); }
+static_assert(Runs % 2u == 0u, "two products a turn");
+auto d0 = op.template get_destination_cooperative_tensor<AT, YT, float>();
+auto d1 = op.template get_destination_cooperative_tensor<AT, YT, float>();
+_Pragma("clang loop unroll(disable)")
+for (uint r = 0; r < Runs; r += 2u) {
+  RUN(0)
+  RUN(1)
+  EACH tot[c] += FOUR(d0);
+  EACH tot[c] += FOUR(d1);
+}
+
+"""#,
+#"""
+static_assert(Runs % 2u == 0u, "two products a turn");
+auto ca = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+auto cb = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+auto d0 = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ca)>, metal::remove_addrspace_t<decltype(cb)>, float>();
+const auto a0_ = ca.get_multidimensional_index(uint16_t(0)), b0_ = cb.get_multidimensional_index(uint16_t(0));
+const device bfloat* xl = x + (top + uint(a0_[1])) * uint(K) + p * Runs * 32u + uint(a0_[0]);
+const device bfloat* wl = w + (nt * 32u + uint(b0_[1])) * uint(K) + p * Runs * 32u + uint(b0_[0]);
+struct Half { ushort4 a[4], b[8]; };
+#define TAKE(of, q) { \
+  ALL for (int c = 0; c < 4; ++c) of.a[c] = *(const device ushort4*)(xl + int(r + q) * 32 + (c & 1) * 8 * K + (c >> 1) * 16); \
+  ALL for (int c = 0; c < 8; ++c) of.b[c] = *(const device ushort4*)(wl + int(r + q) * 32 + (c & 3) * 8 * K + (c >> 2) * 16); }
+#define PUT(to, v, c) { const bfloat4 v_ = as_type<bfloat4>(v); to[uint16_t(4 * (c))] = v_.x; to[uint16_t(4 * (c) + 1)] = v_.y; to[uint16_t(4 * (c) + 2)] = v_.z; to[uint16_t(4 * (c) + 3)] = v_.w; }
+#define TIMES(of) { ALL for (uint c = 0; c < 4u; ++c) PUT(ca, of.a[c], c) ALL for (uint c = 0; c < 8u; ++c) PUT(cb, of.b[c], c) op.run(ca, cb, d0); }
+_Pragma("clang loop unroll(disable)")
+for (uint r = 0; r < Runs; r += 2u) {
+  Half h0, h1;
+  TAKE(h0, 0u)
+  TAKE(h1, 1u)
+  TIMES(h0)
+  EACH tot[c] += FOUR(d0);
+  TIMES(h1)
+  EACH tot[c] += FOUR(d0);
+}
+
+"""#),
+	]) }
 }
