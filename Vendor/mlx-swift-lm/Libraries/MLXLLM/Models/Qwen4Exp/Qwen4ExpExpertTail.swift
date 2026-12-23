@@ -430,6 +430,32 @@ struct Qwen4ExpExpertTail {
 			Qwen4ExpSmallRows.report(
 				"expert tail rows=\(rows) \(shape.rows)x\(shape.tokens)", other != nil)
 			if let other { return other }
+		} else if forced == nil, (rows == 2 || rows == 3), Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SMALL_RACE") {
+			var best = winner
+			for cand in [(rows: 4, tokens: 1), (rows: 2, tokens: rows), (rows: 4, tokens: rows)] {
+				guard let launch = smallLaunch(rows: rows, shape: cand) else { continue }
+				let plan = Plan(method: .parallelR2, compact: nil, launch: launch, stream: .default)
+				let runs = problems.map { $0.runner(plan) }
+				let same = Qwen4ExpSmallRows.passes {
+					for p in probes {
+						guard let y = runs[p.bank](p.args).first, try Qwen4ExpSmallRows.same([y], [p.reference]) else { return false }
+					}
+					return true
+				}
+				guard same else { continue }
+				let curRuns = problems.map { $0.runner(best) }
+				let won = (try? Qwen4ExpKernelChoice.preferAlternative(
+					"expert tail small rows=\(rows) \(cand.rows)x\(cand.tokens)", outputs: 1, trials: 16, cutoff: 0.985
+				) { alt, i in
+					let p = probes[i % probes.count]
+					return (alt ? runs : curRuns)[p.bank](p.args)
+				}) ?? false
+				if won {
+					best = plan
+					Qwen4ExpSmallRows.report("expert tail raced rows=\(rows) \(cand.rows)x\(cand.tokens)", true)
+				}
+			}
+			return best
 		}
 		return winner
 	}

@@ -570,7 +570,44 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
 			// on every probe.
 			func finish(_ chosen: MLXFast.MLXFastKernel.Launch?) -> MLXFast.MLXFastKernel.Launch? {
 				guard let shape = Qwen4ExpSmallRows.projectionShape(k: k, rows: rows) else {
-					return chosen
+					guard (rows == 2 || rows == 3), Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SMALL_RACE") else {
+						return chosen
+					}
+					let cands: [(rows: Int, groups: Int)] = rows == 2 ? [(4, 2), (4, 4), (8, 2), (8, 4)] : [(4, 2), (4, 4), (5, 2)]
+					var bestLaunch = chosen
+					var bestWin: Window? = chosen.map { Window(rows: rows, launches: [k: $0]) }
+					for cand in cands {
+						let option = Window(rows: rows, launches: [k: Qwen4ExpSmallRows.projection(k: k, n: n, rows: rows, shape: cand)])
+						let same = Qwen4ExpSmallRows.passes {
+							for x in inputs {
+								for q in banks {
+									guard let y = option.apply(q, x), let want = stock(q, x, tile: true),
+										try Qwen4ExpSmallRows.same([y], [want])
+									else { return false }
+								}
+							}
+							return true
+						}
+						guard same else { continue }
+						let baseWin = bestWin
+						let won = (try? withError { probe -> Bool in
+							try Qwen4ExpKernelChoice.preferAlternative(
+								"\(label) small \(cand.rows)x\(cand.groups)", outputs: 1, trials: 16, cutoff: 0.985
+							) { alt, i in
+								let q = banks[i % banks.count]
+								let y = alt ? option.apply(q, inputs[i]) : (baseWin?.apply(q, inputs[i]) ?? stock(q, inputs[i], tile: true))
+								try probe.check()
+								guard let y else { throw MLXError.caught("Invalid small-row probe") }
+								return [y]
+							}
+						}) ?? false
+						if won {
+							bestLaunch = option.launches[k]
+							bestWin = option
+							Qwen4ExpSmallRows.report("\(label) raced \(cand.rows)x\(cand.groups)", true)
+						}
+					}
+					return bestLaunch
 				}
 				let option = Window(
 					rows: rows,

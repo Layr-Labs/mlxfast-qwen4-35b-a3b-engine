@@ -48,14 +48,14 @@ enum Qwen4ExpSettledRouter {
 		return plan(x, linear.weight, site.caps)
 	}
 
-	private static func makePlan(_ w: Int) -> Plan {
+	private static func makePlan(_ w: Int, parts: Int = 8) -> Plan {
 		Plan(
 			product: MLXFast.metalKernel(
 				name: "qwen4_settled_router", inputNames: ["w", "caps", "x"], outputNames: ["y"], source: source,
 				header: Qwen4ExpSettledQ8.matrixHeader, ensureRowContiguous: true
 			).prepare(
-				template: [("K", k), ("N", n), ("W", w), ("PARTS", 8)], grid: (32 * 8 * ((w + 15) / 16), n / 32, 1),
-				threadGroup: (32 * 8, 1, 1), outputShapes: [[w, n]], outputDTypes: [.bfloat16]))
+				template: [("K", k), ("N", n), ("W", w), ("PARTS", parts)], grid: (32 * parts * ((w + 15) / 16), n / 32, 1),
+				threadGroup: (32 * parts, 1, 1), outputShapes: [[w, n]], outputDTypes: [.bfloat16]))
 	}
 
 	/// Every layer against the launch that serves now, on every kind of `Qwen4ExpSettledQ8.probes`, then the time of the two.
@@ -133,8 +133,49 @@ enum Qwen4ExpSettledRouter {
 				try fault.check()
 				return faster
 			}) ?? false
-			if won { kept[w] = plan }
-			say("W=\(w): " + note + (won ? ", serves" : ", present launch stays"))
+			if won {
+				var best = plan, tag = "PARTS=8"
+				if Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SETTLED_ROUTER_PARTS4") {
+					for candParts in [4, 2] {
+						let pCand = makePlan(w, parts: candParts), curBest = best
+						let okCand = (try? withError { fault -> Bool in
+							let kinds = Qwen4ExpSettledQ8.probes(w: w, shape)
+							try checkedEval(kinds.map(\.x))
+							for site in own {
+								var eq = [MLXArray]()
+								for kind in kinds {
+									guard let a = curBest(kind.x, site.linear.weight, site.caps), let b = pCand(kind.x, site.linear.weight, site.caps) else { return false }
+									eq.append(Qwen4ExpSettledQ8.alike(a, b))
+								}
+								try checkedEval(eq); try fault.check()
+								if eq.contains(where: { !$0.item(Bool.self) }) { return false }
+							}
+							let zero = MLXArray(Float(0)).asType(.bfloat16), noise: MLXArray = kinds[0].x[0].asType(.float32)
+							let order = MLXArray((0 ..< w).map { Int32($0 * 37 % n) })
+							let xs = own.map { site -> MLXArray in
+								let rows: MLXArray = site.linear.weight[order].asType(.float32), size: MLXArray = sqrt(rows.square().mean(axis: -1, keepDims: true))
+								return contiguous((rows / size * Float(0.25) + noise).asType(.bfloat16).reshaped([1, w, k]))
+							}
+							try checkedEval(xs)
+							let fCand = try Qwen4ExpKernelChoice.preferAlternative("settled router \(w) parts\(candParts) vs \(tag)", outputs: 8, trials: 16, cutoff: 0.985) { alt, t in
+								var out = [MLXArray]()
+								for j in 0 ..< 8 {
+									let i = (8 * t + j) % own.count, site = own[i], from: MLXArray = out.last.map { xs[i] + $0.reshaped([-1])[0] * zero } ?? xs[i]
+									guard let y = (alt ? pCand : curBest)(from, site.linear.weight, site.caps) else { return [] }
+									out.append(y)
+								}
+								return out
+							}
+							try fault.check(); return fCand
+						}) ?? false
+						if okCand { best = pCand; tag = "PARTS=\(candParts)" }
+					}
+				}
+				kept[w] = best
+				say("W=\(w): " + note + ", serves (\(tag))")
+			} else {
+				say("W=\(w): " + note + ", present launch stays")
+			}
 		}
 		guard !kept.isEmpty else { return }
 		lock.withLock {

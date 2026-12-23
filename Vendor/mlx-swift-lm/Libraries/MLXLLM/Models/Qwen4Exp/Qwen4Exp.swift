@@ -1649,6 +1649,8 @@ final class Qwen4ExpAttention: Module {
 			var lateGate: CBv2LateGate?
 			if let fusedGate, let late = wideOutputs?.lateGate {
 				lateGate = CBv2LateGate(gate: fusedGate) { late($0)?.reshaped(fusedGate.shape) }
+			} else if let fusedGate, let steps = wideOutputs?.gateSteps {
+				lateGate = CBv2LateGate(gate: fusedGate, steps: steps)
 			}
 			output = CBv2LateGate.$current.withValue(lateGate) { attendProjectedImpl(
 				x, queries: queries, keys: keys, values: values,
@@ -5927,12 +5929,14 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
 		Qwen4ExpHCPrefillNax.preCheckStaged(model.layers.first?.attnHyperConnection)
 		Qwen4ExpHCPrefillNax.preCheckLate(model.layers.first?.attnHyperConnection)
 		Qwen4ExpHCPrefillNax.prepareResident(model.layers)
-		Qwen4ExpPrefillShared.prepareResident(model.layers)
+		Qwen4ExpPrefillShared.prepareGroups(model.layers)
 		Qwen4ExpHCFused.preCheckSharedBranch(model.layers.first?.attnHyperConnection.hcNorm)
 		Qwen4ExpHCFused.preCheckDoubleInject(model.layers.first?.attnHyperConnection.hcNorm)
 		Qwen4ExpHCFused.preCheckSplitGDNOutput(model.layers.first?.mlpHyperConnection.hcNorm)
 		Qwen4ExpHCPrefillDown.preCheck(model.layers.first?.attnHyperConnection)
 		Qwen4ExpHCPrefillDown.prepareResident(model.layers)
+		Qwen4ExpHCPrefillDown.prepareTiles(model.layers)
+		Qwen4ExpHCPrefillNax.prepareTallUp()
 		Qwen4ExpFinalHCFused.preCheck(model.hyperConnectionMixer)
 		Qwen4ExpLastLayerTail.preCheckTail320(model.layers.last)
 		Qwen4ExpLastLayerTail.preCheckOneRowMoE(model.layers.last)
@@ -6007,6 +6011,8 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
 				}
 			}
 		}
+		// The last to take memory: it stands down first.
+		Qwen4ExpPromptTailHead.prepareLanes()
 	}
 
 	/// The fast paged verify attention's self-check (`Qwen4PagedVerifySDPA`;

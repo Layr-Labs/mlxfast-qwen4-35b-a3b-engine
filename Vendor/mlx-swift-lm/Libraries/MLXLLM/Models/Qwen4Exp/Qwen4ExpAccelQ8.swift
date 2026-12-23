@@ -80,7 +80,7 @@ enum Qwen4ExpAccelQ8 {
 		let originalBytes: MLXArray
 		let codes: MLXArray  // [N, K] int8: the codes less 128
 		let pairs: MLXArray  // [N / 32][K / 64][32 scales, 32 biases] bf16
-		let singleCaps: MLXArray  // The second block holds abs(scale) only for code norms above 480.
+		let singleCaps: MLXArray  // Block two holds abs(scale) for code norms above 480, or for every group with HC_UP_COVER.
 		let caps: MLXArray  // [N][K / block norms of s q + b, K / 64 norms of s (q - 128), K / 64 |b|, K / 64 |b + 128 s|] bf16, rounded up
 	}
 
@@ -352,11 +352,12 @@ enum Qwen4ExpAccelQ8 {
 	}
 
 	/// The GDN input projection in its parts, `checking` also before they were compared. `late`: the last part, recomputed later.
+	/// `convolution`: as in `Qwen4ExpSettledQ8.apart`.
 	static func apart(
-		_ q: QuantizedLinear, _ biases: MLXArray, _ x: MLXArray, k: Int, n: Int, checking: Bool
+		_ q: QuantizedLinear, _ biases: MLXArray, _ x: MLXArray, k: Int, n: Int, checking: Bool, convolution: MLXArray? = nil
 	) -> (parts: [MLXArray], late: Late?)? {
 		guard partsEnabled, n == 12_352, checking || lock.withLock({ partsServed.contains(x.dim(1)) }) else { return nil }
-		if let y = Qwen4ExpSettledQ8.apart(q, biases, x, k: k, n: n) { return (y.parts, lateEnabled ? y.late : nil) }
+		if let y = Qwen4ExpSettledQ8.apart(q, biases, x, k: k, n: n, convolution: convolution) { return (y.parts, lateEnabled ? y.late : nil) }
 		guard let (site, plan) = find(q, biases, x, k: k, n: n),
 			let y = plan.apart(x, site.table, nil, lastFirst: !lateEnabled) else { return nil }
 		Qwen4ExpServedLog.note(.q8, "matrix units, in parts", (k, n, x.dim(1)))
@@ -367,14 +368,14 @@ enum Qwen4ExpAccelQ8 {
 	/// was finished with the query.
 	static func queryApart(
 		_ q: QuantizedLinear, _ biases: MLXArray, _ x: MLXArray, k: Int, n: Int, beside: Beside
-	) -> (parts: [MLXArray], late: Late?, beside: [MLXArray])? {
+	) -> (parts: [MLXArray], late: Late?, beside: [MLXArray], steps: CBv2LateGate.Steps?)? {
 		guard queryPartsEnabled, n == 8192 else { return nil }
 		if k == Qwen4ExpSettledQ8.query.k, trialTile == nil, let y = Qwen4ExpSettledQ8.queryApart(q, biases, x, beside: beside) {
-			return (y.parts, nil, y.beside)
+			return (y.parts, nil, y.beside, y.steps)
 		}
 		guard let (site, served) = find(q, biases, x, k: k, n: n) else { return nil }
 		let plan = trialTile.flatMap { i in lock.withLock { queryTiles[x.dim(1)]?[i] } } ?? served
-		return plan.apart(x, site.table, beside, lastFirst: false).map { ($0.parts, $0.late, $0.beside) }
+		return plan.apart(x, site.table, beside, lastFirst: false).map { ($0.parts, $0.late, $0.beside, nil) }
 	}
 
 	private static func find(_ q: QuantizedLinear, _ biases: MLXArray, _ x: MLXArray, k: Int, n: Int) -> (Site, Plan)? {
@@ -881,21 +882,24 @@ for (uint16_t j = 0; j < C; ++j) {
 	/// Proved: if every addition rounds to nearest, no order of them loses more than the half count. Measured, by this check: that they do.
 	static let nearest64 = checkNearest(16, 32, 64)
 	static let nearest32 = checkNearest(16, 32, 32) && checkNearest(24, 16, 32)
+	/// The same with the units' relaxed mode, for the shape of the settled products. It may trade accuracy for speed, so nothing here takes it for granted.
+	static let nearestRelaxed = checkNearest(16, 32, 32, relaxed: true)
 	/// The same for bf16 with bf16.
 	static let nearestHalves = checkNearest(16, 32, 32, halves: true)
 	/// What the rows pass of the mixers' up projection charges for each loss: half a spacing, or a whole one where the units fail the check
 	/// or with `DARKBLOOM_QWEN4_HC_UP_HALF_LOSS=0`. `upLoss`: the same for Metal.
 	static let halfUpLoss = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_HALF_LOSS") && nearest64
-	static let upLoss = "#define UP_LOSS \(halfUpLoss ? "0.5f" : "1.0f")\n"
+	static let coverHeader = block == 64 && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_COVER") ? "\n#define HC_UP_COVER 1\n" : ""
+	static let upLoss = "#define UP_LOSS \(halfUpLoss ? "0.5f" : "1.0f")\n" + coverHeader
 
 	/// Half of the tiles have rows of two inputs other than 0. Those leave one rounding in any order, so the result must be the exact sum
 	/// rounded to nearest; cutting off would give another number in half of the cases. The others have one large input and many at or beside half
 	/// a spacing of the sum, all pulling one way: they must stay within the half count.
 	/// `halves`: the codes as bf16, which holds them, in place of int8. `nibbles`: codes of four bits.
-	static func checkNearest(_ mt: Int, _ nt: Int, _ columns: Int, _ groups: Int = 1, halves: Bool = false, nibbles: Bool = false) -> Bool {
+	static func checkNearest(_ mt: Int, _ nt: Int, _ columns: Int, _ groups: Int = 1, halves: Bool = false, nibbles: Bool = false, relaxed: Bool = false) -> Bool {
 		(try? withError { fault -> Bool in
 			let test = MLXFast.metalKernel(
-				name: "qwen4_accel_nearest_check" + (halves ? "_halves" : "") + (nibbles ? "_4" : ""), inputNames: ["x", "w"], outputNames: ["values"], source: """
+				name: "qwen4_accel_nearest_check" + (halves ? "_halves" : "") + (nibbles ? "_4" : "") + (relaxed ? "_relaxed" : ""), inputNames: ["x", "w"], outputNames: ["values"], source: """
 const uint r = threadgroup_position_in_grid.x, m = r * uint(MT), n = r * uint(NT);
 tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> L(const_cast<device bfloat*>(x) + m * uint(D), dextents<int32_t, 2>(D, MT));
 #if NIBBLES
@@ -903,7 +907,7 @@ tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> Y((device ucha
 #else
 tensor<device CODE, dextents<int32_t, 2>, tensor_inline> Y(const_cast<device CODE*>(w) + n * uint(D), dextents<int32_t, 2>(D, NT));
 #endif
-constexpr auto d = matmul2d_descriptor(MT, NT, D, false, true, false, matmul2d_descriptor::mode::multiply);
+constexpr auto d = matmul2d_descriptor(MT, NT, D, false, true, RELAXED, matmul2d_descriptor::mode::multiply);
 matmul2d<d, execution_simdgroups<SG>> op;
 auto a = L.template slice<D, MT>(0, 0); auto b = Y.template slice<D, NT>(0, 0);
 auto y = op.template get_destination_cooperative_tensor<decltype(a), decltype(b), float>();
@@ -912,7 +916,7 @@ for (uint16_t j = 0; j < y.get_capacity(); ++j) if (y.is_valid_element(j)) {
   const auto at = y.get_multidimensional_index(j);
   values[(m + uint(at[1])) * uint(NT) + uint(at[0])] = y[j];
 }
-""", header: header(false) + "\n#define CODE \(halves ? "bfloat" : "int8_t")\n#define NIBBLES \(nibbles ? 1 : 0)\n", ensureRowContiguous: true)
+""", header: header(false) + "\n#define CODE \(halves ? "bfloat" : "int8_t")\n#define NIBBLES \(nibbles ? 1 : 0)\n#define RELAXED \(relaxed)\n", ensureRowContiguous: true)
 			let tiles = 64, rows = tiles * mt
 			var seed: UInt32 = 79
 			func next(_ n: Int) -> Int { seed = seed &* 1_664_525 &+ 1_013_904_223; return Int(seed >> 8) % n }
@@ -1214,11 +1218,21 @@ if (K == 2048 || K == 4096 || K == 256) {
     for (uint h = 0; h < uint(64 / BLK); ++h)
         d[g * uint(64 / BLK) + h] = c[g * uint(64 / BLK) + h];
     d[uint(K / BLK) + g] = whole > 480 * 480 ? bfloat(metal::abs(s)) : bfloat(0.0f);
+#ifdef HC_UP_COVER
+    if (K == 256) {
+        // The first row factor is at least 4 ||x_g||. For each output, 5 |t_g| and four
+        // through one prefixes cost (9-g) ||x_g|| ||w_g||, in units of 2^-24. Charge
+        // 9.04-g extra here. The second factor now covers the whole dot-product loss.
+        const float norm = float(c[g]) * (3.26f - float(g) * 0.25f);
+        d[g] = as_type<bfloat>(ushort((as_type<uint>(norm) + 0xffffu) >> 16));
+        d[uint(K / BLK) + g] = bfloat(metal::abs(s));
+    }
+#endif
     d[uint(K / BLK + K / 64) + g] = c[uint(K / BLK + K / 64) + g];
     d[uint(K / BLK + K / 32) + g] = c[uint(K / BLK + K / 32) + g];
 } else if (n == 0u && g == 0u) alternate[0] = bfloat(0.0f);
 """,
-		header: "using namespace metal;\n#define BLK \(block)\n", ensureRowContiguous: true)
+		header: "using namespace metal;\n#define BLK \(block)\n" + coverHeader, ensureRowContiguous: true)
 
 	/// x as bytes, each group's sum and unit, and the row half of the allowance.
 	private static let rowsSource = """
@@ -1379,7 +1393,10 @@ for (uint kk = 0; kk < uint(max(K / 2048, 1)); ++kk) {
 #if DIRECT
 #if SINGLE
   const float least = FENCE == 0 ? loss.x : fine_cost;
-  const float left = FENCE == 1 ? 0.0f : max(0.0f, loss.y - least) * 0x1p24f;
+  float left = FENCE == 1 ? 0.0f : max(0.0f, loss.y - least) * 0x1p24f;
+#ifdef HC_UP_COVER
+  if (K == 256 && FENCE == 0) left = max(loss.y, loss.x) * 0x1p24f;
+#endif
   const float scaled = loss.x * (0x1p24f * grow);
 #else
   // The direct loss multiplies abs(scale) inside the product. No extra column table.

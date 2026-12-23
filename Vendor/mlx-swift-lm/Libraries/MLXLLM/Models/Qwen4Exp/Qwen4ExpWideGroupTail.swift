@@ -982,6 +982,35 @@ enum Qwen4ExpWideGroupTail {
 					}
 				}
 				note = "\(["grid", "counted", "counted, fused step"][count])\(brief ? ", norms by expert" : ""), cut \(shape.least)/\(shape.split), bit-exact on \(all.count) layers, \(won ? "selected" : "slower")\(orderNote)"
+				if won, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_TAIL_RUN_RACE") {
+					let runCands: [Int] = rows == 128 ? [2, 8] : [1, 4, 8]
+					let tfActive = orderNote.contains("tiles-first")
+					for rVal in runCands {
+						guard let planR = Qwen4ExpAccelTail.makePlan(rows: rows, tables: tables, tilesFirst: tfActive, count: count, runOverride: rVal) else { continue }
+						var candR = chosen
+						candR.accel = planR
+						var exactR = true
+						for idx in [0, cases.count - 1] {
+							let (a, r) = cases[idx]
+							guard let want = run(chosen, a, packets: r.all, routed: r),
+								let got = run(candR, a, packets: r.all, routed: r),
+								try Qwen4ExpExpertFront.matches([want], [got])
+							else { exactR = false; break }
+						}
+						guard exactR else { continue }
+						let curChosen = chosen
+						let wonR = (try? Qwen4ExpKernelChoice.preferAlternative(
+							"routed down run=\(rVal) \(rows)", outputs: 1, timeGraphConstruction: false, trials: 16, cutoff: 0.985
+						) { alt, i in
+							let (a, r) = cases[i % cases.count]
+							return run(alt ? candR : curChosen, a, packets: r.all, routed: r).map { [$0] } ?? []
+						}) ?? false
+						if wonR {
+							chosen = candR
+							orderNote += ", run=\(rVal)"
+						}
+					}
+				}
 				return won ? chosen : nil
 			}
 		} catch {

@@ -194,12 +194,12 @@ for (uint16_t i = 0; i < 32 / TAIL_PROBE_SG; ++i) {
 		}
 	}
 
-	static func makePlan(rows w: Int, tables: Tables, tilesFirst: Bool = false, count: Int) -> Plan? {
+	static func makePlan(rows w: Int, tables: Tables, tilesFirst: Bool = false, count: Int, runOverride: Int? = nil) -> Plan? {
 		guard enabled, Qwen4ExpAccelFront.widths.contains(w), !tables.brief || count > 0, case let form = tables.brief ? briefForms[count] : forms[count],
 			let mainKernel = (w == 104 || retryLists128) && interleave && retryLists ? form.retry : form.main else { return nil }
 		let s = 8 * w
 		let threads = interleave ? 128 : 64
-		let run: Int = shortRuns ? (w == 128 ? 4 : 2) : 32
+		let run: Int = runOverride ?? (shortRuns ? (w == 128 ? 4 : 2) : 32)
 		return Plan(
 			rows: w, count: count,
 			prep: form.rows.prepare(

@@ -1679,9 +1679,48 @@ const float sc = coeff.x, bi = coeff.y;
 				return out
 			}
 			try fault.check()
+			var finalCand = candidate
+			var rlxTag = ""
+			if won, Qwen4ExpAccelQ8.nearestRelaxed, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_FRONT_RELAXED"),
+				let rlxPlan = Qwen4ExpReplayFront.makePlan(rows: rows, banks: banks, small: small, relaxed: true),
+				let rlxFilled = Qwen4ExpReplayFront.makePlan(rows: rows, banks: banks, filled: true, small: small, relaxed: true)
+			{
+				var rlxCand = candidate
+				rlxCand.replay = rlxPlan
+				rlxCand.replay?.without = candidate.replay?.without ?? []
+				func replayedRlx(_ a: [MLXArray], bank: Qwen4ExpReplayFront.Bank? = nil) -> [MLXArray]? {
+					(bank ?? rlxFilled.bank(a[10], a[11], a[12])).flatMap { runReplay(rlxCand, rlxFilled, $0, a)?.outputs }
+				}
+				let rlxFault = try Qwen4ExpReplayFront.machineFault(
+					rows: rows, plan: rlxFilled, built: built, packets: { run(plainly, [$0] + beside + [logits($1)]) },
+					whole: { replayedRlx([$0] + beside + [logits($1)], bank: built.replay) })
+				if rlxFault == nil {
+					var rlxExact = true
+					for (i, bank) in all.enumerated() where i % 5 == 0 {
+						let telling = Qwen4ExpReplayFront.tellingInputs(rows: rows, layer: i), a = [input(telling.x)] + bank + [logits(telling.ids)]
+						guard let got0 = replayed(a), let got1 = replayedRlx(a), try Qwen4ExpExpertFront.matches(got0, got1) else { rlxExact = false; break }
+					}
+					if rlxExact {
+						var rCalls = 0
+						var rLast: MLXArray?
+						let rlxWon = (try? Qwen4ExpKernelChoice.preferAlternative(
+							"routed front replay relaxed \(rows)", outputs: tail == nil ? 5 : 8, timeGraphConstruction: false, trials: 16, cutoff: 0.98
+						) { alt, i in
+							var a = cases[(rCalls / 6 * 3 + i) % cases.count]
+							rCalls += 1
+							if i > 0, let rLast { a[0] = a[0] + rLast; a[13] = a[13] + rLast }
+							let out = timed(alt ? rlxCand : candidate, a)
+							guard out.count >= 5 else { return [] }
+							rLast = out[2][0, 0] * zero
+							return out
+						}) ?? false
+						if rlxWon { finalCand = rlxCand; rlxTag = " +relaxed" }
+					}
+				}
+			}
 			let table = small ? "20-bit pairs (\(all.count * 256 * Qwen4ExpReplayFront.Small.bytesPerExpert >> 20) MB, \(kept) experts keep the full ones), " : ""
-			note = "\(table)\(checked), \(won ? "selected" : "slower")"
-			return won ? candidate : nil
+			note = "\(table)\(checked), \(won ? "selected\(rlxTag)" : "slower")"
+			return won ? finalCand : nil
 		}
 		if let made { lock.withLock { selected[rows] = made } }
 		report(rows, "replay front: \(note)")
