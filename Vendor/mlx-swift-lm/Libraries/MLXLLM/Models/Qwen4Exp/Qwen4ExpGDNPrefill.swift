@@ -302,7 +302,7 @@ enum Qwen4ExpGDNPrefill {
 				out: depends(input: recB.0, dependencies: [outA, c]), early: b, late: c, first: false,
 				weight: gdn.norm.weight, eps: gdn.norm.eps)
 			else { return nil }
-			let outB = Qwen4ExpGDNHalfOut.launch(normB.reshaped([h, -1]), half)
+			let outB = Qwen4ExpGDNHalfOut.launch(normB.reshaped([h, -1]), half, secondHalf: true)
 			let y = concatenated([outA, outB], axis: 0).reshaped(1, S, -1)
 			gdn.qwen4ClearRowBatch()
 			let conv = preB.convState ?? contiguous(qb[0..., (h - nKeep)..., 0...])
@@ -344,7 +344,7 @@ enum Qwen4ExpGDNPrefill {
 			// stages 6 and 7
 			guard let normB = norm(after(recB.0, zB), zB) else { return nil }
 			let flatB: MLXArray = normB.reshaped([h, -1])
-			let outB: MLXArray = Qwen4ExpGDNHalfOut.launch(flatB, half)
+			let outB: MLXArray = Qwen4ExpGDNHalfOut.launch(flatB, half, secondHalf: true)
 			let y: MLXArray = concatenated([outA, outB], axis: 0).reshaped(1, S, -1)
 			gdn.qwen4ClearRowBatch()
 			let conv: MLXArray = preB.convState ?? contiguous(qkvB[0..., (h - nKeep)..., 0...])
@@ -399,7 +399,7 @@ enum Qwen4ExpGDNPrefill {
 				let normB = norm(depends(input: rB.0, dependencies: [outA]), b0.z)
 			else { return nil }
 			recB = rB
-			let outB = Qwen4ExpGDNHalfOut.launch(normB.reshaped([h, -1]), half)
+			let outB = Qwen4ExpGDNHalfOut.launch(normB.reshaped([h, -1]), half, secondHalf: true)
 			if receiveHalves != nil {
 				outputHalves = OutputHalves(
 					first: outA.reshaped(1, h, -1), second: outB.reshaped(1, h, -1))
