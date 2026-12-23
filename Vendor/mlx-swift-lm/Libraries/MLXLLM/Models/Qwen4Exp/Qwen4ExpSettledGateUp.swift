@@ -46,7 +46,8 @@ enum Qwen4ExpSettledGateUp {
 
 	struct Plan {
 		let w: Int
-		fileprivate let rows: Launch, product: Launch
+		let rows: Launch, tile: Int, steps: Int
+		fileprivate let product: Launch
 		fileprivate let tables: Table
 
 		func table(_ w: MLXArray, _ s: MLXArray, _ b: MLXArray) -> [MLXArray]? { Bank.key(w, s, b).flatMap { tables[$0] } }
@@ -89,6 +90,7 @@ enum Qwen4ExpSettledGateUp {
 				template: [("K", k), ("W", w), ("R", tile), ("STEPS", steps)], grid: (k / 8, padded, 1), threadGroup: (k / 8, 1, 1),
 				outputShapes: [[padded * k], [padded * 32], [padded * 128], [padded * 256], [padded * 8]],
 				outputDTypes: [.bfloat16, .float32, .bfloat16, .float32, .uint8]),
+			tile: tile, steps: steps,
 			product: MLXFast.metalKernel(
 				name: (short ? "qwen4_settled_gate_up_whole_short" : "qwen4_settled_gate_up_whole") + (text == nil ? "" : "_near"),
 				inputNames: ["xp0", "gx0", "lim0", "cs", "co", "caps", "sp0", "wild0", "x", "w_l", "s_l", "b_l"], outputNames: ["act", "yl"],

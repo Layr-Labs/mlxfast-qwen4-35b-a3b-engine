@@ -207,6 +207,7 @@ enum Qwen4ExpSettledQ8 {
 	/// Where a branch goes next, and nowhere else: `hyper + branch * injection`, a residual of four streams.
 	struct Sink: @unchecked Sendable {
 		let hyper: MLXArray, injection: MLXArray
+		var joint: Qwen4ExpRoundFusion.Joint? = nil
 		func fits(_ w: Int) -> Bool {
 			hyper.shape == [1, w, 4 * output.n] && injection.shape == [1, w, 4] && hyper.dtype == .bfloat16 && injection.dtype == .bfloat16
 		}
@@ -237,6 +238,7 @@ enum Qwen4ExpSettledQ8 {
 		/// For a caller under `gateOnly` alone: the query and the gate's sigmoid are exact, the gate is not.
 		let gates: Bool
 		let rows: Launch, product: Launch
+		let steps: Int
 		/// `Shape.lists` as this plan has them.
 		let lists: [Int]
 		fileprivate let again: [Launch]
@@ -249,13 +251,17 @@ enum Qwen4ExpSettledQ8 {
 		/// The input at 24 rows in two launches: q, k, v and the gates, then z. Each writes its outputs where the one launch does.
 		fileprivate var cut = [Launch]()
 		var inParts: Bool { again.count == 2 }
+		var jointRepair: (copy: Launch, placed: Launch?)? {
+			guard absorbing, shape.name == output.name, shape.paired, again.count == 1, lists[0] > 0 else { return nil }
+			return (again[0], placed[0])
+		}
 
 		/// What the passes read: v and the open outputs, rows out of range, octet sums. `beside`: as in `Qwen4ExpAccelQ8.Plan.together`.
 		private func start(
-			_ x: MLXArray, _ bank: [MLXArray], _ tables: [MLXArray], _ beside: Beside? = nil, sink: Sink? = nil, keys: Keys? = nil
+			_ x: MLXArray, _ bank: [MLXArray], _ tables: [MLXArray], _ beside: Beside? = nil, sink: Sink? = nil, keys: Keys? = nil, ready: [MLXArray]? = nil
 		) -> (read: [MLXArray], beside: [MLXArray], rows: [MLXArray])? {
 			guard absorbing == (sink != nil), sink?.fits(w) ?? true, x.dtype == .bfloat16, x.shape == [1, w, shape.k], bank.count == 3, tables.count == 3 else { return nil }
-			var r = rows([x])  // blocks, group sums, row factors, octet sums, rows out of range
+			var r = ready ?? rows([x])  // blocks, group sums, row factors, octet sums, rows out of range
 			guard r.count == 5 else { return nil }
 			let first = keys == nil ? beside?.first(x) ?? [] : []
 			if !first.isEmpty { r = depends(inputs: r, dependencies: first) }
@@ -290,9 +296,13 @@ enum Qwen4ExpSettledQ8 {
 		}
 
 		/// The whole projection in one array. `bank`: weight, scales, biases. `tables`: as `makeTables` returns them.
-		func callAsFunction(_ x: MLXArray, _ bank: [MLXArray], _ tables: [MLXArray], _ sink: Sink? = nil) -> MLXArray? {
+		func callAsFunction(_ x: MLXArray, _ bank: [MLXArray], _ tables: [MLXArray], _ sink: Sink? = nil, ready: [MLXArray]? = nil) -> MLXArray? {
 			if again.isEmpty { return whole(x, tables, sink: sink)?.y }
-			guard again.count == 1, let p = start(x, bank, tables, sink: sink)?.read else { return nil }
+			guard again.count == 1, let p = start(x, bank, tables, sink: sink, ready: ready)?.read else { return nil }
+			if let sink, let joint = sink.joint, joint.plan.groups == 0, joint.plan.width == w, jointRepair != nil {
+				let inputs: [MLXArray] = p + [x, tables[1], bank[0], sink.hyper, sink.injection]
+				if let y = joint.run(inputs) { return y }
+			}
 			return pass(0, p, x, bank, tables)
 		}
 
@@ -1192,7 +1202,7 @@ for (uint turn = p; turn < total; turn += 4u) {
 			shape: shape, w: w, absorbing: absorb != nil, gates: gates,
 			rows: rowsPass(rows),
 			product: one ? whole(0 ..< n / 32) : made.helped.flatMap { helped($0) } ?? product(words[0]),
-			lists: lists,
+			steps: made.steps, lists: lists,
 			again: one ? [] : zip(shape.passes, lists).map { list($0, $1) },
 			placed: one ? [] : zip(shape.passes, lists).enumerated().map { i, pass in
 				// Only where the pass has a product to itself and its list comes from prefix counts.
@@ -1261,12 +1271,15 @@ for (uint turn = p; turn < total; turn += 4u) {
 		return find(query, q, biases, w)
 	}
 
+	/// The checked residual-only plan used by both adjacent fusions at load.
+	static func outputPlan(_ w: Int) -> Plan? { lock.withLock { states[output.name]?.absorbing[w] } }
+
 	/// An output projection, or the input or the query at 24 rows. nil: the caller's present kernel serves.
-	static func serve(_ q: QuantizedLinear, _ biases: MLXArray, _ x: MLXArray, k: Int, n: Int) -> MLXArray? {
+	static func serve(_ q: QuantizedLinear, _ biases: MLXArray, _ x: MLXArray, k: Int, n: Int, ready: [MLXArray]? = nil) -> MLXArray? {
 		guard let shape = [output, input, query].first(where: { $0.k == k && $0.n == n }),
 			shape.name != query.name || x.dim(1) == small else { return nil }
 		if shape.name == output.name, let sink, let (layer, plan) = find(shape, q, biases, x.dim(1), absorbing: true),
-			let y = plan(x, [q.weight, q.scales, biases], layer.tables, sink)
+			let y: MLXArray = plan(x, [q.weight, q.scales, biases], layer.tables, sink, ready: ready)
 		{
 			Qwen4ExpServedLog.note(.q8, "settled, absorbed", (k, n, x.dim(1)))
 			return y
@@ -2026,7 +2039,7 @@ to[3u * Kind] = UP16(shifted);
 """
 
 	/// One thread takes eight neighbouring values of x, a SIMD group four groups of 64.
-	private static let rowsSource = """
+	static let rowsSource: String = """
 const uint lane = thread_index_in_simdgroup;
 const uint j = thread_position_in_grid.x, m = thread_position_in_grid.y, i = j >> 5u, g = j >> 3u, o = j & 7u;
 constexpr uint G = uint(K / 64), Kind = G / uint(JOIN);
@@ -2676,7 +2689,7 @@ const device uint4* const pair0 = (const device uint4*)co + uint(N) * uint(K / 2
   _Pragma("clang loop unroll(full)") \
 """#),
 	])
-	private static let againListSource = """
+	static let againListSource: String = """
 #define ALL _Pragma("clang loop unroll(full)")
 const uint lane = thread_index_in_simdgroup, me = thread_position_in_threadgroup.x, sid = me >> 5u;
 const uint m = threadgroup_position_in_grid.x % uint(W), first = threadgroup_position_in_grid.x / uint(W) * uint(SPAN);

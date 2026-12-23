@@ -505,7 +505,7 @@ enum Qwen4ExpHCFused {
 	}
 	nonisolated(unsafe) private static var lastNormConstants: NormConstants?
 
-	private static func decodeConstants(hidden: Int, eps: Float, short: Bool)
+	static func decodeConstants(hidden: Int, eps: Float, short: Bool)
 		-> (MLXArray, MLXArray)
 	{
 		if short, let pair = scalarLock.withLock({ lastNormConstants }),
@@ -5378,9 +5378,13 @@ else {
 			.replacingOccurrences(of: "tg = threadgroup_position_in_grid.y,",
 				with: "tg = threadgroup_position_in_grid.y / \(parts)u,")
 	}
+	static func jointNorm(_ w: Int) -> (norm: MLXFast.MLXFastKernel.Launch, gains: DType)? {
+		launchCacheLock.withLock { wideHCSets[w]?.front?.jointNorm }
+	}
+
 	static func applyWide(
 		_ mixer: Qwen4ExpGatedResidual, hyper: MLXArray, pending: (branch: MLXArray, inject: MLXArray)?,
-		using override: WideSet? = nil,
+		prepared: [MLXArray]? = nil, using override: WideSet? = nil,
 		injection: QuantizedLinear? = nil
 	) -> (MLXArray, MLXArray, MLXArray)? {
 		let w = hyper.ndim == 3 ? hyper.dim(1) : 0
@@ -5418,7 +5422,7 @@ else {
 			let f = front(
 				[hyper, pending?.branch ?? hyper, pending?.inject ?? hyper, mixer.hcNorm.weight, eps, inv], residual: res,
 				down: [downW.weight, downW.scales, db], injection: [injW.weight, injW.scales, ib],
-				round: arrays.flatMap { a in stream.map { (arrays: a, stream: $0) } }),
+				prepared: prepared, round: arrays.flatMap { a in stream.map { (arrays: a, stream: $0) } }),
 			let u = tiles.late(
 				[f.combined, plan.up.weight, plan.up.scales, ub, f.normed],
 				rows: front.warmed(f.rows, f.combined) { tiles.warm($0, [plan.up.weight, plan.up.scales, ub]) })

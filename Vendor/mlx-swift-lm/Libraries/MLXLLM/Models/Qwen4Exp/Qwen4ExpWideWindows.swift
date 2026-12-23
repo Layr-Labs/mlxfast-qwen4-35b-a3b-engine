@@ -516,6 +516,7 @@ enum Qwen4ExpGDNWideSplit {
 		let produce, read: Launch
 		let final, thin: Bool
 		let values: Launch?
+		var gated: Launch? = nil
 		/// `read`'s code brought in behind the tape (`Qwen4ExpWarmCode`), and the constant arrays that launch reads.
 		var warm: (launch: Launch, still: [MLXArray])? = nil
 	}
@@ -604,6 +605,33 @@ for (int s = from; s < from + \(block); ++s) {
 		return (produce, next, (ahead, still))
 	}
 
+	static let valuesSource: String? = {
+		guard let normalize = nearSource(), let end = normalize.range(of: "    float s0 = 0.0f;") else { return nil }
+		return String(normalize[..<end.lowerBound]) + "  }\n}"
+	}()
+
+	static func valuesLaunch(_ w: Int, tag: String) -> MLXFast.MLXFastKernel.Launch? {
+		guard let source = valuesSource else { return nil }
+		return MLXFast.metalKernel(
+			name: "qwen4_gdn_norm_values_\(tag)", inputNames: ["yr", "zg", "nw", "eps"], outputNames: ["y"],
+			source: source, header: header, ensureRowContiguous: true
+		).prepare(
+			template: [("T", DType.bfloat16), ("S", w)], grid: (32, 32, w), threadGroup: (32, 16, 1),
+			outputShapes: [[1, w, 32, 128]], outputDTypes: [.bfloat16])
+	}
+
+	static func prepareGatedRows() {
+		typealias Fusion = Qwen4ExpRoundFusion
+		for w in [104, 128] {
+			lock.withLock { launches[w]?.0.choices[1]?.gated = nil }
+			guard Fusion.enabled("GDN_GATED_ROWS"), let values = lock.withLock({ launches[w]?.0.choices[1]?.values }),
+				let plan = Qwen4ExpSettledQ8.outputPlan(w), let launch = Fusion.gatedRows(w, steps: plan.steps) else { continue }
+			if Fusion.check("GDN_GATED_ROWS", w, { try Fusion.gatedMatches(w, launch, values: values, rows: plan.rows) }) {
+				lock.withLock { launches[w]?.0.choices[1]?.gated = launch }
+			}
+		}
+	}
+
 	private static func prepareVariant(_ layers: [Qwen35GatedDeltaNet], _ w: Int, key: Int, thin: Bool, history: Bool, bare: Bool) -> Bool {
 		let base = launch(w)
 		let change = history && w == 104 && !base.0.finalOnly && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_CONV_REPLAY")
@@ -628,12 +656,8 @@ for (int s = from; s < from + \(block); ++s) {
 		}
 		var values: Launch?
 		if bare {
-			guard base.0.nearNorm != nil, let normalize = nearSource(), let end = normalize.range(of: "    float s0 = 0.0f;") else { return false }
-			values = MLXFast.metalKernel(
-				name: "qwen4_gdn_norm_values_\(tag)", inputNames: ["yr", "zg", "nw", "eps"], outputNames: ["y"],
-				source: String(normalize[..<end.lowerBound]) + "  }\n}", header: header, ensureRowContiguous: true
-			).prepare(
-			template: template, grid: (32, 32, w), threadGroup: (32, 16, 1), outputShapes: [[1, w, 32, 128]], outputDTypes: [.bfloat16])
+			guard base.0.nearNorm != nil, let launch = valuesLaunch(w, tag: tag) else { return false }
+			values = launch
 		}
 		let trial = Variant(produce: produce, read: read, final: final, thin: thin, values: values, warm: warm), began = ContinuousClock.now
 		let same = (try? withError { error -> Bool in
@@ -775,7 +799,7 @@ for (int s = from; s < from + \(block); ++s) {
 		}
 	}
 
-	private static let header = Qwen4ExpGDNPackedWindow.header
+	static let header: String = Qwen4ExpGDNPackedWindow.header
 		+ (Qwen4ExpLaneSums.on("gdn") ? "" : Qwen4ExpLaneSums.header)
 	private static let producer = MLXFast.metalKernel(
 		name: "qwen4_gdn_wide_split_rows",
@@ -1166,7 +1190,12 @@ for (int s = from; s < from + \(block); ++s) {
 		let args = [state[0], own ?? late ?? z, gdn.norm.weight, ResidualRMSNorm.Constants.shared.epsilon(gdn.norm.eps)]
 		let values = late == nil ? nil : variant?.values
 		let out: [MLXArray]
-		if let values {
+		var settledRows: [MLXArray]?
+		if values != nil, let gated = variant?.gated, Qwen4ExpSettledQ8.sink != nil,
+			args[2].dtype == .bfloat16, case let packed = gated(args), packed.count == 6 {
+			out = [packed[0], normalize(args)[1]]
+			settledRows = Array(packed.dropFirst())
+		} else if let values {
 			// The settled projection computes its own sums. Other projections can still evaluate the original ones.
 			out = [values(args)[0], normalize(args)[1]]
 		} else {
@@ -1175,7 +1204,7 @@ for (int s = from; s < from + \(block); ++s) {
 		let history = p.finalOnly
 			? Qwen4ExpGDNDeferred.ConvReplay(previous: convState, projected: two?.qk ?? qkv, rest: two?.v) : nil
 		return (.init(normed: out[0], storedConv: rows[0], stateFinal: state[1], tape: rows[1],
-					  tapeGB: rows[2], replayConv: history), out[1], state[0], values != nil)
+					  tapeGB: rows[2], replayConv: history, settledRows: settledRows), out[1], state[0], values != nil)
 	}
 
 	private static let producerSource = """

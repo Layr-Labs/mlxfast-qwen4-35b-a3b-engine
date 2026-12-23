@@ -1277,17 +1277,13 @@ enum Qwen4ExpWideGroupTail {
 				gate.dtype == .bfloat16, gate.size == rows, let table = settled.bound ?? settled.product.table(a[1], a[2], a[3]),
 				let ends = made ?? settled.product(depends(inputs: packed, dependencies: [routed]), table)
 			else { return nil }
-			return settled.sum([routed, gate] + ends + [sink.hyper, sink.injection, a[0], a[1], a[2], a[3]]).first
+			let inputs: [MLXArray] = [routed, gate] + ends + [sink.hyper, sink.injection, a[0], a[1], a[2], a[3]]
+			if let joint = sink.joint, joint.plan.width == rows, joint.plan.groups == a[2].dim(1),
+				let y: MLXArray = joint.run(inputs) { return y }
+			return settled.sum(inputs).first
 		}
 
-		/// The sum of `sum`, bit for bit, wherever the residual shows it. Between two ends of the product every step up to the residual is
-		/// monotone: scaling by the gate's sigmoid, adding to the parts, one product and one sum for each stream. Where both ends give the
-		/// same bits in all four streams, the engine's value gives them too. Elsewhere it is formed again here.
-		static func closingSum(rows: Int, groups: Int) -> Launch {
-			MLXFast.metalKernel(
-				name: "qwen4_closing_slot_sum",
-				inputNames: ["yp", "gate", "lower", "marks", "upper", "hyper", "inject", "x", "w", "sc", "bi"], outputNames: ["y"],
-				source: """
+		static let closingSource: String = """
 const device uchar* codes = (const device uchar*)w;
 const uint lane = thread_index_in_simdgroup, own = threadgroup_position_in_grid.x * simdgroups_per_threadgroup + simdgroup_index_in_threadgroup;
 const uint row = own >> 4u, col = (own & 15u) * 128u + lane * 4u, base = row * 2048u + col;
@@ -1331,7 +1327,16 @@ if (closing != 0u) {
   sum = select(sum, again, bool4(uint4(closing) & bits));
 }
 *(device bfloat4*)(y + base) = sum;
-""",
+"""
+
+		/// The sum of `sum`, bit for bit, wherever the residual shows it. Between two ends of the product every step up to the residual is
+		/// monotone: scaling by the gate's sigmoid, adding to the parts, one product and one sum for each stream. Where both ends give the
+		/// same bits in all four streams, the engine's value gives them too. Elsewhere it is formed again here.
+		static func closingSum(rows: Int, groups: Int) -> Launch {
+			MLXFast.metalKernel(
+				name: "qwen4_closing_slot_sum",
+				inputNames: ["yp", "gate", "lower", "marks", "upper", "hyper", "inject", "x", "w", "sc", "bi"], outputNames: ["y"],
+				source: closingSource,
 				header: Qwen4ExpMoEFrontDedup.frontDedupHeader + Qwen4ExpSettledQ8.absorbedSource, ensureRowContiguous: true
 			).prepare(
 				template: [("G", groups)], grid: (rows * 512, 1, 1), threadGroup: (64, 1, 1), outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])

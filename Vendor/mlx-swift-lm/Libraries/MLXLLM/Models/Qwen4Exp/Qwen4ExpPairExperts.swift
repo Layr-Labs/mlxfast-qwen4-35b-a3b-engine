@@ -1432,7 +1432,15 @@ extension Qwen4ExpPairExperts {
 						})
 					if replays {
 						for l in model.layers { l.wideExperts.reset(windows: n) }
-						if attempt({ try wideMatches(layers, windows: n) ? true : nil }) != true { Qwen4ExpWideGroupFront.dropReplay(rows: rows) }
+						if attempt({ try wideMatches(layers, windows: n) ? true : nil }) != true {
+							Qwen4ExpWideGroupFront.dropReplay(rows: rows)
+						} else {
+							Qwen4ExpWideGroupFront.combineRows(rows)
+							Qwen4ExpWideGroupFront.combineRoutes(rows) {
+								for layer in model.layers { layer.wideExperts.reset(windows: n) }
+								return attempt { try wideMatches(layers, windows: n) ? true : nil } == true
+							}
+						}
 					}
 					if Qwen4ExpWideGroupFront.served(rows: rows) != nil {
 						for l in model.layers { l.wideExperts.reset(windows: n) }
@@ -1585,7 +1593,8 @@ extension Qwen4ExpPairExperts {
 }
 final class Qwen4ExpWideBlock: @unchecked Sendable {
 	private let lock = NSLock()
-	private var compiled: [Int: @Sendable ([MLXArray]) -> [MLXArray]] = [:]
+	private enum TraceKey: Hashable { case plain(Int), absorbed(Int), withMixer(Int) }
+	private var compiled: [TraceKey: @Sendable ([MLXArray]) -> [MLXArray]] = [:]
 	/// `sink`: the residual the block's output goes into, where nothing else reads it.
 	func run(_ block: Qwen35SparseMoeBlock, _ x: MLXArray, sink: Qwen4ExpSettledQ8.Sink? = nil) -> [MLXArray]? {
 		let n = x.ndim == 3 ? x.dim(1) / 4 : 0
@@ -1594,25 +1603,52 @@ final class Qwen4ExpWideBlock: @unchecked Sendable {
 			!CBv2ForwardShapeObservation.isActive, x.shape == [1, 4 * n, 2048], x.dtype == .bfloat16
 		else { return nil }
 		var out = [MLXArray]()
-		if let sink, sink.fits(4 * n) { out = trace(block, windows: n, sink: true)([x, sink.hyper, sink.injection]) }
+		if let sink, sink.fits(4 * n) {
+			let args: [MLXArray] = [x, sink.hyper, sink.injection]
+			if let joint = sink.joint, joint.plan.width == 4 * n {
+				let made: [MLXArray] = trace(block, windows: n, sink: true, plan: joint.plan)(args + joint.extra)
+				if made.count == joint.plan.count {
+					joint.record(made, sink.hyper, sink.injection)
+					out = [made[0]]
+				}
+			}
+			if out.isEmpty { out = trace(block, windows: n, sink: true)(args) }
+		}
 		if out.count != 1 { out = trace(block, windows: n)([x]) }
 		guard out.count == 1 else { return nil }
 		Qwen4ExpPairExperts.wideServed += 1; return out
 	}
 	/// Drops the traces of one width, or of all. The other widths' selections did not change.
 	func reset(windows n: Int? = nil) {
-		lock.withLock { if let n { compiled[n] = nil; compiled[-n] = nil } else { compiled = [:] } }
-	}
-	func traced(windows n: Int) -> Bool { lock.withLock { compiled[n] != nil } }
-	/// The trace with a sink has the key `-n`.
-	private func trace(_ block: Qwen35SparseMoeBlock, windows n: Int, sink: Bool = false) -> @Sendable ([MLXArray]) -> [MLXArray] {
 		lock.withLock {
-			if let f = compiled[sink ? -n : n] { return f }
+			if let n {
+				compiled[.plain(n)] = nil
+				compiled[.absorbed(n)] = nil
+				compiled[.withMixer(n)] = nil
+			} else {
+				compiled = [:]
+			}
+		}
+	}
+	func traced(windows n: Int) -> Bool { lock.withLock { compiled[.plain(n)] != nil } }
+	/// The sink and the sink with the next mixer have separate traces.
+	private func trace(
+		_ block: Qwen35SparseMoeBlock, windows n: Int, sink: Bool = false, plan: Qwen4ExpRoundFusion.Plan? = nil
+	) -> @Sendable ([MLXArray]) -> [MLXArray] {
+		lock.withLock {
+			let key: TraceKey = plan != nil ? .withMixer(n) : (sink ? .absorbed(n) : .plain(n))
+			if let f = compiled[key] { return f }
 			let plans = Qwen4ExpPairExperts.plansForTrace(block, rows: 4 * n)
 			nonisolated(unsafe) let body = compile(inputs: [], outputs: []) { [unowned block] (a: [MLXArray]) -> [MLXArray] in
-				Qwen4ExpPairExperts.wideExperts(block, a[0], plans: plans, sink: a.count == 3 ? .init(hyper: a[1], injection: a[2]) : nil) ?? []
+				let joint: Qwen4ExpRoundFusion.Joint? = plan.map { .init($0, Array(a.dropFirst(3))) }
+				let target: Qwen4ExpSettledQ8.Sink? = a.count >= 3 ? .init(hyper: a[1], injection: a[2], joint: joint) : nil
+				let y: [MLXArray] = Qwen4ExpPairExperts.wideExperts(block, a[0], plans: plans, sink: target) ?? []
+				guard y.count == 1, let joint, !joint.made.isEmpty else { return y }
+				return y + Array(joint.made.dropFirst())
 			}
-			let r: @Sendable ([MLXArray]) -> [MLXArray] = { body($0) }; compiled[sink ? -n : n] = r; return r
+			let r: @Sendable ([MLXArray]) -> [MLXArray] = { body($0) }
+			compiled[key] = r
+			return r
 		}
 	}
 }

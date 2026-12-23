@@ -265,6 +265,10 @@ enum Qwen4ExpHCFront {
 			return table.count == 4 ? [table[0], table[1], table[3]] : nil
 		}
 		var form: Form { tables.form }
+		var jointNorm: (norm: Launch, gains: DType)? {
+			guard form == .runs, pairedNorm, (width == 128 && wide) || (width == 104 && !wide) else { return nil }
+			return (norm, tables.gains)
+		}
 		/// The forms of `Qwen4ExpSpread` that this plan holds.
 		var spread: [Qwen4ExpSpread.Form] { close.forms }
 
@@ -288,7 +292,8 @@ enum Qwen4ExpHCFront {
 		/// Of `combined` [1, W, 260] the injection's four columns alone are written. `rows`: as `Qwen4ExpAccelQ8.lateRowsLaunch` gives them.
 		/// `round`: the arrays of the round and the one for this mixer's stream.
 		func callAsFunction(
-			_ a: [MLXArray], residual: Bool, down: [MLXArray], injection: [MLXArray], round: (arrays: Qwen4ExpRoundArrays, stream: Qwen4ExpRoundArrays.Slot)? = nil
+			_ a: [MLXArray], residual: Bool, down: [MLXArray], injection: [MLXArray],
+			prepared: [MLXArray]? = nil, round: (arrays: Qwen4ExpRoundArrays, stream: Qwen4ExpRoundArrays.Slot)? = nil
 		)
 			-> (hidden: MLXArray, normed: MLXArray, combined: MLXArray, rows: [MLXArray])?
 		{
@@ -298,7 +303,9 @@ enum Qwen4ExpHCFront {
 			else { return nil }
 			let kept = residual ? round : nil
 			let x: [MLXArray]  // hidden, normed, group sums and losses, row factors, octet sums (not with wide factors)
-			if let kept, let again {
+			if residual, let prepared {
+				x = prepared
+			} else if let kept, let again {
 				x = kept.arrays.write([kept.stream, .normed] + (wide ? [] : [.octets]), at: [0, 1] + (wide ? [] : [4]), a, first: norm, again: again.norm)
 			} else {
 				x = (residual ? norm : plain)(a)
@@ -876,7 +883,7 @@ const device float* gl = grp + tile * G * 16u + mi[0];
 	private static let matrixHeader = "#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace metal;\nusing namespace mpp::tensor_ops;\n"
 
 	/// Piece p holds the groups of node p % 4, `GP` steps of the engine's loop from step GP (p / 4) on. Factor f of group g stands with its piece's.
-	private static let layout = """
+	static let layout: String = """
 constant constexpr uint KP = \(pieces)u, GP = \(groups / pieces)u;
 #define FACTOR(g, f) ((((g) & 3u) + 4u * (((g) >> 2u) / GP)) * (4u * GP) + (f) * GP + ((g) >> 2u) % GP)
 #define LSB(v) (isinf(v) ? INFINITY : as_type<float>((as_type<uint>(v) >> 23) << 23))
@@ -1080,7 +1087,7 @@ to[0] = UP16(sqrt(square) * grow); to[STEPS] = UP16(scale * grow); to[2u * STEPS
 	/// One physical SIMD group computes two of frontNormSource's groups.
 	/// Each reduction has the same 32 inputs, lane order and final 16 partials.
 	/// The two quartets per lane are live together only through the norm.
-	private static let pairedNormSource = """
+	static let pairedNormSource: String = """
 static_assert(H == 2048, "eight pairs of 128 channels");
 const uint stream = threadgroup_position_in_grid.y, tok = threadgroup_position_in_grid.z;
 const uint sg0 = 2u * simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
@@ -1136,7 +1143,7 @@ for (uint q = 0u; q < 2u; ++q) {
 """
 
 	/// Behind `frontNormSource`: grp f32 [tiles, G, 16], sums of x; lim bf16 [tiles, 4, 16, LS]; octets as in `rowsSource`.
-	private static let runsRowsSource = """
+	static let runsRowsSource: String = """
 {
   #ifdef HC_PAIR_RUNS
   // Even lanes assemble the first group's octets, odd lanes the second's.
