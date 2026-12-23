@@ -68,7 +68,13 @@ enum Qwen4ExpReplayFront {
 		let panel: MLXArray  // [256][32 stripes of 16 gate and 16 up rows][32 groups of 64 columns][288]
 		let coef: MLXArray  // `Qwen4ExpAccelFront.Table.coef`
 		var small: Small?
-		var stream: MLXArray?
+		var stream: Stream?
+	}
+
+	/// A layer's copy of the codes with the order it lies in: `units`, that of the matrix units. A tile of the other order gets nothing to read.
+	struct Stream {
+		let codes: MLXArray
+		let units: Bool
 	}
 
 	/// A layer's gate and up scales and biases, 20 bits a pair, in the order of use.
@@ -111,7 +117,7 @@ enum Qwen4ExpReplayFront {
 	struct Banks {
 		var streamed: Bool { entries.values.first?.stream != nil }
 		let tables: Qwen4ExpAccelFront.Tables  // holds the sources, so that an identity stays its own
-		private let entries: [Qwen4ExpWideWindow.MatrixBank.Key: Bank]
+		private var entries: [Qwen4ExpWideWindow.MatrixBank.Key: Bank]
 		let held: Bool  // the pairs are those of the prompt's panels
 
 		func lookup(_ w: MLXArray, _ s: MLXArray, _ b: MLXArray) -> Bank? {
@@ -119,8 +125,30 @@ enum Qwen4ExpReplayFront {
 			return entries[id]
 		}
 
+		/// A layer's codes in the order of the matrix units (`units`) or in the one before, made from its panel and compared with the bank bit by bit.
+		func codes(_ a: ArraySlice<MLXArray>, units: Bool) throws -> Stream? {
+			let b: [MLXArray] = Array(a)
+			guard b.count == 3, let bank = lookup(b[0], b[1], b[2]) else { return nil }
+			guard let made = units ? packUnits(bank.panel) : pack(bank.panel) else { return nil }
+			let check: MLXFast.MLXFastKernel = units ? unitCheck : streamCheck, experts: Int = bank.panel.dim(0)
+			let wrong = check(
+				b + [made, bank.coef], grid: (32, 1024, experts), threadGroup: (32, 1, 1), outputShapes: [[experts, 1024]], outputDTypes: [.uint32])
+			guard let count = wrong.first?.sum() else { return nil }
+			try checkedEval([made, count])
+			return count.item(UInt32.self) == 0 ? Stream(codes: made, units: units) : nil
+		}
+
+		/// `codes` in place of the layer's copy, which goes with its last holder.
+		mutating func exchange(_ a: ArraySlice<MLXArray>, _ codes: Stream) -> Bool {
+			let b: [MLXArray] = Array(a)
+			guard b.count == 3, let id = Qwen4ExpWideWindow.MatrixBank.key(b[0], b[1], b[2]), entries[id] != nil else { return false }
+			entries[id]?.stream = codes
+			return true
+		}
+
 		/// nil without a panel for every layer in the plain layout, or when one code, scale or bias differs from the layer's own. `small`: also without room
-		/// for the 20-bit pairs; `known`: the other width's banks, whose pairs serve here too.
+		/// for the 20-bit pairs; `known`: the other width's banks, whose pairs and copies serve here too. nil as well if those copies have changed their order
+		/// (`Qwen4ExpWideGroupFront.changeOrder`): the kernels a load starts with can not read them.
 		static func make(
 			_ banks: [[MLXArray]], panels: [Qwen4ExpPrefillMoEAhead.Panel?], tables: Qwen4ExpAccelFront.Tables, small: Bool = false, known: Banks? = nil
 		) throws -> Banks? {
@@ -145,7 +173,9 @@ enum Qwen4ExpReplayFront {
 					let table = tables.lookup(bank[9], bank[10], bank[11]),
 					let id = Qwen4ExpWideWindow.MatrixBank.key(bank[9], bank[10], bank[11])
 				else { return nil }
-				let packed = stream ? (known?.lookup(bank[9], bank[10], bank[11])?.stream ?? pack(panel.data)) : nil
+				let before: Stream? = stream ? known?.lookup(bank[9], bank[10], bank[11])?.stream : nil
+				guard before?.units != true else { return nil }
+				let packed: MLXArray? = stream ? (before?.codes ?? pack(panel.data)) : nil
 				guard !stream || packed != nil else { return nil }
 				let wrong = check(
 					[bank[9], bank[10], bank[11], packed ?? panel.data, table.coef],
@@ -159,7 +189,7 @@ enum Qwen4ExpReplayFront {
 					made = try known?.lookup(bank[9], bank[10], bank[11])?.small ?? (held ? panel.pairs?.small : Small.make(bank[10], bank[11]))
 					guard made != nil else { return nil }
 				}
-				entries[id] = Bank(panel: panel.data, coef: table.coef, small: made, stream: packed)
+				entries[id] = Bank(panel: panel.data, coef: table.coef, small: made, stream: packed.map { Stream(codes: $0, units: false) })
 			}
 			return Banks(tables: tables, entries: entries, held: held)
 		}
@@ -178,21 +208,26 @@ enum Qwen4ExpReplayFront {
 		var bound: Bank?
 		/// The blocks of `skips`.
 		var without = Set<ObjectIdentifier>()
+		/// The copy of the codes lies in the order of the matrix units, and `tiles` reads the activations themselves, not `prep`'s.
+		var units = false
 
 		func bank(_ w: MLXArray, _ s: MLXArray, _ b: MLXArray) -> Bank? { bound ?? banks.lookup(w, s, b) }
 
-		/// `scaled`: `prep`'s three outputs.
-		func rowsOut(_ scaled: [MLXArray], _ bank: Bank, _ frags: MLXArray, _ list: MLXArray, _ count: MLXArray) -> MLXArray? {
+		/// `made`: `prep`'s three outputs; `x`: what it made them of.
+		func rowsOut(_ made: [MLXArray], x: MLXArray, _ bank: Bank, _ frags: MLXArray, _ list: MLXArray, _ count: MLXArray) -> MLXArray? {
+			let scaled: [MLXArray] = units ? [x] + made.dropFirst() : made
 			guard small else { return tiles(scaled + [bank.panel, bank.coef, frags, list, count]).first }
-			guard let codes = banks.streamed ? bank.stream : bank.panel else { return nil }
+			guard !banks.streamed || bank.stream?.units == units, let codes = banks.streamed ? bank.stream?.codes : bank.panel else { return nil }
 			return bank.small.flatMap { tiles(scaled + [codes, bank.coef, $0.pairs, $0.keys, frags, list, count]).first }
 		}
 	}
 
 	/// `filled`, for the comparison at load: every output holds a value of its own before the launch writes, 0 for route and prep and -2^30 for y. What a
 	/// launch leaves out cannot pass as what an earlier one left in the same memory.
-	static func makePlan(rows w: Int, banks: Banks, filled: Bool = false, small: Bool = false) -> Plan? {
+	static func makePlan(rows w: Int, banks: Banks, filled: Bool = false, small: Bool = false, units: UnitForm? = nil) -> Plan? {
 		guard enabled, widths.contains(w), let kernel = small ? (banks.streamed ? streamTiles : smallTilesKernel) : tilesKernel else { return nil }
+		let own: MLXFast.MLXFastKernel? = units.flatMap { unitKernel($0) }
+		guard units == nil || (small && banks.streamed && own != nil) else { return nil }
 		let s = 8 * w, frags = mostFragments(w)
 		return Plan(
 			rows: w, small: small,
@@ -202,8 +237,8 @@ enum Qwen4ExpReplayFront {
 			prep: (small && markWord ? wordPrepKernel : prepKernel).prepare(
 				grid: (128, w, 1), threadGroup: (128, 1, 1),
 				outputShapes: [[w, 2048], [w, 128], [w, 4]], outputDTypes: [.bfloat16, .float32, .uint32], initValue: filled ? 0 : nil),
-			tiles: tilesLaunch(kernel, rows: w, filled: filled),
-			tail: Qwen4ExpAccelFront.routeLaunch(rows: w, Qwen4ExpAccelFront.tailCut(rows: w)), banks: banks)
+			tiles: tilesLaunch(own ?? kernel, rows: w, filled: filled),
+			tail: Qwen4ExpAccelFront.routeLaunch(rows: w, Qwen4ExpAccelFront.tailCut(rows: w)), banks: banks, units: units != nil)
 	}
 
 	/// Fragments of 16 rows, the replay's own cut. An expert's last one may be short: at most one for each expert beyond the full ones.
@@ -277,9 +312,7 @@ if (l == 0u) wrong[e * 1024u + g] = any_bad;
 
 	// Each step puts four SIMD groups side by side. Group s takes groups 2s and 2s+1
 	// at each of four offsets. The two halves of a group are four steps apart.
-	private static let streamPack = MLXFast.metalKernel(
-		name: "qwen4_replay_stream_pack", inputNames: ["panel"], outputNames: ["codes"],
-		source: """
+	static let streamPackSource = """
 const uint s = simdgroup_index_in_threadgroup, l = thread_index_in_simdgroup;
 const uint t = threadgroup_position_in_grid.z * 32u + threadgroup_position_in_grid.y;
 EACH(j, 16) {
@@ -287,7 +320,9 @@ EACH(j, 16) {
   const uint i = (t * 32u + g) * 288u + 32u + ((j >> 2u) & 1u) * 128u;
   ((device uint4*)codes)[((t * 16u + j) * 4u + s) * 32u + l] = ((const device uint4*)(panel + i))[l];
 }
-""", header: plainHeader, ensureRowContiguous: true)
+"""
+	private static let streamPack = MLXFast.metalKernel(
+		name: "qwen4_replay_stream_pack", inputNames: ["panel"], outputNames: ["codes"], source: streamPackSource, header: plainHeader, ensureRowContiguous: true)
 
 	private static func pack(_ panel: MLXArray) -> MLXArray? {
 		let n = panel.dim(0)
@@ -602,8 +637,57 @@ else replay_tile<2>(xs, sums, marks, panel, coef, list, y, hold, (threadgroup fl
 	/// A pair's first sum stays in its lane until the second is there. `DARKBLOOM_QWEN4_REPLAY_HOLD_PAIRS=0`: it goes through shared memory.
 	static let holdPairs = localMarks && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_HOLD_PAIRS")
 
+	/// For each row, four lanes have the same ry and differ in bits 0 and 3 (kx / 4).
+	/// Each takes both sums of one step. At step k all four read that lane, even for
+	/// the last padded row. The shuffle is outside the marked-sum repair loop.
+	private static let sharedSumChanges: [(from: String, to: String)] = [
+		("    float4 acc[2][2 * LIVE];", """
+    float2 pairSum[LIVE];
+    EACH(r, LIVE) {
+      const uint start = tok[r] * 128u + sid * 32u + pair * 8u;
+      pairSum[r] = *(const device float2*)(sums + start + (kx >> 1u));
+    }
+    float4 acc[2][2 * LIVE];
+"""),
+		("      const uint4 w4 = next;", """
+      const ushort owner = ushort((lane & 22u) | (k & 1u) | ((k & 2u) << 2u));
+      const uint4 w4 = next;
+"""),
+		("const float ms = sums[tok[r] * 128u + k * 32u + l];",
+		 "const float ms = simd_shuffle(pairSum[r][s], owner);"),
+	]
+
+	/// Pair-major instead of step-major, keeping the scalar sum and the marks unchanged.
+	/// Use only with the matching tile, after the load has chosen its code order.
+	static func sharingSums(_ base: Plan) -> Plan? {
+		let store: String = "sums[token * 128u + step * 32u + lane] = sum;"
+		let paired: String = "sums[token * 128u + (lane >> 1u) * 8u + step * 2u + (lane & 1u)] = sum;"
+		guard base.small, sumLate, markWord, widths.contains(base.rows),
+			let prepText: String = changed(wordPrepSource, [(store, paired)]),
+			let small: String = changed(tileHeader, smallChanges),
+			let tile: String = base.units ? changed(small, unitChanges) : small
+		else { return nil }
+		let stream: Bool = base.banks.streamed
+		let prefix: String = (stream ? "#define STREAM_CODES 1\n" : "") + (base.units ? numbers + unitCodes : "")
+		let name: String = base.units ? "units" : stream ? "stream" : "panel"
+		guard let kernel: MLXFast.MLXFastKernel = makeTiles(
+			"qwen4_replay_shared_sums_" + name, prefix + tile, small: true,
+			keepMarks: stream && localMarks, shareSums: true)
+		else { return nil }
+		let w: Int = base.rows
+		let prep: Launch = MLXFast.metalKernel(
+			name: "qwen4_replay_prep_shared_sums", inputNames: ["x"], outputNames: ["xs", "sums", "marks"],
+			source: prepText, header: plainHeader + numbers, ensureRowContiguous: true
+		).prepare(
+			grid: (128, w, 1), threadGroup: (128, 1, 1),
+			outputShapes: [[w, 2048], [w, 128], [w, 4]], outputDTypes: [.bfloat16, .float32, .uint32])
+		return Plan(
+			rows: w, small: true, route: base.route, prep: prep, tiles: tilesLaunch(kernel, rows: w, filled: false),
+			tail: base.tail, banks: base.banks, bound: base.bound, without: base.without, units: base.units)
+	}
+
 	/// `text`: `tileHeader`, or for `small` the one with `smallChanges`.
-	private static func makeTiles(_ name: String, _ text: String, small: Bool = false, keepMarks: Bool = false) -> MLXFast.MLXFastKernel? {
+	private static func makeTiles(_ name: String, _ text: String, small: Bool = false, keepMarks: Bool = false, shareSums: Bool = false) -> MLXFast.MLXFastKernel? {
 		guard let body = small ? changed(tilesSource, smallSource) : tilesSource else { return nil }
 		var head = matrixHeader + activation + codes + (small ? unpack : "") + text
 		var label = name
@@ -627,6 +711,10 @@ else replay_tile<2>(xs, sums, marks, panel, coef, list, y, hold, (threadgroup fl
 """, "", 1) else { return nil }
 				guard replace(&head, "          acc[s][r] += ", "          const float ms = sums[tok[r] * 128u + k * 32u + l];\n          acc[s][r] += ", 1) else { return nil }
 				guard replace(&head, "m[r][s]", "ms", 2) else { return nil }
+			}
+			if shareSums {
+				guard let shared: String = changed(head, sharedSumChanges) else { return nil }
+				head = shared
 			}
 			if rowShare && markWord {
 				guard replace(&head, """
@@ -807,7 +895,7 @@ else replay_tile<2>(xs, sums, marks, panel, coef, list, y, hold, (threadgroup fl
 	struct Built {
 		static let experts = 14
 		let bank: [MLXArray]  // weights, scales and biases as a layer has them
-		let replay: Bank
+		var replay: Bank
 
 		init() {
 			let (w, s, b, panel, coef) = Built.weights(), count = Built.experts
@@ -816,7 +904,7 @@ else replay_tile<2>(xs, sums, marks, panel, coef, list, y, hold, (threadgroup fl
 				MLXArray(b, [count, 1024, 32]).view(dtype: .bfloat16),
 			]
 			let p = MLXArray(panel, [count, 1024, 288])
-			replay = Bank(panel: p, coef: MLXArray(coef), small: (try? Small.make(bank[1], bank[2])) ?? nil, stream: streamCodes ? pack(p) : nil)
+			replay = Bank(panel: p, coef: MLXArray(coef), small: (try? Small.make(bank[1], bank[2])) ?? nil, stream: (streamCodes ? pack(p) : nil).map { Stream(codes: $0, units: false) })
 		}
 
 		static func weights() -> (w: [UInt32], s: [UInt16], b: [UInt16], panel: [UInt32], coef: [UInt16]) {
@@ -1086,10 +1174,13 @@ value[thread_position_in_grid.y * 65536u + x] = isnan(product) ? 0x7FC00000u : a
 		whole: (_ x: MLXArray, _ ids: [UInt32]) -> [MLXArray]?
 	) throws -> String? {
 		let stream = plan.small && plan.banks.streamed
-		let prefix = stream ? "#define STREAM_CODES 1\n" : ""
-		guard let base = Qwen4ExpExpertFront.wideGroupedHeader(), let served = plan.small ? changed(tileHeader, smallChanges) : tileHeader, let text = changed(served, countChanges),
-			let countKernel = makeTiles("qwen4_replay_front_count" + (stream ? "_stream" : plan.small ? "_20" : ""), prefix + countHeader + text, small: plan.small, keepMarks: stream && localMarks),
-			let panel = stream ? built.replay.stream : built.replay.panel
+		let prefix = (stream ? "#define STREAM_CODES 1\n" : "") + (plan.units ? numbers + unitCodes : "")
+		let label: String = plan.units ? "_units" : stream ? "_stream" : plan.small ? "_20" : ""
+		guard let base = Qwen4ExpExpertFront.wideGroupedHeader(), let base20 = plan.small ? changed(tileHeader, smallChanges) : tileHeader,
+			let served = plan.units ? changed(base20, unitChanges) : base20, let text = changed(served, countChanges),
+			let counting = plan.units ? changed(countHeader, unitCounts) : countHeader, let ownProducts = plan.units ? changed(productSource, unitProducts) : productSource,
+			let countKernel = makeTiles("qwen4_replay_front_count" + label, prefix + counting + text, small: plan.small, keepMarks: stream && localMarks),
+			let panel = stream ? built.replay.stream?.codes : built.replay.panel
 		else { return "a text is not there" }
 		let coefs = [panel, built.replay.coef] + (plan.small ? built.replay.small.map { [$0.pairs, $0.keys] } ?? [] : [])
 		if plan.small, !(0 < (built.replay.small?.full.count ?? 0) && (built.replay.small?.full.count ?? 0) < Built.experts) { return "the made bank does not have both kinds of experts" }
@@ -1103,7 +1194,7 @@ value[thread_position_in_grid.y * 65536u + x] = isnan(product) ? 0x7FC00000u : a
 		let unit = MLXArray(sums.unit, [w, 128]), list = MLXArray(sums.list), number = MLXArray([UInt32(count)])
 		let frags = MLXArray(sums.frags + [UInt32](repeating: 0, count: room), [room / 3 + count, 3])
 		let wrong = [[UInt32](repeating: 0, count: 4 * w), marksForSums(rows: w, byGroup: plan.small && markWord)].flatMap {
-			counter([xs[0], unit, MLXArray($0, [w, 4])] + coefs + [frags, list, number])
+			counter([plan.units ? input(sums.x) : xs[0], unit, MLXArray($0, [w, 4])] + coefs + [frags, list, number])
 		}
 		let kernel = MLXFast.metalKernel(
 			name: "qwen4_replay_front_activation", inputNames: ["none"], outputNames: ["value"],
@@ -1114,8 +1205,8 @@ value[thread_position_in_grid.y * 65536u + x] = isnan(product) ? 0x7FC00000u : a
 				outputShapes: [[65_536]], outputDTypes: [.bfloat16]).first
 		}
 		let multiply = MLXFast.metalKernel(
-			name: "qwen4_replay_front_products", inputNames: ["none"], outputNames: ["value"],
-			source: productSource, header: plainHeader + numbers + codes, ensureRowContiguous: true)
+			name: "qwen4_replay_front_products" + (plan.units ? "_units" : ""), inputNames: ["none"], outputNames: ["value"],
+			source: ownProducts, header: plainHeader + numbers + codes + (plan.units ? unitCodes : ""), ensureRowContiguous: true)
 		let products = [1, 0].compactMap { own in
 			multiply(
 				[MLXArray([UInt32(0)])], template: [("OWN", own)], grid: (65_536, 128, 1), threadGroup: (256, 1, 1),
@@ -1187,4 +1278,98 @@ value[thread_position_in_grid.y * 65536u + x] = isnan(product) ? 0x7FC00000u : a
 		}
 		return (x, ids)
 	}
+}
+
+// MARK: - The codes in the order of the matrix units
+
+/// The copy of the codes (`streamCodes`) with the bits inside each word in another order: byte j has the code of column j for output r in its low half and
+/// for output r + 8 in its high half. No word moves and no read changes. Two masks and a shift give the eight codes as bytes, all of them c, never 16 c; the
+/// matrix units take them as INT8 and convert them, which the shader cores did before, and x goes in as it is. A product is the same x c: the packets'
+/// (x / 16) (16 c) and the like are that number for every token `prep` lets pass, whose bits lie above 2^-60, and so is each sum that fits. A marked sum
+/// makes the packets' own factors again.
+///
+/// Nothing here knows how the units' registers lie; the text puts column kx + j of output ry + 8 h in place 8 p + 4 h + j, as the one before does with halves.
+/// The load has to show that an INT8 operand lies there too (`machineFault`). 104 and 128 rows use the same tile, so one order serves both, and it serves
+/// both or neither: one copy is all there is room for.
+///
+/// `DARKBLOOM_QWEN4_REPLAY_UNIT_CODES=0`: the order before.
+extension Qwen4ExpReplayFront {
+	static let unitCodesEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_UNIT_CODES")
+
+	/// The tile that serves, and two with a planted fault: the two outputs of a byte change places; a marked sum takes x for x / 16.
+	enum UnitForm: String, CaseIterable { case served, swapped, plain }
+
+	static let unitCodes = """
+template <typename T> inline T unit_spread(T v) { v = (v | (v << 8u)) & 0x00FF00FFu; return (v | (v << 4u)) & 0x0F0F0F0Fu; }
+template <typename T> inline T unit_word(T w) { return unit_spread(w & 0xFFFFu) | (unit_spread(w >> 16u) << 4u); }
+inline uint unit_half(uint w, uint high) {               // the way back
+  uint v = (w >> (4u * high)) & 0x0F0F0F0Fu; v = (v | (v >> 4u)) & 0x00FF00FFu; return (v | (v >> 8u)) & 0xFFFFu;
+}
+inline void unit_codes(uint w, thread char4& low, thread char4& high) {
+  low = as_type<char4>(w & 0x0F0F0F0Fu); high = as_type<char4>((w >> 4u) & 0x0F0F0F0Fu);
+}
+
+"""
+
+	/// `tileHeader` with `smallChanges`, for codes in this order and x itself in the place of `prep`'s numbers.
+	static let unitChanges: [(from: String, to: String)] = [
+		("get_left_input_cooperative_tensor<bfloat, half, float>", "get_left_input_cooperative_tensor<bfloat, int8_t, float>"),
+		("get_right_input_cooperative_tensor<bfloat, half, float>", "get_right_input_cooperative_tensor<bfloat, int8_t, float>"),
+		("const Codes n = replay_codes(w[p]);", "char4 low, high; unit_codes(w[p], low, high);"),
+		("cw[8 * p + 0] = n.a.x; cw[8 * p + 1] = n.b.x; cw[8 * p + 2] = n.c.x; cw[8 * p + 3] = n.d.x;", "EACH(j, 4) cw[8 * p + j] = low[j];"),
+		("cw[8 * p + 4] = n.a.y; cw[8 * p + 5] = n.b.y; cw[8 * p + 6] = n.c.y; cw[8 * p + 7] = n.d.y;", "EACH(j, 4) cw[8 * p + 4 + j] = high[j];"),
+		(
+			"const float4 a = float4(*(const device bfloat4*)(xs + t * 2048u + k * 512u + 16u * l + kx));",
+			"const float4 a = float4(replay_numbers(float4(*(const device bfloat4*)(xs + t * 2048u + k * 512u + 16u * l + kx))));"
+		),
+		(
+			"float4(float(half(cw[4 * i])), float(half(cw[4 * i + 1])), float(half(cw[4 * i + 2])), float(half(cw[4 * i + 3])))",
+			"float4(float(char(cw[4 * i])), 16.0f * float(char(cw[4 * i + 1])), float(char(cw[4 * i + 2])), 16.0f * float(char(cw[4 * i + 3])))"
+		),
+	]
+	private static let unitSwapped: [(from: String, to: String)] = [("unit_codes(w[p], low, high);", "unit_codes(w[p], high, low);")]
+	private static let unitPlain: [(from: String, to: String)] = [
+		("float4(replay_numbers(float4(*(const device bfloat4*)(xs + t * 2048u", "float4((float4(*(const device bfloat4*)(xs + t * 2048u")
+	]
+	/// `countHeader` for x itself: no column is scaled.
+	static let unitCounts: [(from: String, to: String)] = [(" * float(1u << (4u * (i & 1u)))", "")]
+	/// `productSource`: codes put into this order and taken out as the tile does, times x itself. Numbers that `prep` never lets pass count as 0.
+	static let unitProducts: [(from: String, to: String)] = [
+		("const Codes n = replay_codes(word);", "char4 low, high; unit_codes(unit_word(word), low, high);"),
+		("  const half4 low = half4(n.a.x, n.b.x, n.c.x, n.d.x), high = half4(n.a.y, n.b.y, n.c.y, n.d.y);\n", ""),
+		("float(replay_numbers(v)[place & 3u])", "v[place & 3u]"),
+		(
+			"value[thread_position_in_grid.y",
+			"""
+			const uint m = x & 0x7fffu, e = m >> 7u, sig = (m & 127u) | (e != 0u ? 128u : 0u);
+			if (sig != 0u && !(int(max(e, 1u) + ctz(sig)) - 134 > -60 && e < 187u)) product = 0.0f;
+			value[thread_position_in_grid.y
+			"""
+		),
+	]
+
+	private static func unitKernel(_ form: UnitForm) -> MLXFast.MLXFastKernel? {
+		let edits: [(from: String, to: String)] = unitChanges + (form == .swapped ? unitSwapped : form == .plain ? unitPlain : [])
+		guard let small = changed(tileHeader, smallChanges), let text = changed(small, edits) else { return nil }
+		let head: String = "#define STREAM_CODES 1\n" + numbers + unitCodes + text
+		return makeTiles("qwen4_replay_front_units_" + form.rawValue, head, small: true, keepMarks: localMarks)
+	}
+
+	private static let unitPack: MLXFast.MLXFastKernel? = changed(streamPackSource, [
+		("= ((const device uint4*)(panel + i))[l];", "= unit_word(((const device uint4*)(panel + i))[l]);")
+	]).map {
+		MLXFast.metalKernel(
+			name: "qwen4_replay_unit_pack", inputNames: ["panel"], outputNames: ["codes"], source: $0, header: plainHeader + unitCodes, ensureRowContiguous: true)
+	}
+	static func packUnits(_ panel: MLXArray) -> MLXArray? {
+		let n = panel.dim(0)
+		return unitPack?([panel], grid: (128, 32, n), threadGroup: (128, 1, 1), outputShapes: [[n, 32, 8192]], outputDTypes: [.uint32]).first
+	}
+	/// Every code of a layer against its bank, read back out of the new order. A text that is not there refuses all.
+	private static let unitCheck = MLXFast.metalKernel(
+		name: "qwen4_replay_unit_check", inputNames: ["w_r", "s_r", "b_r", "panel", "coef"], outputNames: ["wrong"],
+		source: changed(bankSource, [
+			("(p[(i / 2u) * hop + 2u * (i & 1u) + r / 2u] >> (16u * (r & 1u))) & 65535u", "unit_half(p[(i / 2u) * hop + 2u * (i & 1u) + r / 2u], r & 1u)")
+		]) ?? "wrong[threadgroup_position_in_grid.z * 1024u + threadgroup_position_in_grid.y] = 1u;",
+		header: plainHeader + unitCodes + "#define STREAM_CODES 1\n", ensureRowContiguous: true)
 }
