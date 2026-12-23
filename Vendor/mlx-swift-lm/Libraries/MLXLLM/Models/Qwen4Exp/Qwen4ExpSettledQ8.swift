@@ -2821,7 +2821,7 @@ EACH {
 }
 #define NODE(of, q) of[((q) * C + c) * 32u + lane]
 #endif
-threadgroup uint marked[Words];
+threadgroup uint marked[Words + 1];
 threadgroup_barrier(mem_flags::mem_threadgroup);
 if (p == 0u) {
   uint bits[Words];
@@ -2848,12 +2848,17 @@ if (p == 0u) {
     const uint at = uint(mi[c]) * 16u + ni[c], four = (bit.x | bit.y | bit.z | bit.w) << (at & 31u);
     ALL for (uint j = 0; j < Words; ++j) bits[j] |= j == (at >> 5u) ? four : 0u;
   }
+  uint any_open = 0u;
   ALL for (uint j = 0; j < Words; ++j) {
     const uint all = simd_or(bits[j]);
+    any_open |= all;
     if (lane == j) marked[j] = all;
   }
+  if (lane == 0u) marked[Words] = any_open;
 }
-threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (marked[Words] == 0u) return;
+threadgroup_barrier(mem_flags::mem_device);
 uint open[Words], turn = 0u;
 ALL for (uint j = 0; j < Words; ++j) open[j] = simd_broadcast_first(marked[j]);
 const uint half_block = ((lane >> 2u) & 1u) * 32u, column = (lane & 3u) * 8u;
@@ -3154,7 +3159,9 @@ threadgroup_barrier(mem_flags::mem_threadgroup);
 #else
 const uint c0 = first + me * Own;
 if (c0 < Wide) { ALL for (uint j = 0; j < Own; ++j) y[SLOT(c0 + j)] = y1[m * uint(NY) + From - uint(NT0) * 32u + c0 + j]; }
-threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (opened == 0u) return;
+threadgroup_barrier(mem_flags::mem_device);
 #endif
 const uint total = opened;
 #endif

@@ -1889,11 +1889,12 @@ bool allowed = true;
 for (uint i = lane; i < uint(K / 64); i += 32u) allowed = allowed && scale_test[i] >= 0x1p-93f;
 const bool fits = simd_all(allowed);
 if (lane == 0u) counts[sid] = mine;
-threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+threadgroup_barrier(mem_flags::mem_threadgroup);
 uint base = 0u, total = 0u;
 _Pragma("clang loop unroll(full)")
 for (uint s = 0; s < uint(SGS); ++s) { base += s < sid ? counts[s] : 0u; total += counts[s]; }
 if (total == 0u) return;
+threadgroup_barrier(mem_flags::mem_device);
 for (uint at = base + before; own != 0u; own &= own - 1u) list[at++] = ushort(first + me * EACH * 4u + ctz(own));
 constexpr float back = 0x1p24f;
 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1988,11 +1989,12 @@ for (uint i = me; i < uint(K / 8); i += T) {
 top = simd_max(top); tiny = simd_or(tiny);
 if (lane == 0u) { counts[sid] = mine; tops[sid] = top; odd_ones[sid] = tiny; }
 if (me == 0u) atomic_store_explicit(&next, 0u, memory_order_relaxed);
-threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+threadgroup_barrier(mem_flags::mem_threadgroup);
 uint base = 0u, total = 0u; tiny = 0u; top = 0.0f;
 _Pragma("clang loop unroll(full)")
 for (uint s = 0; s < uint(SGS); ++s) { base += s < sid ? counts[s] : 0u; total += counts[s]; top = max(top, tops[s]); tiny |= odd_ones[s]; }
 if (total == 0u) return;
+threadgroup_barrier(mem_flags::mem_device);
 for (uint at = base + before; own != 0u; own &= own - 1u) list[at++] = ushort(first + me * EACH * 4u + ctz(own));
 const int ex = top == 0.0f ? 0 : int(as_type<uint>(top) >> 23) - 127;
 bool fits = tiny == 0u && ex >= -60 && ex < 60;

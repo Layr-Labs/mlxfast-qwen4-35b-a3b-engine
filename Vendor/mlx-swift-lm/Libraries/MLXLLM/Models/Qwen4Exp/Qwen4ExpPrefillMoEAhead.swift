@@ -1662,30 +1662,38 @@ two ? #"""
 		}
 		return text
 	}
-	private static let pairsHeldKernel: MLXFast.MLXFastKernel? = pairsHeldHeader.map {
-		MLXFast.metalKernel(
-			name: "qwen4_pfmoe_panels_pairs_held_nax",
-			inputNames: ["x", "panels", "tiles", "tile_count", "row_map", "pairs", "keys"], outputNames: ["y"],
-			source: """
+	private static func makePairsHeldKernel(own: Bool) -> MLXFast.MLXFastKernel? {
+		pairsHeldHeader.map {
+			MLXFast.metalKernel(
+				name: own ? "qwen4_pfmoe_panels_pairs_held_nax_own" : "qwen4_pfmoe_panels_pairs_held_nax",
+				inputNames: own ? ["x", "panels", "tiles", "tile_count", "row_map", "pairs", "keys", "y"] : ["x", "panels", "tiles", "tile_count", "row_map", "pairs", "keys"],
+				outputNames: own ? ["mark"] : ["y"],
+				source: """
 threadgroup uint4 store[K_C / 4];
 \(panelOrder)
 qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTES, false, false, FRACTION, ONE_ROW>(
     x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y,
     tg, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, nullptr, pairs, keys, store);
 """,
-			header: MiMoV26NAXMetalSources.mlxHeader + "\n" + stripHeader + codesHeader + $0,
-			ensureRowContiguous: true, mathMode: .safe)
+				header: MiMoV26NAXMetalSources.mlxHeader + "\n" + stripHeader + codesHeader + $0,
+				ensureRowContiguous: true, mutableInputs: own ? ["y"] : [], mathMode: .safe)
+		}
 	}
-
+	private static let pairsHeldKernel: MLXFast.MLXFastKernel? = makePairsHeldKernel(own: false)
+	private static let pairsHeldOwnKernel: MLXFast.MLXFastKernel? = makePairsHeldKernel(own: true)
 
 	private static let pairsAheadKernel = aheadRows(two: false)
 	private static let pairs32Kernel = aheadRows(two: true)
+	private static let pairsAheadOwnKernel = aheadRows(two: false, own: true)
+	private static let pairs32OwnKernel = aheadRows(two: true, own: true)
 
-	private static func aheadRows(two: Bool) -> MLXFast.MLXFastKernel? {
+	private static func aheadRows(two: Bool, own: Bool = false) -> MLXFast.MLXFastKernel? {
 		guard let pairsHeader, let text = pairsAheadHeader(pairsHeader, two: two) else { return nil }
+		let base = two ? "qwen4_pfmoe_panels_pairs_rows32_nax" : "qwen4_pfmoe_panels_pairs_ahead_nax"
 		return MLXFast.metalKernel(
-			name: two ? "qwen4_pfmoe_panels_pairs_rows32_nax" : "qwen4_pfmoe_panels_pairs_ahead_nax",
-			inputNames: ["x", "panels", "tiles", "tile_count", "row_map", "pairs", "keys"], outputNames: ["y"],
+			name: own ? base + "_own" : base,
+			inputNames: own ? ["x", "panels", "tiles", "tile_count", "row_map", "pairs", "keys", "y"] : ["x", "panels", "tiles", "tile_count", "row_map", "pairs", "keys"],
+			outputNames: own ? ["mark"] : ["y"],
 			source: """
 threadgroup uint4 store[K_C / 4];
 \(panelOrder)
@@ -1694,7 +1702,7 @@ qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTE
     tg, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, nullptr, pairs, keys, store);
 """,
 			header: MiMoV26NAXMetalSources.mlxHeader + "\n" + stripHeader + codesHeader + text,
-			ensureRowContiguous: true, mathMode: .safe)
+			ensureRowContiguous: true, mutableInputs: own ? ["y"] : [], mathMode: .safe)
 	}
 
 	// Unroll two 64-column blocks together and issue a load in
@@ -1799,6 +1807,22 @@ qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES>(
 			let selected = rowsHeld ? pairsHeldKernel : (aheadColumns == 32 ? pairs32Kernel : aheadColumns == 16 ? pairsAheadKernel : pairsKernel)
 			let small = pairs != nil && !sb20 && !merged && !pairedK ? selected : nil
 			let groups = (sorted.maxTiles + gx - 1) / gx * (n / 64)
+			let slot: Qwen4ExpKeptPrompt.Slot = gateUp ? .gateUp : .down
+			let ownKernel: MLXFast.MLXFastKernel? = small != nil
+				? (rowsHeld ? pairsHeldOwnKernel : (aheadColumns == 32 ? pairs32OwnKernel : aheadColumns == 16 ? pairsAheadOwnKernel : nil))
+				: nil
+			if Qwen4ExpKeptPrompt.open != nil, let ownKernel, let own = Qwen4ExpKeptPrompt.take(slot, outShape[0]) {
+				let mark = ownKernel(
+					inputs + (pairs.map { [$0.pairs, $0.keys] } ?? []) + [own],
+					template: [
+						("T", DType.bfloat16), ("ROW_MAP", rowMap != nil), ("EPI", gateUp),
+						("N_C", n), ("K_C", k), ("AHEAD", ahead), ("GX", gx), ("BYTES", bytePairs),
+						("FRACTION", fractional), ("TILES_FIRST", tilesFirst), ("TILE_PAIRS", tilePairs), ("ONE_ROW", oneRow),
+					],
+					grid: (gx * 32, groups * 2, 1), threadGroup: (32, 2, 1),
+					outputShapes: [[1]], outputDTypes: [.uint32])[0]
+				return Qwen4ExpKept.written([own], mark)[0]
+			}
 			let kernel = small ?? (sb20 ? (merged ? panelMergedSB20Kernel : panelSB20Kernel) : (merged ? panelMergedKernel : (pairedK ? pairedKKernel : panelKernel)))
 			return kernel(
 				inputs + (small == nil ? [] : pairs.map { [$0.pairs, $0.keys] } ?? []),

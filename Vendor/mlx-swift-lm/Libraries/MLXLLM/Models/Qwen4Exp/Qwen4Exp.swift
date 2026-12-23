@@ -3828,6 +3828,12 @@ final class Qwen4ExpTextModelInner: Module {
 		var checkLead: Qwen4ExpPairLeadLane?
 		var checkLeadKV: [[MLXArray]]?
 		var residual: Qwen4ExpDecoderLayer.Residual
+		let keptPrompt: Qwen4ExpKeptPrompt? =
+			!captureRecurrentWindow && inputEmbeddings == nil && positionIds == nil && !decodePLE
+			&& deferInjection && CBv2MTPCopyPrefixScope.current == nil && CBv2DeferredHostFill.current == nil
+			&& recurrentState.count == 1 && inputs.shape == [1, Qwen4ExpKeptPrompt.rows]
+			&& Qwen4ExpStageRepeat.spec == nil && Qwen4ExpDecodeProfile.dumpDirectory == nil
+			? Qwen4ExpKeptPrompt.begin() : nil
 		if let adoption = CBv2MTPCopyPrefixScope.current,
 			let staged = adoption.prefix as? Qwen4ExpSpeculativeVerifyPrefix,
 			staged.owner === self,
@@ -3923,7 +3929,9 @@ final class Qwen4ExpTextModelInner: Module {
 				}
 			}
 			let embedded = Qwen4ExpDecodeProfile.stage("embed+mask") {
-				embedAndTile(inputs, inputEmbeddings: inputEmbeddings)
+				Qwen4ExpKeptPrompt.$open.withValue(keptPrompt) {
+					embedAndTile(inputs, inputEmbeddings: inputEmbeddings)
+				}
 			}
 			residual = .hidden(embedded)
 		}
@@ -4153,8 +4161,15 @@ final class Qwen4ExpTextModelInner: Module {
 				if let arrays, modelLayerIndex < layers.count - 1 {
 					arrays.enter(layer.attnHyperConnection, layer.mlpHyperConnection)
 					residual = Qwen4ExpRoundArrays.$open.withValue(arrays) { forward() }
+				} else if let keptPrompt, modelLayerIndex < Qwen4ExpKeptPrompt.layers {
+					residual = Qwen4ExpKeptPrompt.$open.withValue(keptPrompt) { forward() }
 				} else {
 					residual = Qwen4ExpWeightWarm.$pairTouch.withValue(touch) { forward() }
+				}
+				if let keptPrompt, modelLayerIndex == Qwen4ExpKeptPrompt.layers,
+					case .pending(_, _, let factors) = residual
+				{
+					keptPrompt.ended(factors)
 				}
 				if let active {
 					Qwen4ExpWeightWarm.$pairTouch.withValue(touch) {
@@ -6103,6 +6118,10 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
 		Qwen4ExpPromptLayoutCheck.prepare(model.layers)
 		// Behind the check above, whose launch it uses.
 		Qwen4ExpHCFused.preCheckMixerHalves(model.layers.filter { $0.linearAttn != nil }.map(\.mlpHyperConnection))
+		if configuration.modelType.hasPrefix("qwen4_moe") {
+			Qwen4ExpKeptPrompt.prepare(
+				model, vocabulary: vocabularySize, spec: cbv2RecurrentStateSpec)
+		}
 	}
 
 	/// The fast paged verify attention's self-check (`Qwen4PagedVerifySDPA`;

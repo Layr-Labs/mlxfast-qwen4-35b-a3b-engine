@@ -4261,8 +4261,9 @@ for (uint16_t c = 0; c < uint16_t(C); ++c) {
 }
 for (uint16_t j = uint16_t(CAP); j < acc.get_capacity(); ++j) placed = placed && !acc.is_valid_element(j);
 if (!placed) atomic_store_explicit(&tg_bad[0], 1u, memory_order_relaxed);
-threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+threadgroup_barrier(mem_flags::mem_threadgroup);
 if (atomic_load_explicit(&tg_bad[0], memory_order_relaxed) != 0u) {
+  threadgroup_barrier(mem_flags::mem_device);
   for (uint z = tid; z < uint(WD) * 16u; z += uint(SG) * 32u) {
     const uint t = z >> 4u, tile = tg * 16u + (z & 15u);
     if (tile * 4u < uint(LIMIT)) limits[((t >> 3u) * uint(LT) + tile) * 8u + (t & 7u)] = 0xffffu;
