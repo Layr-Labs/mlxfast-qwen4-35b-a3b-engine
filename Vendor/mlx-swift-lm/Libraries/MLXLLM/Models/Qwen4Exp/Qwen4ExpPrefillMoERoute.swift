@@ -490,8 +490,8 @@ if (lane < 8u) {
 
 	private static let maskSortEnabled = flag("DARKBLOOM_QWEN4_PFMOE_MASK_SORT")
 	private static let maskSortTokenLimit = 16 * UInt32.bitWidth
-	/// Tiles of 32 rows, 257 to 512 tokens: no race behind the bit check. Its ratio lies around the cutoff (0.947 to 0.964 against 0.96), while whole
-	/// prompts are 0.138 ms (standard error 0.012) shorter, by `4bff0e20`'s author. `DARKBLOOM_QWEN4_PFMOE_MASK_SORT_PIN=0`: the race.
+	/// Tiles of 32 rows, 257 to 512 tokens: no race behind the bit check. In 3 of 37 loads on one M5 Max a ratio lay over the cutoff of 0.96, and the
+	/// slower sort served; inside one load the masks save 0.161 ms +- 0.036 of the prompt pass. `DARKBLOOM_QWEN4_PFMOE_MASK_SORT_PIN=0`: the race.
 	private static let maskSortPinned = flag("DARKBLOOM_QWEN4_PFMOE_MASK_SORT_PIN")
 	private struct MaskSortGeometry: Hashable {
 		let tileRows: Int

@@ -703,6 +703,22 @@ public final class CBv2RecurrentRequestState {
             requiredLayers: Set(layerIndices))
     }
 
+    /// The same behind a pass whose states are kept whole, such as a prompt's last chunk: seeded with the
+    /// latest visible states. Discarding it has no effect on `self` either.
+    package func makeDetachedEvaluationBehindLatest(layerIndices: [Int]) -> CBv2RecurrentStateEvaluation? {
+        guard !isReleased, !layerIndices.isEmpty,
+            pending.last.map({ $0.prefixReplay == nil }) ?? true
+        else { return nil }
+        var input: [Int: CBv2RecurrentLayerState] = [:]
+        for index in layerIndices {
+            guard requiredLayers.contains(index), let latest = state(modelLayerIndex: index),
+                let conv = latest.conv, let ssm = latest.ssm
+            else { return nil }
+            input[index] = CBv2RecurrentLayerState(conv: conv, ssm: ssm)
+        }
+        return CBv2RecurrentStateEvaluation(detachedInput: input, requiredLayers: Set(layerIndices))
+    }
+
     /// Test/integration inspection of the latest visible state.
     public func state(modelLayerIndex: Int) -> CBv2RecurrentLayerState? {
         let layer = pending.last?.layers[modelLayerIndex] ?? committed[modelLayerIndex]

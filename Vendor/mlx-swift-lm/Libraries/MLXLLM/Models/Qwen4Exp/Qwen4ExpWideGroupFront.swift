@@ -55,6 +55,9 @@ enum Qwen4ExpWideGroupFront {
 	static func sharedPlace(rows: Int) -> SharedPlace { sharedPlaceSet ?? (sharedFirstRows.contains(rows) ? .first : .tiles) }
 	/// The replay's front: the settled product behind the routed experts, its rows still beside the route. `DARKBLOOM_QWEN4_REPLAY_SHARED_LAST=0`: before them.
 	private static let replaySharedLast = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_SHARED_LAST")
+	/// The tail's own cut runs beside the one launch of the routed experts, which does not read it, instead of beside the route in front of it.
+	/// From `a120fdd5` (Meganpark980320). `DARKBLOOM_QWEN4_REPLAY_CUT_LATE=0`: beside the route.
+	private static let replayCutLate = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_CUT_LATE")
 	/// `DARKBLOOM_QWEN4_WIDE_SHARED_PLACE_ALL=1`: the same in the fronts without tiles.
 	static let sharedPlaceAll = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_SHARED_PLACE_ALL"] == "1"
 
@@ -822,14 +825,18 @@ const float sc = coeff.x, bi = coeff.y;
 		default:
 			rs = l.router([logits])
 		}
-		guard rs.count == 2, let tail = Qwen4ExpAccelFront.routed(l.tailRoute ?? replay.tail, rs[0]) else { return nil }
+		guard rs.count == 2 else { return nil }
+		let late = replaySharedLast && matrix.settled != nil, cutLate = replayCutLate && late && early != nil
+		let cutFirst: Qwen4ExpAccelFront.Routed? = cutLate ? nil : Qwen4ExpAccelFront.routed(l.tailRoute ?? replay.tail, rs[0])
+		guard cutLate || cutFirst != nil else { return nil }
 		let route = replay.route([rs[0]]), scaled = early?.scaled ?? replay.prep([x])
 		guard route.count == 3, scaled.count == 3 else { return nil }
 		// One barrier each: route, the tail's cut, prep and the packing of the shared expert's activations side by side; then its product and `tiles`.
 		// MLX places a launch by its longest way to the output, so without the dependency `prep` would come beside the product, and `tiles` behind both.
-		let cut = (depends(input: route[0], dependencies: [tail.place]), route[1], route[2])  // `early`: it stands behind both already
+		let ids: MLXArray = cutFirst.map { depends(input: route[0], dependencies: [$0.place]) } ?? route[0]
+		let cut = (ids, route[1], route[2])  // `early`: it stands behind both already
 		var frags = cut.0, ready = [MLXArray](), shared = [MLXArray]()
-		let late = replaySharedLast && matrix.settled != nil, first = !late && sharedPlace(rows: l.rows) == .first
+		let first = !late && sharedPlace(rows: l.rows) == .first
 		if late, let settled = matrix.settled {
 			guard let packed = early?.packed ?? settled.prep(after([cut.0, scaled[0]])) else { return nil }
 			ready = packed
@@ -850,8 +857,11 @@ const float sc = coeff.x, bi = coeff.y;
 			frags = depends(input: frags, dependencies: [ready[0]])
 		}
 		guard var yr = replay.rowsOut(scaled, bank, frags, cut.1, cut.2) else { return nil }
+		// `cutLate`: the cut stands behind `tiles` in the order and shares its barrier; the shared expert's product comes behind the cut.
+		guard let tail = cutFirst ?? Qwen4ExpAccelFront.routed(l.tailRoute ?? replay.tail, depends(input: rs[0], dependencies: [yr])) else { return nil }
 		if late, let settled = matrix.settled {
-			guard let output = settled.apply(ready: depends(inputs: ready, dependencies: [yr]), a, bound: matrix.settledBound), output.count == 2 else { return nil }
+			let behind: [MLXArray] = cutLate ? [tail.place] : [yr]
+			guard let output = settled.apply(ready: depends(inputs: ready, dependencies: behind), a, bound: matrix.settledBound), output.count == 2 else { return nil }
 			shared = output
 			yr = depends(input: yr, dependencies: [output[0]])
 		} else if !first {

@@ -4973,6 +4973,19 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
 			bonus: nil)
 	}
 
+	package func predictPromptLeadWindow(
+		requestState: any CBv2MTPRequestState, stopTokens: Set<Int>
+	) -> [Int]? {
+		guard Qwen4ExpCopyPrefix.wideLeadLayers == 1, !Self.forceDoubleForward,
+			let state = requestState as? RequestState, !state.isReleased,
+			let width = state.openingPrewarmWidth, CBv2CopiedWide.widths.contains(width),
+			let copy = state.contextCopy, !copy.isPaused, copy.count == state.committedHostEnd,
+			let source = copy.seamSource(depth: width, margin: Self.wideSeamMargin), source.count == width
+		else { return nil }
+		let window = source.map { Int($0) }
+		return window.contains(where: stopTokens.contains) ? nil : window
+	}
+
 	package func predictOpeningLeadWindow(
 		requestState: any CBv2MTPRequestState, width: Int, remaining: Int,
 		stopTokens: Set<Int>, bonus: Int

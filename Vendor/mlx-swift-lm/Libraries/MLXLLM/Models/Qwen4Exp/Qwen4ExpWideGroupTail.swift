@@ -1134,7 +1134,8 @@ enum Qwen4ExpWideGroupTail {
 			return settled.product(packed, table)
 		}
 
-		/// `down` and `sum` for a sum that `sink` alone reads. The residual has the bits it gets from those two, the sum itself may not.
+		/// `down` and `sum` for a sum that `sink` alone reads. The residual has the bits it gets from those two, the sum itself may not. `made`: the
+		/// product, where it has run already.
 		func close(
 			_ a: [MLXArray], _ routed: MLXArray, _ gate: MLXArray, packed: [MLXArray], _ sink: Qwen4ExpSettledQ8.Sink, made: [MLXArray]? = nil
 		) -> MLXArray? {
