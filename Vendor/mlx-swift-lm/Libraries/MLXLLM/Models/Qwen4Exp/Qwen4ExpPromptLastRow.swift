@@ -23,10 +23,18 @@ import MLXNN
 /// router, of the shared expert's gate and behind the final mixer are compared bit
 /// for bit with the same rows of MLX's 512-row window; one difference, a failed
 /// launch or a lost race keeps the 128 and 320 rows. Kill: `DARKBLOOM_QWEN4_LAST_LAYER_64=0`.
+///
+/// Of those 64 rows only the last one is read. The query, the output projection and the
+/// mixer's down make that row alone, on the normal cores, adding in the matrix unit's
+/// order (`lastRowKernel`); the rows above it are zeros. The query then no longer waits
+/// for the matrix units the keys and values use at the same time. At load the three
+/// products are compared bit for bit with the 64-row ones; one difference keeps those.
+/// Kill: `DARKBLOOM_QWEN4_LAST_ROW_CORES=0`.
 enum Qwen4ExpPromptLastRow {
 	static let rows = 64
 	private static let copies = 16
 	static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_LAST_LAYER_64")
+	private static let coresEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_LAST_ROW_CORES")
 
 	/// An 8-bit affine bank `[N, K]` as stored.
 	fileprivate struct Bank {
@@ -108,6 +116,9 @@ enum Qwen4ExpPromptLastRow {
 
 	private static let lock = NSLock()
 	nonisolated(unsafe) private static var served: (entry: Entry, stream: StreamOrDevice)?
+	/// `lastRow` serves: every form gives the same last row, so a forward may see either.
+	nonisolated(unsafe) private static var coresServe = false
+	private static var onCores: Bool { lock.withLock { coresServe } }
 
 	// MARK: Serving
 
@@ -121,14 +132,16 @@ enum Qwen4ExpPromptLastRow {
 		return now.entry
 	}
 
-	/// The query rows of the window: the last 64, zeros above them.
+	/// The query rows of the window: the last one or the last 64, zeros above them.
 	static func query(_ e: Entry, _ x: MLXArray) -> MLXArray {
-		Qwen4ExpAttentionRows.tail(x, rows: rows) { product($0, e.query) }
+		if onCores { return Qwen4ExpAttentionRows.tail(x, rows: 1) { lastRow($0, e.query, rows: 1) } }
+		return Qwen4ExpAttentionRows.tail(x, rows: rows) { product($0, e.query) }
 	}
 
 	/// The output projection of the last 64 gated rows.
 	static func output(_ e: Entry, _ gated: MLXArray) -> MLXArray {
-		product(gated[0..., (gated.dim(1) - rows)..., 0...], e.output)
+		if onCores { return lastRow(gated, e.output, rows: rows) }
+		return product(gated[0..., (gated.dim(1) - rows)..., 0...], e.output)
 	}
 
 	/// The plan behind an attention output of 64 rows of a longer window: only
@@ -179,7 +192,8 @@ enum Qwen4ExpPromptLastRow {
 
 	private static func project(_ e: Entry, _ normed: MLXArray) -> (MLXArray, MLXArray) {
 		let mixer = e.layer.mlpHyperConnection
-		let down = product(normed, e.mixDown, parts: 4)
+		let down = onCores
+			? lastRow(normed, e.mixDown, parts: 4, rows: rows) : product(normed, e.mixDown, parts: 4)
 		let raw = CBv2Qwen4HCInjectDirect.launch(
 			x: normed.reshaped([rows, 8192]), weight: e.mixInject.arrays[0],
 			scales: e.mixInject.arrays[1], biases: e.mixInject.arrays[2], partitions: 32)!
@@ -280,7 +294,44 @@ enum Qwen4ExpPromptLastRow {
 			outputDTypes: [.bfloat16])[0]
 	}
 
+	/// The last row of `x` `[1, L, K]` times `bank` as `product` gives it; `[1, rows, N]`, zeros above it.
+	private static func lastRow(_ x: MLXArray, _ bank: Bank, parts: Int = 1, rows: Int) -> MLXArray {
+		let arrays: [MLXArray] = [x[0..., (x.dim(1) - 1)..., 0...].reshaped([bank.inputs])] + bank.arrays
+		return lastRowKernel(
+			arrays,
+			template: [
+				("T", DType.bfloat16), ("K", bank.inputs), ("N", bank.outputs), ("G", bank.group),
+				("PARTS", parts), ("ROWS", rows),
+			],
+			grid: (bank.outputs * parts, 1, 1), threadGroup: (32, 1, 1),
+			outputShapes: [[1, rows, bank.outputs]], outputDTypes: [.bfloat16])[0]
+	}
+
 	// MARK: Load
+
+	/// `lastRow` against `product` on the three banks it serves, the zeros above the row included.
+	private static func checkCores(_ e: Entry, _ fault: ErrorBox) throws -> String? {
+		for (b, (name, bank, parts)) in [
+			("query", e.query, 1), ("output", e.output, 1), ("mixer down", e.mixDown, 4),
+		].enumerated() {
+			for (i, scale) in [Float(0.5), 1, 4, 16, 0.05, 0.002].enumerated() {
+				let x = (MLXRandom.normal(
+					[1, rows, bank.inputs], key: MLXRandom.key(UInt64(0x4C53_0000 + 16 * b + i))) * scale)
+					.asType(.bfloat16)
+				let want = product(x, bank, parts: parts)[0..., (rows - 1)..., 0...]
+				let (one, all) = (
+					lastRow(x, bank, parts: parts, rows: 1), lastRow(x, bank, parts: parts, rows: rows)
+				)
+				try fault.check()
+				guard
+					try Qwen4ExpGDNPrefill.sameBits(
+						[one, all],
+						[want, padded(want, widths: [0, .init((rows - 1, 0)), 0])])
+				else { return "DIFFERENT: \(name), inputs \(i)" }
+			}
+		}
+		return nil
+	}
 
 	/// Today's launches of what `output`, `finish` and the final mixer compute, from
 	/// the gated attention rows. `tail`: on the rows they serve; else all 512.
@@ -327,7 +378,7 @@ enum Qwen4ExpPromptLastRow {
 
 	/// Behind the checks of the 128 and 320 rows this replaces.
 	static func prepare(_ layer: Qwen4ExpDecoderLayer?, _ mixer: Qwen4ExpGatedResidual) {
-		lock.withLock { served = nil }
+		lock.withLock { (served, coresServe) = (nil, false) }
 		guard enabled, let layer, Qwen4ExpLastLayerTail.tail320Verified,
 			Qwen4ExpPromptTailHead.enabledInProcess, Qwen4ExpHCPrefillNax.available,
 			Qwen4ExpPrefillMoENax.gemmEnabled, Qwen4ExpPrefillMoE.routerEnabled,
@@ -417,11 +468,23 @@ enum Qwen4ExpPromptLastRow {
 			}) ?? false
 		let active = StreamOrDevice.default
 		if ok { lock.withLock { served = (e, active) } }
+		var cores = "off"
+		if ok, coresEnabled {
+			do {
+				if let fault = try withError({ try checkCores(e, $0) }) {
+					cores = "off, \(fault)"
+				} else {
+					cores = "bit-identical, served"
+					lock.withLock { coresServe = true }
+				}
+			} catch { cores = "off, a launch failed" }
+		}
 		let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
 		FileHandle.standardError.write(
 			Data(
 				("[qwen4-prompt-last-row] last layer on 64 rows: "
-					+ (ok ? "bit-identical, served" : "off, \(note)") + String(format: "; %.0f ms\n", ms))
+					+ (ok ? "bit-identical, served" : "off, \(note)")
+					+ "; its last row on the normal cores: \(cores)" + String(format: "; %.0f ms\n", ms))
 					.utf8))
 	}
 
@@ -502,6 +565,53 @@ if (part == 0u) {
 		header: MiMoV26NAXMetalSources.mlxHeader
 			+ "\nusing namespace metal;\nusing namespace mlx::steel;\n",
 		ensureRowContiguous: true)
+
+	/// One row of K values times N columns, a thread each (PARTS threads, K in as many parts), adding as
+	/// `qwen4_prompt_last_row` does: the matrix unit takes 16 inputs a step and adds them in four pairs of pairs.
+	private static let lastRowKernel = MLXFast.metalKernel(
+		name: "qwen4_prompt_last_row_cores", inputNames: ["x", "w", "scales", "biases"],
+		outputNames: ["y"],
+		source: """
+constexpr uint Q = uint(K / PARTS), Z = uint((ROWS - 1) * 8 / PARTS);
+const uint id = thread_position_in_grid.x, lane = thread_index_in_simdgroup;
+const uint n = id / uint(PARTS), part = id % uint(PARTS);
+const device uint4* wp = (const device uint4*)((const device uchar*)w + n * uint(K) + part * Q);
+const device vec<T, 4>* xp = (const device vec<T, 4>*)(x + part * Q);
+const device T* sp = scales + n * uint(K / G) + part * (Q / G);
+const device T* bp = biases + n * uint(K / G) + part * (Q / G);
+float acc = 0.0f;
+uint4 next = wp[0];
+for (uint g = 0; g < Q / G; ++g) {
+  const float s = float(sp[g]), b = float(bp[g]);
+  _Pragma("clang loop unroll(full)") for (uint i = 0; i < G / 16; ++i) {
+    const uint at = g * (G / 16) + i;
+    const uint4 codes = next;
+    next = wp[min(at + 1u, Q / 16u - 1u)];
+    float4 f[4];
+    _Pragma("clang loop unroll(full)") for (uint j = 0; j < 4; ++j) {
+      const float4 wv = float4(vec<T, 4>(s * float4(as_type<uchar4>(codes[j])) + b));
+      const float4 xv = float4(xp[at * 4u + j]);
+      f[j].x = fma(xv.y, wv.y, xv.x * wv.x);
+      f[j].y = fma(xv.w, wv.w, xv.z * wv.z);
+    }
+    acc = acc + (f[0].x + f[2].x);
+    acc = acc + (f[0].y + f[2].y);
+    acc = acc + (f[1].x + f[3].x);
+    acc = acc + (f[1].y + f[3].y);
+  }
+}
+if (PARTS > 1) {
+  float sum = 0.0f;
+  _Pragma("clang loop unroll(full)") for (uint p = 0; p < uint(PARTS); ++p)
+    sum = sum + simd_shuffle(acc, ushort((lane & ~uint(PARTS - 1)) + p));
+  acc = sum;
+}
+// The rows above: a SIMD group clears its share, four values a store.
+for (uint i = lane; i < Z; i += 32u) ((device vec<T, 4>*)y)[(id / 32u) * Z + i] = vec<T, 4>(T(0));
+if (part == 0u) y[uint(ROWS - 1) * uint(N) + n] = T(acc);
+""",
+		header: "#include <metal_stdlib>\nusing namespace metal;\n",
+		ensureRowContiguous: true, mathMode: .safe)
 
 	/// The sorted ids and the tile descriptors of eight experts with C rows each.
 	private static let oneRow = MLXFast.metalKernel(

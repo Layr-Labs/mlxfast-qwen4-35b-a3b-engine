@@ -69,7 +69,8 @@ enum Qwen4ExpKernelChoice {
 				Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_ROUND_PINS"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
 			)
 			let rounds = roundsOff ? base : base.merging(roundCalibrated) { _, new in new }
-			return fragmentsOff ? rounds : rounds.merging(fragmentCalibrated) { _, new in new }
+			let all = fragmentsOff ? rounds : rounds.merging(fragmentCalibrated) { _, new in new }
+			return Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_LOAD_PINS") ? all.merging(loadCalibrated) { _, new in new } : all
 		}
 		var table = [String: Bool]()
 		for entry in raw.split(separator: ";") {
@@ -465,8 +466,9 @@ enum Qwen4ExpKernelChoice {
 		"wide32 front sep_route_sh4 vs sep_route_sums": true,
 		"wide32 front sep_route_sh4 vs sep_route_shared8": true,
 		"wide32 front sep_route_sh4 vs sep_route_sums_shared8": true,
-		// From `b804bd2a` (akki-rock05): the race's rows are random, nearly every one with experts of its own, and the launch waits for memory; a copied
-		// passage shares them. There, over 24 prompts with such a round, switched from prompt to prompt in one load: 0.27 ms less each.
+		// From 3be1951b (ercumentyildirim): the same front with its codes as small halves. The race's rows are random, so nearly every row has experts of
+		// its own and the launch waits for memory; a copied passage shares them. Its author switched it over 24 prompts in one load: 0.27 ms less each.
+		// In about one load of ten the lane sums in a launch of their own win on such rows; from b804bd2a (akki-rock05): no.
 		"wide32 front sep_route_sums_sh4 vs sep_route_sh4": false,
 		"wide32 front sep_route_sh4_small vs sep_route_sh4": true,
 		"compact grouped vs stock front 24": false,
@@ -488,6 +490,9 @@ enum Qwen4ExpKernelChoice {
 		"gdn rolling rows=24 chunk=8 final=true": false,
 		"gdn rotated pair rows=104": true,
 		"gdn rotated pair rows=128": false,
+		// Two forms within 1 % of each other: over 94 loads the race took the second one in 11 at 104 rows and in 9 at 128 (the pin at 128: c1812df9).
+		"gdn rotated sg8 pair rows=104": false,
+		"gdn rotated sg8 pair rows=128": false,
 		"plane head wide 104 direct vs chunks": false,
 		"plane head wide 104 scan n32_s4_four vs sg8": true,
 		"plane head wide 104 scan n64_s4_four vs n32_s4_four": false,
@@ -723,6 +728,29 @@ enum Qwen4ExpKernelChoice {
 		"settled router 104": true,
 		"settled router 128": true,
 	]
+
+	/// So that one disturbed race at load can't leave a faster form out for the whole run. Read after the bit comparison, like every pin.
+	/// `DARKBLOOM_QWEN4_LOAD_PINS=0`: the races.
+	private static let loadCalibrated: [String: Bool] = [
+		// From `63db8c18` (bellum19). Here 319 to 325 loads each, medians 0.815, 0.801, 0.719 and 0.708, none above 0.88. The settled input and query
+		// are only prepared where these serve.
+		"wide Q8 accel104 2048x12352": true,
+		"wide Q8 accel104 2048x8192": true,
+		"wide Q8 accel128 2048x12352": true,
+		"wide Q8 accel128 2048x8192": true,
+		// From `db68308e` (bellum19): the 32-row launches those rest on.
+		"wide Q8 32 4096x2048 vs base": true,
+		"wide Q8 32 2048x12352 vs base": true,
+		"wide Q8 32 2048x8192 vs base": true,
+		// The mixers' up behind the front that makes its rows pass: in 164 loads of 164 and in 157 of 164, else the same tile in twos, 0.3 us away.
+		"mixer up 104 behind the front 16x32s1 x7": true,
+		"mixer up 128 behind the front 16x32s1 x4": true,
+	]
+
+	/// The choice `label` has without a race, for a caller that takes its own times.
+	static func fixed(_ label: String) -> Bool? {
+		forced.first(where: { label.hasPrefix($0.prefix) })?.pick ?? pins[label]
+	}
 
 	static func preferAlternative(
 		_ label: String, outputs: Int, timeGraphConstruction: Bool = true,

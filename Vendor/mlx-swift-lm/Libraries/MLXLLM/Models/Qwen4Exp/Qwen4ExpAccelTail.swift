@@ -59,8 +59,8 @@ enum Qwen4ExpAccelTail {
 	/// then tiles. Otherwise four SIMD groups a threadgroup, strips of packet and tile work interleaved.
 	private static let interleave = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_ACCEL_TAIL_OPT"] != "0"
 
-	/// From `77d09dd8` (akki-rock05), by way of `98495755` (iwantaname21): how many threadgroups of packets, then of tiles, follow each other: 4 at 128
-	/// rows, 2 at 104, so that both kinds run side by side to the end. `DARKBLOOM_QWEN4_TAIL_SHORT_RUNS=0`: 32.
+	/// From `77d09dd8` (akki-rock05), by way of `98495755` (iwantaname21) and `0ddf40a0` (patternrecognition9-del): how many threadgroups of packets,
+	/// then of tiles, take turns: 4 at 128 rows, 2 at 104. `DARKBLOOM_QWEN4_TAIL_SHORT_RUNS=0`: 32, a strip of 64 packets' or of a tile's outputs.
 	private static let shortRuns = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_TAIL_SHORT_RUNS")
 
 	// MARK: Tables
@@ -178,9 +178,10 @@ for (uint16_t i = 0; i < 32 / TAIL_PROBE_SG; ++i) {
 		/// The rows pass by itself, for a race at load.
 		func rowsAlone(_ xr: MLXArray, _ place: MLXArray) -> [MLXArray] { prep([xr, place] + (tables.brief ? [tables.some].compactMap { $0 } : [])) }
 
-		/// `beside`: what else to launch with the rows pass, behind the given output of it.
+		/// `beside`: what else to launch with the rows pass, behind the given output of it. `first`: a launch that goes ahead of the tiles.
 		func callAsFunction(
-			_ xr: MLXArray, _ w: MLXArray, _ sb: MLXArray, scores: MLXArray, _ r: Qwen4ExpAccelFront.Routed, beside: ((MLXArray) -> MLXArray?)? = nil
+			_ xr: MLXArray, _ w: MLXArray, _ sb: MLXArray, scores: MLXArray, _ r: Qwen4ExpAccelFront.Routed, beside: ((MLXArray) -> MLXArray?)? = nil,
+			first: (() -> MLXArray?)? = nil
 		) -> MLXArray? {
 			guard let code = tables.lookup(w, sb) else { return nil }
 			var v = tables.brief ? prep([xr, r.place, code]) : r.prepared.isEmpty ? prep([xr, r.place]) : r.prepared
@@ -189,6 +190,7 @@ for (uint16_t i = 0; i < 32 / TAIL_PROBE_SG; ++i) {
 				guard let other = beside(v[0]) else { return nil }
 				v[0] = depends(input: v[0], dependencies: [other])
 			}
+			if let first, let other = first() { v[0] = depends(input: v[0], dependencies: [other]) }
 			Qwen4ExpServedLog.note(.tail, "matrix units and packets", (512, 2048, rows))
 			return main(v + [w, sb] + (tables.brief ? [] : [code]) + [scores, xr, r.all[1]] + r.left + [r.tiles32, r.tiles16, r.count]).first
 		}
@@ -196,7 +198,7 @@ for (uint16_t i = 0; i < 32 / TAIL_PROBE_SG; ++i) {
 
 	static func makePlan(rows w: Int, tables: Tables, tilesFirst: Bool = false, count: Int) -> Plan? {
 		guard enabled, Qwen4ExpAccelFront.widths.contains(w), !tables.brief || count > 0, case let form = tables.brief ? briefForms[count] : forms[count],
-			let mainKernel = (w == 104 || retryLists128) && interleave && retryLists ? form.retry : form.main else { return nil }
+			let mainKernel = interleave && retryLists && (w == 104 || laneLists) ? form.retry : form.main else { return nil }
 		let s = 8 * w
 		let threads = interleave ? 128 : 64
 		let run: Int = shortRuns ? (w == 128 ? 4 : 2) : 32
@@ -792,7 +794,8 @@ const uint P = count2[0] * 8u, wide = 2u * tile_count[0], totalTiles = wide + ti
 const uint idx = threadgroup_position_in_grid.x;
 if (idx >= P + items) return;
 // idx is in dispatch order. at indexes the original packet-then-tile list.
-const uint L = uint(RUN), blocks = min(P / L, items / L);
+constexpr uint L = uint(RUN);
+const uint blocks = min(P / L, items / L);
 const uint i = idx / (2u * L), j = idx % (2u * L);
 uint at;
 if (TILES_FIRST != 0) {
@@ -888,8 +891,8 @@ tail_tile<VEC>(rounded, (const device float4*)grp, w_r, sb_r,
 	/// From `32cabb39` (akki-rock05), at 104 rows: a lane lists all its open values with one addition to the shared count instead of one for each.
 	/// The same values are formed again in the same way. `DARKBLOOM_QWEN4_TAIL_RETRY_LISTS=0`: one addition a value.
 	private static let retryLists = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_TAIL_RETRY_LISTS")
-	/// The same at 128 rows, as in `2ff96666` (iwantaname21). About 0.02 ms of a 128-row round, near the error. `DARKBLOOM_QWEN4_TAIL_RETRY_LISTS_128=0`: off.
-	private static let retryLists128 = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_TAIL_RETRY_LISTS_128")
+	/// The same at 128 rows, from `c1812df9` (iwantaname21). `DARKBLOOM_QWEN4_TAIL_LANE_LISTS=0`: at 104 rows alone.
+	private static let laneLists = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_TAIL_LANE_LISTS")
 	private static func makeMain(_ count: Int, lists: Bool, brief: Bool = false) -> MLXFast.MLXFastKernel? {
 		header.map {
 			MLXFast.metalKernel(

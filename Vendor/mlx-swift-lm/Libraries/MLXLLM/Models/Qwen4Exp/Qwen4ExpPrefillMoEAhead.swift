@@ -1323,10 +1323,7 @@ if (l == 0u) bad[index] = any_bad;
 		ensureRowContiguous: true, mathMode: .safe)
 
 	/// `TILES_FIRST`: one line of threadgroups, every tile's first 64 columns, then every tile's next 64. The kernels then see strips of one tile.
-	/// `DARKBLOOM_QWEN4_PFMOE_TILE_STRIPS=0`: every tile before the next 64 columns.
-	private static let tileStrips = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_TILE_STRIPS")
 	private static let panelOrder = """
-constexpr bool TILE_STRIPS = \(tileStrips);
 uint3 tg = threadgroup_position_in_grid;
 if (TILES_FIRST) {
   const uint count = tile_count[0], blocks = uint(N_C) / 64u;
@@ -1340,15 +1337,7 @@ if (TILES_FIRST) {
     const uint tile = pair - band * count;
     tg = uint3(0u, tile * blocks + (band << 1u) + (tg.y & 1u), 0u);
   } else {
-    // Strips from `32cabb39` (akki-rock05); TILE_STRIPS 0: the whole list is one strip.
-    // Group 288 gate/up tiles or 256 down tiles. Reverse alternate strips
-    // of the down projection, including the last partial strip.
-    const uint span = TILE_STRIPS ? (EPI ? 288u : 256u) : max(count, 1u);
-    const uint base = tg.y / (span * blocks) * span;
-    const uint h = min(span, count - base), rem = tg.y - base * blocks;
-    const uint col = rem / h, off = rem - col * h;
-    const uint tile = base + ((TILE_STRIPS && !EPI && (col & 1u)) ? h - 1u - off : off);
-    tg = uint3(0u, tile * blocks + col, 0u);
+    tg = uint3(0u, (tg.y % count) * blocks + tg.y / count, 0u);
   }
 }
 """
@@ -1395,7 +1384,7 @@ qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES, true>(
 		? "#define QWEN4_PANEL_STRIP 1\n" : ""
 
 	/// Gate/up's fraction form reads the second and fourth code of a 16-bit word where they lie, with a sixteenth of the scale: two shifts fewer for
-	/// eight weights, same products and order. From `cd311502` (Meganpark980320, item 105), whose author measured 0.14 ms less a prompt; not timed here.
+	/// eight weights, same products and order. 0.142 ms a prompt (standard error 0.009, 47 visits); the down projection gains nothing and keeps its form.
 	/// The bit check of the pinned panel runs on this text. `DARKBLOOM_QWEN4_PFMOE_CODES_IN_PLACE=0`: every code shifted down first.
 	private static let codesInPlace = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_CODES_IN_PLACE")
 	private static let codesHeader: String = codesInPlace ? "#define QWEN4_CODES_IN_PLACE 1\n" : ""

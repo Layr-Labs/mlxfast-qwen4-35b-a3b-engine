@@ -47,6 +47,10 @@ enum Qwen4ExpReplayFront {
 	typealias Launch = MLXFast.MLXFastKernel.Launch
 
 	static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_FRONT_REPLAY")
+	/// From `7427d922` (patternrecognition9-del): the codes once more in the order in which `tiles` reads them, its four SIMD groups side by side. One copy
+	/// for both widths, 256 MB a layer, only with room for it behind the 20-bit pairs and compared with the bank bit by bit at load; without it the panel
+	/// serves. `DARKBLOOM_QWEN4_REPLAY_STREAM_CODES=0`: the panel.
+	static let streamCodes = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_STREAM_CODES")
 	static let widths = [104, 128]
 	/// Layers that keep the front beside it. Layer 0's activations span so many powers of two that 6 % of its sums of sixteen fail `prep`'s test (0.05 to
 	/// 0.3 % in the next eleven layers), and the shader forms those itself: its `tiles` took 1.12 ms at 128 rows where the other layers' took 0.36.
@@ -64,6 +68,7 @@ enum Qwen4ExpReplayFront {
 		let panel: MLXArray  // [256][32 stripes of 16 gate and 16 up rows][32 groups of 64 columns][288]
 		let coef: MLXArray  // `Qwen4ExpAccelFront.Table.coef`
 		var small: Small?
+		var stream: MLXArray?  // u32 [256][32 blocks of 16 outputs][16 steps][4 SIMD groups][32 lanes x 4]
 	}
 
 	/// A layer's gate and up scales and biases, 20 bits a pair, in the order of use.
@@ -105,6 +110,7 @@ enum Qwen4ExpReplayFront {
 
 	struct Banks {
 		let tables: Qwen4ExpAccelFront.Tables  // holds the sources, so that an identity stays its own
+		let streamed: Bool  // every bank has `stream`
 		private let entries: [Qwen4ExpWideWindow.MatrixBank.Key: Bank]
 
 		func lookup(_ w: MLXArray, _ s: MLXArray, _ b: MLXArray) -> Bank? {
@@ -113,14 +119,16 @@ enum Qwen4ExpReplayFront {
 		}
 
 		/// nil without a panel for every layer in the plain layout, or when one code, scale or bias differs from the layer's own. `small`: also without room
-		/// for the 20-bit pairs; `known`: the other width's banks, whose pairs serve here too.
+		/// for the 20-bit pairs; `known`: the other width's banks, whose pairs and codes serve here too. `stream`: with the codes in the order of use where
+		/// there is room for them behind the pairs; nil when one of them differs.
 		static func make(
-			_ banks: [[MLXArray]], panels: [Qwen4ExpPrefillMoEAhead.Panel?], tables: Qwen4ExpAccelFront.Tables, small: Bool = false, known: Banks? = nil
+			_ banks: [[MLXArray]], panels: [Qwen4ExpPrefillMoEAhead.Panel?], tables: Qwen4ExpAccelFront.Tables, small: Bool = false, stream asked: Bool = false, known: Banks? = nil
 		) throws -> Banks? {
 			guard !banks.isEmpty, banks.count == panels.count else { return nil }
 			let cap = min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory))
-			let room = Memory.activeMemory + (banks.count + 8) * 256 * Small.bytesPerExpert + min(25 << 30, cap / 3) < cap
-			guard !small || known != nil || room else { return nil }
+			let taken = Memory.activeMemory + (banks.count + 8) * 256 * Small.bytesPerExpert + min(25 << 30, cap / 3)
+			guard !small || known != nil || taken < cap else { return nil }
+			let stream = small && asked && (known?.streamed ?? (taken + banks.count << 28 < cap))
 			var entries = [Qwen4ExpWideWindow.MatrixBank.Key: Bank]()
 			for (bank, found) in zip(banks, panels) {
 				guard bank.count == 12, let panel = found, panel.gateUp, !panel.bytePairs, !panel.sb20,
@@ -128,11 +136,7 @@ enum Qwen4ExpReplayFront {
 					let table = tables.lookup(bank[9], bank[10], bank[11]),
 					let id = Qwen4ExpWideWindow.MatrixBank.key(bank[9], bank[10], bank[11])
 				else { return nil }
-				let wrong = bankKernel(
-					[bank[9], bank[10], bank[11], panel.data, table.coef],
-					grid: (32, 1024, 256), threadGroup: (32, 1, 1), outputShapes: [[256, 1024]], outputDTypes: [.uint32])
-				guard wrong.count == 1 else { return nil }
-				let count = wrong[0].sum()
+				guard let count = checkCodes(bankKernel, bank, panel.data, table.coef) else { return nil }
 				try checkedEval(count)
 				guard count.item(UInt32.self) == 0 else { return nil }
 				var made: Small?
@@ -140,9 +144,19 @@ enum Qwen4ExpReplayFront {
 					made = try known?.lookup(bank[9], bank[10], bank[11])?.small ?? Small.make(bank[10], bank[11])
 					guard made != nil else { return nil }
 				}
-				entries[id] = Bank(panel: panel.data, coef: table.coef, small: made)
+				var codes: MLXArray?
+				if stream {
+					codes = known?.lookup(bank[9], bank[10], bank[11])?.stream
+					if codes == nil {
+						guard let packed = pack(panel.data), let wrong = checkCodes(streamKernel, bank, packed, table.coef) else { return nil }
+						try checkedEval([packed, wrong])
+						guard wrong.item(UInt32.self) == 0 else { return nil }
+						codes = packed
+					}
+				}
+				entries[id] = Bank(panel: panel.data, coef: table.coef, small: made, stream: codes)
 			}
-			return Banks(tables: tables, entries: entries)
+			return Banks(tables: tables, streamed: stream, entries: entries)
 		}
 	}
 
@@ -165,21 +179,22 @@ enum Qwen4ExpReplayFront {
 		/// `scaled`: `prep`'s three outputs.
 		func rowsOut(_ scaled: [MLXArray], _ bank: Bank, _ frags: MLXArray, _ list: MLXArray, _ count: MLXArray) -> MLXArray? {
 			guard small else { return tiles(scaled + [bank.panel, bank.coef, frags, list, count]).first }
-			return bank.small.flatMap { tiles(scaled + [bank.panel, bank.coef, $0.pairs, $0.keys, frags, list, count]).first }
+			guard let codes = banks.streamed ? bank.stream : bank.panel else { return nil }
+			return bank.small.flatMap { tiles(scaled + [codes, bank.coef, $0.pairs, $0.keys, frags, list, count]).first }
 		}
 	}
 
 	/// `filled`, for the comparison at load: every output holds a value of its own before the launch writes, 0 for route and prep and -2^30 for y. What a
 	/// launch leaves out cannot pass as what an earlier one left in the same memory.
 	static func makePlan(rows w: Int, banks: Banks, filled: Bool = false, small: Bool = false) -> Plan? {
-		guard enabled, widths.contains(w), let kernel = small ? smallTilesKernel : tilesKernel else { return nil }
+		guard enabled, widths.contains(w), let kernel = small ? (banks.streamed ? streamTilesKernel : smallTilesKernel) : tilesKernel else { return nil }
 		let s = 8 * w, frags = mostFragments(w)
 		return Plan(
 			rows: w, small: small,
 			route: routeKernel.prepare(
 				template: [("W", w)], grid: (256, 1, 1), threadGroup: (256, 1, 1),
 				outputShapes: [[frags, 3], [s], [1]], outputDTypes: [.uint32, .uint32, .uint32], initValue: filled ? 0 : nil),
-			prep: prepKernel.prepare(
+			prep: (small && markWord ? wordPrepKernel : prepKernel).prepare(
 				grid: (128, w, 1), threadGroup: (128, 1, 1),
 				outputShapes: [[w, 2048], [w, 128], [w, 4]], outputDTypes: [.bfloat16, .float32, .uint32], initValue: filled ? 0 : nil),
 			tiles: tilesLaunch(kernel, rows: w, filled: filled),
@@ -226,13 +241,20 @@ inline bfloat4 front_sigmoid(bfloat4 x) {
 const uint l = thread_index_in_simdgroup, g = threadgroup_position_in_grid.y, e = threadgroup_position_in_grid.z;
 const uint stripe = g / 32u, kb = g % 32u, column = (l & 1u) + ((l >> 2) & 2u);
 const uint base = stripe * 16u + ((l >> 1) & 3u) + ((l >> 2) & 4u);
+#ifdef STREAM_CODES
+const uint step = (kb >> 3u) + (kb & 1u) * 8u, sid = (kb >> 1u) & 3u;
+const device uint* p = panel + (e * 32u + stripe) * 8192u + step * 512u + sid * 128u + 4u * l;
+constexpr uint hop = 2048u;                     // a group's two halves lie four steps apart
+#else
 const device uint* p = panel + (e * 1024u + g) * 288u + 32u + 4u * l;
+constexpr uint hop = 128u;
+#endif
 bool bad = false;
 for (uint r = 0; r < 4u; ++r) {                 // gate, gate + 8, up, up + 8
   const uint n = base + (r & 1u) * 8u + (r >> 1) * 512u, group = (e * 1024u + n) * 32u + kb;
   for (uint i = 0; i < 4u; ++i) {
     const uint want = (w_r[group * 8u + 2u * i + column / 2u] >> (16u * (column & 1u))) & 65535u;
-    const uint got = (p[(i / 2u) * 128u + 2u * (i & 1u) + r / 2u] >> (16u * (r & 1u))) & 65535u;
+    const uint got = (p[(i / 2u) * hop + 2u * (i & 1u) + r / 2u] >> (16u * (r & 1u))) & 65535u;
     bad = bad || want != got;
   }
   const uint at = ((e * 32u + (n >> 5u)) * 32u + kb) * 64u + (n & 31u);
@@ -241,9 +263,36 @@ for (uint r = 0; r < 4u; ++r) {                 // gate, gate + 8, up, up + 8
 const uint any_bad = uint(simd_any(bad));
 if (l == 0u) wrong[e * 1024u + g] = any_bad;
 """
-	private static let bankKernel = MLXFast.metalKernel(
-		name: "qwen4_replay_front_bank", inputNames: ["w_r", "s_r", "b_r", "panel", "coef"], outputNames: ["wrong"],
-		source: bankSource, header: plainHeader, ensureRowContiguous: true)
+	private static let bankKernel = makeCheck("qwen4_replay_front_bank", plainHeader)
+	private static let streamKernel = makeCheck("qwen4_replay_stream_check", plainHeader + "#define STREAM_CODES 1\n")
+	private static func makeCheck(_ name: String, _ header: String) -> MLXFast.MLXFastKernel {
+		MLXFast.metalKernel(
+			name: name, inputNames: ["w_r", "s_r", "b_r", "panel", "coef"], outputNames: ["wrong"], source: bankSource, header: header, ensureRowContiguous: true)
+	}
+	/// How many of a layer's 262,144 places are wrong.
+	private static func checkCodes(_ kernel: MLXFast.MLXFastKernel, _ bank: [MLXArray], _ codes: MLXArray, _ coef: MLXArray) -> MLXArray? {
+		kernel(
+			[bank[9], bank[10], bank[11], codes, coef],
+			grid: (32, 1024, 256), threadGroup: (32, 1, 1), outputShapes: [[256, 1024]], outputDTypes: [.uint32]
+		).first?.sum()
+	}
+	/// A block of 16 outputs: 16 steps of 2 KB. In step 4 a + b SIMD group s has its part of the 64-column group 8 b + 2 s + a / 2, half a % 2.
+	private static let streamPack = MLXFast.metalKernel(
+		name: "qwen4_replay_stream_pack", inputNames: ["panel"], outputNames: ["codes"],
+		source: """
+const uint s = simdgroup_index_in_threadgroup, l = thread_index_in_simdgroup;
+const uint t = threadgroup_position_in_grid.z * 32u + threadgroup_position_in_grid.y;
+EACH(j, 16) {
+  const uint g = (j & 3u) * 8u + 2u * s + (j >> 3u);
+  const uint i = (t * 32u + g) * 288u + 32u + ((j >> 2u) & 1u) * 128u;
+  ((device uint4*)codes)[((t * 16u + j) * 4u + s) * 32u + l] = ((const device uint4*)(panel + i))[l];
+}
+""", header: plainHeader, ensureRowContiguous: true)
+	private static func pack(_ panel: MLXArray) -> MLXArray? {
+		streamPack(
+			[panel], grid: (128, 32, panel.dim(0)), threadGroup: (128, 1, 1), outputShapes: [[panel.dim(0), 32, 8192]], outputDTypes: [.uint32]
+		).first
+	}
 
 	static let routeSource = """
 // One threadgroup of 256 threads, one for each expert. A slot's place in its expert is an atomic ticket.
@@ -376,6 +425,40 @@ if (lane == 0u) marks[token * 4u + step] = (wild[0] | wild[1] | wild[2] | wild[3
 	private static let prepKernel = MLXFast.metalKernel(
 		name: "qwen4_replay_front_prep", inputNames: ["x"], outputNames: ["xs", "sums", "marks"],
 		source: prepSource, header: plainHeader + numbers, ensureRowContiguous: true)
+	/// `prepSource` with the marks by SIMD group: word s of a token has byte k for step k.
+	private static let wordPrepSource = """
+// One token a threadgroup, 512 columns a SIMD group, 16 a lane: what a lane of the packets adds in one step.
+const uint token = threadgroup_position_in_grid.y, step = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+const uint at = token * 2048u + step * 512u + lane * 16u;
+threadgroup uint wild[4], words[4];
+float sum = 0.0f, up = 0.0f, down = 0.0f; int low = 1000, high = 0;
+EACH(h, 4) {
+  const bfloat4 b = *(const device bfloat4*)(x + at + 4u * h);
+  const float4 v = float4(b), p = max(v, 0.0f), n = max(-v, 0.0f);
+  sum += v[0] + v[1] + v[2] + v[3];
+  up += (p.x + p.y) + (p.z + p.w); down += (n.x + n.y) + (n.z + n.w);
+  const uint4 m = uint4(as_type<ushort4>(b)) & 0x7fffu, e = m >> 7u, sig = (m & 127u) | select(uint4(0u), uint4(128u), e != 0u);
+  const int4 bit = select(int4(max(e, 1u) + ctz(sig | 256u)) - 134, int4(1000), sig == 0u);
+  low = min(low, min(min(bit.x, bit.y), min(bit.z, bit.w))); high = max(high, int(max(max(e.x, e.y), max(e.z, e.w))));
+  *(device bfloat4*)(xs + at + 4u * h) = replay_numbers(v);
+}
+sums[token * 128u + step * 32u + lane] = sum;
+// Outside 2^-60 ... 2^60 nothing is claimed, for the whole token. (low = 1000: sixteen zeros.) The factor's 2^-18 covers the roundings of up and down.
+const bool tame = low == 1000 || (low > -60 && high < 187);
+const bool exact = low == 1000 || (max(up, down) * (15.0f * (1.0f + 0x1p-18f)) < as_type<float>(uint(clamp(low, -60, 60) + 24 + 127) << 23));
+const uint word = simd_or(uint(!exact) << lane), outside = simd_or(uint(!tame));
+if (lane == 0u) { wild[step] = outside; words[step] = word; }
+threadgroup_barrier(mem_flags::mem_threadgroup);
+// Each output word now collects one SIMD group's byte from all four steps.
+if (lane == 0u) {
+  uint mask = 0u;
+  EACH(k, 4) mask |= ((words[k] >> (8u * step)) & 255u) << (8u * k);
+  marks[token * 4u + step] = (wild[0] | wild[1] | wild[2] | wild[3]) != 0u ? 0xffffffffu : mask;
+}
+"""
+	private static let wordPrepKernel = MLXFast.metalKernel(
+		name: "qwen4_replay_front_prep_words", inputNames: ["x"], outputNames: ["xs", "sums", "marks"],
+		source: wordPrepSource, header: plainHeader + numbers, ensureRowContiguous: true)
 
 	static let tileHeader = """
 // LIVE: rows a lane holds. 1 for up to 8 rows, 2 for up to 16. A 16 x 16 fragment gives a lane four columns from kx on and rows ry, ry + 8.
@@ -387,6 +470,8 @@ inline void replay_tile(
   const uint kx = 4u * ((lane & 1u) + ((lane >> 2) & 2u)), ry = ((lane >> 1) & 3u) + ((lane >> 2) & 4u);
   const uint ic = (e * 32u + (cb >> 1u)) * 2048u + (cb & 1u) * 16u + kx;
   const device uint* codes = panel + ((e * 32u + cb) * 32u + 2u * sid) * 288u + 32u + 4u * lane;
+  // The place of a step's codes, rolled on by addition (6176b421): four steps 2,304 words apart, then the next pair's start, at last 0 again.
+  uint place = 0u;
   uint4 next = *(const device uint4*)codes;            // asked for before anything is waited for
   uint slot[LIVE], tok[LIVE], own_marks[LIVE], evs = 0u;
   EACH(r, LIVE) {
@@ -408,13 +493,14 @@ inline void replay_tile(
     float4 acc[2][2 * LIVE];
     EACH(s, 2) EACH(v, 2 * LIVE) acc[s][v] = 0.0f;
     // The loop twice: a pair of lanes in which no sum is marked runs the copy without the marked path.
+    const uint np = (pair + 1u) & 3u, start = (np >> 1u) * 288u + (np & 1u) * 128u;
     auto steps = [&](auto marked) {
     constexpr bool MARKED = decltype(marked)::value;
     _Pragma("clang loop unroll(disable)")
     for (uint k = 0; k < 4u; ++k) {
       const uint4 w4 = next;
-      const uint after = min(4u * pair + k + 1u, 15u);  // the next step's codes, into the next pair too
-      next = *(const device uint4*)(codes + ((after & 3u) * 8u + (after >> 3u)) * 288u + ((after >> 2u) & 1u) * 128u);
+      place = k == 3u ? start : place + 2304u;          // the next step's codes, into the next pair too
+      next = *(const device uint4*)(codes + place);
       const device bfloat* c = (const device bfloat*)coef + ic + (8u * k + h) * 64u;
       const float4 sg = float4(*(const device bfloat4*)c), bg = float4(*(const device bfloat4*)(c + 32));
       const float4 su = float4(*(const device bfloat4*)(c + 16u * 2048u)), bu = float4(*(const device bfloat4*)(c + 16u * 2048u + 32u));
@@ -498,16 +584,132 @@ if (tg.y >= frag_count[0]) return;
 if (f.z <= 8u) replay_tile<1>(xs, sums, marks, panel, coef, list, y, hold, (threadgroup float*)spare + 160u * simdgroup_index_in_threadgroup, f, tg.x, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
 else replay_tile<2>(xs, sums, marks, panel, coef, list, y, hold, (threadgroup float*)spare + 160u * simdgroup_index_in_threadgroup, f, tg.x, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
 """
+	/// Three savings of the tile with 20-bit pairs, each its own switch: `sumLate`: a row's sum is read where it is added; `rowShare`: a SIMD
+	/// group reads each row's slot and marks once; `markWord`: the marks a SIMD group needs lie in one word. The order of all FP32 steps stays.
+	/// `rowShare` is off by default: on 12 recorded layers (M5 Max) all three took 0.6 to 1.2 us a layer more than the other two alone.
+	/// `DARKBLOOM_QWEN4_REPLAY_SUM_LATE=0`, `..._MARK_WORD=0`, `..._ROW_SHARE=1`; all three off: the tile without them.
+	private static let sumLate = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_SUM_LATE")
+	private static let rowShare = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_REPLAY_ROW_SHARE"] == "1"
+	private static let markWord = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_MARK_WORD")
+
+	/// `DARKBLOOM_QWEN4_REPLAY_SCALES_FIRST=0`: no. A tile asks for its 20-bit pairs at once: before it knows whether its expert has them, and before the
+	/// rows' places and marks; the marks are joined across the SIMD group last. An expert without pairs then overwrites them from `coef`. The pairs are
+	/// there for every expert and a key has five bits, so all reads stay inside. Only the order of the reads changes, no arithmetic.
+	private static let scalesFirst = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_SCALES_FIRST")
+	static func scalesAhead(_ text: String) -> String? {
+		let join = "  evs = simd_or(evs);\n", stored = "  simdgroup_barrier(mem_flags::mem_threadgroup);\n  float4 first"
+		guard let out = changed(text, [
+			(join, ""), (stored, stored.replacingOccurrences(of: "  float4 first", with: join + "  float4 first")),
+			("  if (small_has(keys, e)) small_pairs(", "  small_pairs("), (", mine);\n  else {\n", ", mine);\n  if (!small_has(keys, e)) {\n"),
+		]), let rows = out.range(of: "  uint slot[LIVE], tok[LIVE]"), let from = out.range(of: "  // Lane (kx, ry) has the pairs"),
+			let to = out.range(of: "  EACH(g, 2) share[2u"), rows.lowerBound < from.lowerBound, from.lowerBound < to.lowerBound
+		else { return nil }
+		return String(out[..<rows.lowerBound]) + out[from.lowerBound ..< to.lowerBound] + out[rows.lowerBound ..< from.lowerBound] + out[to.lowerBound...]
+	}
+
 	/// `text`: `tileHeader`, or for `small` the one with `smallChanges`.
 	private static func makeTiles(_ name: String, _ text: String, small: Bool = false) -> MLXFast.MLXFastKernel? {
-		(small ? changed(tilesSource, smallSource) : tilesSource).map {
-			MLXFast.metalKernel(
-				name: name, inputNames: ["xs", "sums", "marks", "panel", "coef"] + (small ? ["pairs", "keys"] : []) + ["frags", "list", "frag_count"], outputNames: ["y"],
-				source: $0, header: matrixHeader + activation + codes + (small ? unpack : "") + text, ensureRowContiguous: true)
+		guard let body = small ? changed(tilesSource, smallSource) : tilesSource else { return nil }
+		var head = matrixHeader + activation + codes + (small ? unpack : "") + text
+		var label = name
+		if small {
+			if scalesFirst {
+				guard let ahead = scalesAhead(head) else { return nil }
+				head = ahead
+				label += "_a"
+			}
+			if sumLate || rowShare || markWord {
+				// The codes stay live across steps. Keep the tile and all of its helpers in the kernel.
+				head = head.replacingOccurrences(of: "inline ", with: "[[clang::always_inline]] inline ")
+				head = head.replacingOccurrences(of: "[&](auto marked)", with: "[&] [[clang::always_inline]] (auto marked)")
+			}
+			func replace(_ source: inout String, _ before: String, _ after: String, _ count: Int) -> Bool {
+				guard source.components(separatedBy: before).count == count + 1 else { return false }
+				source = source.replacingOccurrences(of: before, with: after)
+				return true
+			}
+			label += (sumLate ? "_s1" : "_s0") + (rowShare ? "r1" : "r0") + (markWord ? "m1" : "m0")
+			if sumLate {
+				guard replace(&head, """
+      float2 m[LIVE];
+      EACH(r, LIVE) m[r] = *(const device float2*)(sums + tok[r] * 128u + k * 32u + 4u * h + 2u * pr);
+
+""", "", 1) else { return nil }
+				guard replace(&head, "          acc[s][r] += ", "          const float ms = sums[tok[r] * 128u + k * 32u + l];\n          acc[s][r] += ", 1) else { return nil }
+				guard replace(&head, "m[r][s]", "ms", 2) else { return nil }
+			}
+			if rowShare && markWord {
+				guard replace(&head, """
+  EACH(r, LIVE) {
+    const uint at = ry + 8u * r; slot[r] = list[f.y + min(at, own - 1u)]; tok[r] = slot[r] >> 3u;
+    const uint4 b = (*(const device uint4*)(marks + tok[r] * 4u) >> (8u * sid)) & 255u;
+    own_marks[r] = at < own ? (b.x | (b.y << 8u)) | ((b.z << 16u) | (b.w << 24u)) : 0u;
+    evs |= own_marks[r];
+  }
+
+""", """
+  // Lanes 0 through own-1 each read one slot and one vector of marks.
+  uint ticket = 0u, packed = 0u;
+  if (lane < own) {
+    ticket = list[f.y + lane];
+    packed = marks[(ticket >> 3u) * 4u + sid];
+  }
+  EACH(r, LIVE) {
+    const uint at = ry + 8u * r;
+    slot[r] = simd_shuffle(ticket, ushort(min(at, own - 1u)));
+    tok[r] = slot[r] >> 3u;
+    own_marks[r] = simd_shuffle(packed, ushort(at));
+    evs |= own_marks[r];
+  }
+
+""", 1) else { return nil }
+			} else if rowShare {
+				guard replace(&head, """
+  EACH(r, LIVE) {
+    const uint at = ry + 8u * r; slot[r] = list[f.y + min(at, own - 1u)]; tok[r] = slot[r] >> 3u;
+    const uint4 b = (*(const device uint4*)(marks + tok[r] * 4u) >> (8u * sid)) & 255u;
+    own_marks[r] = at < own ? (b.x | (b.y << 8u)) | ((b.z << 16u) | (b.w << 24u)) : 0u;
+    evs |= own_marks[r];
+  }
+
+""", """
+  // Lanes 0 through own-1 each read one slot and one vector of marks.
+  uint ticket = 0u, packed = 0u;
+  if (lane < own) {
+    ticket = list[f.y + lane];
+    const uint4 b = (((const device uint4*)marks)[ticket >> 3u] >> (8u * sid)) & 255u;
+    packed = (b.x | (b.y << 8u)) | ((b.z << 16u) | (b.w << 24u));
+  }
+  EACH(r, LIVE) {
+    const uint at = ry + 8u * r;
+    slot[r] = simd_shuffle(ticket, ushort(min(at, own - 1u)));
+    tok[r] = slot[r] >> 3u;
+    own_marks[r] = simd_shuffle(packed, ushort(at));
+    evs |= own_marks[r];
+  }
+
+""", 1) else { return nil }
+			} else if markWord {
+				guard replace(&head, """
+    const uint4 b = (*(const device uint4*)(marks + tok[r] * 4u) >> (8u * sid)) & 255u;
+    own_marks[r] = at < own ? (b.x | (b.y << 8u)) | ((b.z << 16u) | (b.w << 24u)) : 0u;
+
+""", "    own_marks[r] = at < own ? marks[tok[r] * 4u + sid] : 0u;\n", 1) else { return nil }
+			}
 		}
+		return MLXFast.metalKernel(
+			name: label, inputNames: ["xs", "sums", "marks", "panel", "coef"] + (small ? ["pairs", "keys"] : []) + ["frags", "list", "frag_count"], outputNames: ["y"],
+			source: body, header: head, ensureRowContiguous: true)
 	}
 	private static let tilesKernel = makeTiles("qwen4_replay_front_tiles", tileHeader)
 	private static let smallTilesKernel = changed(tileHeader, smallChanges).flatMap { makeTiles("qwen4_replay_front_tiles_20", $0, small: true) }
+	private static let streamTilesKernel = changed(tileHeader, smallChanges + streamChanges).flatMap { makeTiles("qwen4_replay_front_stream", $0, small: true) }
+	/// The codes from `Bank.stream`: 512 words a step, at the last step its own once more.
+	static let streamChanges: [(from: String, to: String)] = [
+		("panel + ((e * 32u + cb) * 32u + 2u * sid) * 288u + 32u + 4u * lane;", "panel + (e * 32u + cb) * 8192u + sid * 128u + 4u * lane;"),
+		("    const uint np = (pair + 1u) & 3u, start = (np >> 1u) * 288u + (np & 1u) * 128u;\n", ""),
+		("place = k == 3u ? start : place + 2304u; ", "place = min(4u * pair + k + 1u, 15u) * 512u; "),
+	]
 
 	private static let smallSource: [(from: String, to: String)] = [
 		("hold[8 * 32 * 4], spare[4 * 40];", "hold[4 * 32 * 4], spare[4 * 40]; threadgroup uint4 share[4 * 64];"),
@@ -574,7 +776,8 @@ else replay_tile<2>(xs, sums, marks, panel, coef, list, y, hold, (threadgroup fl
 				MLXArray(w, [count, 1024, 256]), MLXArray(s, [count, 1024, 32]).view(dtype: .bfloat16),
 				MLXArray(b, [count, 1024, 32]).view(dtype: .bfloat16),
 			]
-			replay = Bank(panel: MLXArray(panel, [count, 1024, 288]), coef: MLXArray(coef), small: (try? Small.make(bank[1], bank[2])) ?? nil)
+			let codes = MLXArray(panel, [count, 1024, 288])
+			replay = Bank(panel: codes, coef: MLXArray(coef), small: (try? Small.make(bank[1], bank[2])) ?? nil, stream: streamCodes ? pack(codes) : nil)
 		}
 
 		static func weights() -> (w: [UInt32], s: [UInt16], b: [UInt16], panel: [UInt32], coef: [UInt16]) {
@@ -696,13 +899,18 @@ else replay_tile<2>(xs, sums, marks, panel, coef, list, y, hold, (threadgroup fl
 
 	/// Marks for the same rows: in every token one sum of each pair of lanes, so that every pair of every tile runs the loop with the marked path. Those
 	/// sums come from the shader, the others from the matrix units, and all of them fit but the last token's, of which nothing is asked.
-	static func marksForSums(rows: Int) -> [UInt32] {
+	static func marksForSums(rows: Int, byGroup: Bool) -> [UInt32] {
 		var marks = [UInt32](repeating: 0, count: 4 * rows)
 		for t in 0 ..< rows {
 			for pair in 0 ..< 16 {
 				let word: Int = 4 * t + (t + pair) % 4
 				let bit: Int = 2 * pair + (t / 70) % 2
-				marks[word] |= UInt32(1) << UInt32(bit)
+				if byGroup {
+					let place = 8 * (word % 4) + bit % 8
+					marks[4 * t + bit / 8] |= UInt32(1) << UInt32(place)
+				} else {
+					marks[word] |= UInt32(1) << UInt32(bit)
+				}
 			}
 		}
 		return marks
@@ -838,10 +1046,11 @@ value[thread_position_in_grid.y * 65536u + x] = isnan(product) ? 0x7FC00000u : a
 		rows w: Int, plan: Plan, built: Built, packets: (_ x: MLXArray, _ ids: [UInt32]) -> [MLXArray]?,
 		whole: (_ x: MLXArray, _ ids: [UInt32]) -> [MLXArray]?
 	) throws -> String? {
-		guard let base = Qwen4ExpExpertFront.wideGroupedHeader(), let served = plan.small ? changed(tileHeader, smallChanges) : tileHeader, let text = changed(served, countChanges),
-			let countKernel = makeTiles("qwen4_replay_front_count" + (plan.small ? "_20" : ""), countHeader + text, small: plan.small)
+		guard let base = Qwen4ExpExpertFront.wideGroupedHeader(), case let stream = plan.banks.streamed, let read = stream ? built.replay.stream : built.replay.panel,
+			let served = plan.small ? changed(tileHeader, smallChanges + (stream ? streamChanges : [])) : tileHeader, let text = changed(served, countChanges),
+			let countKernel = makeTiles("qwen4_replay_front_count" + (stream ? "_stream" : plan.small ? "_20" : ""), countHeader + text, small: plan.small)
 		else { return "a text is not there" }
-		let coefs = [built.replay.panel, built.replay.coef] + (plan.small ? built.replay.small.map { [$0.pairs, $0.keys] } ?? [] : [])
+		let coefs = [read, built.replay.coef] + (plan.small ? built.replay.small.map { [$0.pairs, $0.keys] } ?? [] : [])
 		if plan.small, !(0 < (built.replay.small?.full.count ?? 0) && (built.replay.small?.full.count ?? 0) < Built.experts) { return "the made bank does not have both kinds of experts" }
 		func input(_ x: [UInt16]) -> MLXArray { MLXArray(x, [1, w, 2048]).view(dtype: .bfloat16) }
 		let sums = sumsInput(rows: w), edge = edgeInput(rows: w), count = sums.frags.count / 3, room = 3 * mostFragments(w) - sums.frags.count
@@ -852,7 +1061,7 @@ value[thread_position_in_grid.y * 65536u + x] = isnan(product) ? 0x7FC00000u : a
 		let counter = tilesLaunch(countKernel, rows: w, filled: true)
 		let unit = MLXArray(sums.unit, [w, 128]), list = MLXArray(sums.list), number = MLXArray([UInt32(count)])
 		let frags = MLXArray(sums.frags + [UInt32](repeating: 0, count: room), [room / 3 + count, 3])
-		let wrong = [[UInt32](repeating: 0, count: 4 * w), marksForSums(rows: w)].flatMap {
+		let wrong = [[UInt32](repeating: 0, count: 4 * w), marksForSums(rows: w, byGroup: plan.small && markWord)].flatMap {
 			counter([xs[0], unit, MLXArray($0, [w, 4])] + coefs + [frags, list, number])
 		}
 		let kernel = MLXFast.metalKernel(
