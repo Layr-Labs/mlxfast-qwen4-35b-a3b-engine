@@ -1407,7 +1407,7 @@ if (lane < uint(TOKENS) * R && rr >= r0) y[(t0 + lane / R) * uint(N) + rr] = T(v
 			}
 		}
 		// A launch of 24 rows waits for one SIMD group's own chain of sums: tiles of 8 rows x 8 outputs, the loop two steps at a time. What serves
-		// is replaced without a race where every table gives the same bits. From `b4bb7446` (iwantaname21). `DARKBLOOM_QWEN4_FRAG_SHORT=0`: the race's winner.
+		// is replaced without a race where every table gives the same bits. `DARKBLOOM_QWEN4_FRAG_SHORT=0`: the race's winner.
 		if w == 24, k == 4096, n == 2048, flagOn("DARKBLOOM_QWEN4_FRAG_SHORT"), var trial = best, let old = trial.matrix,
 			let plan = old.bank.plan(w, p: 1, q: 1, short: true)
 		{
@@ -2013,7 +2013,7 @@ if (sid<Out) {
 
 		/// The query's columns, the gate's, then the keys as in `apply`: rows, pack | query, key fragments | gate, the query's
 		/// recompute, and the gate's recompute beside what follows. `late`: the gate again, its recompute behind given launches.
-		/// Or both from one settled product, without `late`.
+		/// Or both from one settled product, without `late`, or the gate from `steps`.
 		func applyParts(_ a: Qwen4ExpAttention, _ x: MLXArray) -> (arrays: [MLXArray], late: Qwen4ExpAccelQ8.Late?, steps: CBv2LateGate.Steps?)? {
 			guard find(a, x) != nil, let beside = keysBeside(a), a.headDim == 256, a.attentionHeads == 16,
 				let (q, qb, k, n) = asQ8(a.qProj), k == 2048, n == 8192 else { return nil }
@@ -2591,9 +2591,10 @@ if (sid<Out) {
 					eval(eq); ok = eq.item(Bool.self)
 				}
 				var ratio = 0.0
-				// From `db68308e` (bellum19): two sweeps decide whether the plans at 104 and 128 rows can serve at all, and one disturbed load left them out.
-				// The bit check above still decides.
-				let pinned = Qwen4ExpKernelChoice.fixed("wide Q8 32 \(k)x\(n) vs base") == true
+				// The matrix-unit plans at 104 and 128 rows rest on these three, and this race has two sweeps: bellum19 (`db68308e`) saw one of 69 loads lose
+				// it, and copied rounds then took 13 to 20 % longer. The bit check above still decides. `DARKBLOOM_QWEN4_WIDE_Q8_BASE_PINNED=0`: the race.
+				let shapesPinned: [[Int]] = [[4096, 2048], [2048, 12_352], [2048, 8192]]
+				let pinned: Bool = shapesPinned.contains([k, n]) && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_Q8_BASE_PINNED")
 				if ok && wideQ8Mode == "race" && !pinned {
 					let xs = (0 ..< 2).map { (MLXRandom.normal([1, w, k], key: MLXRandom.key(UInt64(0x5751_4000 + w * 97 + k + n + $0))) * 0.25).asType(.bfloat16) }
 					eval(xs)
@@ -2612,7 +2613,7 @@ if (sid<Out) {
 					ratio = bt > 0 ? ft / bt : 9.9; ok = ratio < 0.985
 				}
 				if ok { kept[q8Key(w, k, n)] = fn }
-				FileHandle.standardError.write(Data(String(format: "[qwen4-wide-q8] W=%d %dx%d: ratio=%.4f -> %@\n", w, k, n, ratio, ok ? (pinned ? "ENABLED, pinned" : "ENABLED") : "off").utf8))
+				FileHandle.standardError.write(Data(String(format: "[qwen4-wide-q8] W=%d %dx%d: ratio=%.4f -> %@\n", w, k, n, ratio, ok ? (pinned ? "ENABLED, fixed" : "ENABLED") : "off").utf8))
 				// Only where stock passed its check and serves: the pair kernels replace stock.
 				if wideQ8PairMode != "off", ok {
 					switch pairCandidates(w: w, k: k, n: n, all: all, banks: banks, stock: fn, base: base) {
@@ -3619,13 +3620,11 @@ if (sid < Out) {
 			func cost(_ w: Int) -> Double { (tot[w] ?? 0) * 0.5 + (sdpaAdd[w] ?? 0) }
 			let base = split.reduce(0.0) { $0 + cost($1) }
 			let ratio = base > 0 ? cost(128) / base : 9.9
-			// Fixed, as in bellum19's 63db8c18: 522 of our 522 loads took the round of 128, at 0.67 to 0.90. One disturbed race would cost a copied span
-			// two rounds for the whole run. `DARKBLOOM_QWEN4_WIDE_ROUND_PIN=0`: raced.
-			let fixed: Bool = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_ROUND_PIN")
-			if !split.allSatisfy({ passed.contains($0) }) || !(ratio > 0 && (fixed || ratio < 0.955)) {
+			let fixed = Qwen4ExpKernelChoice.fixed("wide round 128 vs split")
+			if !split.allSatisfy({ passed.contains($0) }) || !(ratio > 0 && (fixed ?? (ratio < 0.955))) {
 				passed.remove(128)
 			}
-			FileHandle.standardError.write(Data(String(format: "[qwen4-wide-race] 128 vs split %.4f -> %@%@\n", ratio, passed.contains(128) ? "used" : "split", fixed ? ", fixed" : "").utf8))
+			FileHandle.standardError.write(Data(String(format: "[qwen4-wide-race] 128 vs split %.4f -> %@%@\n", ratio, passed.contains(128) ? "used" : "split", fixed == nil ? "" : ", fixed").utf8))
 		}
 		stateLock.withLock { racedOK = passed }
 		planeHead.resetPair8State()

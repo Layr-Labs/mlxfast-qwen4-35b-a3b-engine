@@ -4387,10 +4387,34 @@ try error.check()
 return r
 }) ?? false
 if faster {
-i8Lock.withLock { i4Screens[rows] = screen }
-i8Drop(rows)
+var best = screen, bestTag = "sg2"
+if Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HEAD_I4_MULTI_SG") {
+for candSG in [4, 8] {
+let alt = WideI4(
+rows: rows, tables: tables, terms: screen.terms,
+scan: i4ScanKernel.prepare(template: [("LIMIT", limit), ("N_ROWS", Self.n), ("WD", rows), ("LT", limTiles), ("PC", pc), ("SG", candSG)], grid: (32 * candSG, 1, pc), threadGroup: (32 * candSG, 1, 1), outputShapes: [[planes, limTiles, 8], [planes, pc, 8]], outputDTypes: [.uint16, .uint32]),
+seeds: screen.seeds, rescue: screen.rescue, merge: wide.merge)
+let ok = (try? withError { error -> Bool in
+for x in timed.prefix(2) {
+let a = best.run(x, sources, seedTokens: nil), b = alt.run(x, sources, seedTokens: nil)
+guard a.count == 2, b.count == 2 else { return false }
+try error.check()
+guard try Qwen4ExpWideWindows.bitEqual([a[0], a[1]], [b[0], b[1]]) else { return false }
 }
-Qwen4ExpWideWindows.report(label, faster ? "bit-exact, used" : "bit-exact, slower, off")
+let w = try Qwen4ExpKernelChoice.preferAlternative("\(label) sg\(candSG) vs \(bestTag)", outputs: 2, trials: 12, cutoff: 0.985) { useAlt, i in
+(useAlt ? alt : best).run(timed[i % timed.count], sources, seedTokens: nil)
+}
+try error.check(); return w
+}) ?? false
+if ok { best = alt; bestTag = "sg\(candSG)" }
+}
+}
+i8Lock.withLock { i4Screens[rows] = best }
+i8Drop(rows)
+Qwen4ExpWideWindows.report(label, "bit-exact, used (\(bestTag))")
+} else {
+Qwen4ExpWideWindows.report(label, "bit-exact, slower, off")
+}
 }
 }
 
