@@ -211,8 +211,15 @@ enum CBv2WidePrewarm {
 		ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_WIDE_PREWARM_DURING_OPENING"]?
 		.trimmingCharacters(in: .whitespacesAndNewlines) != "0"
 
+	/// Skip wide prewarm allocation when a round ends on a `CBv2CopiedWide.alignBlock` boundary.
+	/// `DARKBLOOM_QWEN4_WIDE_PREWARM_PAST_BLOCK=1`: prewarm past the block boundary.
+	private static let pastBlock =
+		ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_WIDE_PREWARM_PAST_BLOCK"]?
+		.trimmingCharacters(in: .whitespacesAndNewlines) == "1"
+
 	static func claim(id: CBv2RequestID, after width: Int, generated: Int, maxTokens: Int) -> Int? {
 		let next = generated + width
+		if !pastBlock, CBv2CopiedWide.alignBlock > 0, next > 1, (next - 1) % CBv2CopiedWide.alignBlock == 0 { return nil }
 		guard enabled,
 			let target = CBv2CopiedWide.widths.first(where: {
 				CBv2CopiedWide.fits(width: $0, generated: next, remaining: maxTokens - next)

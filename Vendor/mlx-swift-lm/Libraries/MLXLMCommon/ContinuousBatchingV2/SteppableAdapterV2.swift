@@ -155,7 +155,7 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
 					stride: 1,
 					mayEvaluate: { !pool.writeValidation.isFaulted },
 					ahead: Self.standalonePromptWritesAhead ? { pool.groups.values.map(\.writeFence) } : nil,
-					operations: Self.standalonePromptOperations,
+					operations: Self.standalonePromptOperations, opening: Self.standalonePromptOpening,
 					afterFailedSubmission: { Stream.gpu.synchronize() }
 				) {
 					let logits = recurrent.cbv2Forward(
@@ -233,8 +233,19 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
 	/// again when one is added or removed. Evaluation order only. From `d1c74287-5120-4238-9659-1276a1e9d8ea` (Meganpark980320). `0` or anything above 50: 50 throughout. Read once.
 	static let standalonePromptOperations: Int? = {
 		let value = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PREFILL_CB_OPS"]
-			.flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 26
+			.flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 25
 		return (1 ... 50).contains(value) ? value : nil
+	}()
+
+	/// `DARKBLOOM_QWEN4_PREFILL_FIRST_OPS` and `_FIRST_SUBMISSIONS`: short command buffers during the prompt opening
+	/// so the GPU starts behind the first few launches rather than waiting for an entire submission.
+	/// `DARKBLOOM_QWEN4_PREFILL_FIRST_OPS=0`: disable opening split.
+	static let standalonePromptOpening: (operations: Int, submissions: Int)? = {
+		func number(_ key: String, _ usual: Int) -> Int {
+			ProcessInfo.processInfo.environment[key].flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? usual
+		}
+		let operations = number("DARKBLOOM_QWEN4_PREFILL_FIRST_OPS", 8), submissions = number("DARKBLOOM_QWEN4_PREFILL_FIRST_SUBMISSIONS", 8)
+		return (1 ... 50).contains(operations) && submissions > 0 ? (operations, submissions) : nil
 	}()
 
 	/// `DARKBLOOM_QWEN4_PREFILL_UNLIMITED_CB_MB`: remove the 50 MB input-byte

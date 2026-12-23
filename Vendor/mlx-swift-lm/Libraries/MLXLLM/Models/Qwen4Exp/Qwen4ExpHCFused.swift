@@ -1798,6 +1798,13 @@ extension Qwen4ExpHCFused {
 				bank.down.scales, downBiases, bank.injection.weight, bank.injection.scales,
 				injectBiases,
 			]
+			// Single-row drafter mixers (6-bit down): split norm and product when load-time verified faster.
+			if tokens == 1, bank.down.bits == 6, bank.injection.bits == 8, !act, observe == nil,
+				let parts = Qwen4ExpDrafterProducts.mixer(inputs, residual: residual)
+			{
+				Qwen4ExpHCHybridInvocation.recordNative()
+				return (parts.hidden, parts.normed, parts.combined, nil)
+			}
 			// Match the exact folded variant selected for this bank and window.
 			// A measured winner can skip the original launch cache lookup.
 			let eligible = residual && writesAct && hasFold && plan.windowLimit == maxTokens
