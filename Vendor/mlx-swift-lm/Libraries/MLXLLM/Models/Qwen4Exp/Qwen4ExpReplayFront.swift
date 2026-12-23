@@ -501,12 +501,14 @@ inline void replay_tile(
     _Pragma("clang loop unroll(disable)")
     for (uint k = 0; k < 4u; ++k) {
       const uint4 w4 = next;
-      const uint after = min(4u * pair + k + 1u, 15u);  // the next step's codes, into the next pair too
+      const uint after = 4u * pair + k + 1u;  // the next step's codes, into the next pair too
+      if (after < 16u) {
 #ifdef STREAM_CODES
-      next = *(const device uint4*)(codes + after * 512u);
+        next = *(const device uint4*)(codes + after * 512u);
 #else
-      next = *(const device uint4*)(codes + ((after & 3u) * 8u + (after >> 3u)) * 288u + ((after >> 2u) & 1u) * 128u);
+        next = *(const device uint4*)(codes + ((after & 3u) * 8u + (after >> 3u)) * 288u + ((after >> 2u) & 1u) * 128u);
 #endif
+      }
       const device bfloat* c = (const device bfloat*)coef + ic + (8u * k + h) * 64u;
       const float4 sg = float4(*(const device bfloat4*)c), bg = float4(*(const device bfloat4*)(c + 32));
       const float4 su = float4(*(const device bfloat4*)(c + 16u * 2048u)), bu = float4(*(const device bfloat4*)(c + 16u * 2048u + 32u));
@@ -602,6 +604,21 @@ else replay_tile<2>(xs, sums, marks, panel, coef, list, y, hold, (threadgroup fl
 	/// A pair's first sum stays in its lane until the second is there. `DARKBLOOM_QWEN4_REPLAY_HOLD_PAIRS=0`: it goes through shared memory.
 	static let holdPairs = localMarks && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_HOLD_PAIRS")
 
+	/// `DARKBLOOM_QWEN4_REPLAY_SCALES_FIRST=0`: no. A tile asks for its 20-bit pairs at once: before it knows whether its expert has them, and before the
+	/// rows' places and marks; the marks are joined across the SIMD group last. From `977dcc56` / `11c129d` (Meganpark980320).
+	private static let scalesFirst = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REPLAY_SCALES_FIRST")
+	static func scalesAhead(_ text: String) -> String? {
+		let join = text.contains("  evs = simd_or(packed);\n") ? "  evs = simd_or(packed);\n" : "  evs = simd_or(evs);\n"
+		let stored = "  simdgroup_barrier(mem_flags::mem_threadgroup);\n  float4 first"
+		guard let out = changed(text, [
+			(join, ""), (stored, stored.replacingOccurrences(of: "  float4 first", with: join + "  float4 first")),
+			("  if (small_has(keys, e)) small_pairs(", "  small_pairs("), (", mine);\n  else {\n", ", mine);\n  if (!small_has(keys, e)) {\n"),
+		]), let rows = out.range(of: "  uint slot[LIVE], tok[LIVE]"), let from = out.range(of: "  // Lane (kx, ry) has the pairs"),
+			let to = out.range(of: "  EACH(g, 2) share[2u"), rows.lowerBound < from.lowerBound, from.lowerBound < to.lowerBound
+		else { return nil }
+		return String(out[..<rows.lowerBound]) + out[from.lowerBound ..< to.lowerBound] + out[rows.lowerBound ..< from.lowerBound] + out[to.lowerBound...]
+	}
+
 	/// `text`: `tileHeader`, or for `small` the one with `smallChanges`.
 	private static func makeTiles(_ name: String, _ text: String, small: Bool = false, keepMarks: Bool = false) -> MLXFast.MLXFastKernel? {
 		guard let body = small ? changed(tilesSource, smallSource) : tilesSource else { return nil }
@@ -694,6 +711,12 @@ else replay_tile<2>(xs, sums, marks, panel, coef, list, y, hold, (threadgroup fl
 					guard let adjusted = changed(head, holdPairsChanges) else { return nil }
 					head = adjusted
 					label += "_hold_pairs"
+				}
+			}
+			if scalesFirst {
+				if let ahead = scalesAhead(head) {
+					head = ahead
+					label += "_a"
 				}
 			}
 		}

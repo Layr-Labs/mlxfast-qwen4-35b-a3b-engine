@@ -4395,9 +4395,21 @@ for (int half_idx = 0; half_idx < 2; ++half_idx) {
 		/// shorter. Here both are: tiles of 8 rows by 8 outputs, both loops unrolled, and the light threadgroups of the inject rows behind the
 		/// tiles. The same sums in the same order. `DARKBLOOM_QWEN4_HC_DOWN_SHORT=0`: the race's winner.
 		static let shortEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_DOWN_SHORT")
+		/// 24 rows: each row of the injection is the ninth SIMD group of a down-projection tile (from `977dcc56` / `11c129d`, Meganpark980320).
+		/// `DARKBLOOM_QWEN4_HC_DOWN_NINE=0`: separate injection threadgroups behind the tiles.
+		static let nineEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_DOWN_NINE")
+		private static let nineEdits: [(String, String)] = [
+			("constexpr uint injectGroups = SPLIT_INJECT ? W/2 : (W+31)/32;", "constexpr uint injectGroups = 0;"),
+			(
+				"#pragma clang loop unroll(disable)\nfor (uint k=0; k<K/64; k+=4u) {",
+				"if (sid == uint(Groups)) {\n    hc_lane_project<T,4,256,1,1>(x, inject_w, inject_s, inject_b, combined, act, sums, act_sums, id%4u, id/4u, lane);\n} else {\n#pragma clang loop unroll(disable)\nfor (uint k=0; k<K/64; k+=4u) {"
+			),
+			("// First two stages of the original butterfly in registers, then", "}\n// First two stages of the original butterfly in registers, then"),
+			("        parts[(sid*Out+r)*32+lane] = lo+hi;", "        if (sid < uint(Groups)) parts[(sid*Out+r)*32+lane] = lo+hi;"),
+		]
 		static func makeShort(bank: Bank) -> WideDown? {
 			guard shortEnabled, bank.k == 8192, bank.n == 256,
-				let source = Qwen4ExpWideWindows.edited(Bank.dotSource, [
+				let source = Qwen4ExpWideWindows.edited(Bank.dotSource, nineEnabled ? nineEdits : [
 					("if (group < injectGroups) {", "constexpr uint Tiles = uint(W/(8*P)) * uint(N/(8*Q));\nif (group >= Tiles) {"),
 					("const uint task = group * 8u + sid;", "const uint task = (group - Tiles) * 8u + sid;"),
 					("const uint id = group - injectGroups;", "const uint id = group;"),
@@ -4405,15 +4417,16 @@ for (int half_idx = 0; half_idx < 2; ++half_idx) {
 				])
 			else { return nil }
 			let w = 24, tiles = (w / 8) * (256 / 8), injects = w / 2
+			let grid: (Int, Int, Int) = nineEnabled ? (32, tiles * 9, 1) : (32, (tiles + injects) * 8, 1)
 			let launch = MLXFast.metalKernel(
-				name: "qwen4_hc_down_fragments_short",
+				name: nineEnabled ? "qwen4_hc_down_fragments_nine" : "qwen4_hc_down_fragments_short",
 				inputNames: ["x", "w", "params", "inject_w", "inject_s", "inject_b", "sums"],
 				outputNames: ["combined", "act", "act_sums"], source: source,
 				header: "#include <metal_simdgroup_matrix>\n#define HC_DOWN_FRAGMENTS 1\n#define HC_SPLIT_INJECTION 1\n" + sumsDefine + frontLaneHeader,
 				ensureRowContiguous: true
 			).prepare(
 				template: [("T", DType.bfloat16), ("W", w), ("K", 8192), ("N", 256), ("P", 1), ("Q", 1)],
-				grid: (32, (tiles + injects) * 8, 1), threadGroup: (32, 8, 1),
+				grid: grid, threadGroup: (32, nineEnabled ? 9 : 8, 1),
 				outputShapes: [[1, w, 260], [1, w, 256], [w, 32]],
 				outputDTypes: [.bfloat16, .bfloat16, .float32])
 			return WideDown(bank: bank, width: w, shape: [1, 1], launch: launch)
