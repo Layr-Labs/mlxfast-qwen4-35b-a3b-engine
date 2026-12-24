@@ -880,10 +880,7 @@ public enum RunnerCheckpoint {
         for shard in shards {
             let handle = try FileHandle(forReadingFrom: shard)
             defer { try? handle.close() }
-            while let chunk = try handle.read(upToCount: 8 * 1024 * 1024), !chunk.isEmpty {
-                hasher.update(data: chunk)
-                bytes += chunk.count
-            }
+            bytes += try hashShard(handle, into: &hasher)
         }
         return HeadProvenance(
             sha256: hasher.finalize().map { String(format: "%02x", $0) }.joined(),
@@ -934,10 +931,7 @@ public enum RunnerCheckpoint {
                 throw RunnerError.drafterUnavailable("cannot read \(url.path)")
             }
             defer { try? handle.close() }
-            while let chunk = try handle.read(upToCount: 8 * 1024 * 1024), !chunk.isEmpty {
-                hasher.update(data: chunk)
-                bytes += chunk.count
-            }
+            bytes += try hashShard(handle, into: &hasher)
         }
         for entry in entries.sorted(by: { $0.tensor < $1.tensor }) {
             hasher.update(data: Data("\(entry.tensor)\t\(entry.shard)\n".utf8))
@@ -946,6 +940,22 @@ public enum RunnerCheckpoint {
             sha256: hasher.finalize().map { String(format: "%02x", $0) }.joined(),
             bytes: bytes,
             fileCount: shardNames.count)
+    }
+
+    private static func hashShard(_ handle: FileHandle, into hasher: inout SHA256) throws -> Int {
+        var bytes = 0
+        while true {
+            // Drain the temporary objects from each FileHandle read before reading the next chunk.
+            let count = try autoreleasepool { () throws -> Int in
+                guard let chunk = try handle.read(upToCount: 8 * 1024 * 1024),
+                    !chunk.isEmpty
+                else { return 0 }
+                hasher.update(data: chunk)
+                return chunk.count
+            }
+            guard count > 0 else { return bytes }
+            bytes += count
+        }
     }
 
     /// Whether an ON-DISK tensor name is part of the embedded head. The
