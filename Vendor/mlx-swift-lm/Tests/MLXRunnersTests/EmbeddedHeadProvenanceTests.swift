@@ -8,6 +8,7 @@
 // Model-free by construction: the shards are bytes on disk, and nothing here
 // loads weights or touches Metal.
 
+import CryptoKit
 import Foundation
 import Testing
 
@@ -112,6 +113,30 @@ struct EmbeddedHeadProvenanceTests {
         #expect(
             try RunnerCheckpoint.provenance(ofEmbeddedHeadAt: checkpoint.directory)?
                 .sha256 != provenance.sha256)
+    }
+
+    @Test("Both provenance paths hash the tail of a multi-chunk shard")
+    func hashesAcrossReadBoundary() throws {
+        let name = "mtp.fc_embedding.weight"
+        var first = Data(repeating: 0x11, count: 8 * 1024 * 1024)
+        first.append(0x22)
+        let second = Data([0x33])
+        let checkpoint = try makeCheckpoint(headTensors: [name], shardA: first, shardB: second)
+        defer { try? FileManager.default.removeItem(at: checkpoint.directory) }
+
+        let embedded = try #require(
+            try RunnerCheckpoint.provenance(ofEmbeddedHeadAt: checkpoint.directory))
+        let entry = Data("\(name)\t\(checkpoint.shardA.lastPathComponent)\n".utf8)
+        let embeddedDigest = SHA256.hash(data: first + entry)
+        #expect(embedded.sha256 == embeddedDigest.map { String(format: "%02x", $0) }.joined())
+        #expect(embedded.bytes == first.count)
+        #expect(embedded.fileCount == 1)
+
+        let standalone = try RunnerCheckpoint.provenance(ofHeadAt: checkpoint.directory)
+        let standaloneDigest = SHA256.hash(data: first + second)
+        #expect(standalone.sha256 == standaloneDigest.map { String(format: "%02x", $0) }.joined())
+        #expect(standalone.bytes == first.count + second.count)
+        #expect(standalone.fileCount == 2)
     }
 
     @Test("A different head tensor name is a different digest over the same bytes")
